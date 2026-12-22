@@ -15,7 +15,7 @@ import { registryPdsFetch } from "./registry-transport.mjs";
 const getAccountInfoMethod = "com.atproto.admin.getAccountInfo";
 const invalidResponse = () => invalidAdminResponse(getAccountInfoMethod);
 
-function isAbsentAccountError(error: unknown): boolean {
+export function isAbsentAccountError(error: unknown): boolean {
   if (!(error instanceof HttpError)) return false;
   if (error.status === 404) return true;
   return (

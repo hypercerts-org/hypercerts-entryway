@@ -211,6 +211,14 @@ The directory accepts an operation whose `prev` is not the head only when its si
 
 A timed-out send therefore needs no operator recovery: the worker reads the head again and acts on what it finds. It does not use the dispatched-attempt recovery that handle changes use, because a lost reply would then leave the account pending until an operator approves recovery.
 
+## Account takedown synchronization
+
+Telling the PDS about a takedown (see [Account takedown](data-custody.md#account-takedown)) takes the same per-account admission as handle changes and moves, under the operation kind `account-takedown`. It records no external attempt and no journal: the stored takedown state is the intent, and the PDS is the authority on what it holds.
+
+- **Why it is not an external attempt.** The call is an absolute write (`applied` with a reference, or not applied) followed by a read that must match, so a lost reply, a repeat and a restart are all safe. Dispatching it as an attempt would leave an account locked after a lost reply until an operator approves recovery, which is the opposite of what a takedown needs. Key rotation uses the same pattern.
+- **Retries.** `takedown_sync_pending` stays set until a read matches. Each attempt adds a row to `authority_operations`, so after a failure a node skips that DID for five minutes.
+- **Limit.** A request that times out at Entryway but still reaches the PDS after a later reversal could take the account down there again; the next takedown or reversal corrects it. The window is the 15-second request limit. While another operation on the account waits for operator recovery, Entryway enforces the takedown but the PDS is told only after that recovery.
+
 ## Verification and limits
 
 Focused database and live recovery checks exercise these coordination guarantees across both supported database dialects.
@@ -227,4 +235,4 @@ Controlled transport responses isolate mail and route ordering in focused tests;
 
 The live `SIGKILL` browser harness runs `before-pds` with the default 120-second lease (150-second recovery bound) and `after-pds` with `OPERATION_LEASE_MS=15000` (45-second bound); only `before-pds` exercises default-lease recovery. It verifies old Entryway exit and removal, affected unchanged-PDS stop and restart, desktop and narrow pending states, a retry that stays pending, and post-recovery assertions for the same DID and operation, sign-in, OAuth, and PDS writes.
 
-The managed-migration gate in `fresh` and `all` tests consumed-success recovery and the rejected-request `observe`-to-`retry-if-safe` authorization upgrade while preserving record, blob, session, and write assertions. Desktop and narrow visual outputs aid inspection without replacing full acceptance. For open moderation and credential-lifetime defects, see [Known limits](implementation-assessment.md#known-limits).
+The managed-migration gate in `fresh` and `all` tests consumed-success recovery and the rejected-request `observe`-to-`retry-if-safe` authorization upgrade while preserving record, blob, session, and write assertions. Desktop and narrow visual outputs aid inspection without replacing full acceptance. For the open credential-lifetime defect, see [Known limits](implementation-assessment.md#known-limits).

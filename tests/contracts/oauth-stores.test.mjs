@@ -885,3 +885,28 @@ test("the provider renews a pushed request's inactivity window through the store
   );
   assert.equal(await f.store.readRequest("dead"), null);
 });
+
+test("a taken-down account has no usable OAuth state and its tokens stop resolving", async (t) => {
+  const f = await fixture(t);
+  await createApprovedToken(f, "token-1", { did: f.row.did }, "refresh-1");
+  assert.ok(await f.store.readToken("token-1"));
+  assert.ok(await f.store.findTokenByRefreshToken("refresh-1"));
+  assert.ok((await f.store.getAccount(f.row.did)).account);
+
+  f.row.takedownRef = "case-1";
+  assert.equal(await f.store.readToken("token-1"), null);
+  assert.equal(await f.store.findTokenByRefreshToken("refresh-1"), null);
+  await assert.rejects(f.store.getAccount(f.row.did), {
+    message: "Unknown account",
+  });
+  await assert.rejects(
+    f.store.setAuthorizedClient(f.row.did, "https://client.example/other", {
+      authorizedScopes: ["atproto"],
+    }),
+    { message: "Unknown account" },
+  );
+
+  // Reversing the takedown lets the same token resolve again.
+  delete f.row.takedownRef;
+  assert.ok(await f.store.readToken("token-1"));
+});

@@ -2258,3 +2258,71 @@ test("13. an import completes only once a rotation key is stored, and importing 
     blocked: 0,
   });
 });
+
+test("14. an account taken down on the PDS imports taken down, bound and not pending, and a replay with a changed mark is a payload mismatch", async (t) => {
+  const fixture = await openFixture(t);
+  const { db, importStore } = fixture;
+  await enrollExistingStockHost(fixture, {
+    hostId: "host-takedown",
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+  });
+  const session = await importStore.start("host-takedown", {
+    revision: 1,
+    exportDigest: DIGEST_A,
+    expectedAccountCount: 2,
+    commandKey: "start-takedown",
+  });
+  const batch = (accounts, dryRun = false) =>
+    importStore.importBatch("host-takedown", {
+      importId: session.id,
+      dryRun,
+      accounts,
+    });
+  const taken = makeAccount(950, { takenDown: true });
+  const plain = makeAccount(951);
+  await batch([taken, plain]);
+
+  const rowOf = async (did) =>
+    (
+      await db.read("accounts", {
+        where: eq(db.tables.accounts.did, did),
+        limit: 1,
+      })
+    )[0];
+  const takenRow = await rowOf(taken.did);
+  assert.equal(takenRow.takedown_ref, "imported:host-takedown");
+  // The PDS already has it, so nothing is left to tell it.
+  assert.equal(Boolean(takenRow.takedown_sync_pending), false);
+  assert.equal(takenRow.status, "active");
+  assert.equal(
+    (
+      await db.read("account_bindings", {
+        where: eq(db.tables.account_bindings.did, taken.did),
+      })
+    ).length,
+    1,
+  );
+  assert.doesNotMatch(takenRow.data, /takedownRef|takenDown|takedown_/);
+  const plainRow = await rowOf(plain.did);
+  assert.equal(plainRow.takedown_ref, null);
+
+  // The same items again are recognised, so an interrupted run can resume.
+  const replay = await batch([taken, plain], true);
+  assert.deepEqual(
+    replay.results.map(({ outcome }) => outcome),
+    ["already-imported", "already-imported"],
+  );
+  for (const changed of [makeAccount(950), { ...plain, takenDown: true }]) {
+    const [result] = (await batch([changed], true)).results;
+    assert.equal(result.outcome, "conflict");
+    assert.equal(result.errorCode, "PdsImportPayloadMismatch");
+  }
+
+  // Only `true` is a valid mark.
+  for (const takenDown of [false, "true", 1, null]) {
+    const [result] = (await batch([makeAccount(952, { takenDown })], true))
+      .results;
+    assert.equal(result.outcome, "invalid", String(takenDown));
+  }
+});

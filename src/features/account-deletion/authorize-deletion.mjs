@@ -1,3 +1,5 @@
+import { accountTakenDown, isTakenDown } from "../../accounts/takedown.js";
+
 export function createDeletionAuthorization({
   db,
   proofs,
@@ -48,6 +50,8 @@ export function createDeletionAuthorization({
       );
       if (!authorization) {
         const row = await account(did);
+        // Only a deletion confirmed before the takedown may finish.
+        if (isTakenDown(row)) throw accountTakenDown();
         await currentPassword(row, password);
         await commitProof(
           token,

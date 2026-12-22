@@ -98,6 +98,10 @@
           "description": "Accounts conflict with existing authority records; the body carries conflicts."
         },
         {
+          "name": "AccountUnavailable",
+          "description": "The source PDS rejected a live account-info or takedown read."
+        },
+        {
           "name": "InvalidCsrf",
           "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
         }

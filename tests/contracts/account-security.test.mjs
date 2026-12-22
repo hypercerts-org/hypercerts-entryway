@@ -3731,3 +3731,63 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
 });
+
+test("a taken-down account cannot be deleted, changed or recovered by backup email, but a password reset still works", async (t) => {
+  const f = await fixture(t);
+  await f.legacy.setPassword(f.alice.did, "password before takedown");
+  await f.security.requestBackupEmail(f.actor, { email: "backup@example.com" });
+  await f.security.confirmBackupEmail(f.actor, {
+    email: "backup@example.com",
+    token: await f.token("backup@example.com"),
+  });
+  // A deletion proof asked for before the takedown cannot finish after it.
+  await f.security.requestAccountDelete(f.actor);
+  const deletionToken = await f.token(f.alice.email);
+
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+
+  const refused = { status: 401, error: "AccountTakedown" };
+  await assert.rejects(f.security.requestAccountDelete(f.actor), refused);
+  await assert.rejects(
+    f.security.deleteAccount({
+      did: f.alice.did,
+      token: deletionToken,
+      password: "password before takedown",
+    }),
+    refused,
+  );
+  assert.equal((await f.accounts.get(f.alice.did)).status, "active");
+  await assert.rejects(f.security.requestEmailUpdate(f.actor), refused);
+  await assert.rejects(
+    f.security.requestBackupEmail(f.actor, { email: "second@example.com" }),
+    refused,
+  );
+
+  // Recovery by backup email answers like an unknown address and sends nothing.
+  const mailBefore = await f.db.get("outbox", "backup@example.com");
+  assert.deepEqual(
+    await f.security.requestRecovery({ email: "backup@example.com" }),
+    {},
+  );
+  assert.deepEqual(await f.db.get("outbox", "backup@example.com"), mailBefore);
+  assert.equal(
+    (await f.db.list("security:challenges")).filter(
+      ({ value }) => value.purpose === "recovery-backup",
+    ).length,
+    0,
+  );
+
+  // Without a password a user could not migrate away, so reset stays open.
+  await f.security.requestPasswordReset({ email: f.alice.email });
+  await f.security.resetPassword({
+    token: await f.token(f.alice.email),
+    password: "password chosen during takedown",
+  });
+  assert.equal(
+    await f.legacy.verifyPassword(
+      f.alice.did,
+      "password chosen during takedown",
+    ),
+    true,
+  );
+});

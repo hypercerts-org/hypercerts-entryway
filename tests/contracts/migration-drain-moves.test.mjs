@@ -1198,3 +1198,21 @@ test("with the real drain store a new run started before the next pass no longer
     1,
   );
 });
+
+test("a drain move for a taken-down account is refused with no effect, and runs once the takedown is reversed", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("accounts", f.row.did, { ...f.row, takedownRef: "case-1" });
+  const before = await effects(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "DrainAccountIneligible",
+    status: 409,
+  });
+  assert.equal(await effects(f), before);
+  assert.deepEqual(f.state.calls, []);
+
+  await f.db.set("accounts", f.row.did, f.row);
+  assert.deepEqual(
+    await f.migration.moveForDrain(drainMove(f)),
+    completedDrainMove(f),
+  );
+});

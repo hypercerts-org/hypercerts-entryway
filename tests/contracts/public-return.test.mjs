@@ -693,6 +693,38 @@ test("incoming return refuses non-departed statuses, active departure holds, exi
   );
 });
 
+test("a departed DID taken down here cannot return until the takedown is reversed", async (t) => {
+  const f = await fixture(t, "modern", "previous-kem", "", {
+    stagedIncomingMigration: true,
+  });
+  await seedDepartedAccount(f, { pdsId: "pds1" });
+  const state = {
+    exists: true,
+    deactivated: true,
+    handle,
+    signingKey: (await Secp256k1Keypair.create()).did(),
+    kemKey: (await P256Keypair.create()).did(),
+    missingBlobs: false,
+  };
+  installStagedBackendStub(t, f, state);
+  const didRow = eq(f.db.tables.accounts.did, f.did);
+  await f.db.update("accounts", { takedown_ref: "case-1" }, didRow);
+
+  const before = JSON.stringify(await readAccountRow(f));
+  const request = () =>
+    f.composed.prepareArrival(f.request, "fresh-otp", {
+      did: f.did,
+      handle,
+      retireRotationKeys: f.predecessor.rotationKeys,
+    });
+  await assert.rejects(request(), { code: "AccountTakedown", status: 403 });
+  assert.equal(JSON.stringify(await readAccountRow(f)), before);
+  assert.deepEqual(await f.db.read("arrivals"), []);
+
+  await f.db.update("accounts", { takedown_ref: null }, didRow);
+  assert.equal((await request()).migrationMode, "staged");
+});
+
 test("same-host return refuses an active retained actor and different-host return refuses an unexpected actor on target", async (t) => {
   await t.test(
     "same-host return fails closed when retained actor is still active",

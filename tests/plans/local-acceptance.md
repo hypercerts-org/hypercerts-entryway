@@ -1,6 +1,6 @@
 # Local acceptance plan
 
-Use this plan to run the local acceptance checks against the managed Atmosphere in a Box (AiaB) sandbox. These checks verify the current sandbox behavior, leave the raw moderation failure explicit, and do not cover every outstanding requirement listed in the [acceptance plans](README.md).
+Use this plan to run the local acceptance checks against the managed Atmosphere in a Box (AiaB) sandbox. These checks verify the current sandbox behavior and do not cover every outstanding requirement listed in the [acceptance plans](README.md).
 
 ## Prerequisites and sandbox modes
 
@@ -20,7 +20,7 @@ The following table lists the five parallel groups run by `./tests/local.sh fres
 | ----------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `incoming`  | `incoming-public-journey`, `incoming-public-failures`                   | Matches the per-pull-request `incoming` CI job                                      |
 | `journeys`  | `browser`, `contracts`, `resilience`                                    | Browser journeys, Node contract integration, and outage resilience                  |
-| `migration` | `migration`, `interop-acceptance`                                       | Synthetic external migration and declared interop gap check                         |
+| `migration` | `migration`, `interop-acceptance`                                       | Synthetic external migration and interop profile check                              |
 | `registry`  | `registry-placement`, `registry-mode-change`, `registry-rotation`       | Matches the per-pull-request `registry` CI job                                      |
 | `faults`    | `plc-recovery`, `process-crash`, `managed-recovery`, `authority-drills` | Provisioning reconciliation, crash recovery, managed recovery, and authority drills |
 
@@ -41,7 +41,7 @@ Run `./tests/local.sh all` to execute `prepare`, `up`, and nine ordered steps ag
 1. `./tests/local.sh browser`: runs registration, account settings, managed-PDS move, experience, public browser OAuth, and access lifecycle journeys.
 2. `./tests/local.sh contracts`: runs imported Node contract cases, including integration assertions that consume identities created during the browser run.
 3. `./tests/local.sh migration`: runs the synthetic external migration workflow with a fresh fixture source, verified destination owner, custody handoff, journal pauses and restarts, target checks, and post-migration OAuth.
-4. `./tests/local.sh interop-acceptance`: runs `interop-profile` (which exits 2 because moderation coordination is missing) and verifies that the output matches that declared gap before continuing. It does not treat the gap as a product pass.
+4. `./tests/local.sh interop-acceptance`: runs `interop-profile` (which exits 0 when the moderation route exists) and verifies its output before continuing. The route still needs lifecycle validation, which `registry-existing-pds` covers.
 5. `./tests/local.sh plc-recovery`: runs five provisioning reconciliation cases.
 6. `./tests/local.sh process-crash`: kills the signup process before and after PDS success, then checks same-DID reconciliation.
 7. `./tests/local.sh managed-recovery`: runs both managed migration recovery modes (consumed success and rejected-request observe-to-retry upgrade).
@@ -69,5 +69,5 @@ Store reports and screenshots under `tests/artifacts/`. Keep generated configura
 
 - **Synthetic external fixture:** The `migration` flow uses a privileged synthetic source adapter and does not test compatibility with `goat` or PDS MOOver.
 - **Mailbox delivery:** Earlier browser cases read the test outbox directly, while newer experience cases read Mailpit.
-- **Reporting:** Record actual command results in the pull request or final handoff, distinguishing wrapper equivalence from the failing moderation requirement.
-- **Known limits:** Raw moderation coordination and [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits) remain open.
+- **Reporting:** Record actual command results in the pull request or final handoff, distinguishing the probe from the lifecycle journeys.
+- **Known limits:** Takedowns of records and blobs stay on the PDS, and the [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits) remain open.

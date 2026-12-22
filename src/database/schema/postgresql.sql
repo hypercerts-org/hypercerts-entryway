@@ -85,6 +85,8 @@ CREATE TABLE "accounts" (
 	"data" text NOT NULL,
 	"sequence" bigint NOT NULL UNIQUE,
 	"hosting_generation" bigint DEFAULT 1 NOT NULL,
+	"takedown_ref" text,
+	"takedown_sync_pending" boolean DEFAULT false NOT NULL,
 	CONSTRAINT "accounts_hosting_generation" CHECK ("hosting_generation" between 1 and 9007199254740991)
 );
 --> statement-breakpoint

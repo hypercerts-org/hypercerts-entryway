@@ -19,6 +19,9 @@ declare module "#entryway-ssr/admin" {
   export function renderAuthorityPage(
     props: Record<string, unknown>,
   ): RenderedHtml;
+  export function renderAccountsPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
   export function renderAdminsPage(
     props: Record<string, unknown>,
   ): RenderedHtml;

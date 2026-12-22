@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
+import { isTakenDown } from "../../accounts/takedown.js";
 
 export function createAccountRecovery({
   proofs,
@@ -73,7 +74,8 @@ export function createAccountRecovery({
       const row = await accounts.get(backup.did);
       if (
         !row ||
-        ["deleted", "provisioning", "departed"].includes(row.status)
+        ["deleted", "provisioning", "departed"].includes(row.status) ||
+        isTakenDown(row)
       ) {
         await rate(email);
         return {};

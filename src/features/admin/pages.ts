@@ -3,6 +3,7 @@ import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import {
+  renderAccountsPage,
   renderAdminLogin,
   renderAdminShell,
   renderAdminsPage,
@@ -193,7 +194,7 @@ export function mountAdminPages(options: {
     opts: {
       title: string;
       heading: string;
-      section: "fleet" | "authority" | "clients" | "admins";
+      section: "fleet" | "accounts" | "authority" | "clients" | "admins";
       content: string;
       backHref?: string;
       backLabel?: string;
@@ -937,6 +938,63 @@ export function mountAdminPages(options: {
           alreadyCurrent?: number;
         };
         return `Keyring rewrap complete (${result.rewrapped ?? 0} rewrapped, ${result.alreadyCurrent ?? 0} already current).`;
+      },
+    ),
+  );
+
+  // --- Accounts ---
+  app.get(
+    "/admin/accounts",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res, session) => {
+      const available = (await currentPhase()).phase === "registry-serving";
+      const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      let account = null;
+      let notFound = false;
+      if (available && query) {
+        try {
+          account = await operations.getAccountTakedown(query);
+        } catch (error) {
+          const mapped = mapAdminHttpError(error);
+          if (!(mapped instanceof HttpError) || mapped.status !== 404)
+            throw error;
+          notFound = true;
+        }
+      }
+      const content = renderAccountsPage({
+        csrf: session.csrf,
+        available,
+        query,
+        account,
+        notFound,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Accounts · Admin",
+        heading: "Accounts",
+        section: "accounts",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/takedown",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      (req) =>
+        `/admin/accounts?q=${encodeURIComponent(stringField((req.body ?? {}) as Record<string, unknown>, "did"))}`,
+      async (_req, _res, _session, body) => {
+        const ref = stringField(body, "ref");
+        const applied = stringField(body, "applied") === "true";
+        const result = await operations.setAccountTakedown({
+          did: stringField(body, "did"),
+          applied,
+          ...(applied && ref ? { ref } : {}),
+        });
+        if (!result.confirmed)
+          return "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.";
+        return applied ? "Account taken down." : "Takedown reversed.";
       },
     ),
   );

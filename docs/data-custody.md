@@ -261,6 +261,37 @@ The following custody boundaries apply when recovering a DID without Entryway:
   - **AppView preferences and external state.** Preferences live outside Entryway and the PDS repository.
   - **Spaces (permissioned data).** Entryway does not support Spaces yet, so recovery does not preserve or transfer Spaces data.
 
+## Account takedown
+
+Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it) or on **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
+
+- **State.** `accounts.takedown_ref` is null or text, beside the status, so a reversal returns the account to active or deactivated. `takedown_sync_pending` says the PDS has not confirmed the current state. Only `setTakedown`, `confirmTakedown` and `listPendingTakedowns` in account storage touch the two columns. They never enter the account payload, so a long operation that read a row before the takedown and saves it afterwards cannot erase it (`hosting_generation` works the same way).
+- **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
+- **Telling the PDS.** The call is an absolute write followed by a read that must match. It is not an external attempt, so a lost reply never leaves the account locked for operator recovery. A worker repeats it until the PDS confirms, skipping an account for five minutes on this node after a failure. The XRPC method answers `503 PdsTakedownPending` while the PDS has not confirmed; repeating the request is safe.
+- **Who can be taken down.** Only an `active` or `deactivated` account; an arrival in progress must finish or be cancelled first. Any account except a deleted one can be released.
+- **Departure and return.** A takedown survives a departure. A taken-down departed DID cannot start a return (`AccountTakedown`) until the takedown is reversed.
+- **Import and export.** The PDS export marks a taken-down account with `takenDown: true` and omits the field otherwise, so exports of a PDS without takedowns keep their digest. Import keeps the account taken down without telling the PDS and verifies live that both sides agree. See [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds).
+
+What a taken-down account can do at Entryway:
+
+| Action | Result |
+| --- | --- |
+| Email code sign-in, OAuth, consent, remembered device | Refused after the code is verified, with a page that says the account has been taken down. No browser session. |
+| Account console, all pages and actions | Refused with the same page, 403 |
+| `createSession` with the main password | 401 `AccountTakedown`; with `allowTakendown: true`, a session with scope `com.atproto.takendown` that lives two hours |
+| `createSession` with an app password | Refused like a wrong password |
+| `refreshSession` | 401 `AccountTakedown`, or `ExpiredToken` for a revoked family |
+| App passwords, handle change, email change, recovery by backup email, managed move, activation | Refused, 401 `AccountTakedown` |
+| Requesting or confirming deletion | Refused. A scheduled deletion waits until the takedown is reversed. A deletion already confirmed finishes. |
+| Password reset by email | Allowed, as on the PDS, so a user without a password can still migrate away |
+| `requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount` | Allowed |
+| Migrating away with a standard tool | Allowed; departure settles as usual |
+| Handle resolution at Entryway | Not found |
+| Host drain | Not moved, `DrainAccountIneligible`, like a deactivated account |
+| PLC key rotation after an import | Continues, so that signing a move away works |
+
+The takendown session opens exactly the three allowed methods; the stock PDS accepts Entryway's token with that scope for what a migration away needs. Every new way to sign in or change an account must check `isTakenDown`.
+
 ## Migration and whole-PDS joining
 
 The following table contrasts the four account-movement scenarios Entryway supports or targets.

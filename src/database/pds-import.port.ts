@@ -3,7 +3,10 @@ import type { AccountTransactor } from "./accounts.port.js";
 /** Account authority operations the import store delegates to. */
 export type PdsImportAccountWriter = Pick<
   AccountTransactor,
-  "insertAccount" | "ensureVerifiedEmailUser" | "bindVerifiedIdentity"
+  | "insertAccount"
+  | "ensureVerifiedEmailUser"
+  | "bindVerifiedIdentity"
+  | "setTakedown"
 >;
 
 export type PdsImportSessionState = "open" | "completed" | "cancelled";
@@ -25,6 +28,8 @@ export interface PdsImportAccountInput {
   emailConfirmedAt: string | null;
   status: PdsImportAccountStatus;
   createdAt: string;
+  /** Set only when the PDS has the account taken down. */
+  takenDown?: true | undefined;
   passwordScrypt?: string | undefined;
   appPasswords?: readonly PdsImportAppPasswordInput[] | undefined;
 }

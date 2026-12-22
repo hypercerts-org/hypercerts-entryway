@@ -4,13 +4,14 @@
     Server,
     KeyRound,
     Shield,
+    Users,
     SlidersHorizontal,
     Menu,
     ArrowLeft,
   } from "@lucide/svelte";
   import type { AdminFlashMessage } from "./types.js";
 
-  type Section = "fleet" | "authority" | "clients" | "admins";
+  type Section = "fleet" | "accounts" | "authority" | "clients" | "admins";
 
   interface Props {
     section: Section;
@@ -45,6 +46,12 @@
     icon: typeof Server;
   }[] = [
     { section: "fleet", href: "/admin", label: "PDS Fleet", icon: Server },
+    {
+      section: "accounts",
+      href: "/admin/accounts",
+      label: "Accounts",
+      icon: Users,
+    },
     {
       section: "authority",
       href: "/admin/authority",

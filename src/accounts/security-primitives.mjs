@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomInt } from "node:crypto";
 import { HttpError } from "../http/http-error.mjs";
 import { z } from "zod";
 import { accountEmailSchema } from "./input-schema.js";
+import { accountTakenDown, isTakenDown } from "./takedown.js";
 
 const TEN_MINUTES = 600_000;
 // Where the browser goes back to after confirming: a page name, never a URL.
@@ -66,6 +67,8 @@ export function createSecurityPrimitives({
     )
       throw fail(401, "AuthenticationRequired", "Sign in to continue");
     const row = await account(actor.did);
+    // Administrators use `account()` and `principal()` to look at the account.
+    if (actor.kind !== "admin" && isTakenDown(row)) throw accountTakenDown();
     if (actor.kind === "better-auth" && (!actor.userId || !actor.sessionId))
       throw fail(
         401,

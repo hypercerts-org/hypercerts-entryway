@@ -6,6 +6,7 @@ import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { HttpError } from "./http-error.mjs";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
+import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
 
 export const phaseOneUnsupported = [
   "com.atproto.server.createSession",
@@ -38,6 +39,14 @@ export const phaseOneUnsupported = [
   "com.atproto.admin.updateAccountPassword",
 ];
 export const unsupported = [];
+
+// The stock PDS allows these three for a taken-down account: they are what a
+// migration away needs from Entryway.
+const takendownMethods = new Set([
+  "requestPlcOperationSignature",
+  "signPlcOperation",
+  "deactivateAccount",
+]);
 
 const plcMethods = new Set([
   "requestPlcOperationSignature",
@@ -209,6 +218,7 @@ export async function createProtocolRouting({
       if (typ === "at+jwt") {
         const credential = await legacy.verifyAccess(token, {
           full: fullLegacy.has(method),
+          takendown: takendownMethods.has(method),
         });
         req.legacyCredential = credential;
         did = credential.account.did;
@@ -306,6 +316,9 @@ export async function createProtocolRouting({
       account.status === "departed"
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
+    // Covers service tokens, which is how the PDS forwards the three methods.
+    if (isTakenDown(account) && !takendownMethods.has(method))
+      throw accountTakenDown();
     // The signature proves control of the user's repository key; never trust a
     // body.did supplied independently of that verified subject.
     if (req.body?.did && req.body.did !== did)

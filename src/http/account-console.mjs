@@ -2,6 +2,7 @@ import express from "express";
 import { page } from "../ui/html.mjs";
 import { renderAccountChooser, renderNotice } from "#entryway-ssr/ui";
 import { HttpError } from "./http-error.mjs";
+import { isTakenDown, takenDownMessage } from "../accounts/takedown.js";
 import {
   createPendingArrivalGuard,
   pendingArrivalMessage,
@@ -128,6 +129,18 @@ export function createAccountConsole({
       canSwitchAccount = resolution.kind === "selection-required";
     }
     if (["deleted", "departed"].includes(account.status)) return noAccount(res);
+    // Before the device lookup: a taken-down account has no device, so the
+    // check below would send the user to sign in again, in a loop.
+    if (isTakenDown(account)) {
+      page(
+        res,
+        "Account unavailable",
+        renderNotice({ message: takenDownMessage }).body,
+        403,
+        { layout: "settings" },
+      );
+      return null;
+    }
     // Deny by default: an unfinished incoming arrival has no ordinary account
     // settings, so nothing here may invite reactivation or any change.
     if (await pendingArrival.isPending(account)) {

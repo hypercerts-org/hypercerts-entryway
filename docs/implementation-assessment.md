@@ -41,7 +41,7 @@ After OTP verification, a user bound to several accounts selects an account thro
 
 ### Moderation interoperability
 
-Raw interoperability still exits with status `2` and error `MISSING_REQUIRED_MODERATION_COORDINATION`. The test wrapper recognizes this specific inherited failure without treating it as a passing result.
+The raw interoperability profile passes: Entryway serves `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus` for accounts (see [Account takedown](data-custody.md#account-takedown)). Takedowns of records and blobs remain a matter for the PDS.
 
 ### Credential lifetime defect
 

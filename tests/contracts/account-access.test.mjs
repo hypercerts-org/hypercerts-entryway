@@ -126,3 +126,21 @@ test("a browser proof no longer backed by a verified database email cannot resol
   });
   assert.equal(readBindings, false);
 });
+
+test("the account chooser shows a taken-down account as takendown and leaks no reference", async () => {
+  const first = {
+    ...account("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "one.example.test"),
+    takedownRef: "private-case-reference",
+  };
+  const second = account(
+    "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+    "two.example.test",
+  );
+  const resolution = await createAccountAccess(
+    reader([first, second]),
+  ).resolveBoundAccounts(identity);
+  assert.deepEqual(resolution.accounts, [
+    { did: first.did, handle: first.handle, status: "takendown" },
+    { did: second.did, handle: second.handle, status: "active" },
+  ]);
+});

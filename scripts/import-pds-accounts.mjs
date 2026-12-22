@@ -104,7 +104,8 @@ function isValidProjectedAccount(item) {
       typeof item.emailConfirmedAt === "string") &&
     (item.status === "active" || item.status === "deactivated") &&
     typeof item.createdAt === "string" &&
-    item.createdAt.length > 0
+    item.createdAt.length > 0 &&
+    (item.takenDown === undefined || item.takenDown === true)
   );
 }
 

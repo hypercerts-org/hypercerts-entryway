@@ -12,6 +12,7 @@ import {
 import { matchesAuthorizationHint } from "../../accounts/rules.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
+import { isTakenDown } from "../../accounts/takedown.js";
 import { resolveHandleMode } from "../../accounts/handle-mode.js";
 
 // PAR accepts only a handle or DID as login_hint, so email-first clients put
@@ -48,6 +49,7 @@ const PROMPTS_WITHOUT_AUTOMATIC_CODE = new Set([
 // browser until the code page masks it.
 function codeRecipient(row) {
   return row?.status === "active" &&
+    !isTakenDown(row) &&
     accountEmailSchema.safeParse(row.email).success
     ? { did: row.did, email: row.email }
     : null;

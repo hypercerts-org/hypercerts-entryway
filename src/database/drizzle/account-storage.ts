@@ -6,6 +6,7 @@ import {
   eq,
   inArray,
   isNotNull,
+  isNull,
   ne,
   or,
   sql,
@@ -28,11 +29,16 @@ import type {
 } from "../../accounts/types.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 
-// Hosting generation belongs to the indexed row, never the account payload.
-function withoutHostingGeneration(account: object) {
+// Hosting generation and takedown state belong to the indexed row, never the
+// account payload, so a save that started earlier cannot overwrite them.
+function withoutIndexedState(account: object) {
   const payload = { ...account } as Record<string, unknown>;
   delete payload.hostingGeneration;
   delete payload.hosting_generation;
+  delete payload.takedownRef;
+  delete payload.takedown_ref;
+  delete payload.takedownSyncPending;
+  delete payload.takedown_sync_pending;
   return payload;
 }
 
@@ -49,12 +55,14 @@ function parseAccount(
   if (!data || typeof data !== "object" || Array.isArray(data))
     throw new DomainError("SchemaConflict", 500, "Account payload is invalid");
   const result = {
-    ...withoutHostingGeneration(data),
+    ...withoutIndexedState(data),
     did: row.did,
     email: row.email,
     handle: row.handle,
     pdsId: row.pds_id,
     status: row.status,
+    ...(row.takedown_ref !== null ? { takedownRef: row.takedown_ref } : {}),
+    ...(row.takedown_sync_pending ? { takedownSyncPending: true } : {}),
   };
   assertAccountShape(result as AccountRow);
   return result as AccountRow;
@@ -483,7 +491,7 @@ export function createAccountStorage(
   });
   const insertAccount = async (input: AccountRow, ownerUserId?: string) => {
     // Validate and commit the same authority payload, even while SQL waits.
-    const row = withoutHostingGeneration(input) as AccountRow;
+    const row = withoutIndexedState(input) as AccountRow;
     assertAccountShape(row);
     assertNotDeparted(row.status);
     const serialized = JSON.stringify(row);
@@ -515,7 +523,7 @@ export function createAccountStorage(
       allowSameOwnerActiveMigrationReservation = false,
     }: { allowSameOwnerActiveMigrationReservation?: boolean } = {},
   ) => {
-    const row = withoutHostingGeneration(input) as AccountRow;
+    const row = withoutIndexedState(input) as AccountRow;
     assertAccountShape(row);
     assertNotDeparted(row.status);
     const serialized = JSON.stringify(row);
@@ -888,6 +896,36 @@ export function createAccountStorage(
         await db.read("accounts", { orderBy: [asc(t.accounts.sequence)] })
       ).map((row) => parseAccount(row)!);
     },
+    async setTakedown(did, ref, syncPending) {
+      const changed = await db.update(
+        "accounts",
+        { takedown_ref: ref, takedown_sync_pending: syncPending },
+        eq(t.accounts.did, did),
+      );
+      if (changed === 0)
+        throw new DomainError("AccountNotFound", 404, "Account not found");
+    },
+    async confirmTakedown(did, ref) {
+      const changed = await db.update(
+        "accounts",
+        { takedown_sync_pending: false },
+        and(
+          eq(t.accounts.did, did),
+          ref === null
+            ? isNull(t.accounts.takedown_ref)
+            : eq(t.accounts.takedown_ref, ref),
+        )!,
+      );
+      return changed > 0;
+    },
+    async listPendingTakedowns() {
+      return (
+        await db.read("accounts", {
+          where: eq(t.accounts.takedown_sync_pending, true),
+          orderBy: [asc(t.accounts.did)],
+        })
+      ).map((row) => row.did);
+    },
     insertAccount,
     saveAccount,
     bindVerifiedIdentity,
@@ -1038,7 +1076,7 @@ export function createAccountStorage(
             email,
             input.userId,
           );
-          const row = withoutHostingGeneration({
+          const row = withoutIndexedState({
             did: input.did,
             email,
             emailVerified: true,

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isTakenDown } from "../../accounts/takedown.js";
 import {
   approvalVersion,
   sameApprovalVersion,
@@ -35,11 +36,18 @@ export function createOAuthStores(db, accounts) {
       "Use the entryway email sign-in and account settings pages",
     );
   };
-  const isDeparted = async (did) =>
-    Boolean(did && (await accounts.get(did))?.status === "departed");
+  // Departed and taken-down accounts keep no usable OAuth state.
+  const cannotAuthorize = async (did) => {
+    const row = did ? await accounts.get(did) : null;
+    return Boolean(row && (row.status === "departed" || isTakenDown(row)));
+  };
   const account = async (did) => {
     const row = await accounts.get(did);
-    if (!row || ["deleted", "departed"].includes(row.status))
+    if (
+      !row ||
+      ["deleted", "departed"].includes(row.status) ||
+      isTakenDown(row)
+    )
       throw new InvalidRequestError("Unknown account");
     const pds = await accounts.resourceFor(row);
     if (!pds) throw new InvalidRequestError("Unknown account PDS");
@@ -210,8 +218,8 @@ export function createOAuthStores(db, accounts) {
           row.entryDevice !== flow.deviceId ||
           row.clientId !== flow.clientId ||
           (previousId ? row.entryFlowId !== previousId : row.entryFlowId) ||
-          (await isDeparted(flow.authDid)) ||
-          (await isDeparted(flow.consentDid))
+          (await cannotAuthorize(flow.authDid)) ||
+          (await cannotAuthorize(flow.consentDid))
         )
           throw new InvalidRequestError(
             "Authorization attempt is no longer active",
@@ -245,7 +253,7 @@ export function createOAuthStores(db, accounts) {
     },
     async setAuthorizedClient(did, clientId, data) {
       await transaction(async () => {
-        if (await isDeparted(did))
+        if (await cannotAuthorize(did))
           throw new InvalidRequestError("Unknown account");
         const map = await authorized(did);
         map.set(clientId, data);
@@ -351,7 +359,7 @@ export function createOAuthStores(db, accounts) {
         return;
       }
       await transaction(async () => {
-        if (await isDeparted(data.did))
+        if (await cannotAuthorize(data.did))
           throw new InvalidRequestError("Unknown account");
         await set("requests", id, data);
       });
@@ -373,8 +381,8 @@ export function createOAuthStores(db, accounts) {
             "Authorization attempt is no longer active",
           );
         if (
-          (await isDeparted(current.did)) ||
-          (data.did !== current.did && (await isDeparted(data.did)))
+          (await cannotAuthorize(current.did)) ||
+          (data.did !== current.did && (await cannotAuthorize(data.did)))
         )
           throw new InvalidRequestError("Unknown account");
         const context = authorization.getStore();
@@ -438,7 +446,7 @@ export function createOAuthStores(db, accounts) {
         const found = (await list("requests")).find(
           ({ value }) => value.code === code,
         );
-        if (!found || (await isDeparted(found.value.did))) return null;
+        if (!found || (await cannotAuthorize(found.value.did))) return null;
         await del("requests", found.key);
         const context = exchange.getStore();
         if (context)
@@ -462,7 +470,7 @@ export function createOAuthStores(db, accounts) {
           approval.did !== data.did ||
           approval.clientId !== data.clientId ||
           !sameApprovalVersion(approval.version, version) ||
-          (await isDeparted(data.did))
+          (await cannotAuthorize(data.did))
         )
           throw new InvalidGrantError("Approval no longer exists");
         await set("tokens", id, {
@@ -481,8 +489,8 @@ export function createOAuthStores(db, accounts) {
         const old = await get("tokens", id);
         if (
           !old ||
-          (await isDeparted(old.data.did)) ||
-          (newData.did !== old.data.did && (await isDeparted(newData.did)))
+          (await cannotAuthorize(old.data.did)) ||
+          (newData.did !== old.data.did && (await cannotAuthorize(newData.did)))
         )
           throw new InvalidGrantError(
             "Session was revoked or refreshed concurrently",

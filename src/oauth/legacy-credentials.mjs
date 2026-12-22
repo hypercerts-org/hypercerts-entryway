@@ -26,14 +26,19 @@ import {
   revokeLegacyFamilies,
 } from "../database/drizzle/legacy-authority.js";
 import { schemeCredential } from "../http/authorization-scheme.js";
+import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
 
 export const LEGACY_SCOPES = Object.freeze({
   access: "com.atproto.access",
   app: "com.atproto.appPass",
   privilegedApp: "com.atproto.appPassPrivileged",
   refresh: "com.atproto.refresh",
+  takendown: "com.atproto.takendown",
 });
 const ACCESS_SECONDS = 5 * 60;
+// A takendown session cannot be refreshed and a migration away takes longer
+// than an ordinary access token lives; the stock PDS issues two hours.
+const TAKENDOWN_ACCESS_SECONDS = 2 * 60 * 60;
 const REFRESH_SECONDS = 90 * 24 * 60 * 60;
 const AUTH_WINDOW = 5 * 60;
 const AUTH_ATTEMPTS = 10;
@@ -99,7 +104,10 @@ export async function createLegacy({
     const normalized = password.replaceAll("-", "").toLowerCase();
     return /^[a-z]{16}$/.test(normalized) ? normalized : null;
   };
-  const accountFor = async (did, { allowDeactivated = false } = {}) => {
+  const accountFor = async (
+    did,
+    { allowDeactivated = false, allowTakendown = false } = {},
+  ) => {
     const account = await accounts.get(did);
     if (
       !account ||
@@ -108,6 +116,7 @@ export async function createLegacy({
       )
     )
       throw new HttpError(403, "AccountUnavailable", "Account is unavailable");
+    if (isTakenDown(account) && !allowTakendown) throw accountTakenDown();
     if (!(await resourceFor(account)))
       throw new HttpError(
         403,
@@ -153,10 +162,12 @@ export async function createLegacy({
     return password;
   };
   const setPassword = async (did, password) => {
-    await accountFor(did, { allowDeactivated: true });
+    // Its callers are gated, and a taken-down user may still reset a password.
+    const allowed = { allowDeactivated: true, allowTakendown: true };
+    await accountFor(did, allowed);
     const hash = await hashPassword(checkedPassword(password));
     await transaction(async () => {
-      await accountFor(did, { allowDeactivated: true });
+      await accountFor(did, allowed);
       await set("passwords", did, {
         hash,
         revision: identifier(),
@@ -338,6 +349,8 @@ export async function createLegacy({
         : null;
     const app = hmacApp ?? (await findImportedAppPassword(did, password));
     if (!mainPassword && !app) throw denied();
+    // Like the stock PDS, a taken-down account signs in with its main password only.
+    if (!mainPassword && isTakenDown(initialAccount)) throw denied();
     const account = await accountFor(did, options);
     return {
       account,
@@ -346,20 +359,24 @@ export async function createLegacy({
         : { appPasswordName: app.name, appPasswordId: app.id }),
     };
   };
-  const credentialScope = async (did, appPasswordId) => {
+  const credentialScope = async (account, appPasswordId) => {
+    if (isTakenDown(account)) return LEGACY_SCOPES.takendown;
     if (!appPasswordId) return LEGACY_SCOPES.access;
-    const app = (await appsFor(did)).find(
+    const app = (await appsFor(account.did)).find(
       ({ value }) => value.id === appPasswordId,
     )?.value;
     if (!app) throw revoked();
     return app.privileged ? LEGACY_SCOPES.privilegedApp : LEGACY_SCOPES.app;
   };
   const currentAccount = async (family) => {
-    const account = await accountFor(family.did, { allowDeactivated: true });
+    // A takedown ends every family of the other scopes, and its reversal ends
+    // the takendown one.
+    const account = await accountFor(family.did, {
+      allowDeactivated: true,
+      allowTakendown: family.scope === LEGACY_SCOPES.takendown,
+    });
     if (family.pdsDid !== (await pdsDid(account))) throw revoked();
-    if (
-      (await credentialScope(family.did, family.appPasswordId)) !== family.scope
-    )
+    if ((await credentialScope(account, family.appPasswordId)) !== family.scope)
       throw revoked();
     return account;
   };
@@ -369,8 +386,12 @@ export async function createLegacy({
     email: account.email,
     emailConfirmed: account.emailVerified !== false,
     didDoc: await accounts.plcClient.getDocument(account.did),
-    active: account.status === "active",
-    ...(account.status === "deactivated" ? { status: "deactivated" } : {}),
+    active: account.status === "active" && !isTakenDown(account),
+    ...(isTakenDown(account)
+      ? { status: "takendown" }
+      : account.status === "deactivated"
+        ? { status: "deactivated" }
+        : {}),
   });
   const tokensFor = async (family, refreshId, issuedAt) => {
     const base = (scope, typ, audience, id, expiresAt) =>
@@ -389,7 +410,10 @@ export async function createLegacy({
         "at+jwt",
         family.pdsDid,
         identifier(),
-        issuedAt + ACCESS_SECONDS,
+        issuedAt +
+          (family.scope === LEGACY_SCOPES.takendown
+            ? TAKENDOWN_ACCESS_SECONDS
+            : ACCESS_SECONDS),
       ),
       base(
         LEGACY_SCOPES.refresh,
@@ -401,19 +425,20 @@ export async function createLegacy({
     ]);
     return { accessJwt, refreshJwt };
   };
-  const issueSession = async (authenticated) => {
+  const issueSession = async (
+    authenticated,
+    { allowTakendown = false } = {},
+  ) => {
     const initialAccount = await accountFor(authenticated.account.did, {
       allowDeactivated: true,
+      allowTakendown,
     });
     const timestamp = now();
     const family = {
       id: identifier(),
       did: initialAccount.did,
       pdsDid: await pdsDid(initialAccount),
-      scope: await credentialScope(
-        initialAccount.did,
-        authenticated.appPasswordId,
-      ),
+      scope: await credentialScope(initialAccount, authenticated.appPasswordId),
       ...(authenticated.appPasswordId
         ? {
             appPasswordId: authenticated.appPasswordId,
@@ -451,6 +476,7 @@ export async function createLegacy({
     identifier: login,
     password,
     authFactorToken,
+    allowTakendown,
   } = {}) => {
     if (authFactorToken !== undefined && authFactorToken !== "")
       throw new HttpError(
@@ -458,8 +484,13 @@ export async function createLegacy({
         "AuthFactorTokenUnsupported",
         "Legacy second-factor enrollment is not configured",
       );
+    const takendown = allowTakendown === true;
     return issueSession(
-      await authenticate(login, password, { allowDeactivated: true }),
+      await authenticate(login, password, {
+        allowDeactivated: true,
+        allowTakendown: takendown,
+      }),
+      { allowTakendown: takendown },
     );
   };
   // Trusted server callers only: this method deliberately performs no password check.
@@ -499,7 +530,11 @@ export async function createLegacy({
         payload.iat > now() + 60 ||
         payload.exp <= payload.iat ||
         payload.exp - payload.iat >
-          (kind === "refresh" ? REFRESH_SECONDS : ACCESS_SECONDS) ||
+          (kind === "refresh"
+            ? REFRESH_SECONDS
+            : payload.scope === LEGACY_SCOPES.takendown
+              ? TAKENDOWN_ACCESS_SECONDS
+              : ACCESS_SECONDS) ||
         !/^[\w-]{43}$/.test(payload.jti) ||
         !/^[\w-]{43}$/.test(payload.sid) ||
         payload.cnf !== undefined ||
@@ -511,6 +546,7 @@ export async function createLegacy({
               LEGACY_SCOPES.access,
               LEGACY_SCOPES.app,
               LEGACY_SCOPES.privilegedApp,
+              LEGACY_SCOPES.takendown,
             ].includes(payload.scope))
       )
         throw invalid();
@@ -578,7 +614,12 @@ export async function createLegacy({
   };
   const refreshSession = async (input) =>
     await refreshWith(input, {
-      account: currentAccount,
+      account: async (family) => {
+        const account = await currentAccount(family);
+        // The stock PDS does not refresh a takendown session either.
+        if (isTakenDown(account)) throw accountTakenDown();
+        return account;
+      },
       details: sessionDetails,
     });
   const deleteSession = async (input) => {
@@ -601,8 +642,13 @@ export async function createLegacy({
     return {};
   };
   const verifiedAccess = new WeakMap();
-  const currentAccess = async (payload, { full = false } = {}) => {
+  const currentAccess = async (
+    payload,
+    { full = false, takendown = false } = {},
+  ) => {
     if (payload.exp <= now()) throw revoked();
+    if (payload.scope === LEGACY_SCOPES.takendown && !takendown)
+      throw invalid();
     const family = await get("sessions", payload.sid);
     if (!familyActive(family)) throw revoked();
     if (
@@ -612,7 +658,11 @@ export async function createLegacy({
     )
       throw invalid();
     const account = await currentAccount(family);
-    if (full && payload.scope !== LEGACY_SCOPES.access)
+    if (
+      full &&
+      payload.scope !== LEGACY_SCOPES.access &&
+      !(takendown && payload.scope === LEGACY_SCOPES.takendown)
+    )
       throw new HttpError(
         403,
         "InsufficientScope",
@@ -625,7 +675,7 @@ export async function createLegacy({
         ? { appPasswordName: family.appPasswordName }
         : {}),
     };
-    verifiedAccess.set(credential, { payload, full });
+    verifiedAccess.set(credential, { payload, full, takendown });
     return credential;
   };
   const verifyAccess = async (input, options = {}) =>
@@ -637,7 +687,10 @@ export async function createLegacy({
   const assertAccessCurrent = async (credential) => {
     const verified = verifiedAccess.get(credential);
     if (!verified) throw invalid();
-    return await currentAccess(verified.payload, { full: verified.full });
+    return await currentAccess(verified.payload, {
+      full: verified.full,
+      takendown: verified.takendown,
+    });
   };
   const createAppPassword = async (did, { name, privileged = false } = {}) => {
     await accountFor(did);

@@ -31,6 +31,9 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { createKeyRotator } from "./features/pds-registry/rotate-keys.js";
+import { isTakenDown } from "./accounts/takedown.js";
+import { createAccountTakedown } from "./features/account-takedown/set-takedown.js";
+import { createTakedownClient } from "./pds/account-takedown.js";
 import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
@@ -111,7 +114,8 @@ export async function createApp({
       const account = await accounts.get(req.hostname);
       if (
         !account ||
-        ["deleted", "provisioning", "departed"].includes(account.status)
+        ["deleted", "provisioning", "departed"].includes(account.status) ||
+        isTakenDown(account)
       )
         return res.sendStatus(404);
       res.type("text/plain").send(account.did);
@@ -176,6 +180,20 @@ export async function createApp({
     oauth,
     legacy,
     mail,
+  });
+  const accountTakedown = createAccountTakedown({
+    db,
+    storage: accounts.storage,
+    get: (id) => accounts.get(id),
+    pdsFor: (row) => accounts.pdsFor(row),
+    pds: createTakedownClient({
+      placement: accounts.placement,
+      registryVerifier: accounts.registryVerifier,
+    }),
+    serialized: (did, perform, intent) =>
+      accounts.serialized(did, perform, intent),
+    assertNoMigration: (did) => accounts.assertNoMigration(did),
+    revokeAccount: (did) => security.revokeAccount(did),
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,
@@ -349,6 +367,7 @@ export async function createApp({
         ...(await security.reconcileDeletions()),
         ...(await migration.reconcile()),
         ...(await accounts.reconcile()),
+        ...(await accountTakedown.reconcile()),
       ])().finally(() => {
         repairPromise = null;
       });
@@ -401,6 +420,7 @@ export async function createApp({
     security,
     protocolOperations,
     migration,
+    accountTakedown,
     reconcile,
   });
   const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
@@ -434,6 +454,7 @@ export async function createApp({
     pdsImport: registryRuntime.pdsImport,
     keyRotation: registryRuntime.keyRotation,
     handleDomainUsage: createHandleDomainUsage(db),
+    accountTakedown,
     verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),

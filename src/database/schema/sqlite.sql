@@ -103,6 +103,8 @@ CREATE TABLE `accounts` (
 	`data` text NOT NULL,
 	`sequence` integer NOT NULL UNIQUE,
 	`hosting_generation` integer DEFAULT 1 NOT NULL,
+	`takedown_ref` text,
+	`takedown_sync_pending` integer DEFAULT false NOT NULL,
 	CONSTRAINT "accounts_hosting_generation" CHECK(typeof("hosting_generation") = 'integer' and "hosting_generation" between 1 and 9007199254740991)
 );
 --> statement-breakpoint

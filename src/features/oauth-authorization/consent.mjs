@@ -16,6 +16,7 @@ import {
   GrantNoLongerApprovedError,
 } from "./complete-authorization.mjs";
 import { pendingArrivalMessage } from "../../accounts/pending-arrival.js";
+import { isTakenDown, takenDownMessage } from "../../accounts/takedown.js";
 export function createConsent({
   db,
   config,
@@ -192,7 +193,7 @@ export function createConsent({
     } = {},
   ) => {
     const displayAccount =
-      row.status === "active" && flow.requestUri
+      row.status === "active" && !isTakenDown(row) && flow.requestUri
         ? await stores.account(row.did)
         : null;
     const authorized = await db.transact(async () => {
@@ -228,17 +229,27 @@ export function createConsent({
       if (bindingCount) current.authBindings = bindingCount;
       // The latest choice wins. An unavailable account still replaces the
       // earlier selection, so that account's consent form no longer matches.
-      current.authDid = account.status === "active" ? account.did : undefined;
+      current.authDid =
+        account.status === "active" && !isTakenDown(account)
+          ? account.did
+          : undefined;
       // Inactive accounts still record this browser's fresh sign-in: the
       // account console requires it, and it is the only place to reactivate
       // or settle a migration. Authorization choosers skip deactivated
       // device accounts, so this does not make the account usable for OAuth.
-      if (!["deleted", "departed"].includes(account.status))
+      if (
+        !["deleted", "departed"].includes(account.status) &&
+        !isTakenDown(account)
+      )
         await provider.accountManager.upsertDeviceAccount(
           browser.deviceId,
           account.did,
         );
-      if (account.status === "active" && !current.requestUri)
+      if (
+        account.status === "active" &&
+        !isTakenDown(account) &&
+        !current.requestUri
+      )
         await db.delete("auth-flows", current.id);
       else await save(current);
       return { current, account };
@@ -252,6 +263,15 @@ export function createConsent({
         authorized.account.status === "deleted"
           ? "<p>This account is deleted and cannot be used to sign in.</p>"
           : "<p>This account is no longer hosted here and cannot be used to sign in.</p>",
+        authorized.current,
+        403,
+      );
+    // A taken-down account gets no browser session, device or reactivation link.
+    if (isTakenDown(authorized.account))
+      return pageForFlow(
+        res,
+        "Account unavailable",
+        `<p>${takenDownMessage}</p>`,
         authorized.current,
         403,
       );

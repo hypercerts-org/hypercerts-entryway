@@ -11,6 +11,7 @@ import { mountAccountDeletionXrpc } from "./features/account-deletion/xrpc-route
 import { mountPlcXrpc } from "./plc/xrpc-routes.mjs";
 import { mountOauthAuthorizationXrpc } from "./features/oauth-authorization/xrpc-routes.mjs";
 import { mountMailXrpc } from "./mail/xrpc-routes.mjs";
+import { mountAccountTakedownXrpc } from "./features/account-takedown/xrpc-routes.mjs";
 import { mountIncomingXrpc } from "./features/external-migration/xrpc-routes.js";
 
 export async function mountXrpc(services) {
@@ -30,5 +31,6 @@ export async function mountXrpc(services) {
   mountPlcXrpc({ ...services, ...routing });
   mountOauthAuthorizationXrpc({ ...services, ...routing });
   mountMailXrpc({ ...services, ...routing });
+  mountAccountTakedownXrpc({ ...services, ...routing });
   return { authenticate: routing.authenticate, admin: routing.admin };
 }

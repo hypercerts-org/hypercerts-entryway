@@ -37,9 +37,20 @@ export interface AccountReader {
   /** Observation only: whether this DID already has a saved published PLC operation. */
   hadPublishedPlcOperation(did: string): Promise<boolean>;
   listAccounts(): Promise<AccountRow[]>;
+  /** DIDs whose takedown state the PDS has not confirmed yet, by DID. */
+  listPendingTakedowns(): Promise<string[]>;
 }
 
 export interface AccountTransactor extends AccountReader {
+  /** The only writer of the takedown columns besides `confirmTakedown`. */
+  setTakedown(
+    did: string,
+    ref: string | null,
+    syncPending: boolean,
+  ): Promise<void>;
+  /** Clears the pending flag only while the stored ref still equals `ref`.
+   * Returns whether it changed a row. */
+  confirmTakedown(did: string, ref: string | null): Promise<boolean>;
   insertAccount(row: AccountRow): Promise<void>;
   saveAccount(
     row: AccountRow,

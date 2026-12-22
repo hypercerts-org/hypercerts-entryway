@@ -255,6 +255,7 @@ test("SQLite export includes every account state, including taken-down and pendi
       total: 7,
       active: 5,
       deactivated: 2,
+      takenDown: 1,
       confirmed: 6,
       unconfirmed: 1,
     });
@@ -303,6 +304,14 @@ test("SQLite export includes every account state, including taken-down and pendi
 
     const carol = exported.accounts.find((a) => a.did === DID_CAROL);
     assert.equal(carol.status, "deactivated");
+
+    // Only the taken-down account carries the mark, and the reference stays out.
+    const marked = exported.accounts.filter((a) => "takenDown" in a);
+    assert.deepEqual(
+      marked.map((a) => [a.did, a.takenDown]),
+      [[DID_TAKEDOWN, true]],
+    );
+    assert.equal(rawFile.includes("td-123"), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -482,10 +491,16 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
       `Basic ${Buffer.from("admin:pds-secret-pw").toString("base64")}`,
     );
     assert.equal(stdoutSummary.summary.total, 106);
-    assert.ok(
-      JSON.parse(readFileSync(outPath, "utf8")).accounts.some(
-        (account) => account.did === DID_TAKEDOWN,
-      ),
+    assert.equal(stdoutSummary.summary.takenDown, 1);
+    // Only the repo listRepos reports as takendown carries the mark.
+    const accounts = JSON.parse(readFileSync(outPath, "utf8")).accounts;
+    assert.deepEqual(
+      accounts.filter((account) => account.takenDown).map(({ did }) => did),
+      [DID_TAKEDOWN],
+    );
+    assert.equal(
+      accounts.filter((account) => "takenDown" in account).length,
+      1,
     );
     assert.equal(readPrivateFile(outPath).mode, 0o600);
   } finally {
@@ -1079,4 +1094,26 @@ test("SQLite credential export refuses accounts Entryway cannot import, with mes
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("takedowns change the digest only when present, and the mark is part of what the digest covers", () => {
+  const account = {
+    did: DID_ALICE,
+    handle: "alice.example.test",
+    email: "alice@example.test",
+    emailConfirmedAt: CONFIRMED_AT,
+    status: "active",
+    createdAt: CREATED_AT,
+  };
+  // An export of a PDS without takedowns is byte-for-byte what it was.
+  assert.equal(
+    computeManifestDigest([account]),
+    createHash("sha256")
+      .update(canonicalJson([account]), "utf8")
+      .digest("hex"),
+  );
+  assert.notEqual(
+    computeManifestDigest([{ ...account, takenDown: true }]),
+    computeManifestDigest([account]),
+  );
 });

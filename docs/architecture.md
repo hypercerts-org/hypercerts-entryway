@@ -341,6 +341,10 @@ The console enforces reconfirmation at action time through protected pages (`GET
 - **Session and clock bounds.** Confirmations last ten minutes and belong strictly to their Better Auth session; signing out or revoking the session ends confirmation, and no other proof substitutes for it. Multi-node deployments require synchronized clocks because a timestamp recorded ahead of a checking node does not count and prompts again.
 - **Code limits and errors.** Codes expire after ten minutes and allow five guesses; "Send a new code" replaces the active code, and a newer request from another tab supersedes it. A different session, user, or account receives `InvalidToken` without consuming guesses, and every send and resend shares the five-per-ten-minutes mailbox budget. Challenges carry only session, user, and return page, and direct callers of security primitives that request the recent-session check (`principal(actor, true)`) receive `403 ReauthenticationRequired`. No new schema, secret, or configuration setting is added.
 
+### Account takedown
+
+An operator can take an account down at Entryway; the PDS follows and an import keeps the state. Sign-in, OAuth, the account console and every account change refuse a taken-down account, except the three methods a migration away needs. Entryway applies the state first, with the revocation of every session, and a worker tells the PDS until it confirms. See [Account takedown](data-custody.md#account-takedown) for the state, the order and what a taken-down account can still do.
+
 ## PDS integration and fleet lifecycle
 
 Maintain a protocol matrix for every applicable Entryway hook and XRPC method recording the serving host, credential type, request and response schemas, error behavior, and side effects across PDS callbacks, handle resolution, account lifecycle, identity operations, and scope references. Reference PDS source and tests define the contract; endpoint presence alone does not establish conformance.

@@ -73,13 +73,38 @@ function makePlacement(options = {}) {
   };
 }
 
-function makeTransport(handler) {
+// `takedowns` maps a DID to what the PDS answers for its subject status: a
+// boolean, or a Response for a failure. Those reads are recorded apart.
+function makeTransport(handler, takedowns = new Map()) {
   const calls = [];
+  const takedownCalls = [];
+  let reading = 0;
+  let mostReading = 0;
   const transport = async (url, options, verifier, maxBytes) => {
+    if (url.pathname === "/xrpc/com.atproto.admin.getSubjectStatus") {
+      const did = url.searchParams.get("did");
+      takedownCalls.push({ url, options, verifier });
+      reading += 1;
+      mostReading = Math.max(mostReading, reading);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      reading -= 1;
+      const reply = takedowns.get(did) ?? false;
+      return reply instanceof Response
+        ? reply
+        : jsonResponse({
+            subject: { $type: "com.atproto.admin.defs#repoRef", did },
+            takedown: { applied: reply },
+          });
+    }
     calls.push({ url, options, verifier, maxBytes });
     return handler(url, options, verifier, maxBytes);
   };
-  return { transport, calls };
+  return {
+    transport,
+    calls,
+    takedownCalls,
+    mostReading: () => mostReading,
+  };
 }
 
 function jsonResponse(body, status = 200) {
@@ -938,6 +963,162 @@ test("11. non-success admin statuses fail closed as UpstreamUnavailable (5xx) or
         });
         assert.ok(!surfaced.includes(privateMessage));
         assert.ok(!surfaced.includes(privateCode));
+        assert.ok(!surfaced.includes(adminPassword));
+        return true;
+      },
+    );
+  }
+});
+
+const takedownInfo = (did, suffix) => ({
+  did,
+  handle: `${suffix}.example.test`,
+  email: `${suffix}@example.test`,
+  emailConfirmedAt: "2026-01-02T03:04:05.000Z",
+});
+const takedownAccount = (did, suffix, takenDown) => ({
+  ...takedownInfo(did, suffix),
+  status: "active",
+  ...(takenDown === undefined ? {} : { takenDown }),
+});
+
+test("12. a takedown that differs between the export and the PDS is a mismatch in either direction", async () => {
+  const [kept, exportOnly, pdsOnly, plain, broken] = [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+  ].map(didFor);
+  const { transport, takedownCalls } = makeTransport(
+    () =>
+      jsonResponse({
+        infos: [
+          takedownInfo(kept, "kept"),
+          takedownInfo(exportOnly, "exportonly"),
+          takedownInfo(pdsOnly, "pdsonly"),
+          takedownInfo(plain, "plain"),
+          // Its email differs, so the takedown is never read for it.
+          { ...takedownInfo(broken, "broken"), email: "other@example.test" },
+        ],
+      }),
+    new Map([
+      [kept, true],
+      [pdsOnly, true],
+    ]),
+  );
+  const result = await readImportAccountInfos({
+    placement: makePlacement(),
+    registryVerifier,
+    registryTransport: transport,
+    ...host,
+    accounts: [
+      takedownAccount(kept, "kept", true),
+      takedownAccount(exportOnly, "exportonly", true),
+      takedownAccount(pdsOnly, "pdsonly"),
+      takedownAccount(plain, "plain", false),
+      takedownAccount(broken, "broken", true),
+    ],
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    mismatches: [
+      { did: broken, code: "PdsEmailMismatch" },
+      { did: exportOnly, code: "PdsTakedownMismatch" },
+      { did: pdsOnly, code: "PdsTakedownMismatch" },
+    ],
+  });
+  assert.deepEqual(
+    takedownCalls.map(({ url }) => url.searchParams.get("did")),
+    [kept, exportOnly, pdsOnly, plain],
+  );
+  for (const call of takedownCalls) {
+    assert.equal(call.url.origin, new URL(host.internalUrl).origin);
+    assert.equal(call.options.method, "GET");
+    assert.equal(call.options.headers.authorization, expectedBasicAuth);
+    assert.equal(call.verifier, registryVerifier);
+  }
+});
+
+test("13. takedowns are read ten at a time", async () => {
+  const dids = Array.from({ length: 25 }, (_, index) =>
+    didFor(String.fromCharCode(97 + index)),
+  );
+  const { transport, takedownCalls, mostReading } = makeTransport(() =>
+    jsonResponse({
+      infos: dids.map((did, index) => takedownInfo(did, `n${index}`)),
+    }),
+  );
+  const result = await readImportAccountInfos({
+    placement: makePlacement(),
+    registryVerifier,
+    registryTransport: transport,
+    ...host,
+    accounts: dids.map((did, index) => takedownAccount(did, `n${index}`)),
+  });
+  assert.deepEqual(result, { ok: true, mismatches: [] });
+  assert.equal(takedownCalls.length, 25);
+  assert.equal(mostReading(), 10);
+});
+
+test("14. a malformed or failed takedown read fails closed and surfaces no secret", async () => {
+  const did = didFor("a");
+  const privateMessage = "private-message-from-the-pds";
+  const subject = { $type: "com.atproto.admin.defs#repoRef", did };
+  const replies = [
+    [jsonResponse({}), "AccountUnavailable", 502],
+    [
+      jsonResponse({ subject, takedown: { applied: "yes" } }),
+      "AccountUnavailable",
+      502,
+    ],
+    [
+      jsonResponse({
+        subject: { ...subject, did: didFor("b") },
+        takedown: { applied: true },
+      }),
+      "AccountUnavailable",
+      502,
+    ],
+    [
+      jsonResponse({
+        subject,
+        takedown: { applied: true },
+        password: "pw-in-reply",
+      }),
+      "AccountUnavailable",
+      502,
+    ],
+    [jsonResponse({ message: privateMessage }, 400), "AccountUnavailable", 502],
+    [
+      new Response(`${privateMessage} not json`, { status: 503 }),
+      "UpstreamUnavailable",
+      503,
+    ],
+  ];
+  for (const [reply, code, status] of replies) {
+    const { transport } = makeTransport(
+      () => jsonResponse({ infos: [takedownInfo(did, "a")] }),
+      new Map([[did, reply]]),
+    );
+    await assert.rejects(
+      readImportAccountInfos({
+        placement: makePlacement(),
+        registryVerifier,
+        registryTransport: transport,
+        ...host,
+        accounts: [takedownAccount(did, "a")],
+      }),
+      (error) => {
+        assert.ok(error instanceof DomainError);
+        assert.equal(error.code, code);
+        assert.equal(error.status, status);
+        const surfaced = JSON.stringify({
+          message: error.message,
+          code: error.code,
+        });
+        assert.ok(!surfaced.includes(privateMessage));
+        assert.ok(!surfaced.includes("pw-in-reply"));
         assert.ok(!surfaced.includes(adminPassword));
         return true;
       },

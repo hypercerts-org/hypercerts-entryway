@@ -14,6 +14,7 @@ import { importJWK, SignJWT } from "jose";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
+import { isTakenDown } from "../../accounts/takedown.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
 import {
@@ -2178,6 +2179,7 @@ export async function createAccountMigration({
     if (
       row.pdsId !== sourcePdsId ||
       row.status !== "active" ||
+      isTakenDown(row) ||
       (await isDepartureHeld(did))
     ) {
       // The account may have completed this very move since the history

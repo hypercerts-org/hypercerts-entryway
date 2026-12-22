@@ -22,7 +22,7 @@ import {
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 
-async function fixture(t, { oauth = {} } = {}) {
+async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
   const db = await openDatabase(databaseConfiguration);
   t.after(async () => await db.close());
@@ -134,7 +134,7 @@ async function fixture(t, { oauth = {} } = {}) {
     legacy,
     security,
     oauth,
-    protocolOperations: {},
+    protocolOperations,
   });
   const invoke = (name, { method = "post", body, authorization } = {}) =>
     new Promise((resolve, reject) => {
@@ -578,4 +578,95 @@ test("a lowercase Basic scheme authenticates the same administrator credential",
     }),
   );
   assert.equal(adminCalls.length, 1);
+});
+
+const PASSWORD_FOR_TAKEDOWN = "a password for the takedown cases";
+const takendownMigrationMethods = [
+  "server.deactivateAccount",
+  "identity.requestPlcOperationSignature",
+  "identity.signPlcOperation",
+];
+const takendownRefusedMethods = [
+  "server.createAppPassword",
+  "server.activateAccount",
+  "identity.submitPlcOperation",
+  "identity.updateHandle",
+];
+
+test("a taken-down account's service token reaches only the three methods a migration away needs", async (t) => {
+  const f = await fixture(t, {
+    protocolOperations: {
+      requestPlcOperationSignature: async () => ({}),
+      signPlcOperation: async () => ({ operation: {} }),
+      submitPlcOperation: async () => ({}),
+    },
+  });
+  f.alice.takedownRef = "case-1";
+  for (const method of takendownMigrationMethods)
+    await f.invoke(method, {
+      authorization: `Bearer ${await f.service(method)}`,
+      body: {},
+    });
+  for (const method of takendownRefusedMethods)
+    await assert.rejects(
+      f.invoke(method, {
+        authorization: `Bearer ${await f.service(method)}`,
+        body: { name: "x", handle: "new.entryway.atmosbox.test" },
+      }),
+      { status: 401, error: "AccountTakedown" },
+      method,
+    );
+
+  delete f.alice.takedownRef;
+  for (const method of ["server.createAppPassword"])
+    assert.equal(
+      (
+        await f.invoke(method, {
+          authorization: `Bearer ${await f.service(method)}`,
+          body: { name: "after-reversal" },
+        })
+      ).name,
+      "after-reversal",
+    );
+});
+
+test("a takendown session opens exactly the three migration methods and ends with the takedown", async (t) => {
+  const f = await fixture(t, {
+    protocolOperations: {
+      requestPlcOperationSignature: async () => ({}),
+      signPlcOperation: async () => ({ operation: {} }),
+      submitPlcOperation: async () => ({}),
+    },
+  });
+  await f.legacy.setPassword(f.alice.did, PASSWORD_FOR_TAKEDOWN);
+  f.alice.takedownRef = "case-1";
+  const session = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password: PASSWORD_FOR_TAKEDOWN,
+    allowTakendown: true,
+  });
+  const authorization = `Bearer ${session.accessJwt}`;
+  for (const method of takendownMigrationMethods)
+    await f.invoke(method, { authorization, body: {} });
+  for (const method of takendownRefusedMethods)
+    await assert.rejects(
+      f.invoke(method, { authorization, body: { name: "x" } }),
+      { status: 401 },
+      method,
+    );
+
+  // Reversing the takedown ends the takendown session at once.
+  delete f.alice.takedownRef;
+  await assert.rejects(
+    f.invoke("server.deactivateAccount", { authorization, body: {} }),
+    { status: 401 },
+  );
+});
+
+test("an OAuth token of a taken-down account is refused", async (t) => {
+  const f = await oauthFixture(t);
+  await f.token("live-until-takedown");
+  f.alice.takedownRef = "case-1";
+  await assert.rejects(f.deactivate(), { status: 401, error: "InvalidToken" });
+  assert.deepEqual(f.statusChanges, []);
 });
