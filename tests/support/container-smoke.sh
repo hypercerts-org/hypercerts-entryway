@@ -98,6 +98,7 @@ DATABASE_BACKEND=postgresql
 DEPLOYMENT_MODE=single-node
 DATABASE_URL=postgresql://entryway:entryway@$postgres:5432/entryway
 PDS_HEALTH_CONTACTS={"fleet":"ops@example.test","hosts":{}}
+PDS_ROTATION_KEYS=smoke-host.primary=1111111111111111111111111111111111111111111111111111111111111111
 EOF
 
 step "start PostgreSQL"
@@ -132,16 +133,21 @@ step "4 the registry keyring is configured and admin UI login renders"
 
 step "5 the process runs as uid 1000 over 0600 files"
 [[ "$(docker exec "$entryway" id -u)" == 1000 ]] || { echo "entryway-smoke: unexpected uid" >&2; exit 1; }
-files=$(docker exec "$entryway" sh -c 'cd /run/entryway && ls -l | awk "NR > 1 { print \$1, \$NF }" | sort')
-printf '%s\n' "$files" | grep -c . | grep -qx 2 || { echo "entryway-smoke: unexpected file count" >&2; exit 1; }
-[[ "$files" == $'-rw------- PDS_HEALTH_CONTACTS\n-rw------- PDS_REGISTRY_KEYRING' ]] || { echo "entryway-smoke: unexpected files" >&2; exit 1; }
+files=$(docker exec "$entryway" sh -c 'cd /run/entryway && stat -c "%A %n" * | sort')
+printf '%s\n' "$files" | grep -c . | grep -qx 3 || { echo "entryway-smoke: unexpected file count" >&2; exit 1; }
+[[ "$files" == $'-rw------- PDS_HEALTH_CONTACTS\n-rw------- PDS_REGISTRY_KEYRING\ndrwx------ rotation-keys' ]] || { echo "entryway-smoke: unexpected files" >&2; exit 1; }
+
+key_listing=$(docker exec "$entryway" sh -c 'cd /run/entryway/rotation-keys && stat -c "%A %n" *')
+[[ "$key_listing" == '-rw------- smoke-host.primary.key' ]] || { echo "entryway-smoke: unexpected rotation key files" >&2; exit 1; }
+[[ "$(docker exec "$entryway" sh -c 'tr -d 1 < /run/entryway/rotation-keys/smoke-host.primary.key | wc -c')" == 0 ]] || { echo "entryway-smoke: unexpected rotation key content" >&2; exit 1; }
 
 step "6 the process environment holds no content variable"
 environment=$(docker exec "$entryway" sh -c "tr '\\0' '\\n' < /proc/1/environ")
-for name in PDS_REGISTRY_KEYRING PDS_REGISTRY_TARGETS PDS_REGISTRY_CA PDS_HEALTH_CONTACTS; do
+for name in PDS_REGISTRY_KEYRING PDS_REGISTRY_TARGETS PDS_REGISTRY_CA PDS_HEALTH_CONTACTS PDS_ROTATION_KEYS; do
   ! grep -q "^$name=" <<< "$environment" || { echo "entryway-smoke: $name is still set" >&2; exit 1; }
 done
 grep -q '^PDS_REGISTRY_KEYRING_FILE=/run/entryway/PDS_REGISTRY_KEYRING$' <<< "$environment" || { echo "entryway-smoke: missing keyring file variable" >&2; exit 1; }
+grep -q '^PDS_ROTATION_KEY_DIR=/run/entryway/rotation-keys$' <<< "$environment" || { echo "entryway-smoke: missing rotation key directory variable" >&2; exit 1; }
 
 step "7 the image CA bundle loads"
 loaded=$(docker exec -i "$entryway" sh -c 'set -eu; umask 077; printf "{}" > /run/entryway/smoke-targets.json; trap "rm -f /run/entryway/smoke-targets.json" EXIT; node --input-type=module -' <<'EOF'
@@ -171,6 +177,10 @@ status=0
 docker run --rm --env PDS_REGISTRY_TARGETS='{}' --env PDS_REGISTRY_TARGETS_FILE=/tmp/targets.json "$image" 2> "$work/conflict.err" || status=$?
 [[ "$status" == 1 ]] || { echo "entryway-smoke: unexpected exit $status" >&2; exit 1; }
 grep -qx 'PDS_REGISTRY_TARGETS and PDS_REGISTRY_TARGETS_FILE are both set' "$work/conflict.err" || { echo "entryway-smoke: unexpected conflict message" >&2; exit 1; }
+status=0
+docker run --rm --env PDS_ROTATION_KEYS=smoke-host.primary=1 --env PDS_ROTATION_KEY_DIR=/tmp/keys "$image" 2> "$work/conflict.err" || status=$?
+[[ "$status" == 1 ]] || { echo "entryway-smoke: unexpected exit $status" >&2; exit 1; }
+grep -qx 'PDS_ROTATION_KEYS and PDS_ROTATION_KEY_DIR are both set' "$work/conflict.err" || { echo "entryway-smoke: unexpected rotation key conflict message" >&2; exit 1; }
 
 step "11 the ingress CORS snippet is the documented one"
 snippet() {

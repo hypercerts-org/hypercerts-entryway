@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hostedLabel } from "./hosted-domain.js";
 
 export const accountEmailSchema = z
   .string()
@@ -13,14 +14,15 @@ export function validateHostedHandle(
   handle: string,
   domains: readonly string[],
 ): void {
-  // Configured domains may include or omit the leading dot. Require that separator
-  // so aliceexample.test cannot match example.test, and exclude it from the label.
   // Any matching domain may host the handle: nested domains share a suffix.
-  const hosted = domains.some((candidate) => {
-    const domain = candidate.startsWith(".") ? candidate : `.${candidate}`;
-    if (!handle.endsWith(domain)) return false;
-    const label = handle.slice(0, -domain.length);
-    return !label.includes(".") && label.length >= 3 && label.length <= 18;
+  const hosted = domains.some((domain) => {
+    const label = hostedLabel(handle, domain);
+    return (
+      label !== null &&
+      !label.includes(".") &&
+      label.length >= 3 &&
+      label.length <= 18
+    );
   });
   if (!hosted) throw new Error("InvalidHandle");
 }

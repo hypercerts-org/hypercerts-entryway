@@ -4,12 +4,12 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Store the PDS's PLC rotation private key so Entryway can add its own keys to every imported account. The key is deleted when the rotation is verified complete or discarded, and never echoed.",
+      "description": "Load the host’s PLC rotation key from an operator-provisioned server-side source (a file in PDS_ROTATION_KEY_DIR) and store it encrypted. The request carries only a reference, never key material. Entryway deletes its encrypted copy after verification or discard; the operator removes the source from every node.",
       "input": {
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["hostId", "privateKeyHex"],
+          "required": ["hostId", "keyRef"],
           "properties": {
             "hostId": {
               "type": "string",
@@ -17,9 +17,11 @@
               "minLength": 1,
               "maxLength": 128
             },
-            "privateKeyHex": {
+            "keyRef": {
               "type": "string",
-              "description": "The PDS rotation key, 64 hexadecimal characters. Stored encrypted until the rotation ends; never returned."
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Server-side reference matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$. Identifies <hostId>.<keyRef>.key in PDS_ROTATION_KEY_DIR. Never send private key material."
             }
           }
         }

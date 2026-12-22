@@ -523,26 +523,30 @@ async function fetchAllRepoDids(fetchImpl, baseUrl) {
 
   while (true) {
     const query = new URLSearchParams({ limit: String(LIST_REPOS_LIMIT) });
-    if (cursor) {
-      seenCursors.add(cursor);
-      query.set("cursor", cursor);
-    }
+    if (cursor) query.set("cursor", cursor);
     const url = buildUrlWithPath(
       baseUrl,
       `xrpc/com.atproto.sync.listRepos?${query.toString()}`,
     );
     const data = await fetchJson(fetchImpl, url);
-    const repos = Array.isArray(data?.repos) ? data.repos : [];
-    for (const repo of repos) {
-      if (typeof repo?.did === "string") seenDids.add(repo.did);
+    if (!Array.isArray(data?.repos)) {
+      throw new Error("listRepos returned no repos array");
+    }
+    for (const repo of data.repos) {
+      if (typeof repo?.did !== "string") {
+        throw new Error("listRepos returned a repository without a DID");
+      }
+      seenDids.add(repo.did);
     }
     const nextCursor =
-      typeof data?.cursor === "string" && data.cursor.length > 0
+      typeof data.cursor === "string" && data.cursor.length > 0
         ? data.cursor
         : undefined;
-    if (!nextCursor || repos.length === 0 || seenCursors.has(nextCursor)) {
-      break;
+    if (!nextCursor || data.repos.length === 0) break;
+    if (seenCursors.has(nextCursor)) {
+      throw new Error("listRepos repeated a cursor");
     }
+    seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
 

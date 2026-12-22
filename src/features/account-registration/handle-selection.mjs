@@ -23,6 +23,25 @@ export async function hostedHandleDomain({ config, accounts }) {
     : (await accounts.handleDomains())[0]?.replace(/^\./, "");
 }
 
+/** The domain the signup form displayed to this browser. A name typed in the
+ * form gets this domain at submit, so reordering or removing domains after the
+ * page rendered cannot change the handle the user saw; creation revalidates it.
+ * A flow that never rendered a suffix falls back to the current first domain. */
+export async function displayedHandleDomain({ flow, config, accounts }) {
+  return flow.handleDomain ?? (await hostedHandleDomain({ config, accounts }));
+}
+
+/** Stores the domain being displayed on the flow, and on `flow` for the caller. */
+export async function bindHandleDomain({ db, flows, flow, browser, domain }) {
+  if (flow.handleDomain === domain) return;
+  flow.handleDomain = await db.transact(async () => {
+    const current = await flows.readFlow(flow.id, browser);
+    current.handleDomain = domain;
+    await flows.save(current);
+    return domain;
+  });
+}
+
 /** The handle the application asked for with a handle login_hint (not a DID). */
 export function hintedHandle(flow) {
   const requestedHint = flow.accountHint ?? flow.parameters?.login_hint;

@@ -292,8 +292,7 @@ test("the handle tried automatically is the one the form shows and a reopened li
     accounts,
   });
   const page = await form(randomFlow(), { csrf: "csrf" });
-  const label = tried.handle.slice(0, tried.handle.indexOf("."));
-  assert.match(handleInput(page.body), new RegExp(`value="${label}"`));
+  assert.match(handleInput(page.body), new RegExp(`value="${tried.handle}"`));
 
   // Reopening the link creates the account under it.
   const resumed = await provision({ flow: randomFlow(), identity });
@@ -453,7 +452,12 @@ test("random mode shows a generated, read-only handle with no picker script", as
 
   const input = handleInput(page.body);
   assert.match(input, /readonly/);
-  assert.match(input, new RegExp(`value="${LABEL.source.slice(1, -1)}"`));
+  assert.match(
+    input,
+    new RegExp(
+      `value="${LABEL.source.slice(1, -1)}\\.entryway\\.example\\.test"`,
+    ),
+  );
   assert.doesNotMatch(page.body, /random-handle|handle-status|<script/);
   assert.match(page.body, /A handle was picked for you/);
   assert.equal(page.policy, undefined);
@@ -462,16 +466,13 @@ test("random mode shows a generated, read-only handle with no picker script", as
 test("random mode keeps the handle it assigned across renders", async () => {
   const render = signupFixture();
   const first = await render({ handleMode: "random" });
-  const label = /value="([a-z0-9]+)"/.exec(handleInput(first.body))[1];
-  assert.equal(
-    render.stored.get("flow-1").assignedHandle,
-    `${label}.entryway.example.test`,
-  );
+  const handle = /value="([a-z0-9.]+)"/.exec(handleInput(first.body))[1];
+  assert.equal(render.stored.get("flow-1").assignedHandle, handle);
 
   // A refresh, or the form coming back after an invite or server error.
   for (let i = 0; i < 3; i += 1) {
     const again = await render({ handleMode: "random" });
-    assert.match(handleInput(again.body), new RegExp(`value="${label}"`));
+    assert.match(handleInput(again.body), new RegExp(`value="${handle}"`));
   }
 });
 
@@ -496,7 +497,10 @@ test("random mode that finds no free handle offers a retry, never a field to typ
   free = true;
   const retried = await render({ handleMode: "random" });
   assert.match(handleInput(retried.body), /readonly/);
-  assert.match(handleInput(retried.body), /value="[a-z][a-z0-9]{11,15}"/);
+  assert.match(
+    handleInput(retried.body),
+    /value="[a-z][a-z0-9]{11,15}\.entryway\.example\.test"/,
+  );
 });
 
 test("a page reporting no free handle shows no handle, even when the flow stores one", async () => {
@@ -568,4 +572,26 @@ test("the form offers no data server choice", async () => {
   const unavailable = await signupFixture({ selected: null })({});
   assert.match(unavailable.body, /No data server is currently available/);
   assert.match(unavailable.body, /<button[^>]*type="submit"[^>]*disabled/);
+});
+
+test("random mode shows the stored full handle, whatever the domains are now", async () => {
+  const stored = "storedlabel123.retired.example.test";
+  const page = await signupFixture()({
+    handleMode: "random",
+    assignedHandle: stored,
+  });
+
+  assert.match(handleInput(page.body), new RegExp(`value="${stored}"`));
+  assert.doesNotMatch(page.body, /id="handle-suffix"/);
+});
+
+test("the suffix a picker shows is stored on the flow for submit", async () => {
+  const render = signupFixture({
+    overrides: { config: { handleDomains: [".first.example.test"] } },
+  });
+
+  const page = await render({ handleMode: "picker" });
+
+  assert.match(page.body, /<span id="handle-suffix">\.first\.example\.test</);
+  assert.equal(render.stored.get("flow-1").handleDomain, "first.example.test");
 });

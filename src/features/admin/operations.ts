@@ -17,7 +17,7 @@ import {
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { PdsKeyRotationStore } from "../../database/pds-key-rotation.port.js";
-import { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
+import { storeOnboardingKey } from "../../plc/onboarding-key.js";
 import type { ResendWebhookSettingsStore } from "../../database/resend-webhook-settings.port.js";
 import type {
   PdsHost,
@@ -116,7 +116,7 @@ const IMPORT_APP_PASSWORD_KEYS = [
 ] as const;
 
 const ROTATION_KEY_MESSAGE =
-  "The rotation key must be a secp256k1 private key of 64 hexadecimal characters";
+  "Provide a valid rotation key reference for this host. Check the server key directory and file permissions.";
 
 export interface PdsImportDiagnosticItem {
   /** Null when the submitted item has no syntactically valid DID. */
@@ -279,7 +279,7 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       [
         409,
         "PdsRotationKeyRequired",
-        "Enter the PDS's PLC rotation key on its host page, then run the import again to complete it",
+        "Set the PDS rotation key reference on its host page, then run the import again to complete it",
       ],
     ],
     [
@@ -679,6 +679,7 @@ export interface AdminOperationsDependencies {
     adminPassword: string;
     adminSeedDid?: string;
     plcRecoveryKeyDid?: string;
+    pdsRotationKeyDir?: string;
     handleDomains?: string[];
   };
   handleDomainUsage?: HandleDomainUsage;
@@ -1283,11 +1284,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const store = requireKeyRotation();
       if (
         !isObjectRecord(body) ||
-        !Object.keys(body).every(
-          (key) => key === "hostId" || key === "privateKeyHex",
-        ) ||
-        typeof body.privateKeyHex !== "string" ||
-        !/^[0-9a-f]{64}$/i.test(body.privateKeyHex)
+        Object.keys(body).length !== 2 ||
+        !("hostId" in body) ||
+        !("keyRef" in body)
       )
         throw invalid(ROTATION_KEY_MESSAGE);
       const hostId = assertHostId(body.hostId);
@@ -1297,29 +1296,19 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "InvalidRequest",
           "Registry keyring is not configured",
         );
-      const privateKeyHex = body.privateKeyHex.toLowerCase();
-      let publicKey: string;
-      try {
-        publicKey = (
-          await Secp256k1MigrationPlcSigner.fromHex(privateKeyHex)
-        ).publicKey();
-      } catch {
-        throw invalid(ROTATION_KEY_MESSAGE);
-      }
-      if (
-        publicKey === config.plcRotationKeyDid ||
-        publicKey === config.plcRecoveryKeyDid
-      )
+      const stored = await storeOnboardingKey(
+        store,
+        config,
+        hostId,
+        body.keyRef,
+        actorDid,
+      );
+      if (stored.outcome === "own-key")
         throw invalid(
-          "This is Entryway's own key; enter the PDS's rotation key",
+          "This is Entryway's own key; provide the PDS's rotation key",
         );
-      return {
-        rotation: await store.setKey(
-          hostId,
-          { privateKeyHex, publicKey },
-          actorDid,
-        ),
-      };
+      if (stored.outcome === "invalid") throw invalid(ROTATION_KEY_MESSAGE);
+      return { rotation: stored.rotation };
     },
 
     async discardPdsRotationKey(body: unknown, actorDid: string | null) {

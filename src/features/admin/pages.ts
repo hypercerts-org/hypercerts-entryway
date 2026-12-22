@@ -829,10 +829,10 @@ export function mountAdminPages(options: {
     requireAdminPost(hostRedirect, async (req, _res, session, body) => {
       const hostId = hostParam(req);
       await operations.setPdsRotationKey(
-        { hostId, privateKeyHex: stringField(body, "privateKeyHex") },
+        { hostId, keyRef: stringField(body, "keyRef") },
         session.did,
       );
-      return `Stored the rotation key for ${hostId}. Entryway adds its keys to the imported accounts and then deletes it.`;
+      return `Stored the rotation key for ${hostId}. Remove the key file (or the PDS_ROTATION_KEYS variable) from every node. Entryway deletes only its own encrypted copy, when rotation completes.`;
     }),
   );
 

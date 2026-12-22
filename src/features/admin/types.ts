@@ -2,26 +2,20 @@ import type {
   PdsImportState,
   PdsOnboardingMode,
 } from "../../database/pds-registry.port.js";
-import type {
+
+export type {
+  PdsImportState,
+  PdsOnboardingMode,
+} from "../../database/pds-registry.port.js";
+export type {
   PdsImportCounts,
   PdsImportSession,
   PdsImportStatus,
 } from "../../database/pds-import.port.js";
-
-import type {
-  KeyRotationException,
-  PdsKeyRotationStatus,
-} from "../../database/pds-key-rotation.port.js";
-
 export type {
   KeyRotationException,
   PdsKeyRotationStatus,
-  PdsImportCounts,
-  PdsImportSession,
-  PdsImportState,
-  PdsImportStatus,
-  PdsOnboardingMode,
-};
+} from "../../database/pds-key-rotation.port.js";
 
 export interface AdminFlashMessage {
   kind: "success" | "error";

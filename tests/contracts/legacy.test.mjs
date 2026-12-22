@@ -399,7 +399,15 @@ test("revoking an app password invalidates its families and recreating its name 
   const sessions = await legacy.listSessions(alice.did);
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].appPasswordName, second.name);
-  assert.ok(!JSON.stringify(sessions).includes("Jwt"));
+  // A random family id can contain "Jwt". Check the exposed fields directly.
+  assert.deepEqual(Object.keys(sessions[0]).sort(), [
+    "appPasswordName",
+    "createdAt",
+    "expiresAt",
+    "id",
+    "lastRefreshedAt",
+    "scope",
+  ]);
 });
 
 test("strict token parsing rejects wrong audience, subject, family, typ, proof binding and expiry", async (t) => {

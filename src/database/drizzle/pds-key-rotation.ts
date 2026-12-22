@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull, lte } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, lte, or } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
   decryptPdsCredential,
@@ -10,12 +10,14 @@ import type {
   PdsKeyRotationStatus,
   PdsKeyRotationStore,
 } from "../pds-key-rotation.port.js";
+import { rewrapEnvelope } from "./rewrap-envelope.js";
 
 const ENVELOPE_PURPOSE = "plc-rotation";
 const INSERT_CHUNK = 500;
 const MAX_EXCEPTIONS = 500;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_CAP_MS = 3_600_000;
+const BUSY_DELAY_MS = 30_000;
 
 const conflict = () => new Error("PdsKeyRotationConflict");
 
@@ -82,6 +84,12 @@ export function createPdsKeyRotationStore(
   const t = db.tables;
   const rotations = t.pds_host_key_rotations;
   const items = t.pds_host_key_rotation_items;
+  const pendingItem = (hostId: string, did: string) =>
+    and(
+      eq(items.host_id, hostId),
+      eq(items.did, did),
+      eq(items.state, "pending"),
+    )!;
   const readRotation = async (hostId: string) =>
     (
       await db.read("pds_host_key_rotations", {
@@ -132,22 +140,22 @@ export function createPdsKeyRotationStore(
       excluded: grouped.get("excluded") ?? 0,
       blocked: grouped.get("blocked") ?? 0,
     };
-    const unsettled = await db.read("pds_host_key_rotation_items", {
-      where: and(
-        eq(items.host_id, row.host_id),
-        inArray(items.state, ["pending", "excluded", "blocked"]),
-      ),
-      orderBy: [asc(items.did)],
-    });
-    const exceptions = unsettled
-      .filter((item) => item.reason !== null || item.last_error !== null)
-      .slice(0, MAX_EXCEPTIONS)
-      .map((item) => ({
-        did: item.did,
-        state: item.state as KeyRotationItemState,
-        reason: item.reason,
-        lastError: item.last_error,
-      }));
+    const exceptions = (
+      await db.read("pds_host_key_rotation_items", {
+        where: and(
+          eq(items.host_id, row.host_id),
+          inArray(items.state, ["pending", "excluded", "blocked"]),
+          or(isNotNull(items.reason), isNotNull(items.last_error)),
+        ),
+        orderBy: [asc(items.did)],
+        limit: MAX_EXCEPTIONS,
+      })
+    ).map((item) => ({
+      did: item.did,
+      state: item.state as KeyRotationItemState,
+      reason: item.reason,
+      lastError: item.last_error,
+    }));
     return {
       state: row.state as PdsKeyRotationStatus["state"],
       keyStored: row.key_id !== null,
@@ -341,6 +349,19 @@ export function createPdsKeyRotationStore(
       ).map((item) => item.did);
     },
 
+    async isPending(hostId, did, keyVersion) {
+      return db.snapshot(async () => {
+        const row = await readRotation(hostId);
+        if (row?.state !== "open" || row.key_version !== keyVersion)
+          return false;
+        const [item] = await db.read("pds_host_key_rotation_items", {
+          where: pendingItem(hostId, did),
+          limit: 1,
+        });
+        return item !== undefined;
+      });
+    },
+
     async readKey(hostId, keyVersion) {
       const row = await readRotation(hostId);
       if (row?.state !== "open" || row.key_version !== keyVersion)
@@ -353,11 +374,12 @@ export function createPdsKeyRotationStore(
         const row = await readRotation(hostId);
         if (row?.state !== "open" || row.key_version !== keyVersion)
           throw conflict();
-        await db.update(
+        const changed = await db.update(
           "pds_host_key_rotation_items",
           { signed_cid: cid, updated_at: await db.databaseTime() },
-          and(eq(items.host_id, hostId), eq(items.did, did))!,
+          pendingItem(hostId, did),
         );
+        if (changed !== 1) throw conflict();
       });
     },
 
@@ -375,11 +397,7 @@ export function createPdsKeyRotationStore(
             last_error: null,
             updated_at: now,
           },
-          and(
-            eq(items.host_id, hostId),
-            eq(items.did, did),
-            eq(items.state, "pending"),
-          )!,
+          pendingItem(hostId, did),
         );
         if (changed !== 1) return false;
         const grouped = await db.countBy(
@@ -402,16 +420,25 @@ export function createPdsKeyRotationStore(
       });
     },
 
+    async deferBusy(hostId, did, keyVersion) {
+      await db.transact(async () => {
+        const row = await readRotation(hostId);
+        if (row?.state !== "open" || row.key_version !== keyVersion) return;
+        const now = await db.databaseTime();
+        await db.update(
+          "pds_host_key_rotation_items",
+          { next_attempt_at: now + BUSY_DELAY_MS, updated_at: now },
+          and(pendingItem(hostId, did), lte(items.next_attempt_at, now))!,
+        );
+      });
+    },
+
     async recordFailure(hostId, did, keyVersion, code) {
       await db.transact(async () => {
         const row = await readRotation(hostId);
         if (row?.state !== "open" || row.key_version !== keyVersion) return;
         const [item] = await db.read("pds_host_key_rotation_items", {
-          where: and(
-            eq(items.host_id, hostId),
-            eq(items.did, did),
-            eq(items.state, "pending"),
-          ),
+          where: pendingItem(hostId, did),
           limit: 1,
         });
         if (!item) return;
@@ -426,7 +453,7 @@ export function createPdsKeyRotationStore(
               Math.min(BACKOFF_BASE_MS * 2 ** item.attempts, BACKOFF_CAP_MS),
             updated_at: now,
           },
-          and(eq(items.host_id, hostId), eq(items.did, did))!,
+          pendingItem(hostId, did),
         );
       });
     },
@@ -439,40 +466,17 @@ export function createPdsKeyRotationStore(
         orderBy: [asc(rotations.host_id)],
       });
       for (const { host_id: hostId } of stored) {
-        // The write is conditional on the exact envelope read, so a key entered
-        // concurrently is never overwritten with a stale re-wrapped one.
-        const outcome = await db.transact(async () => {
-          const row = await readRotation(hostId);
-          if (!row?.key_id) return "none" as const;
-          const plaintext = open(keys, row);
-          if (plaintext === undefined) return "none" as const;
-          if (row.key_id === keys.activeKeyId)
-            return "already-current" as const;
-          const next = encryptPdsCredential(
-            keys,
-            hostId,
-            ENVELOPE_PURPOSE,
-            row.key_version,
-            plaintext,
-          );
-          const changed = await db.update(
-            "pds_host_key_rotations",
-            {
-              key_id: next.keyId,
-              nonce: next.nonce,
-              ciphertext: next.ciphertext,
-              tag: next.tag,
-            },
-            and(
-              eq(rotations.host_id, hostId),
-              eq(rotations.key_id, row.key_id),
-              eq(rotations.nonce, row.nonce!),
-              eq(rotations.ciphertext, row.ciphertext!),
-              eq(rotations.tag, row.tag!),
-            )!,
-          );
-          return changed ? ("rewrapped" as const) : ("conflict" as const);
-        });
+        const outcome = await rewrapEnvelope(
+          db,
+          "pds_host_key_rotations",
+          eq(rotations.host_id, hostId),
+          keys,
+          {
+            subject: hostId,
+            purpose: ENVELOPE_PURPOSE,
+            version: (row) => row.key_version,
+          },
+        );
         if (outcome === "rewrapped") counts.rewrapped++;
         else if (outcome === "already-current") counts.alreadyCurrent++;
         else if (outcome === "conflict") counts.conflicts++;

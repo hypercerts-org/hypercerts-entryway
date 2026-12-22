@@ -96,6 +96,10 @@ In stock `@atproto/pds` 0.6.0, `dist/context.js` constructs `entrywayAdminClient
 
 Entryway reuses this onboarding sequence without adopting Rust-only peer-secret files, private adoption APIs, or session-cutoff extensions unsupported by stock PDS. Unlike section 9 of the Rust guide, pre-configuration staging in Entryway always remains disabled and unassociated. The operator workflow, registry, and runbooks are implemented; whole-PDS conversion qualification remains open. Separate organizations run isolated Entryways without shared login, custody, or an inter-Entryway discovery router, while retaining standard ATProto discovery and public migration compatibility.
 
+## Reserved handles
+
+The administrator-managed reserved handle labels (the `reservedHandles` runtime setting) intentionally overlap with the reference PDS's `com.atproto.temp.addReservedHandle`. That PDS method reserves a handle on one PDS; Entryway checks the label against the hosted domains before it assigns a handle to any host, so a reserved label cannot be taken through any PDS in the registry. Entryway does not call the PDS method and does not replace it.
+
 ## Source provenance
 
 The implementation began from the Entryway `next-spike` application and operational tooling. Current module locations, imported file mappings, and feature ownership are maintained in [source-map.json](source-map.json) and [source-ownership.json](source-ownership.json); repeatable checks and requirements are documented in [acceptance plans](../tests/plans/README.md).

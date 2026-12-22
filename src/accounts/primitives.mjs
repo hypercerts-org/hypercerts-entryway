@@ -178,14 +178,23 @@ export function createAccountPrimitives({
   };
   // A reserved label cannot be newly taken; a handle its DID already holds or
   // has claimed stays valid, and import never calls this.
-  const assertHandleNotReserved = async (handle, did, knownClaim) => {
+  const assertHandleNotReserved = async (
+    handle,
+    did,
+    knownClaim,
+    knownDomains,
+  ) => {
     const claim =
       knownClaim === undefined
         ? await storage.getHandleClaim(handle)
         : knownClaim;
     if (did && claim === did) return;
     if (
-      isReservedHandle(handle, await reservedHandles(), await handleDomains())
+      isReservedHandle(
+        handle,
+        await reservedHandles(),
+        knownDomains ?? (await handleDomains()),
+      )
     )
       throw new HttpError(409, "HandleNotAvailable", "This handle is reserved");
   };
@@ -206,10 +215,12 @@ export function createAccountPrimitives({
       throw new HttpError(400, "InvalidHandle", "Invalid handle");
     }
     const claim = await storage.getHandleClaim(handle);
+    // One snapshot serves both checks, so the hosted-domain and reservation
+    // decisions cannot see different lists.
+    const domains = await handleDomains();
     // A handle this DID already holds was admitted earlier. Changing the domain
     // list must not strand it or a pending change that has claimed it.
     if (!did || claim !== did) {
-      const domains = await handleDomains();
       try {
         validateHostedHandle(handle, domains);
       } catch {
@@ -220,7 +231,7 @@ export function createAccountPrimitives({
         );
       }
     }
-    await assertHandleNotReserved(handle, did, claim);
+    await assertHandleNotReserved(handle, did, claim, domains);
     if (claim && claim !== did)
       throw new HttpError(
         409,

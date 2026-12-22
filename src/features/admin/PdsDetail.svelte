@@ -973,7 +973,8 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
     </dl>
     {#if host.importState === "pending" && keyRotation?.keyStored !== true}
       <p class="muted" data-testid="import-needs-rotation-key">
-        Enter the PLC rotation key below. The import cannot complete without it.
+        Set the PLC rotation key reference below. The import cannot complete
+        without it.
       </p>
     {/if}
     <p class="muted">Import exported accounts using the operator CLI:</p>
@@ -999,11 +1000,14 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
   >
     <h3 id="key-rotation-heading">PLC Key Rotation</h3>
     <p class="muted">
-      Enter the PDS's PLC rotation private key (<code>
-        PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX
-      </code>). Entryway adds its own key and the offline recovery key to every
-      imported account, then deletes the stored key. Existing keys, handles and
-      services are kept.
+      Provide the key on the server as <code>
+        {host.hostId}.&lt;reference&gt;.key
+      </code>
+      in <code>PDS_ROTATION_KEY_DIR</code>, or as a
+      <code>PDS_ROTATION_KEYS</code>
+      line in the container image. Enter only the reference, never the private key.
+      After it is stored, remove the file or variable from every node: Entryway deletes
+      only its own encrypted copy, when rotation completes or you discard it.
     </p>
     {#if phase === "bootstrap"}
       <p class="muted">
@@ -1063,11 +1067,13 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
         class="admin-form"
       >
         <input type="hidden" name="csrf" value={csrf} />
-        <label for="rotation-key-input">PDS rotation private key</label>
+        <label for="rotation-key-input">PDS rotation key reference</label>
         <Input
           id="rotation-key-input"
-          name="privateKeyHex"
-          type="password"
+          name="keyRef"
+          type="text"
+          maxlength={32}
+          pattern={"[A-Za-z0-9][A-Za-z0-9_\\-]{0,31}"}
           autocomplete="off"
           spellcheck={false}
           required

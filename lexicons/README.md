@@ -28,6 +28,7 @@ Conventions:
 - **Optional versus nullable.** A property the server always sends is `required`; one that may have no value is also in `nullable` and is sent as `null`. A property that is only sometimes sent (for example `errors` on a drain run, which start and cancel answers omit) is neither.
 - **Enumerations** use `knownValues`, so a new value does not break an existing client.
 - **Open objects.** Lexicon objects accept undeclared properties, so these schemas do not replace the strict validation in `src/features/admin/operations.ts` (exact key sets, identifier patterns, `const true` confirmations).
+- **No secrets in requests.** `setPdsRotationKey` takes a `keyRef` that names a server-side file, never the private key.
 - **Patterns Lexicon cannot express** are stated in descriptions: `hostId` is `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; digests are 64 lowercase hexadecimal characters; ids are lowercase UUIDs.
 - **Runtime settings.** A `runtimeSetting`'s `value` can be any JSON value and is not declared, because Lexicon has no type for one; `updateRuntimeSettings` takes `settings` as `unknown`.
 - **Import conflicts.** `importPdsAccountBatch` answers `PdsImportVerificationFailed` and `PdsImportBatchConflict` with a `mismatches` or `conflicts` array of `importDiagnostic` items next to `error` and `message`.

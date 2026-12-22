@@ -494,56 +494,28 @@ test("HTTP --pds-url export paginates listRepos, chunks getAccountInfos by 100, 
   }
 });
 
-test("HTTP export terminates safely on repeating cursor and requires an explicit public URL", async () => {
-  let listReposCalls = 0;
-  const exported = await exportAccountsFromPdsHttp({
-    pdsUrl: "https://pds-internal.example.test",
-    adminPassword: "pw",
-    publicUrl: "https://public.example.test",
-    fetchImpl: async (url) => {
-      const parsed = new URL(url);
-      if (parsed.pathname === "/xrpc/com.atproto.server.describeServer") {
-        return new Response(
-          JSON.stringify({
-            did: DID_WEB_VALID,
-            publicUrl: "https://public.example.test",
-          }),
-          { status: 200 },
-        );
-      }
-      if (parsed.pathname === "/xrpc/com.atproto.sync.listRepos") {
-        listReposCalls += 1;
-        return new Response(
-          JSON.stringify({
-            cursor: "same-cursor",
-            repos: [{ did: DID_ALICE, active: true }],
-          }),
-          { status: 200 },
-        );
-      }
-      if (parsed.pathname === "/xrpc/com.atproto.admin.getAccountInfos") {
-        return new Response(
-          JSON.stringify({
-            infos: [
-              {
-                did: DID_ALICE,
-                handle: "alice.example.test",
-                email: "alice@example.test",
-                createdAt: CREATED_AT,
-                takedownRef: "td-on-info",
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(null, { status: 404 });
-    },
-  });
-
-  assert.equal(listReposCalls, 2);
-  assert.equal(exported.publicUrl, "https://public.example.test");
-  assert.equal(exported.summary.total, 1);
+test("HTTP export fails on a repeated cursor, a missing repos array or a repository without a DID", async () => {
+  const exportWith = (listing) =>
+    exportAccountsFromPdsHttp({
+      pdsUrl: "https://pds-internal.example.test",
+      adminPassword: "pw",
+      serviceDid: DID_WEB_VALID,
+      publicUrl: "https://public.example.test",
+      fetchImpl: async (url) =>
+        new URL(url).pathname === "/xrpc/com.atproto.sync.listRepos"
+          ? Response.json(listing)
+          : Response.json({ infos: [] }),
+    });
+  await assert.rejects(
+    exportWith({ cursor: "same-cursor", repos: [{ did: DID_ALICE }] }),
+    /repeated a cursor/,
+  );
+  await assert.rejects(exportWith({}), /no repos array/);
+  await assert.rejects(exportWith({ repos: "nope" }), /no repos array/);
+  await assert.rejects(
+    exportWith({ repos: [{ did: DID_ALICE }, { active: true }] }),
+    /without a DID/,
+  );
 });
 
 test("HTTP export fails when a listed repository has no account info", async () => {

@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import {
   decryptPdsCredential,
@@ -9,6 +9,7 @@ import type {
   ResendWebhookSettingsStore,
   ResendWebhookStatus,
 } from "../resend-webhook-settings.port.js";
+import { rewrapEnvelope } from "./rewrap-envelope.js";
 
 const SETTINGS_ID = "default";
 // The registry envelope binds its ciphertext to these labels, so a webhook
@@ -130,33 +131,17 @@ export function createResendWebhookSettings(
 
     async rewrap() {
       const counts = { rewrapped: 0, alreadyCurrent: 0, conflicts: 0 };
-      const keys = requireKeyring();
-      // The write is conditional on the exact envelope read, so a secret saved
-      // concurrently is never overwritten with a stale re-wrapped one.
-      const outcome = await db.transact(async () => {
-        const row = await readRow();
-        if (!row) return "none" as const;
-        const plaintext = open(keys, row);
-        if (row.key_id === keys.activeKeyId) return "already-current" as const;
-        const next = seal(keys, plaintext);
-        const changed = await db.update(
-          "resend_webhook_settings",
-          {
-            key_id: next.keyId,
-            nonce: next.nonce,
-            ciphertext: next.ciphertext,
-            tag: next.tag,
-          },
-          and(
-            eq(table.id, SETTINGS_ID),
-            eq(table.key_id, row.key_id),
-            eq(table.nonce, row.nonce),
-            eq(table.ciphertext, row.ciphertext),
-            eq(table.tag, row.tag),
-          )!,
-        );
-        return changed ? ("rewrapped" as const) : ("conflict" as const);
-      });
+      const outcome = await rewrapEnvelope(
+        db,
+        "resend_webhook_settings",
+        eq(table.id, SETTINGS_ID),
+        requireKeyring(),
+        {
+          subject: ENVELOPE_SUBJECT,
+          purpose: ENVELOPE_PURPOSE,
+          version: () => ENVELOPE_VERSION,
+        },
+      );
       if (outcome === "rewrapped") counts.rewrapped++;
       else if (outcome === "already-current") counts.alreadyCurrent++;
       else if (outcome === "conflict") counts.conflicts++;

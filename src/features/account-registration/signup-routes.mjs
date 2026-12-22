@@ -7,8 +7,8 @@ import { registrationAccountForEmail } from "./create-account.js";
 import {
   HANDLE_GENERATION_FAILED_MESSAGE,
   assignHandle,
+  displayedHandleDomain,
   effectiveHandleMode,
-  hostedHandleDomain,
   generateAvailableHandle,
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
@@ -189,7 +189,7 @@ export function mountSignupRoutes({
       await accounts.validateHandle(
         withHandleDomain(
           handle,
-          await hostedHandleDomain({ config, accounts }),
+          await displayedHandleDomain({ flow, config, accounts }),
         ),
       );
       return res.json({ available: true });
@@ -304,7 +304,7 @@ export function mountSignupRoutes({
         body: req.body,
         accounts,
         registrationIdentity,
-        handleDomain: await hostedHandleDomain({ config, accounts }),
+        handleDomain: await displayedHandleDomain({ flow, config, accounts }),
         assignedHandle,
       });
       if (!input.pdsId) {
@@ -324,7 +324,17 @@ export function mountSignupRoutes({
         try {
           row = await accounts.create(input);
         } catch (error) {
-          if (
+          // The domain list changed after the page showed this handle: it is
+          // replaced, and the form shows the replacement before anything is
+          // created under it.
+          if (assignedHandle && error?.error === "InvalidHandle") {
+            try {
+              await assignHandle({ ...assignment, replacing: assignedHandle });
+            } catch (failure) {
+              if (!isHandleGenerationFailure(failure)) throw failure;
+              return await retryPage(res, flow, browser, failure.status);
+            }
+          } else if (
             assignedHandle &&
             error?.error === "HandleNotAvailable" &&
             attempt < ASSIGNED_HANDLE_ATTEMPTS

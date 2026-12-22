@@ -61,6 +61,8 @@ The following table lists the core identity, signing, and administrator environm
 | `PLC_ROTATION_KEY_DID` | yes | no | from the generator | |
 | `PLC_RECOVERY_KEY_DID` | yes | no | from the generator | Keep the private key offline. |
 | `HISTORICAL_PLC_ROTATION_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired Entryway hot PLC rotation keys (`historicalPlcRotationKeyDids`). Excluded from user-key departure attribution. |
+| `PDS_ROTATION_KEY_DIR` | no | no | `/run/rotation-keys` | Absolute directory of operator-provisioned PDS rotation key files, `<hostId>.<keyRef>.key`, each `0600`. Read when an administrator names a reference on the host page. Remove a file after its key is stored; see [PDS registry operations](pds-registry.md#onboard-an-existing-stock-pds). |
+| `PDS_ROTATION_KEYS` | no | yes | `pds-a.primary=<64 hex>` | Container image only, for platforms without file mounts. One `<hostId>.<keyRef>=<64 hexadecimal characters>` per line, written as `0600` files in a key directory that `PDS_ROTATION_KEY_DIR` then names; unset before the service starts. Refused together with `PDS_ROTATION_KEY_DIR`. Delete it from every node after the key is stored. |
 | `HISTORICAL_PLC_RECOVERY_KEY_DIDS` | no | no | `did:key:…` | Comma-separated retired operator offline PLC recovery keys (`historicalPlcRecoveryKeyDids`). Excluded from user-key departure attribution. |
 | `OAUTH_DPOP_SECRET` | yes | yes | from the generator | |
 | `BETTER_AUTH_SECRET` | yes | yes | from the generator | |
@@ -117,6 +119,9 @@ Four settings accept JSON or PEM documents. Set each either as inline content or
 | `PDS_HEALTH_CONTACTS` | `PDS_HEALTH_CONTACTS_FILE` | `{"fleet":"ops@example.org","hosts":{}}` |
 
 In the container image, each content variable is written to a `0600` file under `/run/entryway` before the service starts. Keyring, targets, and health-contacts file variables must reference a file unreadable and unwritable by group and others (`0600`); `PDS_REGISTRY_CA_FILE` has no file-permission check.
+
+The image also reads `PDS_ROTATION_KEYS`, one `<hostId>.<keyRef>=<64 hex>` line per PDS rotation key, for platforms such as Railway that mount no files. The entrypoint writes each line to a `0600` key file, points `PDS_ROTATION_KEY_DIR` at the directory and unsets the variable; it exits `1` when `PDS_ROTATION_KEY_DIR` is also set. Remove the variable (or the files) from every node once an administrator has stored the key.
+
 
 Set `PDS_REGISTRY_TARGETS` and `PDS_REGISTRY_CA` together (either both or neither). Because the container image includes the system root bundle, `PDS_REGISTRY_CA_FILE=/etc/ssl/certs/ca-certificates.crt` is sufficient for public CAs.
 

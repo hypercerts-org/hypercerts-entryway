@@ -1,7 +1,10 @@
+import { hostedLabel } from "./hosted-domain.js";
+
 /** Admin-managed labels nobody may newly take; unset means the default. */
 export const RESERVED_HANDLES_SETTING = "reservedHandles";
 export const DEFAULT_RESERVED_HANDLES: readonly string[] = ["admin", "auth"];
 export const MAX_RESERVED_HANDLES = 500;
+
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export function isReservedHandles(value: unknown): value is string[] {
@@ -36,11 +39,8 @@ export function isReservedHandle(
   domains: readonly string[],
 ): boolean {
   const lower = handle.toLowerCase();
-  return domains.some((candidate) => {
-    const domain = candidate.startsWith(".") ? candidate : `.${candidate}`;
-    return (
-      lower.endsWith(domain) &&
-      reserved.includes(lower.slice(0, -domain.length))
-    );
+  return domains.some((domain) => {
+    const label = hostedLabel(lower, domain);
+    return label !== null && reserved.includes(label);
   });
 }

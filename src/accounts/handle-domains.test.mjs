@@ -79,3 +79,29 @@ test("removed domains are those the new list drops, compared with a leading dot"
     [],
   );
 });
+
+test("handle validation reads the domain list once for the hosted and reserved checks", async () => {
+  const { createAccountPrimitives } =
+    await import("../../dist/src/accounts/primitives.mjs");
+  // The list changes between reads; a second read would miss the reservation.
+  const lists = [[".old.test"], [".new.test"]];
+  let reads = 0;
+  const primitives = createAccountPrimitives({
+    config: {},
+    storage: {
+      getHandleClaim: async () => null,
+      getByHandle: async () => null,
+    },
+    handleDomains: async () => lists[Math.min(reads++, lists.length - 1)],
+    reservedHandles: async () => ["admin"],
+  });
+  await assert.rejects(primitives.validateHandle("admin.old.test", undefined), {
+    error: "HandleNotAvailable",
+  });
+  assert.equal(reads, 1);
+  reads = 1;
+  await assert.rejects(primitives.validateHandle("admin.new.test", undefined), {
+    error: "HandleNotAvailable",
+  });
+  assert.equal(reads, 2);
+});

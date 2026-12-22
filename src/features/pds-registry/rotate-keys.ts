@@ -100,6 +100,8 @@ export function createKeyRotator(deps: KeyRotatorDeps): KeyRotationPass {
     keys: { endpoint: string; hotKey: string; recoveryKey: string },
     pdsSigner: KeyRotationSigner | undefined,
   ): Promise<void> {
+    // A competing worker may have settled this item since the batch was read.
+    if (!(await rotations.isPending(hostId, did, keyVersion))) return;
     const record = async (outcome: KeyRotationOutcome) => {
       if (!(await rotations.recordOutcome(hostId, did, keyVersion, outcome)))
         throw staleRotation();
@@ -177,33 +179,36 @@ export function createKeyRotator(deps: KeyRotatorDeps): KeyRotationPass {
           { kind: "plc-key-rotation", request: { hostId } },
         );
       } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        // The key was replaced or discarded, or another node settled the item.
-        if (
-          error instanceof Error &&
-          error.message === "PdsKeyRotationConflict"
-        )
-          return;
-        // Another operation or node has the account: leave the item as it is.
-        if (typeof code === "string" && BUSY.has(code)) continue;
-        if (isDirectoryOutage(error)) {
-          await rotations.recordFailure(
-            hostId,
-            did,
-            keyVersion,
-            "PlcUnavailable",
-          );
-          // The directory is down for the next account as well.
-          return;
-        }
-        await rotations.recordFailure(
-          hostId,
-          did,
-          keyVersion,
-          failureCode(error),
-        );
+        if (!(await settleFailure(hostId, did, keyVersion, error))) return;
       }
     }
+  }
+
+  /** Records why an account failed. False when the rest of the host's batch
+   * should wait: the rotation changed, or the directory is down for every
+   * account. */
+  async function settleFailure(
+    hostId: string,
+    did: string,
+    keyVersion: number,
+    error: unknown,
+  ): Promise<boolean> {
+    const code = (error as { code?: unknown } | null)?.code;
+    // The key was replaced or discarded, or another node settled the item.
+    if (error instanceof Error && error.message === "PdsKeyRotationConflict")
+      return false;
+    if (typeof code === "string" && BUSY.has(code)) {
+      await rotations.deferBusy(hostId, did, keyVersion);
+      return true;
+    }
+    const outage = isDirectoryOutage(error);
+    await rotations.recordFailure(
+      hostId,
+      did,
+      keyVersion,
+      outage ? "PlcUnavailable" : failureCode(error),
+    );
+    return !outage;
   }
 
   return async () => {

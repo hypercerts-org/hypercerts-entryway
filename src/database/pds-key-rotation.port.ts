@@ -45,8 +45,11 @@ export interface PdsKeyRotationStore {
   /** Open rotations with at least one due account. */
   listDue(): Promise<{ hostId: string; keyVersion: number }[]>;
   dueAccounts(hostId: string, limit: number): Promise<string[]>;
+  /** Rechecks a prefetched item after acquiring account ownership. */
+  isPending(hostId: string, did: string, keyVersion: number): Promise<boolean>;
   /** Plaintext for the signing closure only; undefined when absent or replaced. */
   readKey(hostId: string, keyVersion: number): Promise<string | undefined>;
+  /** Journals a signature before release; throws if the rotation or item is stale. */
   recordSigned(
     hostId: string,
     did: string,
@@ -60,6 +63,8 @@ export interface PdsKeyRotationStore {
     keyVersion: number,
     outcome: KeyRotationOutcome,
   ): Promise<boolean>;
+  /** Defers a due item held by another operation without recording a failure. */
+  deferBusy(hostId: string, did: string, keyVersion: number): Promise<void>;
   recordFailure(
     hostId: string,
     did: string,

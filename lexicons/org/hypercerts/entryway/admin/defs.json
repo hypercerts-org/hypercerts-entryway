@@ -1696,7 +1696,8 @@
       "nullable": ["reason", "lastError"],
       "properties": {
         "did": {
-          "type": "string"
+          "type": "string",
+          "format": "did"
         },
         "state": {
           "type": "string",
@@ -1736,7 +1737,8 @@
         },
         "publicKey": {
           "type": "string",
-          "description": "did:key of the last key entered; kept after the private key is deleted."
+          "format": "did",
+          "description": "did:key of the last key loaded; kept after the private key is deleted."
         },
         "counts": {
           "type": "ref",

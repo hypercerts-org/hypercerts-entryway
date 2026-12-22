@@ -1468,7 +1468,7 @@ JS
     prepare_incoming_access
     existing_pds_tmp=$(mktemp -d "$sandbox/.registry-existing-pds.XXXXXX")
     chmod 700 "$existing_pds_tmp"
-    mkdir -m 700 "$existing_pds_tmp/exports" "$existing_pds_tmp/pds3-db" "$existing_pds_tmp/pds2-db"
+    mkdir -m 700 "$existing_pds_tmp/rotation-keys" "$existing_pds_tmp/exports" "$existing_pds_tmp/pds3-db" "$existing_pds_tmp/pds2-db"
     cleanup_existing_pds() {
       rm -rf -- "$existing_pds_tmp"
     }
@@ -1496,6 +1496,8 @@ const pds2RotationKeyHex = randomBytes(32).toString("hex");
 // pds3 is entered with a key that is NOT the PDS's own: Entryway then cannot sign
 // for its accounts (verifyAlice), and the key fits none of them.
 const pds3RotationKeyHex = randomBytes(32).toString("hex");
+writeFileSync(join(tmpDir,"rotation-keys/pds2.onboard.key"),pds2RotationKeyHex,{mode:0o600});
+writeFileSync(join(tmpDir,"rotation-keys/pds3.onboard.key"),pds3RotationKeyHex,{mode:0o600});
 const pds2JwtSecret = randomBytes(32).toString("hex");
 const pds2AdminPassword = randomBytes(24).toString("hex");
 const pds3InboundToken = randomBytes(32).toString("base64url");
@@ -1544,7 +1546,6 @@ writeFileSync(
       handleDomain: ".pds3.atmosbox.test",
       adminPassword: pds3AdminPassword,
       inboundToken: pds3InboundToken,
-      rotationKeyHex: pds3RotationKeyHex,
     },
     pds2: {
       hostId: "pds2",
@@ -1553,7 +1554,6 @@ writeFileSync(
       handleDomain: ".cluster2.atmosbox.test",
       adminPassword: pds2AdminPassword,
       inboundToken: pds2InboundToken,
-      rotationKeyHex: pds2RotationKeyHex,
     },
   }),
   { mode: 0o600 },
@@ -1564,11 +1564,13 @@ const overrideLines = [
   "  entryway:",
   "    environment:",
   "      STATE_DIRECTORY: /data/existing-pds",
+  "      PDS_ROTATION_KEY_DIR: /run/rotation-keys",
   '      ENTRYWAY_TEST_CLIENT: "${EXISTING_PDS_TEST_CLIENT:-0}"',
   "      PDS_REGISTRY_TARGETS_FILE: /run/existing-pds/registry-targets.json",
   "      MAIL_SMTP_HOST: mail-capture",
   '      MAIL_SMTP_PORT: "2525"',
   "    volumes:",
+  `      - ${JSON.stringify(`${tmpDir}/rotation-keys:/run/rotation-keys:ro`)}`,
   `      - ${JSON.stringify(`${tmpDir}/registry-targets.json:/run/existing-pds/registry-targets.json:ro`)}`,
   "  pds3:",
   "    env_file:",

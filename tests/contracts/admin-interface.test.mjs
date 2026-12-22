@@ -1,3 +1,6 @@
+import { mkdtemp, writeFile, rm, symlink, chmod } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import {
@@ -2010,7 +2013,14 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     ),
     alg: "ES256K",
   };
+  const pdsRotationKeyDir = await mkdtemp(join(tmpdir(), "rotation-keys-"));
+  t.after(() => rm(pdsRotationKeyDir, { recursive: true, force: true }));
+  const keyPath = (hostId, ref) =>
+    join(pdsRotationKeyDir, hostId + "." + ref + ".key");
+  const provision = (hostId, ref, value) =>
+    writeFile(keyPath(hostId, ref), value, { mode: 0o600 });
   const config = {
+    pdsRotationKeyDir,
     issuer: "https://entryway.example.test",
     serviceDid: "did:web:entryway.example.test",
     clientUrl: "https://client.example.test",
@@ -2445,6 +2455,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   {
     const early = await Secp256k1Keypair.create({ exportable: true });
     const earlyHex = Buffer.from(await early.export()).toString("hex");
+    await provision("pds-a", "early", earlyHex);
     const earlyCard = async () =>
       sectionByTestId(
         (
@@ -2455,20 +2466,20 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
         ).text,
         "pds-key-rotation-card",
       );
-    assert.match(await earlyCard(), /type="password"/);
+    assert.match(await earlyCard(), /name="keyRef"/);
     const storedEarly = await xrpcCall(
       bootstrapServer,
       "POST",
       "setPdsRotationKey",
       {
         auth: basic,
-        body: { hostId: "pds-a", privateKeyHex: earlyHex },
+        body: { hostId: "pds-a", keyRef: "early" },
       },
     );
     assert.equal(storedEarly.status, 200, storedEarly.text);
     let card = await earlyCard();
     assert.match(card, /Stored/);
-    assert.match(card, /type="password"/);
+    assert.match(card, /name="keyRef"/);
     assert.match(card, /Replace rotation key/);
     const discardedEarly = await xrpcCall(
       bootstrapServer,
@@ -2479,7 +2490,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     assert.equal(discardedEarly.status, 200, discardedEarly.text);
     card = await earlyCard();
     assert.match(card, /Not stored/);
-    assert.match(card, /type="password"/);
+    assert.match(card, /name="keyRef"/);
   }
 
   // activateAuthority is refused with 409 AuthorityPhaseImportPending while import is pending
@@ -2824,7 +2835,8 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     cookie: cookieHeader(bootstrapSession.jar),
     csrf: bootstrapSession.csrf,
   };
-  const rotationBody = { hostId: "pds-a", privateKeyHex: pdsKeyHex };
+  for (const host of hosts) await provision(host, "primary", pdsKeyHex + "\n");
+  const rotationBody = { hostId: "pds-a", keyRef: "primary" };
 
   // The import cannot complete without a stored rotation key.
   const needsKey = await rotationCall("POST", "completePdsImport", {
@@ -2926,17 +2938,38 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     ],
     ["open", true, 2],
   );
-  for (const privateKeyHex of [
-    "not-hex",
-    "0".repeat(64),
-    config.plcRotationKeyHex,
+  await provision("pds-a", "short", "not-hex");
+  await provision("pds-a", "zero", "0".repeat(64));
+  await provision("pds-a", "own", config.plcRotationKeyHex);
+  await provision("pds-a", "public", pdsKeyHex);
+  await chmod(keyPath("pds-a", "public"), 0o644);
+  await provision("pds-b", "other", pdsKeyHex);
+  await symlink(keyPath("pds-b", "other"), keyPath("pds-a", "linked"));
+  for (const input of [
+    { privateKeyHex: "0".repeat(64) },
+    ...[
+      "short",
+      "zero",
+      "own",
+      "public",
+      "other",
+      "linked",
+      "missing",
+      "../primary",
+      "a".repeat(33),
+    ].map((keyRef) => ({ keyRef })),
   ]) {
     const refused = await rotationCall("POST", "setPdsRotationKey", {
       ...browser,
-      body: { hostId: "pds-a", privateKeyHex },
+      body: { hostId: "pds-a", ...input },
     });
-    assert.equal(refused.status, 400, privateKeyHex.slice(0, 8));
+    assert.equal(refused.status, 400);
     assert.equal(refused.json().error, "InvalidRequest");
+    assert.equal(
+      /Entryway's own key/.test(refused.json().message),
+      input.keyRef === "own",
+    );
+    assert.ok(!refused.text.includes(pdsRotationKeyDir));
   }
   const stored = await rotationCall("POST", "setPdsRotationKey", {
     ...browser,
@@ -2958,7 +2991,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   );
   assert.match(card, /Stored/);
   assert.ok(card.includes(pdsKey.did()));
-  assert.match(card, /type="password"/);
+  assert.match(card, /name="keyRef"/);
 
   // The same operations through the page's forms redirect without the key.
   const rotationForm = (path, fields) =>
@@ -2982,12 +3015,12 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.match(card, /Not stored/);
   assert.match(card, /discarded/);
   const refusedForm = await rotationForm("/admin/pds/pds-a/rotation-key", {
-    privateKeyHex: "0".repeat(64),
+    keyRef: "missing",
   });
   observed.push(refusedForm.headers.location);
   assert.match(refusedForm.headers.location, /[?&]error=/);
   const storedForm = await rotationForm("/admin/pds/pds-a/rotation-key", {
-    privateKeyHex: pdsKeyHex,
+    keyRef: "primary",
   });
   observed.push(storedForm.headers.location);
   assert.equal(storedForm.status, 303);
@@ -3040,7 +3073,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   // A host that was not imported has no rotation to take a key.
   const wrongMode = await rotationCall("POST", "setPdsRotationKey", {
     ...browser,
-    body: { hostId: "pds-c", privateKeyHex: pdsKeyHex },
+    body: { hostId: "pds-c", keyRef: "primary" },
   });
   assert.deepEqual(
     [wrongMode.status, wrongMode.json().error],
@@ -3283,7 +3316,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     (
       await xrpcCall(servingServer, "POST", "setPdsRotationKey", {
         auth: basic,
-        body: { hostId: "pds-b", privateKeyHex: pdsKeyHex },
+        body: { hostId: "pds-b", keyRef: "primary" },
       })
     ).status,
     200,

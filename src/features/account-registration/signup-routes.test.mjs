@@ -21,6 +21,10 @@ function fixture({
   handleMode,
   validate,
   takenCreations = 0,
+  // A flow that displayed an earlier domain, and a stored handle under it.
+  handleDomain,
+  assignedHandle,
+  invalidCreations = 0,
   selectedPds = "placed",
 } = {}) {
   const handlers = new Map();
@@ -33,6 +37,8 @@ function fixture({
     requestUri: "request-uri",
     authEmail: email,
     ...(handleMode ? { handleMode } : {}),
+    ...(handleDomain ? { handleDomain } : {}),
+    ...(assignedHandle ? { assignedHandle } : {}),
     parameters: {
       redirect_uri: "https://client.example.test/callback",
       login_hint: loginHint,
@@ -69,6 +75,11 @@ function fixture({
       },
       async create(input) {
         created.push({ ...input });
+        if (created.length <= invalidCreations)
+          throw Object.assign(new Error("Invalid handle"), {
+            error: "InvalidHandle",
+            status: 400,
+          });
         if (created.length <= takenCreations)
           throw Object.assign(new Error("Handle is taken"), {
             error: "HandleNotAvailable",
@@ -623,4 +634,37 @@ test("a failed replacement shows the retry form, not the taken handle", async ()
     [503],
   );
   assert.match(f.signupCalls[0].error, /Could not find a free handle/);
+});
+
+test("a typed name gets the domain the form displayed, not the first domain now", async () => {
+  const f = fixture({ handleDomain: "displayed.example.test" });
+
+  await f.submit("karma");
+
+  assert.deepEqual(
+    f.created.map((input) => input.handle),
+    ["karma.displayed.example.test"],
+  );
+});
+
+test("a random handle under a removed domain is replaced and shown before anything is created under it", async () => {
+  const stale = "abcdefghijkl.removed.example.test";
+  const f = fixture({
+    handleMode: "random",
+    assignedHandle: stale,
+    invalidCreations: 1,
+  });
+
+  await f.submit();
+
+  assert.deepEqual(
+    f.created.map(({ handle }) => handle),
+    [stale],
+  );
+  assert.deepEqual(f.authenticatedCalls, []);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [400],
+  );
+  assert.match(f.storedHandle, ASSIGNED);
 });

@@ -463,18 +463,14 @@ async function onboardSingleExistingHost({
 
   // The import cannot complete without a rotation key.
   const keyed = await adminXrpc(issuer, auth, "setPdsRotationKey", {
-    body: { hostId: hostMeta.hostId, privateKeyHex: hostMeta.rotationKeyHex },
+    body: { hostId: hostMeta.hostId, keyRef: "onboard" },
   });
   assert.equal(
     keyed.status,
     200,
     `setPdsRotationKey ${hostMeta.hostId} failed: ${keyed.status}`,
   );
-  assert.equal(
-    keyed.text.includes(hostMeta.rotationKeyHex),
-    false,
-    "the rotation key must never be echoed",
-  );
+  assert.equal(keyed.body.rotation.keyStored, true);
 }
 
 async function assertActivateBlockedPending(issuer, auth, commandKey) {

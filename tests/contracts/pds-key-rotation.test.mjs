@@ -7,7 +7,7 @@ import test from "node:test";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
-import { eq } from "drizzle-orm";
+import { eq, gt } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import {
   createPdsKeyRotationStore,
@@ -145,6 +145,7 @@ async function openFixture(t) {
     });
     return {
       rotations,
+      ownership,
       rotate: createKeyRotator({
         rotations,
         endpointOf: async () => ENDPOINT,
@@ -422,6 +423,35 @@ test("accounts that must not change are excluded and left as they were", async (
   );
 });
 
+test("rotation status returns at most 500 entries with an error or reason in DID order", async (t) => {
+  const f = await openFixture(t);
+  const dids = Array.from(
+    { length: 502 },
+    (_, index) =>
+      `did:web:legacy.example.test:account-${String(index).padStart(3, "0")}`,
+  );
+  await f.importAccounts(dids);
+  const items = f.db.tables.pds_host_key_rotation_items;
+  await f.db.update(
+    "pds_host_key_rotation_items",
+    { last_error: "PlcUnavailable" },
+    gt(items.did, dids[1]),
+  );
+  await f.db.update(
+    "pds_host_key_rotation_items",
+    { state: "blocked", reason: "rotation-key-missing" },
+    eq(items.did, dids[1]),
+  );
+  const { rotations } = f.rotatorFor("worker-1");
+
+  const status = await rotations.status(HOST);
+  assert.deepEqual(
+    status.exceptions.map(({ did }) => did),
+    dids.slice(1, 501),
+  );
+  assert.equal((await rotations.listUnverified(HOST)).length, dids.length);
+});
+
 test("a key that is not listed blocks and is kept; the right key finishes only what was blocked", async (t) => {
   const f = await openFixture(t);
   const pds = await newKey();
@@ -558,6 +588,136 @@ test("two workers at once add exactly one operation to each account", async (t) 
   await first.rotate();
   for (const did of dids) assert.equal(f.directory.length(did), 2);
   assert.equal((await first.rotations.status(HOST)).state, "complete");
+});
+
+test("a stale batch cannot rotate an account whose owner removed the added keys after verification", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const accounts = [];
+  for (let index = 0; index < 2; index += 1)
+    accounts.push(
+      await f.directory.seed([
+        await genesis({ rotationKeys: [pds.did()], signer: pds }),
+      ]),
+    );
+  await f.importAccounts(accounts);
+  const first = f.rotatorFor("worker-1", { limit: 1 });
+  const headReads = [];
+  const second = f.rotatorFor("worker-2", {
+    async readHead(did) {
+      headReads.push(did);
+      return f.directory.head(did);
+    },
+  });
+  await setKey(first.rotations, pds);
+  const dueAccounts = second.rotations.dueAccounts;
+  let verifiedDid;
+  let pendingDid;
+  let ownerHead;
+  let verifiedCid;
+  t.mock.method(second.rotations, "dueAccounts", async (...args) => {
+    const prefetched = await dueAccounts(...args);
+    assert.equal(prefetched.length, 2);
+    [verifiedDid, pendingDid] = prefetched;
+    await first.rotate();
+    const verified = (await f.items())[verifiedDid];
+    assert.equal(verified.state, "verified");
+    verifiedCid = verified.signed_cid;
+    const { sig: _signature, ...facts } = f.directory.head(verifiedDid);
+    ownerHead = await plc.signOperation(
+      {
+        ...facts,
+        prev: String(await cidForCbor(f.directory.head(verifiedDid))),
+        rotationKeys: [pds.did()],
+      },
+      pds,
+    );
+    await f.directory.send(verifiedDid, ownerHead);
+    return prefetched;
+  });
+  await second.rotate();
+
+  assert.deepEqual(headReads, [pendingDid, pendingDid]);
+  assert.deepEqual(f.directory.head(verifiedDid), ownerHead);
+  assert.equal((await f.items())[verifiedDid].signed_cid, verifiedCid);
+  assert.equal((await f.items())[pendingDid].state, "verified");
+});
+
+test("recordSigned refuses a verified item while the rotation remains open", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const dids = ["did:plc:a", "did:plc:b"];
+  await f.importAccounts(dids);
+  const { rotations } = f.rotatorFor("worker-1");
+  await setKey(rotations, pds);
+  await rotations.recordSigned(HOST, dids[0], 1, "verified-cid");
+  assert.equal(
+    await rotations.recordOutcome(HOST, dids[0], 1, {
+      state: "verified",
+      reason: null,
+    }),
+    true,
+  );
+
+  await assert.rejects(
+    rotations.recordSigned(HOST, dids[0], 1, "stale-cid"),
+    /PdsKeyRotationConflict/,
+  );
+  assert.equal((await f.items())[dids[0]].signed_cid, "verified-cid");
+  assert.equal((await rotations.status(HOST)).state, "open");
+});
+
+test("a batch of busy accounts is deferred without errors so later due accounts can rotate", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const accounts = [];
+  for (let index = 0; index < 3; index += 1)
+    accounts.push(
+      await f.directory.seed([
+        await genesis({ rotationKeys: [pds.did()], signer: pds }),
+      ]),
+    );
+  await f.importAccounts(accounts);
+  const { rotations, rotate } = f.rotatorFor("worker-1", { limit: 2 });
+  const { ownership } = f.rotatorFor("holder");
+  await setKey(rotations, pds);
+  const [first, second, available] = await rotations.dueAccounts(HOST, 3);
+  const before = await f.items();
+  const holds = [first, second].map((did) => {
+    const started = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const held = ownership.accountStep(
+      did,
+      { kind: "handle-change", request: {} },
+      async () => {
+        started.resolve();
+        await released.promise;
+      },
+    );
+    held.catch(started.reject);
+    return { started: started.promise, release: released.resolve, held };
+  });
+  try {
+    await Promise.all(holds.map(({ started }) => started));
+    await rotate();
+    const after = await f.items();
+    for (const did of [first, second]) {
+      assert.equal(after[did].state, "pending");
+      assert.equal(after[did].last_error, null);
+      assert.equal(after[did].attempts, 0);
+      assert.ok(after[did].next_attempt_at > before[did].next_attempt_at);
+    }
+    assert.equal(after[available].state, "pending");
+
+    await rotate();
+    const progressed = await f.items();
+    assert.equal(progressed[available].state, "verified");
+    assert.equal(progressed[first].state, "pending");
+    assert.equal(progressed[second].state, "pending");
+  } finally {
+    for (const { release } of holds) release();
+    await Promise.all(holds.map(({ held }) => held));
+  }
 });
 
 test("an account that lists the hot key is rotated with it, so a late PDS-signed send cannot displace a later change", async (t) => {

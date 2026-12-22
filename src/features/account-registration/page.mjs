@@ -3,6 +3,7 @@ import { renderSignup } from "#entryway-ssr/account-registration";
 import { registrationAccountForEmail } from "./create-account.js";
 import {
   assignHandle,
+  bindHandleDomain,
   effectiveHandleMode,
   hostedHandleDomain,
   hintedHandle,
@@ -41,6 +42,20 @@ const signupState = (recoveryRequired, retry, assigned, unassigned) => {
     button: "Create account",
   };
 };
+
+/** The hint under the handle field, in the order the cases are decided. */
+function handleHint({ assigned, suffix, config, available, hostedDomain }) {
+  if (assigned) return "This handle was assigned to you.";
+  if (suffix)
+    return `Enter a name and ${suffix} is added for you. A full handle containing a dot is used as typed.`;
+  if (config.publicHandles) {
+    const choices =
+      available.join(", ") ||
+      "all current handles are reserved; sign in to an existing account";
+    return `Available public test handles: ${choices}.`;
+  }
+  return `Use a name ending in ${hostedDomain ? `.${hostedDomain}` : ".entryway.test"}.`;
+}
 
 const departedReturnMessage =
   "This email belongs to an account that moved away from this service. You can bring that account back with an incoming migration; a new account cannot be created with this email.";
@@ -130,7 +145,7 @@ export function createSignupForm({
           flow,
           browser,
         });
-        assigned = full.slice(0, full.indexOf("."));
+        assigned = full;
       } catch (error) {
         if (!isHandleGenerationFailure(error)) throw error;
         unassigned = true;
@@ -164,16 +179,27 @@ export function createSignupForm({
     // An editable hosted handle takes only the name; the server appends this
     // domain (see withHandleDomain in signup-routes.mjs).
     const hostedDomain = await hostedHandleDomain({ config, accounts });
-    const suffix = !locked && hostedDomain ? `.${hostedDomain}` : "";
+    const suffix =
+      !locked && assigned === undefined && hostedDomain
+        ? `.${hostedDomain}`
+        : "";
+    if (suffix)
+      await bindHandleDomain({
+        db,
+        flows,
+        flow,
+        browser,
+        domain: hostedDomain,
+      });
     const placeholder =
       config.publicHandles?.[0] ?? (suffix ? "alice" : "alice.entryway.test");
-    const hint = assigned
-      ? "This handle was assigned to you."
-      : suffix
-        ? `Enter a name and ${suffix} is added for you. A full handle containing a dot is used as typed.`
-        : config.publicHandles
-          ? `Available public test handles: ${available.join(", ") || "all current handles are reserved; sign in to an existing account"}.`
-          : `Use a name ending in ${hostedDomain ? `.${hostedDomain}` : ".entryway.test"}.`;
+    const hint = handleHint({
+      assigned,
+      suffix,
+      config,
+      available,
+      hostedDomain,
+    });
     // The live availability check needs the page's own script: nothing to
     // check when the handle is fixed, assigned or limited to public handles.
     const live =
