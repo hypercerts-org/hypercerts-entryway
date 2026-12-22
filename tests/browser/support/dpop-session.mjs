@@ -1,7 +1,7 @@
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { exportJWK, importJWK, SignJWT } from "jose";
 
-export async function proof(jwk, url, method, nonce, token) {
+export async function proof(jwk, url, method, nonce, token, claims = {}) {
   const alg = jwk.alg ?? (jwk.crv === "P-256" ? "ES256" : "ES256K");
   const key = await importJWK(jwk, alg);
   const publicKey = await exportJWK(createPublicKey(key));
@@ -14,6 +14,7 @@ export async function proof(jwk, url, method, nonce, token) {
     ...(token
       ? { ath: createHash("sha256").update(token).digest("base64url") }
       : {}),
+    ...claims,
   })
     .setProtectedHeader({ typ: "dpop+jwt", alg, jwk: publicKey })
     .sign(key);
