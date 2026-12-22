@@ -133,7 +133,7 @@ if (phase === "accounts") {
     const label = accountLabel("second");
     const email = `${label}@example.com`;
     const handle = `${label}${config.handleDomains[0]}`;
-    const { did } = await createAccountOnHost(config, access, {
+    const { did, password } = await createAccountOnHost(config, access, {
       email,
       handle,
       pdsId: "pds2",
@@ -160,6 +160,7 @@ if (phase === "accounts") {
       baseUrl: access.mailpitUrl,
     });
     await page.getByLabel("Deletion code").fill(code);
+    await page.getByLabel("Current password").fill(password);
     await page
       .getByRole("button", { name: "Permanently delete account", exact: true })
       .click();

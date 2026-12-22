@@ -278,26 +278,28 @@ async function createAndDepartAccount(
     externalServer.availableUserDomains?.[0] ?? ".pds3.test";
   const externalHandle = `ext${unique}${externalDomain}`;
   const externalPassword = `External-${randomUUID()}`;
-  const initialPassword = `Initial-${randomUUID()}`;
   const returnPassword = `Return-${randomUUID()}`;
 
   // The signup form places an account on the registry default host, the first
   // configured one. An account on another host is created through XRPC and the
   // browser then signs in to it.
   let did;
-  if (initialPdsId === config.pds[0].id)
+  let initialPassword;
+  if (initialPdsId === config.pds[0].id) {
     ({ did } = await signUpOrdinary(page, {
       access,
       config,
       email: initialEmail,
       handle: initialHandle,
     }));
-  else {
-    ({ did } = await createAccountOnHost(config, access, {
-      email: initialEmail,
-      handle: initialHandle,
-      pdsId: initialPdsId,
-    }));
+    initialPassword = `Initial-${randomUUID()}`;
+  } else {
+    // An account created through XRPC already has a password.
+    ({ did, password: initialPassword } = await createAccountOnHost(
+      config,
+      access,
+      { email: initialEmail, handle: initialHandle, pdsId: initialPdsId },
+    ));
     const shown = await signInByEmail(page, config, initialEmail);
     await expect(shown.heading).toHaveText("Home");
   }
@@ -306,7 +308,8 @@ async function createAndDepartAccount(
   const initialAtprotoKey = initialPlc.verificationMethods.atproto;
   expect(initialAtprotoKey).toMatch(/^did:key:/);
 
-  await setInitialAccountPassword(page, config.issuer, initialPassword);
+  if (initialPdsId === config.pds[0].id)
+    await setInitialAccountPassword(page, config.issuer, initialPassword);
   const sourceSession = json(
     await xrpc(config.issuer, "server.createSession", {
       body: { identifier: initialHandle, password: initialPassword },
