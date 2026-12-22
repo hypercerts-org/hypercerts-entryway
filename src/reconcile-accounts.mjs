@@ -22,13 +22,14 @@ export function createAccountReconciler({
       409,
       "The nominated operation is no longer pending",
     );
-  const requestFor = (op, row) => {
+  const requestFor = (op, row, pdsSelection) => {
     switch (op.kind) {
       case "create":
         return {
           email: row.email,
           handle: row.handle,
           pdsId: row.pdsId,
+          ...(pdsSelection ? { pdsSelection } : {}),
           recoveryKey: row.recoveryKey ?? null,
           ...(op.registrationIdentity
             ? { registrationIdentity: op.registrationIdentity }
@@ -61,7 +62,20 @@ export function createAccountReconciler({
       };
     }
   }
-  async function resumeCurrent(nomination, operationId) {
+  // A signup's request records how its host was chosen, which neither the
+  // account row nor the journal keeps: find the form that matches the pending
+  // operation.
+  async function savedPdsSelection(nomination, row, operationId) {
+    for (const pdsSelection of ["implicit", "explicit"])
+      if (
+        (await ownership.pendingIntentId(`email:${row.email}`, {
+          kind: "create",
+          request: requestFor(nomination, row, pdsSelection),
+        })) === operationId
+      )
+        return pdsSelection;
+  }
+  async function resumeCurrent(nomination, operationId, pdsSelection) {
     // Called only inside the exact admission's fence, never from the stale scan.
     const op = await db.get("operations", nomination.id);
     if (
@@ -80,6 +94,7 @@ export function createAccountReconciler({
             email: current.email,
             handle: current.handle,
             pdsId: current.pdsId,
+            ...(pdsSelection ? { pdsSelection } : {}),
             recoveryKey: current.recoveryKey,
             ...(op.registrationIdentity
               ? { registrationIdentity: op.registrationIdentity }
@@ -108,19 +123,22 @@ export function createAccountReconciler({
       return null;
     const row = nomination.kind === "create" ? await get(nomination.did) : null;
     if (nomination.kind === "create" && !row) return null;
-    const intent = {
-      kind: nomination.kind,
-      completeOnReturn: true,
-      request: requestFor(nomination, row),
-    };
     const resource = row ? `email:${row.email}` : nomination.did;
     try {
+      const pdsSelection = row
+        ? await savedPdsSelection(nomination, row, operationId)
+        : undefined;
+      const intent = {
+        kind: nomination.kind,
+        completeOnReturn: true,
+        request: requestFor(nomination, row, pdsSelection),
+      };
       const resume =
         nomination.phase === "complete"
           ? ownership.resumeAcknowledged
           : ownership.resumePending;
       await resume(resource, operationId, intent, () =>
-        resumeCurrent(nomination, operationId),
+        resumeCurrent(nomination, operationId, pdsSelection),
       );
       return { id: nomination.id, status: "complete" };
     } catch (error) {

@@ -239,6 +239,49 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
   assert.equal(await f.accounts.pendingRegistration(alice.email), null);
 });
 
+// Signups record how the host was chosen; reconciliation has to match it after
+// the account row exists, both mid-creation and once completed locally.
+for (const boundary of ["create-account", "complete"])
+  for (const pdsSelection of ["implicit", "explicit"])
+    test(`reconciles a signup with an ${pdsSelection} host interrupted at ${boundary}`, async (t) => {
+      let interrupt = true;
+      const f = await fixture(t, undefined, {
+        ownershipFactory: (db) => {
+          const store = createOperationOwnershipStore(db);
+          return createOperationOwnership({
+            store: {
+              ...store,
+              async acknowledgeExternal(claim, attempt, result) {
+                await store.acknowledgeExternal(claim, attempt, result);
+                if (interrupt && attempt.step === boundary) {
+                  interrupt = false;
+                  throw Error("Fixture interruption");
+                }
+              },
+              async checkpoint(claim, input) {
+                if (interrupt && input.phase === boundary) {
+                  interrupt = false;
+                  throw Error("Fixture interruption");
+                }
+                return store.checkpoint(claim, input);
+              },
+            },
+          });
+        },
+      });
+      await assert.rejects(
+        f.accounts.create({ ...alice, pdsSelection }),
+        /Fixture interruption/,
+      );
+      const reconciled = await f.accounts.reconcile();
+      assert.deepEqual(
+        reconciled.map((row) => row.status),
+        ["complete"],
+      );
+      const [account] = await f.accounts.storage.listByEmail(alice.email);
+      assert.equal(account.status, "active");
+    });
+
 for (const boundary of ["pre-did", "locally-complete"])
   test(
     `a queued matching public create cannot deadlock ${boundary} registration reconciliation`,
