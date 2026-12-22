@@ -295,7 +295,7 @@ The following table classifies account-console actions by their confirmation rul
 | Rule | Actions | Why |
 | --- | --- | --- |
 | Needs a recent session | `password-set`, `password-remove`, `app-password-create`, `backup-request`, `backup-confirm`, `backup-remove`, `status`, `migration-confirm` | These changes have no separate email proof: a backup email can recover the account, an app password is a long-lived credential, and `status` deactivates or reactivates the account. `migration-confirm` contacts the target PDS before checking its code, and continuing a saved migration checks no code. |
-| Own primary-email code | `email-request`, `email-update`, `email-confirm`, `delete`, `delete-confirm`, `migration-request` | Each flow requires a code sent to the primary email before applying changes, providing the same proof as reconfirmation. |
+| Own primary-email code | `email-request`, `email-update`, `email-confirm`, `delete`, `delete-confirm` | Each flow requires a code sent to the primary email before applying changes, providing the same proof as reconfirmation. |
 | Never asks | Viewing settings, `handle`, `revoke`, `grant-revoke`, `oauth-session-revoke`, `legacy-session-revoke`, `browser-session-revoke`, `browsers-revoke`, `device-revoke`, `app-password-revoke` | Revocations only reduce access, and an OAuth client with handle scope can already update the handle. |
 
 Flows that send their own primary-email code skip the recent-session gate so the user enters one code rather than two, as shown in the following flowchart.

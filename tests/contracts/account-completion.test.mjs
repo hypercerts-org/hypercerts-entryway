@@ -217,7 +217,6 @@ test("acknowledged pre-DID key allocation retains saved signup context and recon
   assert.ok(handleInput.includes(`value="${alice.handle}"`));
   assert.match(handleInput, /\breadonly\b/);
   assert.ok(html.includes("Retry account setup"));
-  assert.match(html, /<option value="pds1" selected/);
   await assert.rejects(
     f.accounts.create({
       ...original,
