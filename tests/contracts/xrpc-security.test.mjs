@@ -642,6 +642,7 @@ const takendownAuthenticatedRoutes = [
   ["post", "server.requestAccountDelete"],
   ["post", "identity.submitPlcOperation"],
   ["post", "identity.updateHandle"],
+  ["get", "server.getSession"],
   ["get", "server.checkAccountStatus"],
   ["get", "server.listAppPasswords"],
   ["get", "server.getAccountInviteCodes"],
