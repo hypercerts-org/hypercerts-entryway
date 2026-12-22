@@ -72,8 +72,25 @@ export async function fixture(
       plcHeads.set(body.did, body.plcOp);
       plcHistory.set(body.did, [body.plcOp]);
     }
-    if (method === "com.atproto.admin.updateSubjectStatus")
-      remote.get(body.subject.did).active = !body.deactivated.applied;
+    if (method === "com.atproto.admin.updateSubjectStatus") {
+      const row = remote.get(body.subject.did);
+      if (body.deactivated) row.active = !body.deactivated.applied;
+      if (body.takedown) {
+        row.takedown = body.takedown.applied;
+        row.takedownRef = body.takedown.ref;
+      }
+    }
+    if (method === "com.atproto.admin.getSubjectStatus") {
+      const did = new URL(url).searchParams.get("did");
+      const row = remote.get(did);
+      return row
+        ? Response.json({
+            subject: { $type: "com.atproto.admin.defs#repoRef", did },
+            takedown: { applied: row.takedown === true },
+            deactivated: { applied: !row.active },
+          })
+        : Response.json({ error: "NotFound" }, { status: 404 });
+    }
     if (method === "com.atproto.admin.updateAccountHandle")
       remote.get(body.did).handle = body.handle;
     if (method === "com.atproto.admin.deleteAccount") remote.delete(body.did);

@@ -78,6 +78,7 @@ interface ValidatedImportItem {
   emailConfirmedAt: string | null;
   status: PdsImportAccountStatus;
   createdAt: string;
+  takenDown?: true;
   payloadDigest: string;
   passwordScrypt?: string | undefined;
   appPasswords?: readonly PdsImportAppPasswordInput[] | undefined;
@@ -366,6 +367,7 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
     typeof item.handle !== "string" ||
     typeof item.email !== "string" ||
     (item.status !== "active" && item.status !== "deactivated") ||
+    (item.takenDown !== undefined && item.takenDown !== true) ||
     !isValidIsoDatetime(item.createdAt)
   ) {
     return null;
@@ -410,6 +412,9 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
         emailConfirmedAt: item.emailConfirmedAt,
         status: item.status,
         createdAt: item.createdAt,
+        // Only when set, so a replay of an import started on an older release
+        // still matches.
+        ...(item.takenDown === true ? { takenDown: true } : {}),
         // Credential presence and count, never credential bytes: a replay that
         // adds or drops credentials must not look like the original import.
         hasPassword: passwordScrypt.value !== undefined,
@@ -424,6 +429,7 @@ function validateImportItem(item: unknown): ValidatedImportItem | null {
     emailConfirmedAt: item.emailConfirmedAt,
     status: item.status,
     createdAt: item.createdAt,
+    ...(item.takenDown === true ? { takenDown: true as const } : {}),
     payloadDigest,
     ...(passwordScrypt.value !== undefined
       ? { passwordScrypt: passwordScrypt.value }
@@ -895,6 +901,9 @@ async function writeImportedItem(
   assertAccountShape(row);
   // Account, claim, user and binding authority stay owned by account storage.
   await accounts.insertAccount(row);
+  // The PDS already has it, so there is nothing to tell it.
+  if (entry.takenDown)
+    await accounts.setTakedown(entry.did, `imported:${context.hostId}`, false);
   if (entry.shouldBind) {
     const userId = await accounts.ensureVerifiedEmailUser(entry.email);
     await accounts.bindVerifiedIdentity({

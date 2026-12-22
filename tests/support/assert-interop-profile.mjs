@@ -1,14 +1,13 @@
-// Expected inherited product gap; never relabel the profile itself as passing.
+// The profile passes: the probe's empty moderation subject reaches the route and
+// is refused as invalid. A present route still needs lifecycle validation, which
+// the registry-existing-pds journey covers.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 const [path, rawExit, output] = process.argv.slice(2);
 const profile = JSON.parse(readFileSync(path, "utf8"));
-assert.equal(Number(rawExit), 2, "Unexpected interop-profile exit");
-assert.equal(
-  profile.moderation.result,
-  "MISSING_REQUIRED_MODERATION_COORDINATION",
-);
-assert.ok([404, 501].includes(profile.moderation.status));
+assert.equal(Number(rawExit), 0, "Unexpected interop-profile exit");
+assert.equal(profile.moderation.result, "REQUIRES_LIFECYCLE_VALIDATION");
+assert.equal(profile.moderation.status, 400);
 assert.equal(profile.pdsVersion, "0.7.1");
 assert.equal(profile.descriptions.length, 3);
 for (const description of profile.descriptions) {
@@ -22,9 +21,10 @@ writeFileSync(
   JSON.stringify(
     {
       rawExit: Number(rawExit),
-      equivalence: "expected-inherited-gap-only",
-      productReadiness: "blocked",
-      blocker: profile.moderation.result,
+      moderation: {
+        status: profile.moderation.status,
+        result: profile.moderation.result,
+      },
     },
     null,
     2,

@@ -991,6 +991,10 @@
           "type": "string",
           "description": "Timestamp text; the store reports an invalid value per item."
         },
+        "takenDown": {
+          "type": "boolean",
+          "description": "Present and true only when the PDS has the account taken down; the account is then taken down here too, without telling the PDS."
+        },
         "passwordScrypt": {
           "type": "string",
           "description": "AT Protocol scrypt hash of the account password."

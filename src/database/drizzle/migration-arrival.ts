@@ -754,6 +754,12 @@ export function createArrivalStorage(
           409,
           "Identity already hosted",
         );
+      if (stored[0].takedown_ref !== null)
+        throw new DomainError(
+          "AccountTakedown",
+          403,
+          "This account was taken down here and cannot return until an operator reverses it",
+        );
       if (hold.length > 0)
         throw new DomainError(
           "IdentityConflict",

@@ -1105,3 +1105,31 @@ test("ended confirmation keeps allowlisted destinations and rejects untrusted re
     });
   }
 });
+
+test("a taken-down account gets a notice on every page and action, never a sign-in loop", async () => {
+  const f = fixture();
+  f.setBindings([
+    { ...account(didA, "one.example.test"), takedownRef: "case-1" },
+    account(didB, "two.example.test"),
+  ]);
+  // No device membership: the device check would send the user to sign in.
+  f.setDeviceUpdatedAt(didA, null);
+
+  for (const view of [undefined, "apps"]) {
+    const page = await f.getPage(didA, view);
+    assert.equal(page.statusCode, 403);
+    assert.equal(page.location, undefined);
+    assert.match(page.body, /has been taken down/);
+  }
+  assert.equal((await f.getManage("password", didA)).statusCode, 403);
+  for (const action of ["revoke", "status", "delete"]) {
+    const result = await f.postAction(action, { did: didA });
+    assert.equal(result.statusCode, 403, action);
+    assert.equal(result.location, undefined, action);
+  }
+  assert.deepEqual(f.mutations, []);
+  assert.deepEqual(f.ran, []);
+
+  // Another account of the same user is not affected.
+  assert.equal((await f.getPage(didB)).statusCode, 200);
+});

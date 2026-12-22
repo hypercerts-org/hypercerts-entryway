@@ -1,4 +1,5 @@
 import { DomainError } from "./errors.js";
+import { isTakenDown } from "./takedown.js";
 
 const denied = () =>
   new DomainError(
@@ -27,7 +28,11 @@ async function verifiedUserId(accounts, identity) {
   return identity.userId;
 }
 
-const safeSummary = ({ did, handle, status }) => ({ did, handle, status });
+const safeSummary = (row) => ({
+  did: row.did,
+  handle: row.handle,
+  status: isTakenDown(row) ? "takendown" : row.status,
+});
 
 /** Resolve browser account access only through established DID bindings. */
 export function createAccountAccess(accounts) {

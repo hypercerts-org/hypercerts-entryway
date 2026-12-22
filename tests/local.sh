@@ -2050,7 +2050,7 @@ JS
     ;;
   interop-acceptance)
     require_state
-    # Profile remains exit 2; record and assert exactly the predeclared product gap.
+    # Profile exits 0 when the moderation route exists; record and assert that.
     profile_status=0
     "$root/tests/local.sh" interop-profile || profile_status=$?
     printf '%s\n' "$profile_status" > "$artifacts/interop-profile-exit.txt"

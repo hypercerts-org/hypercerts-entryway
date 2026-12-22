@@ -24,7 +24,9 @@ const MAX_COMMAND_KEY_LENGTH = 128;
 const MAX_RETRIES = 5;
 const MIN_RETRY_SECONDS = 1;
 const MAX_RETRY_SECONDS = 60;
-const HTTP_TIMEOUT_MS = 30_000;
+// A 50-account batch is one account-info read plus five waves of takedown reads
+// (15s limit each) on the server, so it can legitimately outlast 30 seconds.
+const HTTP_TIMEOUT_MS = 120_000;
 const ADMIN_NSID_PREFIX = "xrpc/org.hypercerts.entryway.admin.";
 
 export class ImportScriptError extends Error {
@@ -104,7 +106,8 @@ function isValidProjectedAccount(item) {
       typeof item.emailConfirmedAt === "string") &&
     (item.status === "active" || item.status === "deactivated") &&
     typeof item.createdAt === "string" &&
-    item.createdAt.length > 0
+    item.createdAt.length > 0 &&
+    (item.takenDown === undefined || item.takenDown === true)
   );
 }
 

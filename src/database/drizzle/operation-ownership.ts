@@ -362,6 +362,8 @@ export function createOperationOwnershipStore(
           input.kind !== "delete" ||
           input.continuation ||
           row?.status !== "deactivated" ||
+          // A scheduled deletion waits until a takedown is reversed.
+          row.takedown_ref !== null ||
           !data ||
           typeof data !== "object" ||
           !("deleteAfter" in data) ||

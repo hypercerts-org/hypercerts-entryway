@@ -110,6 +110,12 @@ export const accounts = table(
     data: text("data").notNull(),
     sequence: count("sequence").notNull().unique(),
     hosting_generation: count("hosting_generation").notNull().default(1),
+    // Null unless taken down. Written only by the takedown functions, never by
+    // an account save, so a save that started earlier cannot clear it.
+    takedown_ref: text("takedown_ref"),
+    takedown_sync_pending: boolean("takedown_sync_pending")
+      .notNull()
+      .default(false),
   },
   (t) => [
     index("accounts_email_ci").on(sql`lower(${t.email})`),

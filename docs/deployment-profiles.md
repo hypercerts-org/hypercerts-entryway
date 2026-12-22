@@ -146,7 +146,7 @@ The following table lists the hard timing bounds enforced by the profile suite:
 
 ### Profile limits
 
-Complete restore and key coverage across every deployment combination, public-protocol migration qualification, and exhaustive fault and abuse qualification remain separate work. Moderation coordination and the [credential-lifetime defect](implementation-assessment.md#known-limits) remain open.
+Complete restore and key coverage across every deployment combination, public-protocol migration qualification, and exhaustive fault and abuse qualification remain separate work. The [credential-lifetime defect](implementation-assessment.md#known-limits) remains open.
 
 ## SMTP delivery configuration
 

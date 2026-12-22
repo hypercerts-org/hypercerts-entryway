@@ -1,6 +1,7 @@
 export type DomainErrorCode =
   | "AccountNotFound"
   | "AccountUnavailable"
+  | "AccountTakedown"
   | "UpstreamUnavailable"
   | "AccountMismatch"
   | "AccountSelectionRequired"

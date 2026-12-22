@@ -1238,3 +1238,54 @@ test("arrival rows distinguish an unclaimed preparation from a claim, one live p
     await db.close();
   }
 });
+
+test("takedown state is written only by its storage functions and survives a stale save", async (t) => {
+  const { path } = fixture(t);
+  const db = await openRegistryDatabase(path, { fresh: true });
+  t.after(() => db.close());
+  const storage = await registryStorage(db);
+  await storage.insertAccount(alice);
+  assert.equal((await storage.getByDid(alice.did)).takedownRef, undefined);
+
+  // A long operation read the row before the takedown and saves it afterwards.
+  const stale = await storage.getByDid(alice.did);
+  await storage.setTakedown(alice.did, "ref-1", true);
+  await storage.saveAccount({ ...stale, handle: alice.handle });
+  const taken = await storage.getByDid(alice.did);
+  assert.equal(taken.takedownRef, "ref-1");
+  assert.equal(taken.takedownSyncPending, true);
+
+  // Saving a row that carries the fields cannot change them either.
+  await storage.saveAccount({
+    ...taken,
+    takedownRef: "forged",
+    takedownSyncPending: undefined,
+  });
+  const after = await storage.getByDid(alice.did);
+  assert.equal(after.takedownRef, "ref-1");
+  assert.equal(after.takedownSyncPending, true);
+  const [stored] = await query(db, "SELECT data FROM accounts WHERE did=?", [
+    alice.did,
+  ]);
+  assert.doesNotMatch(stored.data, /takedown/i);
+
+  assert.deepEqual(await storage.listPendingTakedowns(), [alice.did]);
+  assert.equal(await storage.confirmTakedown(alice.did, "outdated"), false);
+  assert.equal((await storage.getByDid(alice.did)).takedownSyncPending, true);
+  assert.equal(await storage.confirmTakedown(alice.did, "ref-1"), true);
+  assert.equal(
+    (await storage.getByDid(alice.did)).takedownSyncPending,
+    undefined,
+  );
+  assert.deepEqual(await storage.listPendingTakedowns(), []);
+
+  await storage.setTakedown(alice.did, null, true);
+  assert.equal(await storage.confirmTakedown(alice.did, null), true);
+  assert.equal((await storage.getByDid(alice.did)).takedownRef, undefined);
+  await assert.rejects(
+    storage.setTakedown("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", null, false),
+    {
+      code: "AccountNotFound",
+    },
+  );
+});

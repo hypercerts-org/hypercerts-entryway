@@ -406,6 +406,26 @@ test("matching due deletion executes once, while explicit deletion still accepts
   assert.equal((await f.accounts.get(other.did)).status, "deleted");
 });
 
+test("a scheduled deletion waits while the account is taken down and runs after the reversal", async (t) => {
+  const { f, row } = await pair(t);
+  const due = new Date(Date.now() - 1000).toISOString();
+  await f.accounts.setStatus(row.did, "deactivated", { deleteAfter: due });
+  await f.accounts.storage.setTakedown(row.did, "case", false);
+  const operations = await f.db.read("authority_operations"),
+    calls = f.calls.length;
+  await assert.rejects(f.accounts.deleteScheduledAccount(row.did, due), {
+    code: "OperationNoLongerEligible",
+  });
+  assert.deepEqual(await f.accounts.reconcile(), []);
+  assert.deepEqual(await f.db.read("authority_operations"), operations);
+  assert.equal(f.calls.length, calls);
+  assert.equal((await f.accounts.get(row.did)).status, "deactivated");
+
+  await f.accounts.storage.setTakedown(row.did, null, false);
+  await f.accounts.reconcile();
+  assert.equal((await f.accounts.get(row.did)).status, "deleted");
+});
+
 for (const nomination of ["pending-status", "scheduled-delete"])
   test(
     `independent PostgreSQL processes refuse a stale ${nomination} snapshot after newer authority commits`,

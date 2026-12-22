@@ -71,6 +71,7 @@ console.log(
     2,
   ),
 );
-// Entryway moderation coordination is now an explicit user requirement.
-// A present route still needs lifecycle validation; this probe only detects absence.
+// Entryway coordinates account takedowns through this route. A present route
+// still needs lifecycle validation (the registry-existing-pds journey); this
+// probe only detects absence.
 process.exitCode = missingModeration ? 2 : 0;

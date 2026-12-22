@@ -22,7 +22,7 @@ Entryway runs as one application organized by vertical features, with port/adapt
 - **Database boundary.** Entryway uses Drizzle ORM with fresh schemas and asynchronous operations: SQLite or PostgreSQL on a single node, and PostgreSQL on multiple nodes. For configuration and transaction contracts, see [Database configuration](docs/database.md).
 - **Shared operations.** Account and PDS orchestration, operator-verified recovery, mail delivery, and authentication ordering share one coordinated authority boundary. See [Shared operations](docs/shared-operations.md).
 - **Deployment lifecycle.** Entryway provides bounded readiness probes, request and worker draining, and repeatable single-node and two-node profile checks. See [Deployment lifecycle](docs/deployment-profiles.md).
-- **Open areas.** Independent third-party migration tool qualification, moderation coordination, whole-PDS conversion, and complete production qualification remain open. Google and GitHub OIDC login are roadmap items excluded from initial delivery. For current limits, see [Implementation assessment](docs/implementation-assessment.md).
+- **Open areas.** Independent third-party migration tool qualification, whole-PDS conversion, and complete production qualification remain open. Google and GitHub OIDC login are roadmap items excluded from initial delivery. For current limits, see [Implementation assessment](docs/implementation-assessment.md).
 
 ## Prerequisites and quick start
 

@@ -1,4 +1,5 @@
 import { HttpError } from "../../http/http-error.mjs";
+import { isTakenDown } from "../../accounts/takedown.js";
 
 export function mountHandleChangeXrpc({ app, accounts, authenticate }) {
   app.get(
@@ -10,7 +11,8 @@ export function mountHandleChangeXrpc({ app, accounts, authenticate }) {
         );
         if (
           !row ||
-          ["deleted", "provisioning", "departed"].includes(row.status)
+          ["deleted", "provisioning", "departed"].includes(row.status) ||
+          isTakenDown(row)
         )
           return next(new HttpError(400, "HandleNotFound", "Handle not found"));
         res.json({ did: row.did });

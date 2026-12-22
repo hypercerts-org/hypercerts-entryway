@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
 
-function consentFor(status) {
+function consentFor(status, extra = {}) {
   const pages = [];
   const linked = [];
   const { authenticated } = createConsent({
@@ -18,7 +18,7 @@ function consentFor(status) {
     stores: { account: async () => null },
     accountAccess: {
       async requireBoundAccount(_identity, did) {
-        return { did, handle: "owner.example.test", status };
+        return { did, handle: "owner.example.test", status, ...extra };
       },
     },
     flows: {
@@ -33,9 +33,9 @@ function consentFor(status) {
   return { authenticated, pages, linked };
 }
 
-const sign = (authenticated, status) => {
+const sign = (authenticated, status, extra = {}) => {
   let cookies = 0;
-  const row = { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status };
+  const row = { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", status, ...extra };
   const done = authenticated(
     {},
     { redirect() {} },
@@ -70,6 +70,19 @@ test("departed bound account gets no browser session and no reactivation prompt"
   assert.equal(pages[0].statusCode, 403);
   assert.match(pages[0].body, /no longer hosted here and cannot be used/);
   assert.doesNotMatch(pages[0].body, /reactivate/);
+});
+
+test("a taken-down bound account gets no browser session, device or reactivation prompt", async () => {
+  for (const status of ["active", "deactivated"]) {
+    const extra = { takedownRef: "case-1" };
+    const { authenticated, pages, linked } = consentFor(status, extra);
+    assert.equal(await sign(authenticated, status, extra), 0);
+    assert.deepEqual(linked, []);
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].statusCode, 403);
+    assert.match(pages[0].body, /has been taken down/);
+    assert.doesNotMatch(pages[0].body, /reactivate|Open account settings/);
+  }
 });
 
 test("deactivated bound account keeps its session and reactivation path", async () => {

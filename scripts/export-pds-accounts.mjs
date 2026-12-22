@@ -33,14 +33,14 @@ const isoDatetimeSchema = z.iso.datetime({ offset: true });
 // Every account is exported, whatever its state. LEFT JOIN keeps an actor
 // without a login row visible, so it is reported instead of silently dropped.
 const SQLITE_EXPORT_QUERY = `
-  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, act.createdAt, act.deactivatedAt
+  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, act.createdAt, act.deactivatedAt, act.takedownRef
   FROM actor act
   LEFT JOIN account a ON a.did = act.did
   ORDER BY act.did ASC
 `;
 
 const SQLITE_EXPORT_WITH_PASSWORDS_QUERY = `
-  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, a.passwordScrypt, act.createdAt, act.deactivatedAt
+  SELECT act.did, act.handle, a.email, a.emailConfirmedAt, a.passwordScrypt, act.createdAt, act.deactivatedAt, act.takedownRef
   FROM actor act
   LEFT JOIN account a ON a.did = act.did
   ORDER BY act.did ASC
@@ -97,6 +97,8 @@ export function projectCanonicalAccount(item) {
     emailConfirmedAt: item.emailConfirmedAt,
     status: item.status,
     createdAt: item.createdAt,
+    // Only when present, so an export without takedowns keeps its digest.
+    ...(item.takenDown !== undefined ? { takenDown: item.takenDown } : {}),
   };
 }
 
@@ -282,6 +284,7 @@ function createEmptySummary() {
     total: 0,
     active: 0,
     deactivated: 0,
+    takenDown: 0,
     confirmed: 0,
     unconfirmed: 0,
   };
@@ -310,6 +313,9 @@ function evaluateCandidateRow(row) {
       emailConfirmedAt: confirmed.value,
       status: statusResult.status,
       createdAt: row.createdAt,
+      ...(row.takenDown === true || row.takedownRef != null
+        ? { takenDown: true }
+        : {}),
     },
   };
 }
@@ -429,6 +435,7 @@ function finalizeExport({
     accounts.push(record);
     if (record.status === "deactivated") summary.deactivated += 1;
     else summary.active += 1;
+    if (record.takenDown) summary.takenDown += 1;
     if (record.emailConfirmedAt !== null) summary.confirmed += 1;
     else summary.unconfirmed += 1;
   }
@@ -518,6 +525,7 @@ function buildUrlWithPath(baseUrl, pathnameAndQuery) {
 
 async function fetchAllRepoDids(fetchImpl, baseUrl) {
   const seenDids = new Set();
+  const takenDown = new Set();
   const seenCursors = new Set();
   let cursor;
 
@@ -537,6 +545,7 @@ async function fetchAllRepoDids(fetchImpl, baseUrl) {
         throw new Error("listRepos returned a repository without a DID");
       }
       seenDids.add(repo.did);
+      if (repo.status === "takendown") takenDown.add(repo.did);
     }
     const nextCursor =
       typeof data.cursor === "string" && data.cursor.length > 0
@@ -550,7 +559,7 @@ async function fetchAllRepoDids(fetchImpl, baseUrl) {
     cursor = nextCursor;
   }
 
-  return [...seenDids];
+  return { dids: [...seenDids], takenDown };
 }
 
 function indexAccountInfosByDid(infos) {
@@ -566,7 +575,7 @@ function indexAccountInfosByDid(infos) {
   return byDid;
 }
 
-function mapChunkToCandidateRows(chunk, byDid, unexportable) {
+function mapChunkToCandidateRows(chunk, byDid, unexportable, takenDown) {
   const rows = [];
   for (const did of chunk) {
     const info = byDid.get(did);
@@ -581,6 +590,7 @@ function mapChunkToCandidateRows(chunk, byDid, unexportable) {
       emailConfirmedAt: info.emailConfirmedAt ?? null,
       createdAt: info.indexedAt ?? info.createdAt,
       deactivatedAt: info.deactivatedAt ?? null,
+      takenDown: takenDown.has(did),
     });
   }
   return rows;
@@ -592,6 +602,7 @@ async function fetchAccountInfosChunk({
   authorization,
   chunk,
   unexportable,
+  takenDown,
 }) {
   const query = new URLSearchParams();
   for (const did of chunk) {
@@ -603,7 +614,7 @@ async function fetchAccountInfosChunk({
   );
   const data = await fetchJson(fetchImpl, url, { authorization });
   const byDid = indexAccountInfosByDid(data?.infos);
-  return mapChunkToCandidateRows(chunk, byDid, unexportable);
+  return mapChunkToCandidateRows(chunk, byDid, unexportable, takenDown);
 }
 
 async function fetchAccountInfosChunked({
@@ -612,6 +623,7 @@ async function fetchAccountInfosChunked({
   authorization,
   dids,
   unexportable,
+  takenDown,
 }) {
   const candidateRows = [];
   for (let i = 0; i < dids.length; i += ACCOUNT_INFO_CHUNK_SIZE) {
@@ -622,6 +634,7 @@ async function fetchAccountInfosChunked({
       authorization,
       chunk,
       unexportable,
+      takenDown,
     });
     candidateRows.push(...rows);
   }
@@ -665,13 +678,14 @@ export async function exportAccountsFromPdsHttp({
       : parsedPublicUrl.toString();
 
   const unexportable = [];
-  const repoDids = await fetchAllRepoDids(fetchImpl, parsedPdsUrl);
+  const repos = await fetchAllRepoDids(fetchImpl, parsedPdsUrl);
   const candidateRows = await fetchAccountInfosChunked({
     fetchImpl,
     baseUrl: parsedPdsUrl,
     authorization,
-    dids: repoDids,
+    dids: repos.dids,
     unexportable,
+    takenDown: repos.takenDown,
   });
 
   return finalizeExport({
@@ -851,8 +865,9 @@ function printExportUsage() {
       "  node scripts/export-pds-accounts.mjs --pds-url <url> --public-url <url> [--admin-password-env PDS_ADMIN_PASSWORD] [--service-did <did>] --out <path>",
       "",
       "Every account is exported, including deactivated, taken-down, pending-deletion and",
-      "unconfirmed ones. If any account cannot be imported, the export fails and lists it.",
-      "Review the export before importing.",
+      "unconfirmed ones. A taken-down account is marked takenDown and stays taken down at",
+      "Entryway after the import. If any account cannot be imported, the export fails and",
+      "lists it. Review the export before importing.",
       "",
     ].join("\n"),
   );

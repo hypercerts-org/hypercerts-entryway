@@ -518,7 +518,9 @@ function parseImportAccountItem(
     !hasOnlyAllowedKeys(item, IMPORT_ACCOUNT_KEYS, [
       "passwordScrypt",
       "appPasswords",
+      "takenDown",
     ]) ||
+    (item.takenDown !== undefined && item.takenDown !== true) ||
     typeof item.did !== "string" ||
     typeof item.handle !== "string" ||
     typeof item.email !== "string" ||
@@ -552,6 +554,7 @@ function parseImportAccountItem(
     emailConfirmedAt: item.emailConfirmedAt,
     status: item.status,
     createdAt: item.createdAt,
+    ...(item.takenDown === true ? { takenDown: true as const } : {}),
     ...(passwordScrypt !== undefined ? { passwordScrypt } : {}),
     ...(appPasswords !== undefined ? { appPasswords } : {}),
   };
@@ -670,6 +673,26 @@ function verifierPolicyAction(
     : "check";
 }
 
+/** What the console needs from the account takedown operation. */
+export interface AccountTakedownOperations {
+  status(id: string): Promise<AccountTakedownStatus>;
+  set(
+    did: string,
+    input: { applied: boolean; ref?: string | undefined },
+  ): Promise<AccountTakedownStatus & { error?: string }>;
+}
+
+export interface AccountTakedownStatus {
+  did: string;
+  handle?: string;
+  hostId?: string;
+  accountStatus?: string;
+  applied: boolean;
+  ref: string | null;
+  /** Whether the PDS has confirmed this state. */
+  confirmed: boolean;
+}
+
 export interface AdminOperationsDependencies {
   config: {
     issuer: string;
@@ -683,6 +706,7 @@ export interface AdminOperationsDependencies {
     handleDomains?: string[];
   };
   handleDomainUsage?: HandleDomainUsage;
+  accountTakedown?: AccountTakedownOperations;
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
@@ -812,6 +836,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     resendWebhook,
     keyRotation,
     handleDomainUsage,
+    accountTakedown,
     resolveHandle,
     trust,
     keyring,
@@ -838,6 +863,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         "PDS key rotation service is unavailable",
       );
     return keyRotation;
+  }
+
+  function requireAccountTakedown(): AccountTakedownOperations {
+    if (!accountTakedown)
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "Account takedown is unavailable",
+      );
+    return accountTakedown;
   }
 
   function requirePdsImport(): PdsImportStore {
@@ -1324,6 +1359,34 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
+    async getAccountTakedown(rawIdentifier: unknown) {
+      const identifier =
+        typeof rawIdentifier === "string" ? rawIdentifier.trim() : "";
+      if (!identifier || identifier.length > 320)
+        throw invalid("Enter a handle or DID");
+      return requireAccountTakedown().status(identifier);
+    },
+
+    async setAccountTakedown(body: unknown) {
+      if (
+        !isObjectRecord(body) ||
+        typeof body.did !== "string" ||
+        !isValidDid(body.did) ||
+        typeof body.applied !== "boolean" ||
+        (body.ref !== undefined &&
+          (typeof body.ref !== "string" ||
+            body.ref.length < 1 ||
+            body.ref.length > 256))
+      )
+        throw invalid(
+          "Provide a DID, whether to apply the takedown, and optionally a reference of 1 to 256 characters",
+        );
+      return requireAccountTakedown().set(body.did, {
+        applied: body.applied,
+        ...(body.ref !== undefined ? { ref: body.ref } : {}),
+      });
+    },
+
     async startPdsImport(body: unknown) {
       const store = requirePdsImport();
       const { hostId, input } = parseStartPdsImportRequest(body);
@@ -1349,12 +1412,13 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         publicUrl: hostRevision.publicUrl,
         internalUrl: hostRevision.internalUrl,
         accounts: accounts.map(
-          ({ did, handle, email, emailConfirmedAt, status }) => ({
+          ({ did, handle, email, emailConfirmedAt, status, takenDown }) => ({
             did,
             handle,
             email,
             emailConfirmedAt,
             status,
+            ...(takenDown === true ? { takenDown } : {}),
           }),
         ),
       });

@@ -500,6 +500,7 @@ test("projectImportAccount validates optional credentials, enforces bounds, and 
 test("CLI executes chunked live import, strips unknown fields, forwards optional credentials and trustUnconfirmedEmails, and prints safe stdout", async () => {
   const dir = mkdtempSync(join(tmpdir(), "import-live-test-"));
   const accounts = makeAccounts(5);
+  accounts[1] = { ...accounts[1], takenDown: true };
   const withCredentialsAndExtras = accounts.map((acc, idx) => ({
     ...acc,
     passwordScrypt: makeScryptHash(`main-${idx}`),
@@ -650,6 +651,8 @@ test("CLI executes chunked live import, strips unknown fields, forwards optional
       assert.ok(forwarded);
       assert.equal("extraField" in forwarded, false);
       assert.equal(forwarded.passwordScrypt, source.passwordScrypt);
+      if (idx === 1) assert.equal(forwarded.takenDown, true);
+      else assert.equal("takenDown" in forwarded, false);
       if (idx % 2 === 0) {
         assert.deepEqual(
           forwarded.appPasswords,
@@ -983,6 +986,43 @@ test("validateManifestPayload rejects missing or unknown manifest versions", () 
     assert.throws(
       () => validateManifestPayload(make(extra)),
       /Unsupported export manifestVersion/,
+    );
+  }
+});
+
+test("the takenDown mark is a manifest field the importer accepts only as true", () => {
+  const [plain, marked] = makeAccounts(2);
+  const accounts = [plain, { ...marked, takenDown: true }];
+  const manifest = (list, digest) =>
+    JSON.stringify({
+      manifestVersion: 1,
+      manifestDigest: digest ?? computeManifestDigest(list),
+      accounts: list,
+    });
+
+  const parsed = validateManifestPayload(manifest(accounts));
+  assert.equal("takenDown" in parsed.accounts[0], false);
+  assert.equal(parsed.accounts[1].takenDown, true);
+  assert.equal(
+    projectImportAccount({ ...marked, takenDown: true }).takenDown,
+    true,
+  );
+  assert.equal("takenDown" in projectImportAccount(marked), false);
+
+  // The mark is covered by the digest, so it cannot be added or dropped.
+  assert.throws(
+    () =>
+      validateManifestPayload(
+        manifest(accounts, computeManifestDigest([plain, marked])),
+      ),
+    /Manifest digest mismatch/,
+  );
+  for (const takenDown of [false, "true", 1, null]) {
+    const list = [plain, { ...marked, takenDown }];
+    assert.throws(
+      () => validateManifestPayload(manifest(list)),
+      /invalid account record/,
+      String(takenDown),
     );
   }
 });

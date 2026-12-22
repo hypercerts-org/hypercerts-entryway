@@ -35,6 +35,7 @@ import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-boots
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../../dist/src/app.mjs";
+import { HttpError } from "../../dist/src/http/http-error.mjs";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
@@ -93,7 +94,11 @@ function extractHiddenInput(html, name) {
 
 async function createAdminHarness(
   t,
-  { seedDid = SEED_DID, outbound = passingRegistryObservation } = {},
+  {
+    seedDid = SEED_DID,
+    outbound = passingRegistryObservation,
+    accountTakedown,
+  } = {},
 ) {
   const db = await openTestDatabase();
   t.after(() => db.close());
@@ -218,6 +223,7 @@ async function createAdminHarness(
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
     handleDomainUsage: createHandleDomainUsage(db),
+    ...(accountTakedown ? { accountTakedown } : {}),
     oauthAdapter,
     handleResolver,
     trust,
@@ -321,8 +327,8 @@ function formFields(html, action, names) {
 }
 
 /** The admin harness with Basic-auth XRPC, host onboarding and a signed-in browser. */
-async function createPolicyHarness(t) {
-  const harness = await createAdminHarness(t);
+async function createPolicyHarness(t, options) {
+  const harness = await createAdminHarness(t, options);
   const { origin, config } = harness;
   const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
   async function xrpc(name, body) {
@@ -2129,6 +2135,12 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
           payload = {
             infos: dids.map((did) => map.get(did)).filter(Boolean),
           };
+        } else if (parsed.pathname.endsWith("getSubjectStatus")) {
+          const did = parsed.searchParams.get("did");
+          payload = {
+            subject: { $type: "com.atproto.admin.defs#repoRef", did },
+            takedown: { applied: false },
+          };
         } else {
           payload = {};
         }
@@ -3541,4 +3553,165 @@ test("administrator XRPC methods that need a host lifecycle, roster or keyring a
     (await xrpc("revokePdsCallback", { hostId: "pds-b", revision: 1 })).revoked,
     true,
   );
+});
+
+// The markup inside the element with this test id; callers assert on substrings.
+function innerOfTestId(html, testId) {
+  const start = html.indexOf(`data-testid="${testId}"`);
+  if (start === -1) return null;
+  const open = html.indexOf(">", start) + 1;
+  const tag = /<(dd|p)\b/.exec(html.slice(html.lastIndexOf("<", start)))?.[1];
+  return html.slice(open, html.indexOf(`</${tag}>`, open));
+}
+
+// A stand-in for the takedown operation that keeps the state a real one would.
+function takedownStub() {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const account = {
+    did,
+    handle: "carol.certified.test",
+    hostId: "pds-a",
+    accountStatus: "active",
+    applied: false,
+    ref: null,
+    confirmed: true,
+  };
+  const calls = [];
+  return {
+    calls,
+    pdsDown: false,
+    account,
+    async status(id) {
+      if (![account.did, account.handle].includes(id))
+        throw new HttpError(404, "AccountNotFound", "Account not found");
+      return { ...account };
+    },
+    async set(target, { applied, ref }) {
+      calls.push({ did: target, applied, ref });
+      account.applied = applied;
+      account.ref = applied ? (account.ref ?? ref ?? "stamp") : null;
+      account.confirmed = !this.pdsDown;
+      return { ...account };
+    },
+  };
+}
+
+test("the Accounts page looks an account up, takes it down and reverses it", async (t) => {
+  const stub = takedownStub();
+  const h = await createPolicyHarness(t, { accountTakedown: stub });
+  // Without a session the page and the action both send the user to sign in.
+  for (const [path, init] of [
+    ["/admin/accounts", {}],
+    ["/admin/accounts/takedown", { method: "POST" }],
+  ]) {
+    const response = await fetch(`${h.origin}${path}`, {
+      redirect: "manual",
+      ...init,
+    });
+    assert.equal(response.status, 303, path);
+    assert.equal(response.headers.get("location"), "/admin/login");
+  }
+
+  // Before registry serving there are no accounts to look up.
+  assert.match(
+    await h.page("/admin/accounts?q=carol.certified.test"),
+    /data-testid="accounts-unavailable"/,
+  );
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await h.xrpc("activateAuthority", {
+    expectedGeneration: 1,
+    commandKey: "activate",
+  });
+
+  for (const q of [stub.account.handle, stub.account.did]) {
+    const html = await h.page(`/admin/accounts?q=${encodeURIComponent(q)}`);
+    assert.match(html, /data-testid="account-result"/);
+    assert.match(html, new RegExp(stub.account.did));
+    assert.match(html, /href="\/admin\/pds\/pds-a"/);
+    assert.ok(innerOfTestId(html, "account-takedown").includes("None"));
+    assert.ok(!innerOfTestId(html, "account-takedown").includes("Taken down"));
+    assert.match(html, /Take down account/);
+    assert.doesNotMatch(html, /Reverse takedown/);
+  }
+  assert.match(
+    await h.page("/admin/accounts?q=nobody.certified.test"),
+    /data-testid="account-not-found"/,
+  );
+
+  const query = `/admin/accounts?q=${encodeURIComponent(stub.account.did)}`;
+  const csrf = extractHiddenInput(await h.page(query), "csrf");
+  const applied = await h.post("/admin/accounts/takedown", {
+    csrf,
+    did: stub.account.did,
+    applied: "true",
+    ref: "case-9",
+  });
+  assert.equal(applied.pathname, "/admin/accounts");
+  assert.equal(applied.searchParams.get("q"), stub.account.did);
+  assert.equal(applied.searchParams.get("notice"), "Account taken down.");
+  assert.deepEqual(stub.calls, [
+    { did: stub.account.did, applied: true, ref: "case-9" },
+  ]);
+  const taken = await h.page(query);
+  const takenText = innerOfTestId(taken, "account-takedown");
+  assert.ok(takenText.includes("Taken down"));
+  assert.ok(takenText.includes("case-9"));
+  assert.match(taken, /Reverse takedown/);
+  assert.doesNotMatch(taken, /Take down account/);
+  assert.doesNotMatch(taken, /not confirmed/);
+
+  // A PDS that cannot be reached still leaves the change in force.
+  stub.pdsDown = true;
+  const pending = await h.post("/admin/accounts/takedown", {
+    csrf,
+    did: stub.account.did,
+    applied: "false",
+  });
+  assert.match(
+    pending.searchParams.get("notice"),
+    /in force at Entryway\. The PDS has not confirmed it yet; Entryway keeps trying\./,
+  );
+  assert.ok(
+    innerOfTestId(await h.page(query), "account-takedown-pending").includes(
+      "The PDS has not confirmed this yet.",
+    ),
+  );
+  stub.pdsDown = false;
+  const reversed = await h.post("/admin/accounts/takedown", {
+    csrf,
+    did: stub.account.did,
+    applied: "false",
+  });
+  assert.equal(reversed.searchParams.get("notice"), "Takedown reversed.");
+  assert.ok(
+    innerOfTestId(await h.page(query), "account-takedown").includes("None"),
+  );
+
+  // A form without the session's token changes nothing.
+  const callsBefore = stub.calls.length;
+  const refused = await h.post("/admin/accounts/takedown", {
+    csrf: "wrong",
+    did: stub.account.did,
+    applied: "true",
+  });
+  assert.ok(refused.searchParams.get("error"));
+  assert.equal(stub.calls.length, callsBefore);
+});
+
+test("the Accounts page answers 503 where takedowns are not available", async (t) => {
+  const h = await createPolicyHarness(t);
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await h.xrpc("activateAuthority", {
+    expectedGeneration: 1,
+    commandKey: "activate",
+  });
+  const response = await fetch(
+    `${h.origin}/admin/accounts?q=carol.certified.test`,
+    {
+      headers: { cookie: cookieHeader(h.jar) },
+    },
+  );
+  assert.equal(response.status, 503);
 });

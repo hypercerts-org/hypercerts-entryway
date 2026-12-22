@@ -1229,3 +1229,173 @@ test("app-password listings read imported rows by exact DID prefix and merge the
   ]);
   assert.deepEqual(await listLegacyApps(f.db, "did:web:unknown.example"), []);
 });
+
+test("a taken-down account signs in only with its main password and only when it asks for a takendown session", async (t) => {
+  const { legacy, alice } = await fixture(t);
+  await legacy.setPassword(alice.did, PASSWORD);
+  const app = await legacy.createAppPassword(alice.did, { name: "phone" });
+  const before = await legacy.createSession({
+    identifier: alice.did,
+    password: PASSWORD,
+  });
+  const appSession = await legacy.createSession({
+    identifier: alice.did,
+    password: app.password,
+  });
+  alice.takedownRef = "case-1";
+
+  // A wrong password never reveals the state.
+  for (const allowTakendown of [false, true])
+    await assert.rejects(
+      legacy.createSession({
+        identifier: alice.did,
+        password: "not-the-password",
+        allowTakendown,
+      }),
+      { status: 401, error: "AuthenticationRequired" },
+    );
+  await assert.rejects(
+    legacy.createSession({ identifier: alice.did, password: PASSWORD }),
+    { status: 401, error: "AccountTakedown" },
+  );
+  // An app password is refused like a wrong password, whatever was asked.
+  for (const allowTakendown of [false, true])
+    await assert.rejects(
+      legacy.createSession({
+        identifier: alice.did,
+        password: app.password,
+        allowTakendown,
+      }),
+      { status: 401, error: "AuthenticationRequired" },
+    );
+
+  const session = await legacy.createSession({
+    identifier: alice.did,
+    password: PASSWORD,
+    allowTakendown: true,
+  });
+  const access = decodeJwt(session.accessJwt);
+  assert.equal(access.scope, LEGACY_SCOPES.takendown);
+  assert.equal(access.exp - access.iat, 2 * 60 * 60);
+  assert.equal(decodeJwt(session.refreshJwt).scope, LEGACY_SCOPES.refresh);
+  assert.equal(session.active, false);
+  assert.equal(session.status, "takendown");
+
+  // Sessions made before the takedown stop working; none can refresh.
+  for (const old of [before, appSession]) {
+    await assert.rejects(legacy.verifyAccess(old.accessJwt), { status: 401 });
+    await assert.rejects(legacy.refreshSession(old.refreshJwt), {
+      status: 401,
+      error: "AccountTakedown",
+    });
+  }
+  await assert.rejects(legacy.refreshSession(session.refreshJwt), {
+    status: 401,
+    error: "AccountTakedown",
+  });
+});
+
+test("a takendown session needs the migration option, and reversing the takedown ends it", async (t) => {
+  const { legacy, alice, resign } = await fixture(t);
+  await legacy.setPassword(alice.did, PASSWORD);
+  alice.takedownRef = "case-1";
+  const session = await legacy.createSession({
+    identifier: alice.did,
+    password: PASSWORD,
+    allowTakendown: true,
+  });
+  await assert.rejects(legacy.verifyAccess(session.accessJwt), {
+    error: "InvalidToken",
+  });
+  await assert.rejects(legacy.verifyAccess(session.accessJwt, { full: true }), {
+    error: "InvalidToken",
+  });
+  const credential = await legacy.verifyAccess(session.accessJwt, {
+    takendown: true,
+  });
+  assert.equal(credential.scope, LEGACY_SCOPES.takendown);
+  assert.equal(
+    (
+      await legacy.verifyAccess(session.accessJwt, {
+        full: true,
+        takendown: true,
+      })
+    ).account.did,
+    alice.did,
+  );
+  await legacy.assertAccessCurrent(credential);
+
+  // Two hours is the longest a takendown access token may live.
+  const { iat } = decodeJwt(session.accessJwt);
+  await assert.rejects(
+    legacy.verifyAccess(
+      await resign(session.accessJwt, { exp: iat + 2 * 60 * 60 + 1 }),
+      { takendown: true },
+    ),
+    { error: "InvalidToken" },
+  );
+
+  delete alice.takedownRef;
+  await assert.rejects(
+    legacy.verifyAccess(session.accessJwt, { takendown: true }),
+    { error: "ExpiredToken" },
+  );
+  await assert.rejects(legacy.assertAccessCurrent(credential), {
+    error: "ExpiredToken",
+  });
+  const normal = await legacy.createSession({
+    identifier: alice.did,
+    password: PASSWORD,
+  });
+  assert.equal(decodeJwt(normal.accessJwt).scope, LEGACY_SCOPES.access);
+  assert.equal(normal.active, true);
+});
+
+test("a sign-in that races the takedown gets no session", async (t) => {
+  const { legacy, alice, accounts } = await fixture(t);
+  await legacy.setPassword(alice.did, PASSWORD);
+  // The takedown lands while the session is being prepared.
+  const getDocument = accounts.plcClient.getDocument;
+  accounts.plcClient.getDocument = async (did) => {
+    alice.takedownRef = "race";
+    return getDocument(did);
+  };
+  await assert.rejects(
+    legacy.createSession({ identifier: alice.did, password: PASSWORD }),
+    { status: 401, error: "AccountTakedown" },
+  );
+  assert.deepEqual(await legacy.listSessions(alice.did), []);
+});
+
+test("an app-password sign-in that races the takedown gets no takendown session", async (t) => {
+  const { legacy, alice, accounts } = await fixture(t);
+  await legacy.setPassword(alice.did, PASSWORD);
+  const app = await legacy.createAppPassword(alice.did, { name: "phone" });
+  // The takedown lands after the app password was verified, before issuance.
+  const resourceFor = accounts.resourceFor;
+  accounts.resourceFor = async (row) => {
+    const resource = await resourceFor(row);
+    alice.takedownRef = "race";
+    return resource;
+  };
+  await assert.rejects(
+    legacy.createSession({
+      identifier: alice.did,
+      password: app.password,
+      allowTakendown: true,
+    }),
+    { status: 401, error: "AuthenticationRequired" },
+  );
+  assert.deepEqual(await legacy.listSessions(alice.did), []);
+});
+
+test("a taken-down account cannot create app passwords but can still reset its password", async (t) => {
+  const { legacy, alice } = await fixture(t);
+  alice.takedownRef = "case-1";
+  await assert.rejects(legacy.createAppPassword(alice.did, { name: "late" }), {
+    status: 401,
+    error: "AccountTakedown",
+  });
+  await legacy.setPassword(alice.did, PASSWORD);
+  assert.equal(await legacy.hasPassword(alice.did), true);
+});

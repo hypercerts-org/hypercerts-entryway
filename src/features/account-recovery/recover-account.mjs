@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
+import { isTakenDown } from "../../accounts/takedown.js";
 
 export function createAccountRecovery({
   proofs,
@@ -73,7 +74,8 @@ export function createAccountRecovery({
       const row = await accounts.get(backup.did);
       if (
         !row ||
-        ["deleted", "provisioning", "departed"].includes(row.status)
+        ["deleted", "provisioning", "departed"].includes(row.status) ||
+        isTakenDown(row)
       ) {
         await rate(email);
         return {};
@@ -108,7 +110,10 @@ export function createAccountRecovery({
         {},
         async (proof) => {
           const backup = await authority.backupOwner(proof.email);
-          if (backup?.did !== proof.did)
+          if (
+            backup?.did !== proof.did ||
+            isTakenDown(await accounts.get(proof.did))
+          )
             throw fail(400, "InvalidToken", "Backup email is no longer valid");
           return authority.reservePendingEmail({
             did: proof.did,
@@ -146,7 +151,10 @@ export function createAccountRecovery({
             "Recovery request has expired or changed",
           );
         const backup = await authority.backupOwner(pending.backupEmail);
-        if (backup?.did !== proof.did)
+        if (
+          backup?.did !== proof.did ||
+          isTakenDown(await accounts.get(proof.did))
+        )
           throw fail(400, "InvalidToken", "Backup email is no longer valid");
         return changeEmailAuthority(proof.did, proof.email, { recovery: true });
       });

@@ -9,6 +9,10 @@ export interface AccountRow {
   handle: string;
   pdsId: string;
   status: AccountStatus;
+  /** Present only while taken down. Never part of the saved payload. */
+  takedownRef?: string;
+  /** True while the PDS has not confirmed the current takedown state. */
+  takedownSyncPending?: true;
   [key: string]: unknown;
 }
 

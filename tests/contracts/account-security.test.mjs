@@ -49,6 +49,7 @@ import {
   LEGACY_SCOPES,
 } from "../../dist/src/oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "../../dist/src/compose-account-security.mjs";
+import { createAccountTakedown } from "../../dist/src/features/account-takedown/set-takedown.js";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { mountAccountSettingsXrpc } from "../../dist/src/features/account-settings/xrpc-routes.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
@@ -1749,6 +1750,76 @@ test("removing a backup invalidates recovery already advanced to replacement-ema
     error: "InvalidToken",
   });
   assert.equal((await f.accounts.get(f.alice.did)).email, f.alice.email);
+});
+
+async function backedUp(t) {
+  const f = await fixture(t);
+  await f.security.requestBackupEmail(f.actor, { email: "backup@example.com" });
+  await f.security.confirmBackupEmail(f.actor, {
+    email: "backup@example.com",
+    token: await f.token("backup@example.com"),
+  });
+  return f;
+}
+
+test("a takedown between asking for recovery and completing it refuses both recovery steps", async (t) => {
+  const f = await backedUp(t);
+  await f.security.requestRecovery({ email: "backup@example.com" });
+  const backupToken = await f.token("backup@example.com");
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+  await assert.rejects(
+    f.security.completeRecovery({
+      token: backupToken,
+      newEmail: "recovered@example.com",
+    }),
+    { error: "InvalidToken" },
+  );
+  assert.equal(await f.db.get("security:pending-email", f.alice.did), null);
+
+  // The same holds for a proof already advanced to the replacement email.
+  await f.accounts.storage.setTakedown(f.alice.did, null, false);
+  await f.security.requestRecovery({ email: "backup@example.com" });
+  await f.security.completeRecovery({
+    token: await f.token("backup@example.com"),
+    newEmail: "recovered@example.com",
+  });
+  const finalToken = await f.token("recovered@example.com");
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+  await assert.rejects(
+    f.security.completeRecoveryEmail({ token: finalToken }),
+    {
+      error: "InvalidToken",
+    },
+  );
+  assert.equal((await f.accounts.get(f.alice.did)).email, f.alice.email);
+});
+
+test("a takedown that lands while a recovery proof is issued sends no proof, and a password reset still sends one", async (t) => {
+  const f = await backedUp(t);
+  const get = f.accounts.get.bind(f.accounts);
+  let reads = 0;
+  f.accounts.get = async (id) => {
+    const row = await get(id);
+    // The first read is the caller's; the takedown lands before issue() re-reads.
+    if (++reads === 1)
+      await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+    return row;
+  };
+  const mailBefore = await f.db.get("outbox", "backup@example.com");
+  assert.deepEqual(
+    await f.security.requestRecovery({ email: "backup@example.com" }),
+    {},
+  );
+  f.accounts.get = get;
+  assert.deepEqual(await f.db.get("outbox", "backup@example.com"), mailBefore);
+  assert.equal(
+    (await f.db.list("security:challenges")).filter(
+      ({ value }) => value.purpose === "recovery-backup",
+    ).length,
+    0,
+  );
+  await f.security.requestPasswordReset({ email: f.alice.email });
+  assert.ok(await f.token(f.alice.email));
 });
 
 test("password reset works for passwordless accounts and revokes sessions; settings removal needs no current password", async (t) => {
@@ -3730,4 +3801,130 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
   );
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
+});
+
+test("reversing a takedown does not revive a session or token from before it", async (t) => {
+  const f = await fixture(t);
+  const password = "password before takedown";
+  await f.legacy.setPassword(f.alice.did, password);
+  const legacySession = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password,
+  });
+  await createApprovedOAuthToken(
+    f.oauth.stores,
+    "token-before",
+    { did: f.alice.did },
+    "refresh-before",
+  );
+  const browser = await f.signIn(f.alice.email);
+  assert.ok(await f.legacy.verifyAccess(legacySession.accessJwt));
+  assert.ok(await f.oauth.stores.readToken("token-before"));
+  assert.ok(
+    await f.oauth.requireSession({ headers: { cookie: browser.cookie } }),
+  );
+
+  // The PDS is a stand-in; the revocation under test is the real one.
+  let pdsRef = null;
+  const takedown = createAccountTakedown({
+    db: f.db,
+    storage: f.accounts.storage,
+    get: (id) => f.accounts.get(id),
+    pdsFor: async () => ({}),
+    pds: {
+      write: async (_pds, _did, ref) => {
+        pdsRef = ref;
+      },
+      read: async () => pdsRef !== null,
+    },
+    serialized: (_did, perform) => perform(),
+    assertNoMigration: async () => {},
+    revokeAccount: (did) => f.security.revokeAccount(did),
+  });
+
+  await takedown.set(f.alice.did, { applied: true, ref: "case-1" });
+  assert.equal(await f.oauth.stores.readToken("token-before"), null);
+  await takedown.set(f.alice.did, { applied: false });
+  assert.equal((await f.accounts.get(f.alice.did)).takedownRef, undefined);
+
+  // The account works again, but nothing issued before the takedown does.
+  await assert.rejects(f.legacy.verifyAccess(legacySession.accessJwt), {
+    error: "ExpiredToken",
+  });
+  await assert.rejects(f.legacy.refreshSession(legacySession.refreshJwt), {
+    error: "ExpiredToken",
+  });
+  assert.equal(await f.oauth.stores.readToken("token-before"), null);
+  assert.equal(
+    await f.oauth.stores.findTokenByRefreshToken("refresh-before"),
+    null,
+  );
+  assert.equal(
+    await f.oauth.requireSession({ headers: { cookie: browser.cookie } }),
+    null,
+  );
+  assert.ok(
+    await f.legacy.createSession({ identifier: f.alice.did, password }),
+  );
+});
+
+test("a taken-down account cannot be deleted, changed or recovered by backup email, but a password reset still works", async (t) => {
+  const f = await fixture(t);
+  await f.legacy.setPassword(f.alice.did, "password before takedown");
+  await f.security.requestBackupEmail(f.actor, { email: "backup@example.com" });
+  await f.security.confirmBackupEmail(f.actor, {
+    email: "backup@example.com",
+    token: await f.token("backup@example.com"),
+  });
+  // A deletion proof asked for before the takedown cannot finish after it.
+  await f.security.requestAccountDelete(f.actor);
+  const deletionToken = await f.token(f.alice.email);
+
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+
+  const refused = { status: 401, error: "AccountTakedown" };
+  await assert.rejects(f.security.requestAccountDelete(f.actor), refused);
+  await assert.rejects(
+    f.security.deleteAccount({
+      did: f.alice.did,
+      token: deletionToken,
+      password: "password before takedown",
+    }),
+    refused,
+  );
+  assert.equal((await f.accounts.get(f.alice.did)).status, "active");
+  await assert.rejects(f.security.requestEmailUpdate(f.actor), refused);
+  await assert.rejects(
+    f.security.requestBackupEmail(f.actor, { email: "second@example.com" }),
+    refused,
+  );
+
+  // Recovery by backup email answers like an unknown address and sends nothing.
+  const mailBefore = await f.db.get("outbox", "backup@example.com");
+  assert.deepEqual(
+    await f.security.requestRecovery({ email: "backup@example.com" }),
+    {},
+  );
+  assert.deepEqual(await f.db.get("outbox", "backup@example.com"), mailBefore);
+  assert.equal(
+    (await f.db.list("security:challenges")).filter(
+      ({ value }) => value.purpose === "recovery-backup",
+    ).length,
+    0,
+  );
+
+  // As on the PDS, reset stays open so the user can still open the limited
+  // takendown session, for example to export the repository.
+  await f.security.requestPasswordReset({ email: f.alice.email });
+  await f.security.resetPassword({
+    token: await f.token(f.alice.email),
+    password: "password chosen during takedown",
+  });
+  assert.equal(
+    await f.legacy.verifyPassword(
+      f.alice.did,
+      "password chosen during takedown",
+    ),
+    true,
+  );
 });

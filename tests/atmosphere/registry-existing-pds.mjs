@@ -315,6 +315,33 @@ async function runSeedPds() {
     password: pw(),
   });
 
+  // Taken down on the PDS before the export, as a PDS operator would.
+  const frank = await createStockAccount(pds3Url, {
+    handle: `frank-${runTag}${hostsMeta.pds3.handleDomain}`,
+    email: "frank@example.test",
+    password: pw(),
+  });
+  await confirmStockEmail(pds3Url, frank);
+  const takedown = await fetchJson(
+    new URL("/xrpc/com.atproto.admin.updateSubjectStatus", pds3Url).href,
+    {
+      method: "POST",
+      headers: {
+        authorization: adminAuthHeader(hostsMeta.pds3.adminPassword),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        subject: { $type: "com.atproto.admin.defs#repoRef", did: frank.did },
+        takedown: { applied: true, ref: "seeded-on-pds" },
+      }),
+    },
+  );
+  assert.equal(
+    takedown.status,
+    200,
+    `takedown on pds3 failed: ${takedown.status}`,
+  );
+
   const bob2 = await createStockAccount(pds2Url, {
     handle: `bob2-${runTag}${hostsMeta.pds2.handleDomain}`,
     email: "bob@example.test",
@@ -334,11 +361,12 @@ async function runSeedPds() {
     bob1,
     carol,
     dave,
+    frank,
     bob2,
     eve,
   });
   console.log(
-    "seed-pds: created 4 pds3 accounts and 2 pds2 accounts via public XRPC",
+    "seed-pds: created 5 pds3 accounts and 2 pds2 accounts via public XRPC",
   );
 }
 
@@ -491,16 +519,18 @@ async function runOnboardStage() {
   const auth = adminAuthHeader(config.adminPassword);
 
   const pds3Export = await verifyExportArtifact("pds3", {
-    total: 4,
-    active: 3,
+    total: 5,
+    active: 4,
     deactivated: 1,
-    confirmed: 3,
+    takenDown: 1,
+    confirmed: 4,
     unconfirmed: 1,
   });
   await verifyExportArtifact("pds2", {
     total: 2,
     active: 2,
     deactivated: 0,
+    takenDown: 0,
     confirmed: 1,
     unconfirmed: 1,
   });
@@ -511,7 +541,7 @@ async function runOnboardStage() {
     hostMeta: hostsMeta.pds3,
     order: 1,
     exportDigest: pds3Export.manifestDigest,
-    expectedAccountCount: 4,
+    expectedAccountCount: 5,
     trustUnconfirmedEmails: false,
   });
   await assertActivateBlockedPending(
@@ -562,11 +592,11 @@ async function runAssertPds3Import() {
   assert.equal(imported.hostId, "pds3");
   assert.equal(imported.dryRun, false);
   assert.equal(imported.verified, true);
-  assert.equal(imported.importedCount, 4);
+  assert.equal(imported.importedCount, 5);
   assert.equal(
     imported.batches,
-    2,
-    "--batch-size 2 sends 4 accounts in 2 batches",
+    3,
+    "--batch-size 2 sends 5 accounts in 3 batches",
   );
   assert.equal(imported.state, "completed");
 
@@ -577,10 +607,10 @@ async function runAssertPds3Import() {
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.body.session?.state, "completed");
   assert.deepEqual(statusRes.body.counts, {
-    imported: 4,
-    confirmed: 3,
+    imported: 5,
+    confirmed: 4,
     unconfirmed: 1,
-    bound: 3,
+    bound: 4,
     unbound: 1,
   });
 
@@ -590,7 +620,7 @@ async function runAssertPds3Import() {
   });
   assert.equal(hostRes.status, 200);
   assert.equal(hostRes.body.host.importState, "complete");
-  console.log("assert-pds3-import: pds3 complete (bound=3, unbound=1)");
+  console.log("assert-pds3-import: pds3 complete (bound=4, unbound=1)");
 }
 
 async function runAssertPds3Replay() {
@@ -601,7 +631,7 @@ async function runAssertPds3Replay() {
   assert.equal(rerun.importId, imported.importId);
   assert.equal(rerun.alreadyCompleted, true);
   assert.equal(rerun.batches, 0);
-  assert.equal(rerun.importedCount, 4);
+  assert.equal(rerun.importedCount, 5);
   assert.equal(rerun.state, "completed");
   const statusRes = await adminXrpc(config.issuer, auth, "getPdsImport", {
     method: "GET",
@@ -610,7 +640,7 @@ async function runAssertPds3Replay() {
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.body.session?.id, imported.importId);
   assert.equal(statusRes.body.session?.state, "completed");
-  assert.equal(statusRes.body.counts.imported, 4);
+  assert.equal(statusRes.body.counts.imported, 5);
   console.log(
     "assert-pds3-replay: re-run sent no batches; session unchanged and completed",
   );
@@ -1462,6 +1492,124 @@ async function verifyNewSignupPlacement({ browser, config }) {
   console.log("verify: new signup after enabling hosts placed on default pds3");
 }
 
+function decodeJwtPayload(token) {
+  return JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+}
+
+// Frank was taken down on pds3 before the export. Entryway must keep that, give
+// a taken-down user only the PLC, deactivation and export methods, and pass a
+// reversal and a new takedown on to the PDS.
+async function verifyFrank({ config, hostsMeta, seed }) {
+  const { frank } = seed;
+  const pds3Url = hostsMeta.pds3.url;
+  const auth = adminAuthHeader(config.adminPassword);
+  const createSession = (extra = {}) =>
+    xrpcCall(config.issuer, "com.atproto.server.createSession", {
+      method: "POST",
+      body: { identifier: frank.handle, password: frank.password, ...extra },
+    });
+  const setTakedown = (takedown) =>
+    fetchJson(
+      new URL("/xrpc/com.atproto.admin.updateSubjectStatus", config.issuer)
+        .href,
+      {
+        method: "POST",
+        headers: { authorization: auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          subject: { $type: "com.atproto.admin.defs#repoRef", did: frank.did },
+          takedown,
+        }),
+      },
+    );
+  const repoStatus = async () => {
+    const res = await xrpcCall(pds3Url, "com.atproto.sync.getRepoStatus", {
+      params: { did: frank.did },
+    });
+    assert.equal(res.status, 200);
+    return res.body;
+  };
+
+  // 1. The import kept the takedown: no ordinary session, a takendown one on request.
+  const refused = await createSession();
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body?.error, "AccountTakedown");
+  const takendown = await createSession({ allowTakendown: true });
+  assert.equal(takendown.status, 200, JSON.stringify(takendown.body));
+  assert.equal(
+    decodeJwtPayload(takendown.body.accessJwt).scope,
+    "com.atproto.takendown",
+  );
+  assert.equal(takendown.body.active, false);
+  assert.equal(takendown.body.status, "takendown");
+
+  // 2. The stock PDS 0.7.1 refuses a takendown token the service token for
+  // createAccount (a privileged method), so a move to another PDS needs the
+  // takedown reversed first. That is the PDS's own rule, asserted here as its
+  // current behavior. The repository export stays open.
+  const serviceAuth = (lxm) =>
+    xrpcCall(pds3Url, "com.atproto.server.getServiceAuth", {
+      token: takendown.body.accessJwt,
+      params: { aud: hostsMeta.pds2.serviceDid, lxm },
+    });
+  const migrationToken = await serviceAuth("com.atproto.server.createAccount");
+  assert.equal(migrationToken.status, 400, JSON.stringify(migrationToken.body));
+  assert.equal(migrationToken.body?.error, "InvalidRequest");
+  assert.equal((await serviceAuth("com.atproto.repo.createRecord")).ok, false);
+  const repo = await fetch(
+    new URL(
+      `/xrpc/com.atproto.sync.getRepo?did=${encodeURIComponent(frank.did)}`,
+      pds3Url,
+    ),
+    {
+      headers: { authorization: `Bearer ${takendown.body.accessJwt}` },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  assert.equal(repo.status, 200);
+  await repo.arrayBuffer();
+
+  // 3. It opens nothing else.
+  for (const baseUrl of [pds3Url, config.issuer]) {
+    const update = await xrpcCall(
+      baseUrl,
+      "com.atproto.identity.updateHandle",
+      {
+        method: "POST",
+        token: takendown.body.accessJwt,
+        body: { handle: `fr${seed.runTag}.entryway.atmosbox.test` },
+      },
+    );
+    assert.ok(
+      update.status >= 400,
+      `updateHandle on ${baseUrl}: ${update.status}`,
+    );
+  }
+
+  // 4. Reversing at Entryway reaches the PDS.
+  const reversed = await setTakedown({ applied: false });
+  assert.equal(reversed.status, 200, JSON.stringify(reversed.body));
+  const active = await repoStatus();
+  assert.equal(active.active, true);
+  assert.equal(active.status, undefined);
+  const normal = await createSession();
+  assert.equal(normal.status, 200, JSON.stringify(normal.body));
+  assert.equal(
+    decodeJwtPayload(normal.body.accessJwt).scope,
+    "com.atproto.access",
+  );
+
+  // 5. A new takedown at Entryway reaches the PDS too.
+  const again = await setTakedown({ applied: true, ref: "live-journey" });
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  const taken = await repoStatus();
+  assert.equal(taken.active, false);
+  assert.equal(taken.status, "takendown");
+  assert.equal((await createSession()).status, 401);
+  console.log(
+    "verify: frank takedown kept by the import, limited sessions, reversal and new takedown reached pds3",
+  );
+}
+
 // Both hosts were given a rotation key before their import completed. Waits
 // until no account of either is pending. pds2's key is the PDS's own, so
 // Entryway adds its keys to both accounts and deletes the key. pds3's key fits
@@ -1583,6 +1731,7 @@ async function runVerify() {
     await verifyBob({ browser, config, hostsMeta, seed });
     await verifyCarol({ browser, config, hostsMeta, seed });
     await verifyDave({ browser, config, hostsMeta, seed });
+    await verifyFrank({ config, hostsMeta, seed });
     await verifyEve({ browser, config, hostsMeta, seed });
     await verifyPds2KeyRotation({ config, seed });
     await verifyNewSignupPlacement({ browser, config });

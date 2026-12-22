@@ -3,6 +3,7 @@ import { isValidIsoDatetime } from "../accounts/identity-validation.js";
 import { normalizeEmail } from "../accounts/rules.js";
 import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { PdsImportError } from "../database/pds-import.port.js";
+import { readTakedown } from "./account-takedown.js";
 import { registryXrpc } from "./client.mjs";
 import {
   adminReadFailure,
@@ -14,6 +15,7 @@ import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
 import { registryPdsFetch } from "./registry-transport.mjs";
 
 const getAccountInfosMethod = "com.atproto.admin.getAccountInfos";
+const TAKEDOWN_READS = 10;
 
 const accountInfoItemSchema = z.object({
   did: z.string().min(1),
@@ -35,6 +37,8 @@ export interface ImportAccountVerifyItem {
   email: string;
   emailConfirmedAt: string | null;
   status: "active" | "deactivated";
+  /** Whether the export marks the account as taken down on the PDS. */
+  takenDown?: boolean | undefined;
 }
 
 export interface ReadImportAccountInfosInput {
@@ -61,7 +65,8 @@ export type ImportAccountMismatchCode =
   | "PdsEmailMismatch"
   | "PdsEmailConfirmationMismatch"
   | "PdsHandleMismatch"
-  | "PdsStatusMismatch";
+  | "PdsStatusMismatch"
+  | "PdsTakedownMismatch";
 
 export interface ImportAccountInfoMismatch {
   did: string;
@@ -221,11 +226,32 @@ export async function readImportAccountInfos(
 
   const byDid = parseInfosResponse(raw);
   const mismatches: ImportAccountInfoMismatch[] = [];
+  const matching: ImportAccountVerifyItem[] = [];
   for (const account of input.accounts) {
     const code = verifySingleAccountInfo(account, byDid.get(account.did));
     if (code !== null) {
       mismatches.push({ did: account.did, code });
+    } else {
+      matching.push(account);
     }
+  }
+  // The account infos do not carry takedowns; each needs its own read.
+  const takedownTarget = {
+    internalUrl,
+    authorization,
+    registryVerifier: input.registryVerifier,
+    registryTransport: input.registryTransport,
+  };
+  for (let start = 0; start < matching.length; start += TAKEDOWN_READS) {
+    const chunk = matching.slice(start, start + TAKEDOWN_READS);
+    const observed = await Promise.all(
+      chunk.map((account) => readTakedown(takedownTarget, account.did)),
+    );
+    chunk.forEach((account, index) => {
+      if (observed[index] !== (account.takenDown === true)) {
+        mismatches.push({ did: account.did, code: "PdsTakedownMismatch" });
+      }
+    });
   }
 
   return {

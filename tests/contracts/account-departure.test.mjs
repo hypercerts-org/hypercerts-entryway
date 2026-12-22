@@ -625,6 +625,32 @@ for (const first of ["publication", "inactivity"]) {
   });
 }
 
+test("a taken-down, deactivated account settles its departure and keeps its takedown", async (t) => {
+  const f = await fixture(t, "deactivated");
+  const stored = () =>
+    f.db.read("accounts", {
+      where: eq(f.db.tables.accounts.did, f.did),
+      limit: 1,
+    });
+  await f.db.update(
+    "accounts",
+    { takedown_ref: "case-1", takedown_sync_pending: true },
+    eq(f.db.tables.accounts.did, f.did),
+  );
+  const settlement = f.build(async (expected, admit) => {
+    await admit(await f.completeEvidence(expected));
+  });
+  assert.equal((await settlement.observeAndSettle(f.did)).kind, "applied");
+  const [account] = await stored();
+  assert.equal(account.status, "departed");
+  assert.equal(account.takedown_ref, "case-1");
+  assert.equal(Boolean(account.takedown_sync_pending), true);
+  assert.doesNotMatch(account.data, /takedown/i);
+  // The takedown does not stop the retained copy from passing the proofs that
+  // decide whether its host may be retired.
+  await referenceProof(f, unrelated.id);
+});
+
 test("strict one-use callback declines wrong evidence and changes to captured local source", async (t) => {
   const f = await fixture(t);
   const cases = [

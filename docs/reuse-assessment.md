@@ -112,7 +112,7 @@ The repository import combined the `next-spike` main and interop application wit
 
 Every sandbox PDS runs the one unmodified stock image recorded in `tests/atmosphere/pds-release.json` (`@atproto/pds` 0.7.1) with no fork or upstream patch. The pinned release changes only when a maintainer bumps the record; drift across `pds-release.json`, `package.json`, the pulled images and running containers fails tests and launcher runs; preparation replaces the image in Atmosphere in a Box's own `compose/pds.yaml` with the recorded one (see [Testing Entryway](testing.md)).
 
-Operational probes enforce consumer-owned guards, locks, and cleanup. The raw interop profile continues to report the inherited moderation requirement as a failure, and local synthetic checks do not qualify production disaster recovery, zero-downtime upgrades, or external mail providers.
+Operational probes enforce consumer-owned guards, locks, and cleanup. Local synthetic checks do not qualify production disaster recovery, zero-downtime upgrades, or external mail providers.
 
 ### Certified sign-in assets
 

@@ -341,7 +341,7 @@ jobs:
         run: bash tests/local.sh browser
       - name: Live contracts and SMTP transport
         run: bash tests/local.sh contracts
-      - name: Assert only the declared moderation gap
+      - name: Assert the interop profile passes
         run: bash tests/local.sh interop-acceptance
       - name: Clean only recorded projects and children
         if: always()
