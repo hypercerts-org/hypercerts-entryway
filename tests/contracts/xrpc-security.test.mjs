@@ -260,7 +260,7 @@ for (const mode of ["failing", "hanging"])
         ),
       ]);
       // Three-second deadline, read in parallel: well under a raised limit.
-      assert.ok(performance.now() - start < 6_000);
+      assert.ok(performance.now() - start < 4_900);
       for (const answer of [created, refreshed, current]) {
         assert.equal(answer.did, alice.did);
         assert.equal(answer.handle, alice.handle);

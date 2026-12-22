@@ -772,6 +772,86 @@ test("a retained source deactivates its own account with the former repository k
   await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
 });
 
+test("a retained-source deactivation is unavailable while the audit log cannot be read, and refused when the log says otherwise", async (t) => {
+  const f = await fixture(t);
+  const serviceDid = "did:web:entryway.example.test";
+  // The document is readable and names the destination's key, so only the
+  // retained-source lookup can accept the former key.
+  f.accounts.plcClient.getDocument = async () =>
+    plc.formatDidDoc({
+      did: f.did,
+      alsoKnownAs: [],
+      rotationKeys: [],
+      verificationMethods: { atproto: f.newRepo.did() },
+      services: {},
+    });
+  const routing = await createProtocolRouting({
+    app: {},
+    db: f.db,
+    config: {
+      issuer: "https://entryway.example.test",
+      serviceDid,
+      adminPassword: "admin-password",
+    },
+    accounts: f.accounts,
+    accountAccess: {},
+    oauth: { provider: {}, stores: {} },
+    legacy: {},
+  });
+  const deactivate = "com.atproto.server.deactivateAccount";
+  const request = async () => {
+    const jwt = await createServiceJwt({
+      iss: f.did,
+      aud: serviceDid,
+      lxm: deactivate,
+      keypair: f.oldRepo,
+    });
+    return routing.authenticate(
+      { headers: { authorization: `Bearer ${jwt}` }, body: {} },
+      deactivate,
+    );
+  };
+  const unavailable = { status: 503, error: "UpstreamUnavailable" };
+  const refused = { status: 401, error: "InvalidToken" };
+
+  for (const status of [500, 503, 429, 408])
+    await t.test(`directory answers ${status}`, async () => {
+      f.setPlcReply(() => {
+        throw new plc.PlcClientError(status, {}, "private upstream text");
+      });
+      await assert.rejects(request(), unavailable);
+    });
+  await t.test("directory connection fails", async () => {
+    f.setPlcReply(() => {
+      throw Object.assign(new Error("connect"), {
+        cause: { code: "ECONNREFUSED" },
+      });
+    });
+    await assert.rejects(request(), unavailable);
+  });
+  await t.test("directory does not know the account", async () => {
+    f.setPlcReply(() => {
+      throw new plc.PlcClientError(404, {}, "DID not registered");
+    });
+    await assert.rejects(request(), refused);
+  });
+  await t.test("directory history is invalid", async () => {
+    f.setPlcReply(() => [{ not: "an audit entry" }]);
+    await assert.rejects(request(), refused);
+  });
+  await t.test("directory history does not match", async () => {
+    f.setPlcReply(() => [...f.managedHistory]);
+    await assert.rejects(request(), refused);
+  });
+  await t.test(
+    "the same request is accepted once the log is readable",
+    async () => {
+      f.setPlcReply(() => [...f.managedHistory, f.move]);
+      assert.equal((await request()).did, f.did);
+    },
+  );
+});
+
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
   await t.test(
     "moved or returned account (hosting_generation > 1)",
