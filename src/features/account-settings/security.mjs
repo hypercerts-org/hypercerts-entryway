@@ -192,7 +192,12 @@ export function createAccountSettingsSecurity({
             return { kind: "account-requires-repair" };
         }
       }
-      if (resolution.kind === "single")
+      // A bound `provisioning` account is an unfinished incoming move: its email
+      // was verified at binding and the row stays frozen until activation.
+      if (
+        resolution.kind === "single" &&
+        resolution.account.status !== "provisioning"
+      )
         await authority.syncBoundAccountEmailVerification({
           did: resolution.account.did,
           email,

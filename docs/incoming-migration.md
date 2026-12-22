@@ -264,7 +264,7 @@ Credential lifecycle rules:
 - First-family issuance runs once per bound arrival; repeating `createAccount` after issuance returns `OperationConflict` (409).
 - Issuance and recovery require observed provisioning, observed deactivation, the saved-user binding, a matching `provisioning` account on the registry host, and no unresolved external attempts.
 - Refresh requires the same bound unfinished state under the ownership fence, remains allowed while an external attempt is unresolved, and invalidates the family on refresh replay.
-- Ordinary sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. On the default path, that family becomes an ordinary session after activation; on the staged path, activation revokes the tracked migration families so clients must sign in for a new session.
+- Ordinary XRPC sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. On the default path, that family becomes an ordinary session after activation; on the staged path, activation revokes the tracked migration families so clients must sign in for a new session.
 
 ### Repository and blob transfer
 
@@ -365,6 +365,7 @@ While an arrival is pending:
 - Status, handle, account-deletion, and PLC-change operations return 409 `MigrationPending`.
 - Ordinary XRPC authentication, login, and refresh refuse the `provisioning` account with `AccountUnavailable` without revoking tracked migration families.
 - `/.well-known/atproto-did` returns 404 until activation.
+- Browser email-code sign-in succeeds, at `/login` and during OAuth authorization. It creates a session and shows the pending notice with a link to `/incoming`; it offers no consent and issues no authorization code. That session cannot open account settings.
 - Account console, signup, and OAuth consent pages render a pending-migration notice instead of ordinary settings or reactivation controls.
 
 ## Recovery, cancellation, and known limits
@@ -412,7 +413,6 @@ Once an arrival is claimed — at handoff admission on the default path, or at `
 
 The following defects and limits apply to the current implementation:
 
-- **Browser email sign-in for a pending account returns 404.** At `/login` and during OAuth authorization, `/auth/verify` currently returns 404 "Account not found" without committing a session because `assertLoginEmail` (`src/features/account-settings/security.mjs`) calls `syncBoundAccountEmailVerification`, whose lookup excludes `provisioning` accounts. As a result, the OAuth consent pending page is not yet reached live after fresh email-code sign-in.
 - **Superseded non-staged handoff holds the claim.** On the default path, if the source PLC head advances after preparation, a handoff signed on the old predecessor passes validation and commits the arrival claim and dispatch marker before `src/features/external-migration/submit-handoff.ts` checks head divergence. Entryway returns 409 `OperationRecoveryRequired` without publishing, but the DID, handle, and email remain held with no operator release path and no unresolved-request banner on `/incoming` (the source retains full DID control).
 - **Abandoned published handoff retains Entryway's rotation key.** If a default-path handoff publishes and destination creation never occurs, Entryway's rotation key stays appended after the source's keys on the DID. Until automated removal exists, the user removes it through the source PDS via `requestPlcOperationSignature` and `signPlcOperation`.
 - **Recovered access tokens remain valid on the PDS until expiry.** Credential recovery revokes Entryway refresh families immediately, but stateless access JWTs already issued continue working against the stock PDS until their 5-minute expiry.
