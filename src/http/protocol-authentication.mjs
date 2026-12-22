@@ -9,6 +9,14 @@ import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
 
+/** A service token whose key cannot be checked while the directory is down. */
+const directoryUnavailable = () =>
+  new HttpError(
+    503,
+    "UpstreamUnavailable",
+    "The identity directory is unavailable",
+  );
+
 export const phaseOneUnsupported = [
   "com.atproto.server.createSession",
   "com.atproto.server.refreshSession",
@@ -244,11 +252,7 @@ export async function createProtocolRouting({
                 .getDocument(iss)
                 .catch((error) => {
                   if (!isDirectoryOutage(error)) throw error;
-                  throw new HttpError(
-                    503,
-                    "UpstreamUnavailable",
-                    "The identity directory is unavailable",
-                  );
+                  throw directoryUnavailable();
                 });
               const material = getVerificationMaterial(doc, "atproto");
               if (!material) throw new Error("Missing signing key");
@@ -276,16 +280,12 @@ export async function createProtocolRouting({
             lxm === nsid &&
             Number.isInteger(exp) &&
             exp > Math.floor(Date.now() / 1000)
-              ? await accounts.retainedSourceSigningKey(iss).catch((lookup) => {
+              ? await accounts.retainedSourceSigningKey(iss).catch((error_) => {
                   // Only an unreachable or failing directory is unavailable;
                   // absent, invalid or mismatching history stays a refusal.
-                  if (lookup?.code !== "CustodyEvidenceUnavailable")
-                    throw lookup;
-                  throw new HttpError(
-                    503,
-                    "UpstreamUnavailable",
-                    "The identity directory is unavailable",
-                  );
+                  throw error_?.code === "CustodyEvidenceUnavailable"
+                    ? directoryUnavailable()
+                    : error_;
                 })
               : null;
           if (!retainedKey) throw error;
