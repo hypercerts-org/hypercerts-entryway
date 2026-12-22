@@ -208,7 +208,7 @@ Entryway-Arrival-Code: <arrival code>
 Content-Type: application/json
 ```
 
-The request body must be exactly `{"operation": <signed PLC operation object>}` (an object, not an encoded string). Entryway validates the arrival code, source service JWT, operation signature, saved predecessor, source facts, and ordered custody before taking any ownership lease or DID claim.
+The request body must be exactly `{"operation": <signed PLC operation object>}` (an object, not an encoded string). Entryway validates the arrival code, source service JWT, operation signature, saved predecessor, source facts, and ordered custody before taking any ownership lease or DID claim. It then reads the DID's live PLC head, also before any claim and outside any transaction. A head that is no longer the saved predecessor, and is not this handoff, means the source changed the identity after preparation: the handoff is refused and nothing is claimed. A replay of an already admitted handoff skips this check.
 
 In one database transaction, Entryway claims `arrival:<did>`, acquires the shared active-transfer claim, records the replay binding, signed operation, CID, and `arrival-claimed` checkpoint, and then dispatches the signed operation to the PLC directory. If the database transaction fails, everything rolls back and the DID stays unclaimed. Once committed, failures during dispatch keep the arrival pending for retry or reconciliation.
 
@@ -218,7 +218,12 @@ Handoff admission refuses:
 - An existing shared active-transfer claim for the DID (`OperationConflict`, 409).
 - A handle or email taken since preparation (`HandleNotAvailable` or `EmailNotAvailable`, 409).
 - A DID that became hosted or bound (`IdentityConflict`, 409).
+- A source PLC head that changed since preparation (`IdentityConflict`, 409). Nothing is claimed, so the user prepares the arrival again.
+
+If the directory cannot be read during the check, nothing is claimed; repeat the same request.
 - A superseded, cancelled, unknown, or expired arrival code (`ArrivalExpired`, 409).
+
+If the source changes the DID in the moment between this check and the submission, the arrival can still be held, and arrivals already held this way are not released.
 
 Destination creation becomes eligible only after Entryway observes the exact signed handoff as canonical in the PLC directory. An exact already-applied handoff reconciles on retry; a changed body or PLC head never silently replaces the accepted operation.
 
@@ -407,13 +412,13 @@ Recovery logs and status responses retain only public custody evidence and safe 
 
 Cancellation (`POST /incoming/cancel`) is safe only while an arrival is unclaimed, because no PDS reservation or PLC submission exists yet. Cancelling deletes the preparation row, so a repeated cancel returns `AccountNotFound` (404).
 
-Once an arrival is claimed — at handoff admission on the default path, or at `createAccount` admission on the staged path — cancellation always returns `OperationRecoveryRequired` (409) without reading remote services. Claimed arrivals never auto-expire or auto-delete; they finish by completion or operator recovery. Deleting local state never reverses published PLC operations.
+Once an arrival is claimed — at handoff admission on the default path, or at `createAccount` admission on the staged path — cancellation always returns `OperationRecoveryRequired` (409) without reading remote services. A handoff refused for a changed source head never claims the arrival, so it can be cancelled or prepared again. Claimed arrivals never auto-expire or auto-delete; they finish by completion or operator recovery, except the held arrival described under [Known defects and limitations](#known-defects-and-limitations). Deleting local state never reverses published PLC operations.
 
 ### Known defects and limitations
 
 The following defects and limits apply to the current implementation:
 
-- **Superseded non-staged handoff holds the claim.** On the default path, if the source PLC head advances after preparation, a handoff signed on the old predecessor passes validation and commits the arrival claim and dispatch marker before `src/features/external-migration/submit-handoff.ts` checks head divergence. Entryway returns 409 `OperationRecoveryRequired` without publishing, but the DID, handle, and email remain held with no operator release path and no unresolved-request banner on `/incoming` (the source retains full DID control).
+- **A source change in the moment between the head check and the submission can still hold the arrival.** Entryway checks the live PLC head before the claim, but a change after that check and before the handoff is sent leaves the arrival claimed with an unresolved request. The DID, handle and email stay held, and cancel, a new preparation and operator recovery (`observe` or `retry-if-safe`) all refuse it. Arrivals already held this way are not released.
 - **Abandoned published handoff retains Entryway's rotation key.** If a default-path handoff publishes and destination creation never occurs, Entryway's rotation key stays appended after the source's keys on the DID. Until automated removal exists, the user removes it through the source PDS via `requestPlcOperationSignature` and `signPlcOperation`.
 - **Recovered access tokens remain valid on the PDS until expiry.** Credential recovery revokes Entryway refresh families immediately, but stateless access JWTs already issued continue working against the stock PDS until their 5-minute expiry.
 - **Qualification scope.** Repository acceptance tests cover the full public journey and failure suite using Entryway's public-endpoint client on single-node sandboxes; two-node PostgreSQL testing is manual rather than a CI gate, and no unmodified third-party migration tool has been qualified yet.

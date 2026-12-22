@@ -725,3 +725,51 @@ test("changed static destination after key allocation writes no creation marker"
     false,
   );
 });
+
+test("the status page shows the notice while a handoff receipt is open and drops it once resolved", async (t) => {
+  const f = await fixture(t);
+  const h = await incomingHttp(t, f);
+  const notice = "A saved server request is unresolved";
+  const page = async (operationId) =>
+    (
+      await h.call(`/incoming?operationId=${encodeURIComponent(operationId)}`, {
+        method: "GET",
+      })
+    ).text;
+  f.setPublicationMode("lost-applied");
+  await assert.rejects(claim(f, h));
+  const { operation_id: operationId } = (
+    await query(f.db, "SELECT operation_id FROM arrivals")
+  )[0];
+  assert.equal((await page(operationId)).includes(notice), true);
+  const attempt = await f.ownership.pendingExternal(`arrival:${f.did}`);
+  await f.store.approveRecovery({
+    operationId: attempt.operationId,
+    externalAttemptId: attempt.id,
+    executionAttemptId: attempt.executionAttemptId,
+    target: attempt.target,
+    dispatcherIsolationReference: "test-dispatcher-stopped",
+    upstreamDrainReference: "test-directory-drained",
+    action: "retry-if-safe",
+  });
+  f.setPublicationMode("normal");
+  const resumed = await h.browser("/incoming/resume", {
+    operationId,
+    otp: undefined,
+  });
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.equal((await page(operationId)).includes(notice), false);
+});
+
+test("a normally published handoff never shows the notice", async (t) => {
+  const f = await fixture(t);
+  const h = await incomingHttp(t, f);
+  const prepared = await claim(f, h);
+  const page = await h.call(`/incoming?operationId=${prepared.operationId}`, {
+    method: "GET",
+  });
+  assert.equal(
+    page.text.includes("A saved server request is unresolved"),
+    false,
+  );
+});
