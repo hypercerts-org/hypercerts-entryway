@@ -1,5 +1,24 @@
 # hypercerts-entryway
 
+## 0.3.0
+
+### Minor Changes
+
+- 60794ca: Users no longer choose their data server in the web interface.
+
+  - The signup form has no data server field; Entryway places each new account by the configured host order. A `pdsId` posted to the form is ignored.
+  - In `random` handle mode the account is created right after email verification even when several data servers are eligible.
+  - Account settings can no longer start a data server migration. A migration already saved and unfinished can still be continued there.
+  - XRPC `com.atproto.server.createAccount` and the `org.hypercerts.entryway.migration.*` methods are unchanged and still accept `pdsId`.
+  - No configuration or database change is required.
+
+### Patch Changes
+
+- b14873b: Reconciliation now completes an interrupted signup that recorded how its data
+  server was chosen (XRPC `createAccount` and `random` handle mode). Such a signup
+  stayed `OperationPending`. No operator action is needed beyond the usual
+  reconcile run.
+
 ## 0.2.0
 
 ### Minor Changes
