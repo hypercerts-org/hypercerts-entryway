@@ -142,8 +142,6 @@ function mountProtectedPages({ console, security, renderAppPasswordForm }) {
 
 export function mountAccountSettingsPage({
   app,
-  config,
-  accounts,
   security,
   legacy,
   migration,
@@ -208,22 +206,19 @@ export function mountAccountSettingsPage({
           accountContext,
         });
         const lifecycle = renderLifecycle({ csrf, a, accountContext });
-        const migrationPanel = renderMigration({
-          config,
-          a,
-          csrf,
-          accountContext,
-          migrationState,
-          // Only the migration panel lists destinations; it requires the registry.
-          destinations: migration ? await accounts.placement.choices() : [],
-          registry: true,
-          migrationRecovery:
-            migrationState &&
-            !["complete", "refused"].includes(migrationState.phase)
-              ? await migration.pendingRecovery(a.did)
-              : null,
-          migration,
-        });
+        // Only an unfinished move is shown, so the user can continue it.
+        const migrationPanel =
+          migrationState &&
+          !["complete", "refused"].includes(migrationState.phase)
+            ? renderMigration({
+                csrf,
+                accountContext,
+                migrationState,
+                recoveryRequired:
+                  (await migration.pendingRecovery(a.did))?.state ===
+                  "dispatched",
+              })
+            : undefined;
         content = renderManagementRows({
           email: a.email,
           handle: a.handle,
@@ -234,7 +229,7 @@ export function mountAccountSettingsPage({
           recovery: backup,
           password: passwords,
           lifecycle,
-          migration: migrationPanel || undefined,
+          migration: migrationPanel,
         }).body;
       } else if (view === "devices" || view === "apps") {
         const connected = await loadConnections(req, a.did, view);
@@ -262,7 +257,6 @@ export function mountAccountSettingsPage({
           view,
           canSwitchAccount,
           csrf,
-          migrationAvailable: Boolean(migration),
           content,
         }).body,
         200,

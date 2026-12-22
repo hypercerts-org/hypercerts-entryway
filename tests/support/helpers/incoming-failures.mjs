@@ -350,16 +350,12 @@ export const arrivalStates = {
 };
 
 /** An ordinary Entryway signup by email code with the given handle, in its
- * own browser, on the PDS `pdsId` (the first fixture host by default).
- * Returns the new account's DID and its PLC head. */
-export async function signUpOrdinary(
-  page,
-  { config, access, email, handle, pdsId = config.pds[0].id },
-) {
+ * own browser. The form places the account on the registry default host, the
+ * first fixture host. Returns the new account's DID and its PLC head. */
+export async function signUpOrdinary(page, { config, access, email, handle }) {
   const shown = await signInByEmail(page, config, email);
   await expect(shown.heading).toHaveText("Create your account");
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByLabel("Personal data server").selectOption(pdsId);
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();

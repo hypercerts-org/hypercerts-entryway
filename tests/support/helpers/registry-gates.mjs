@@ -19,19 +19,23 @@ export const accountLabel = (prefix) =>
 /**
  * An emailed signup code requested and read, ready to be spent by one XRPC
  * `createAccount`. Without `pdsId` the service chooses the host (implicit
- * placement, which the browser form cannot express); with one it must use
- * exactly that host or refuse. `headers` are added to every request to the
+ * placement, as the browser form always does); with one it must use exactly
+ * that host or refuse. `headers` are added to every request to the
  * issuer (the two-node ingress reads its pinning headers from them). `submit`
  * returns the status, the error name and, on success, the new account's DID
- * and session.
+ * and session. `email` and `handle` default to ones derived from `label`; pass
+ * them when a browser journey must sign in as that address afterwards.
  */
 export async function prepareXrpcSignup(
   config,
   access,
-  { label, headers = {} },
+  {
+    label,
+    email = `${label}@example.com`,
+    handle = `${label}${config.handleDomains[0]}`,
+    headers = {},
+  },
 ) {
-  const email = `${label}@example.com`;
-  const handle = `${label}${config.handleDomains[0]}`;
   const password = `Placement-${randomUUID()}`;
   const since = Date.now();
   const requested = await fetch(
@@ -47,7 +51,7 @@ export async function prepareXrpcSignup(
   const { code } = await waitForMailpitCode({
     recipient: email,
     since,
-    baseUrl: access.mailpitUrl,
+    baseUrl: access?.mailpitUrl,
   });
   const inviteForm = await inviteFields(config);
   return {

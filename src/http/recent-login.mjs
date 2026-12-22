@@ -23,7 +23,6 @@ const ownMailboxCode = [
   "email-confirm",
   "delete",
   "delete-confirm",
-  "migration-request",
 ];
 // An OAuth app with the handle permission can already change it without one.
 const publicIdentity = ["handle"];

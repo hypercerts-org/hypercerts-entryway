@@ -8,6 +8,11 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import {
+  confirmMoveByXrpc,
+  postMoveRequest,
+  requestMoveByXrpc,
+} from "../support/helpers/xrpc-account.mjs";
 
 const config = await readSandboxConfig();
 const mailbox = new DatabaseSync(
@@ -44,7 +49,6 @@ async function signIn(page, create = false, pendingMigration = false) {
   await page.getByRole("button", { name: "Verify code" }).click();
   if (create) {
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page.getByLabel("Personal data server").selectOption(source.id);
     await page
       .getByRole("button", { name: "Create account", exact: true })
       .click();
@@ -120,97 +124,60 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
 
   await page.goto(`${config.issuer}/account`);
   await openAccountView(page, "Account");
-  await openAccountSection(page, "Data server");
-  const csrf = await page.locator('input[name="csrf"]').first().inputValue();
-  // Account actions name their DID; send it so these negative controls reach
-  // the migration guards instead of failing account selection.
+  // The console cannot start a move or choose its destination, so the move
+  // goes through XRPC as the signed-in browser session. The account page no
+  // longer offers a data server control until a saved move is unfinished.
+  await expect(page.locator("#migration")).toHaveCount(0);
   const notSelectionError = async (response) =>
     expect(await response.text()).not.toContain(
       "Choose exactly one linked account",
     );
-  const forbiddenTarget = await page.request.post(
-    `${config.issuer}/account/migration-request`,
-    {
-      headers: { origin: config.issuer },
-      form: { csrf, did, pdsId: "https://unregistered.example.com" },
-      maxRedirects: 0,
-    },
-  );
-  expect(forbiddenTarget.status()).toBe(400);
-  expect(await forbiddenTarget.text()).toContain(
-    "Choose an available destination data server",
-  );
-  await accountForm(page, "migration-request")
-    .getByLabel("Destination data server")
-    .selectOption(target.id);
-  const migrationSince = Date.now();
-  await accountForm(page, "migration-request").getByRole("button").click();
-  await expect(
-    page.getByRole("heading", { name: "Confirm data server migration" }),
-  ).toBeVisible();
-  const selector = accountForm(page, "migration-confirm").locator(
-    'input[name="challengeId"]',
-  );
-  expect(await selector.count()).toBe(1);
-  const challengeId = await selector.inputValue();
-  expect(challengeId).toBeTruthy();
-  const { code } = await waitForMailpitCode({
-    recipient: identity.email,
-    since: migrationSince,
+  const forbiddenTarget = await postMoveRequest(page, config, {
+    pdsId: "https://unregistered.example.com",
   });
-  expect(await page.content()).not.toContain(`${challengeId}.${code}`);
+  expect(forbiddenTarget.response.status()).toBe(400);
+  expect((await forbiddenTarget.response.json()).error).toBe("InvalidPds");
+  const proof = await requestMoveByXrpc(page, config, undefined, {
+    email: identity.email,
+    pdsId: target.id,
+  });
+  const [challengeId, code] = [
+    proof.token.slice(0, proof.token.lastIndexOf(".")),
+    proof.token.slice(proof.token.lastIndexOf(".") + 1),
+  ];
   const wrongCode = code === "00000000" ? "11111111" : "00000000";
-  const wrong = await page.request.post(
-    `${config.issuer}/account/migration-confirm`,
-    {
-      headers: { origin: config.issuer },
-      form: { csrf, did, pdsId: target.id, challengeId, token: wrongCode },
-      maxRedirects: 0,
-    },
-  );
+  const wrong = await confirmMoveByXrpc(page, config, {
+    did,
+    pdsId: target.id,
+    csrf: proof.csrf,
+    token: `${challengeId}.${wrongCode}`,
+  });
   expect(wrong.status()).toBe(400);
   await notSelectionError(wrong);
-  const foreignSelector = await page.request.post(
-    `${config.issuer}/account/migration-confirm`,
-    {
-      headers: { origin: config.issuer },
-      form: {
-        csrf,
-        did,
-        pdsId: target.id,
-        challengeId: "another-browser-challenge",
-        token: code,
-      },
-      maxRedirects: 0,
-    },
-  );
+  const foreignSelector = await confirmMoveByXrpc(page, config, {
+    did,
+    pdsId: target.id,
+    csrf: proof.csrf,
+    token: `another-browser-challenge.${code}`,
+  });
   expect(foreignSelector.status()).toBe(400);
   await notSelectionError(foreignSelector);
-  await page.getByLabel("Migration code").fill(code);
-  const confirmation = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/account/migration-confirm" &&
-      response.request().method() === "POST",
-  );
-  await accountForm(page, "migration-confirm").getByRole("button").click();
-  const confirmationStatus = (await confirmation).status();
+  const confirmationStatus = (
+    await confirmMoveByXrpc(page, config, {
+      did,
+      pdsId: target.id,
+      ...proof,
+    })
+  ).status();
   // The recovery drill loses the target response after the accepted code, so
-  // confirmation reports an uncertain outcome (409) instead of completing.
-  if (recoveryRun)
-    expect(
-      confirmationStatus,
-      "Visible migration email code was rejected",
-    ).toBe(409);
-  else
-    expect(
-      confirmationStatus,
-      "Visible migration email code was rejected",
-    ).toBe(200);
+  // XRPC fails with a server error and the move stays saved.
+  expect(confirmationStatus, "Emailed migration token was rejected").toBe(
+    recoveryRun ? 500 : 200,
+  );
   if (recoveryRun) {
     const prefix = `artifacts/managed-recovery-${recoveryRun}`;
     // The original authenticated request returned. Source freeze intentionally
     // revokes that session, so return through a fresh verified browser session.
-    await expect(page.getByRole("alert")).toContainText("uncertain");
     await signIn(page, false, true);
     await page.reload();
     await expect(page.getByTestId("account-did")).toHaveText(did);
@@ -401,10 +368,6 @@ test("console migrates its own DID, record and blob between enrolled PDSs with m
         keyboardFocus: true,
       }),
     );
-  } else {
-    await expect(
-      page.getByRole("heading", { name: "Data server migration complete" }),
-    ).toBeVisible();
   }
   const signedOut = await page.request.get(`${config.issuer}/account`, {
     maxRedirects: 0,

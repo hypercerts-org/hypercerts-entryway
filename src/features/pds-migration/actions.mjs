@@ -1,21 +1,17 @@
-import {
-  renderMigrationConfirmation,
-  renderMigrationResult,
-} from "#entryway-ssr/pds-migration";
+import { renderMigrationResult } from "#entryway-ssr/pds-migration";
 import { page } from "../../ui/html.mjs";
 import { HttpError } from "../../http/http-error.mjs";
 
-export function createMigrationActions({ migration, console, accounts }) {
-  const perform =
-    (action) =>
-    async ({
+/** The browser console cannot start a move or choose a destination. It only
+ * continues the move already saved for the account. */
+export function createMigrationActions({ migration, console }) {
+  return {
+    "migration-confirm": async ({
       res,
       account,
       browser,
       principal,
-      accountContext,
       value,
-      token,
     }) => {
       console.needed();
       if (!migration)
@@ -24,85 +20,46 @@ export function createMigrationActions({ migration, console, accounts }) {
           "NotAvailable",
           "Data server migration is not available",
         );
-      const requestedId = value("pdsId");
-      const saved =
-        action === "migration-confirm"
-          ? await migration.status(principal, { did: account.did })
-          : null;
+      const operationId = value("operationId");
+      const saved = await migration.status(principal, { did: account.did });
       const continuing =
         saved &&
-        saved.targetPdsId === requestedId &&
-        (!["complete", "refused"].includes(saved.phase) ||
-          (saved.phase === "complete" && account.pdsId === requestedId));
-      const choices = await accounts.placement.choices();
-      const target = continuing
-        ? { id: saved.targetPdsId }
-        : choices.find(
-            (pds) => pds.id === requestedId && pds.id !== account.pdsId,
-          );
-      if (!target)
+        saved.id === operationId &&
+        saved.phase !== "refused" &&
+        (saved.phase !== "complete" || account.pdsId === saved.targetPdsId);
+      if (!continuing)
         throw new HttpError(
-          400,
-          "InvalidPds",
-          "Choose an available destination data server",
+          409,
+          "OperationConflict",
+          "Saved migration changed",
         );
-      if (action === "migration-request") {
-        const issued = await migration.requestMigrationForBrowser(principal, {
-          pdsId: target.id,
-        });
-        return page(
-          res,
-          "Confirm data server migration",
-          renderMigrationConfirmation({
-            csrf: browser.csrf,
-            did: accountContext.did,
-            handle: account.handle,
-            pdsId: target.id,
-            target: target.url,
-            challengeId: issued.challengeId ?? "",
-          }).body,
-          200,
-          { layout: "standalone", theme: "hypercerts" },
-        );
-      }
-      const operationId = value("operationId");
+      const pdsId = saved.targetPdsId;
       try {
-        if (operationId)
-          await migration.resumeForBrowser(principal, {
-            did: account.did,
-            pdsId: target.id,
-            operationId,
-          });
-        else
-          await migration.importAccount(principal, {
-            did: account.did,
-            pdsId: target.id,
-            token: value("challengeId")
-              ? `${value("challengeId")}.${token()}`
-              : undefined,
-          });
+        await migration.resumeForBrowser(principal, {
+          did: account.did,
+          pdsId,
+          operationId,
+        });
       } catch (failure) {
-        const saved = await migration.status(principal, { did: account.did });
+        const current = await migration.status(principal, { did: account.did });
         if (
-          !saved ||
-          ["complete", "refused"].includes(saved.phase) ||
-          (operationId &&
-            (saved.id !== operationId || saved.targetPdsId !== target.id))
+          !current ||
+          ["complete", "refused"].includes(current.phase) ||
+          current.id !== operationId ||
+          current.targetPdsId !== pdsId
         )
           throw failure;
         const recovery = await migration.pendingRecovery(account.did);
-        const required = recovery?.state === "dispatched";
         return page(
           res,
           "Data server migration is pending",
           renderMigrationResult({
             pending: true,
-            required,
+            required: recovery?.state === "dispatched",
             did: account.did,
             handle: account.handle,
-            target: saved.targetPdsId,
-            pdsId: saved.targetPdsId,
-            operationId: saved.id,
+            target: pdsId,
+            operationId,
             csrf: browser.csrf,
           }).body,
           409,
@@ -117,17 +74,13 @@ export function createMigrationActions({ migration, console, accounts }) {
           required: false,
           did: account.did,
           handle: account.handle,
-          target: target.url ?? target.id,
-          pdsId: target.id,
+          target: pdsId,
           operationId: "",
           csrf: browser.csrf,
         }).body,
         200,
         { layout: "settings" },
       );
-    };
-  return {
-    "migration-request": perform("migration-request"),
-    "migration-confirm": perform("migration-confirm"),
+    },
   };
 }

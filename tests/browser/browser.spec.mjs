@@ -8,6 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createPublicKey, randomUUID } from "node:crypto";
 import { SignJWT, importJWK, exportJWK } from "jose";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
+import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import {
   NoMailpitMessageError,
   waitForMailpitCode,
@@ -199,13 +200,25 @@ async function captureCode(identity) {
   };
 }
 async function signup(identity, { negativeOtp = false } = {}) {
+  // The signup form always places an account on the registry default host
+  // (the first configured one). An account on another host is created through
+  // XRPC, and the browser then signs in to it and authorizes the client.
+  const placedByForm = identity.pdsId === config.pds[0].id;
+  if (!placedByForm) {
+    const created = await createAccountOnHost(config, undefined, {
+      email: identity.email,
+      handle: identity.handle,
+      pdsId: identity.pdsId,
+    });
+    identity.did = created.did;
+  }
   if (negativeOtp) {
     await page.goto(`${config.clientUrl}/client`);
     await page
       .getByLabel("Handle, DID or authorization server")
       .fill(config.issuer);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  } else await begin({ prompt: "create" });
+  } else await begin(placedByForm ? { prompt: "create" } : {});
   await expect(page.getByLabel("Email address")).toBeVisible();
   await page.getByLabel("Email address").fill(identity.email);
   const since = Date.now();
@@ -230,9 +243,10 @@ async function signup(identity, { negativeOtp = false } = {}) {
   }
   await page.getByLabel("Sign-in code").fill(otp);
   await page.getByRole("button", { name: "Verify code" }).click();
-  await expect(
-    page.getByRole("heading", { name: "Create your account" }),
-  ).toBeVisible();
+  if (placedByForm)
+    await expect(
+      page.getByRole("heading", { name: "Create your account" }),
+    ).toBeVisible();
   if (negativeOtp) {
     // The signup page also carries the random-handle form with its own copy.
     const signupForm = page.locator('form[action="/auth/account"]');
@@ -244,15 +258,18 @@ async function signup(identity, { negativeOtp = false } = {}) {
     });
     expect(replay.status()).toBe(400);
   }
-  await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-  await page.getByLabel("Personal data server").selectOption(identity.pdsId);
-  await page
-    .getByRole("button", { name: "Create account", exact: true })
-    .click();
+  if (placedByForm) {
+    await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
+    await page
+      .getByRole("button", { name: "Create account", exact: true })
+      .click();
+  }
   await expect(
     page.getByRole("heading", { name: "Authorize application" }),
   ).toBeVisible();
-  identity.did = await page.locator('input[name="did"]').inputValue();
+  const consented = await page.locator('input[name="did"]').inputValue();
+  if (placedByForm) identity.did = consented;
+  else expect(consented).toBe(identity.did);
   await completeConsent(identity.did);
   const current = await session();
   expect(current.did).toBe(identity.did);

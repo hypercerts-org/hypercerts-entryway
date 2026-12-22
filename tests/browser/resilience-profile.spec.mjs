@@ -100,9 +100,6 @@ async function signin(page, identity, create = false) {
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
     await page
-      .getByLabel("Personal data server")
-      .selectOption(config.pds[0].id);
-    await page
       .getByRole("button", { name: "Create account", exact: true })
       .click();
   }

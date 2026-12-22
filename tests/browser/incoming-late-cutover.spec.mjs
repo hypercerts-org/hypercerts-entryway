@@ -543,7 +543,6 @@ test("ordinary signup on the staged-capable PDS", async ({ page }) => {
     config,
     email: `${label}@example.com`,
     handle: label + config.handleDomains[0],
-    pdsId: "pds1",
   });
   const data = await plcData(access, ordinary.did);
   expect(data.services.atproto_pds.endpoint).toBe(access.destinationUrls[0]);

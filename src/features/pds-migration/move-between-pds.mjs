@@ -2013,7 +2013,7 @@ export async function createAccountMigration({
       throw error_;
     }
   };
-  const requestMigrationProof = async (principal, { pdsId }, issueProof) => {
+  const requestMigrationProof = async (principal, { pdsId }) => {
     const row = await requireOwner(principal);
     if (row.pdsId === pdsId)
       throw error("InvalidPds", "Choose another configured PDS");
@@ -2024,7 +2024,7 @@ export async function createAccountMigration({
         "The destination cannot accept a new migration",
         409,
       );
-    return await issueProof(principal, { pdsId });
+    return await security.requestMigrationProof(principal, { pdsId });
   };
   /** The one admission for a managed move. `authorize` runs inside the
    * admission transaction and returns the move's id and the authorization
@@ -2224,20 +2224,7 @@ export async function createAccountMigration({
   });
   return {
     pendingRecovery: (did) => ownership.pendingExternal(did),
-    async requestMigration(principal, input) {
-      return await requestMigrationProof(
-        principal,
-        input,
-        security.requestMigrationProof,
-      );
-    },
-    async requestMigrationForBrowser(principal, input) {
-      return await requestMigrationProof(
-        principal,
-        input,
-        security.requestMigrationProofForBrowser,
-      );
-    },
+    requestMigration: requestMigrationProof,
     async resumeForBrowser(principal, { did, pdsId, operationId }) {
       if (typeof operationId !== "string" || !operationId)
         throw error("OperationConflict", "Saved migration changed", 409);

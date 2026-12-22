@@ -20,6 +20,7 @@ async function registrationInput({
   savedIntent,
   email,
   body,
+  accounts,
   registrationIdentity,
   handleDomain,
   assignedHandle,
@@ -44,10 +45,15 @@ async function registrationInput({
     handle: savedIntent?.handle
       ? String(savedIntent.handle).trim().toLowerCase()
       : (assignedHandle ?? withHandleDomain(body.handle, handleDomain)),
-    pdsId: String(savedIntent?.pdsId ?? body.pdsId ?? ""),
-    ...(savedIntent?.pdsSelection
-      ? { pdsSelection: savedIntent.pdsSelection }
-      : {}),
+    // The browser form never chooses a server: a submitted `pdsId` is ignored.
+    pdsId: String(
+      savedIntent?.pdsId ?? (await accounts.selectRegistrationPds()) ?? "",
+    ),
+    ...(savedIntent
+      ? savedIntent.pdsSelection && {
+          pdsSelection: savedIntent.pdsSelection,
+        }
+      : { pdsSelection: "implicit" }),
     inviteCode: body.inviteCode,
     registrationIdentity,
   };
@@ -279,10 +285,16 @@ export function mountSignupRoutes({
         savedIntent,
         email: flow.authEmail,
         body: req.body,
+        accounts,
         registrationIdentity,
         handleDomain,
         assignedHandle,
       });
+      if (!input.pdsId) {
+        // The form itself says that no data server is available.
+        const { title, body, policy } = await signupForm(flow, browser);
+        return pageForFlow(res, title, body, flow, 409, policy);
+      }
       // A signup started for a requested DID or handle may only create that account.
       if (!matchesFlowHints({ did: existing?.did, handle: input.handle }, flow))
         throw new HttpError(

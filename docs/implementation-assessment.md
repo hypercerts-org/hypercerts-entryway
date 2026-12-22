@@ -25,7 +25,7 @@ Current registry limits:
 - **Undecoded product tables.** Reference proof checks fail closed on undecoded product tables, such as incoming arrivals and external imports.
 - **Existing-PDS conversion.** Whole-PDS conversion qualification remains unfinished.
 - **Host identity reuse.** Entryway cannot detect a different backend placed behind the same URLs with the same DID and admin password.
-- **Signup host selection.** The `pdsId` field on signup is user-supplied and accepted for any eligible host; app-to-host mapping is not implemented.
+- **Signup host selection.** The signup form offers no choice, but XRPC `createAccount` and the migration methods accept a caller-supplied `pdsId` for any eligible host; restricting it to trusted clients is not implemented.
 - **Inbound callback verification.** Stock PDS endpoints do not generate an observed inbound callback during onboarding (`inbound: "unproven"`).
 - **Isolated deployments.** Separate organizations run isolated Entryways without inter-Entryway federation or an email-discovery router, while preserving standard ATProto discovery and public migration compatibility.
 

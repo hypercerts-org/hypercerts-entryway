@@ -3,34 +3,20 @@ import { fail } from "../../accounts/security-primitives.mjs";
 
 export function createMigrationProof({ proofs, accounts }) {
   const { principal, issue, consume } = proofs;
-  const requestMigrationProof = async (
-    actor,
-    { pdsId },
-    { exposeChallengeId = false } = {},
-  ) => {
+  const requestMigrationProof = async (actor, { pdsId }) => {
     const row = await principal(actor);
     const valid = (await accounts.placement.choices()).some(
       (pds) => pds.id === pdsId,
     );
     if (!valid || row.pdsId === pdsId)
       throw fail(400, "InvalidPds", "Choose another configured PDS");
-    return await issue(
-      "account-migrate",
-      row,
-      row.email,
-      { pdsId, operationId: randomUUID() },
-      { exposeChallengeId },
-    );
+    return await issue("account-migrate", row, row.email, {
+      pdsId,
+      operationId: randomUUID(),
+    });
   };
   const operations = {
-    async requestMigrationProof(actor, input) {
-      return await requestMigrationProof(actor, input);
-    },
-    async requestMigrationProofForBrowser(actor, input) {
-      return await requestMigrationProof(actor, input, {
-        exposeChallengeId: true,
-      });
-    },
+    requestMigrationProof,
     async confirmMigrationProof(actor, { pdsId, token }) {
       const row = await principal(actor);
       const proof = await consume(token, "account-migrate", {

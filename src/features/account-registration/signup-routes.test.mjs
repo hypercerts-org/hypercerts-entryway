@@ -22,6 +22,7 @@ function fixture({
   handleMode,
   validate,
   takenCreations = 0,
+  selectedPds = "placed",
 } = {}) {
   const handlers = new Map();
   const created = [];
@@ -62,6 +63,9 @@ function fixture({
       },
       async pendingRegistration() {
         return savedIntent ?? null;
+      },
+      async selectRegistrationPds() {
+        return selectedPds;
       },
       async create(input) {
         created.push({ ...input });
@@ -122,8 +126,8 @@ function fixture({
     get storedHandle() {
       return stored.assignedHandle;
     },
-    submit: (handle = "owner.example.test") =>
-      handlers.get("/auth/account")({ body: { handle } }, {}),
+    submit: (handle = "owner.example.test", extra = {}) =>
+      handlers.get("/auth/account")({ body: { handle, ...extra } }, {}),
   };
 }
 
@@ -137,6 +141,21 @@ test("only a newly created account is marked as a new account for consent", asyn
   await returning.submit();
   assert.equal(returning.authenticatedCalls.length, 1);
   assert.notEqual(returning.authenticatedCalls[0].options.newAccount, true);
+});
+
+test("the form cannot choose the data server", async () => {
+  const f = fixture();
+  await f.submit(undefined, { pdsId: "chosen" });
+  assert.equal(f.created[0].pdsId, "placed");
+  assert.equal(f.created[0].pdsSelection, "implicit");
+
+  const full = fixture({ selectedPds: null });
+  await full.submit(undefined, { pdsId: "chosen" });
+  assert.deepEqual(full.created, []);
+  assert.deepEqual(
+    full.pages.map(({ status }) => status),
+    [409],
+  );
 });
 
 test("a bare signup name gets the hosted handle domain; a full handle is kept", async () => {

@@ -5,20 +5,11 @@
     did: string;
     handle: string;
     target: string;
-    pdsId: string;
     operationId: string;
     csrf: string;
   };
-  let {
-    pending,
-    required,
-    did,
-    handle,
-    target,
-    pdsId,
-    operationId,
-    csrf,
-  }: Props = $props();
+  let { pending, required, did, handle, target, operationId, csrf }: Props =
+    $props();
 </script>
 
 {#if pending}
@@ -39,11 +30,11 @@
         type="hidden"
         name="did"
         value={did}
-      /><input type="hidden" name="pdsId" value={pdsId} /><input
-        type="hidden"
-        name="operationId"
-        value={operationId}
-      /><button type="submit"> Continue saved migration </button>
+      /><input type="hidden" name="operationId" value={operationId} /><button
+        type="submit"
+      >
+        Continue saved migration
+      </button>
     </form>{/if}
   <p>
     <a href={`/account?did=${encodeURIComponent(did)}&view=account#migration`}>

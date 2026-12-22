@@ -27,29 +27,24 @@ const run = Date.now().toString(36);
 const owner = {
   email: `confirm-${run}@example.com`,
   handle: `confirm-${run}.entryway.atmosbox.test`,
-  pdsId: "pds1",
 };
 const backupEmail = `confirm-backup-${run}@example.com`;
 const midFlow = {
   email: `midflow-${run}@example.com`,
   handle: `midflow-${run}.entryway.atmosbox.test`,
-  pdsId: "pds2",
 };
 const midFlowBackupEmail = `midflow-backup-${run}@example.com`;
 const lockout = {
   email: `lockout-${run}@example.com`,
   handle: `lockout-${run}.entryway.atmosbox.test`,
-  pdsId: "pds1",
 };
 const exempt = {
   email: `exempt-${run}@example.com`,
   handle: `exempt-${run}.entryway.atmosbox.test`,
-  pdsId: "pds1",
 };
 const passwordChange = {
   email: `pwchange-${run}@example.com`,
   handle: `pwchange-${run}.entryway.atmosbox.test`,
-  pdsId: "pds2",
 };
 
 const accountForm = (page, action) =>
@@ -80,7 +75,6 @@ async function signIn(page, identity, { create = false } = {}) {
       page.getByRole("heading", { name: "Create your account" }),
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page.getByLabel("Personal data server").selectOption(identity.pdsId);
     await page
       .getByRole("button", { name: "Create account", exact: true })
       .click();
@@ -507,7 +501,6 @@ test("expired recent confirmation offers a recovery destination", async ({
   const account = {
     email: `confirm-expired-${run}@example.com`,
     handle: `cx-${run}.entryway.atmosbox.test`,
-    pdsId: "pds1",
   };
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   try {
@@ -558,7 +551,6 @@ test("a replaced confirmation directs the user to restart", async ({
   const account = {
     email: `confirm-replaced-${run}@example.com`,
     handle: `cr-${run}.entryway.atmosbox.test`,
-    pdsId: "pds1",
   };
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   try {

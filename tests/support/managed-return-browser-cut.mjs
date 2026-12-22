@@ -1,18 +1,12 @@
-// Test-only browser observation; the controller separately proves the PLC cut.
-export async function observeManagedReturnDisconnect(page, issuer, submit) {
-  const requestPromise = page.waitForRequest(
-    (request) =>
-      new URL(request.url()).origin === new URL(issuer).origin &&
-      new URL(request.url()).pathname === "/account/migration-confirm" &&
-      request.method() === "POST",
-    { timeout: 180000 },
-  );
-  await submit();
-  const request = await requestPromise;
-  const response = await request.response();
-  if (response === null) {
-    if (!request.failure())
-      throw new Error("ManagedReturnMissingFailureEvidence");
+// Test-only observation of the managed-return request the browser session
+// sends to XRPC `createAccount`; the controller separately proves the PLC cut.
+// `confirm` sends that request and resolves with its Playwright response or
+// rejects when the connection is lost.
+export async function observeManagedReturnDisconnect(confirm) {
+  let response;
+  try {
+    response = await confirm();
+  } catch {
     return "transport-failure";
   }
   if (response.status() === 502) {

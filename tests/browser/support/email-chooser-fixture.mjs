@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { createAccounts } from "../../../dist/src/compose-accounts.mjs";
+import { createAccountOnHost } from "../../support/helpers/xrpc-account.mjs";
 import {
   openSandboxDatabase,
   sandboxRegistry,
@@ -14,7 +15,8 @@ import {
 /**
  * Sign up `account` through an OAuth client and stop after "Create account",
  * so callers can assert what follows: a consent page, or straight back to the
- * client when a trusted client skips consent on signup.
+ * client when a trusted client skips consent on signup. The form places the
+ * account on the registry default host, the first configured one.
  */
 export async function startSignup(page, account, { client = "primary" } = {}) {
   await beginAuthorization(page, { client, prompt: "create" });
@@ -26,16 +28,33 @@ export async function startSignup(page, account, { client = "primary" } = {}) {
     page.getByRole("heading", { name: "Create your account" }),
   ).toBeVisible();
   await page.getByLabel("Handle", { exact: true }).fill(account.handle);
-  await page.getByLabel("Personal data server").selectOption(account.pdsId);
   await page.getByRole("button", { name: "Create account" }).click();
 }
 
-/** Complete a primary-client signup, including consent, on `page`. */
+/**
+ * Complete a primary-client signup, including consent, on `page`. An account
+ * for a host other than the default one is created through XRPC instead (the
+ * form cannot choose a host) and then signed in to with its emailed code.
+ */
 export async function signUpOnPage(page, account) {
-  await startSignup(page, account);
+  if (account.pdsId === config.pds[0].id) await startSignup(page, account);
+  else {
+    ({ did: account.did } = await createAccountOnHost(config, undefined, {
+      email: account.email,
+      handle: account.handle,
+      pdsId: account.pdsId,
+    }));
+    await beginAuthorization(page, { client: "primary" });
+    await expect(page.getByLabel("Email address")).toBeVisible();
+    const message = await requestVisibleCode(page, account.email);
+    await page.getByLabel("Sign-in code").fill(message.code);
+    await page.getByRole("button", { name: "Verify code" }).click();
+  }
   const consent = page.locator('form[action="/auth/consent"]');
   await expect(consent).toBeVisible();
-  account.did = await consent.locator('input[name="did"]').inputValue();
+  const consented = await consent.locator('input[name="did"]').inputValue();
+  if (account.did) expect(consented).toBe(account.did);
+  account.did = consented;
   await consent.getByRole("button", { name: "Allow access" }).click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(account.did);
   return account;

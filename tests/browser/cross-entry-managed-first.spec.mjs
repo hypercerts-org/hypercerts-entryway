@@ -15,6 +15,11 @@ import {
   destinationRepoStatus,
 } from "../support/helpers/incoming-failures.mjs";
 import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
+import {
+  confirmMoveByXrpc,
+  createAccountOnHost,
+  requestMoveByXrpc,
+} from "../support/helpers/xrpc-account.mjs";
 import { loadConfig } from "../../dist/src/config.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 
@@ -41,18 +46,23 @@ test("pending managed migration refuses incoming preparation on the replica", as
   const tag = randomUUID().replaceAll("-", "").slice(0, 16);
   const email = `managed-first-${tag}@example.com`;
   const handle = `m${tag}${config.handleDomains[0]}`;
-  const form = (action) => page.locator(`form[action="/account/${action}"]`);
   let did;
   let incomingCsrf;
   let incomingCode;
-  let challengeId;
-  let migrationCode;
-  let csrf;
+  let proof;
   await nodes.stage(
     "signup and proofs",
     1,
     "signup",
     async () => {
+      // The signup form cannot choose the source host, so the account is
+      // created on it through XRPC and the browser signs in to it.
+      ({ did } = await createAccountOnHost(config, access, {
+        email,
+        handle,
+        pdsId: source.id,
+        headers: nodes.headers(1),
+      }));
       await page.goto(`${config.issuer}/login`);
       await page.getByLabel("Email address", { exact: true }).fill(email);
       const since = Date.now();
@@ -64,37 +74,17 @@ test("pending managed migration refuses incoming preparation on the replica", as
       });
       await page.getByLabel("Sign-in code").fill(login.code);
       await page.getByRole("button", { name: "Verify code" }).click();
-      await page.getByLabel("Handle", { exact: true }).fill(handle);
-      await page.getByLabel("Personal data server").selectOption(source.id);
-      await page
-        .getByRole("button", { name: "Create account", exact: true })
-        .click();
       await expect(
         page.getByRole("heading", { name: "Home", exact: true }),
       ).toBeVisible();
       await openAccountView(page, "Account");
       await openAccountSection(page, "Email and identity");
-      did = await page.getByTestId("account-did").textContent();
-      csrf = await page.locator('input[name="csrf"]').first().inputValue();
-      await openAccountSection(page, "Data server");
-      await form("migration-request")
-        .getByLabel("Destination data server")
-        .selectOption(target.id);
-      const asked = Date.now();
-      await form("migration-request").getByRole("button").click();
-      await expect(
-        page.getByRole("heading", { name: "Confirm data server migration" }),
-      ).toBeVisible();
-      challengeId = await form("migration-confirm")
-        .locator('input[name="challengeId"]')
-        .inputValue();
-      const migrationMail = await waitForMailpitCode({
-        recipient: email,
-        since: asked,
-        excludeIds: [login.messageId],
-        baseUrl: access.mailpitUrl,
+      await expect(page.getByTestId("account-did")).toHaveText(did);
+      proof = await requestMoveByXrpc(page, config, access, {
+        email,
+        pdsId: target.id,
+        headers: nodes.headers(1),
       });
-      migrationCode = migrationMail.code;
       await page.goto(`${config.issuer}/incoming`);
       await page.waitForTimeout(6000);
       const fresh = Date.now();
@@ -105,7 +95,7 @@ test("pending managed migration refuses incoming preparation on the replica", as
         await waitForMailpitCode({
           recipient: email,
           since: fresh,
-          excludeIds: [login.messageId, migrationMail.messageId],
+          excludeIds: [login.messageId, proof.messageId],
           baseUrl: access.mailpitUrl,
         })
       ).code;
@@ -155,10 +145,11 @@ test("pending managed migration refuses incoming preparation on the replica", as
   let failure;
   try {
     await writeFile(join(directory, "expected-did"), did, { flag: "wx" });
-    winner = page.request.post(`${config.issuer}/account/migration-confirm`, {
-      headers: { origin: config.issuer, ...nodes.headers(0) },
-      form: { csrf, did, pdsId: target.id, challengeId, token: migrationCode },
-      maxRedirects: 0,
+    winner = confirmMoveByXrpc(page, config, {
+      did,
+      pdsId: target.id,
+      ...proof,
+      headers: nodes.headers(0),
       timeout: 120_000,
     });
     // Keep the promise handled even if the barrier or competing request fails.

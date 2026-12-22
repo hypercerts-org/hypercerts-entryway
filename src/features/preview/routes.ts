@@ -185,7 +185,7 @@ export function mountPreviewRoutes({
         flow: "preview-flow",
         csrf: "preview-csrf",
         error: queryString(req, "error"),
-        intro: "Your email is verified. Choose where your data will live.",
+        intro: "Your email is verified. Choose your handle.",
         button: "Create account",
         handle: {
           value: "",
@@ -195,9 +195,6 @@ export function mountPreviewRoutes({
           hint: "Enter a name and .entryway.example is added for you.",
           suggestions: null,
         },
-        servers: [
-          { id: "pds-primary", url: "https://pds.example.org", selected: true },
-        ],
       }).body;
       sendPreviewPage(res, "Create your account", body, {
         layout: "oauth",

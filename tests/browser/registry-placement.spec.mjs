@@ -10,6 +10,7 @@ import {
   plcData,
   signInByEmail,
 } from "../support/helpers/incoming-failures.mjs";
+import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import {
   accountLabel,
   createSession,
@@ -25,13 +26,13 @@ import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 // `./tests/local.sh registry-placement`, one phase at a time. The controller
 // changes the hosts between phases (drain, stop, restart) with the operator
 // CLI and Compose; a phase only asserts what the service does meanwhile.
-// Implicit placement exists only on XRPC `createAccount` without `pdsId`: the
-// browser form always sends the host it shows. Cross-phase state (one account's
+// The browser form never chooses a host, so it always takes the registry
+// default; an explicit host is requested only through XRPC `createAccount`
+// with `pdsId`. Cross-phase state (one account's
 // handle and password) lives in a private file outside the artifact directory,
 // deleted by the controller; it is never printed.
 const phase = process.env.REGISTRY_PLACEMENT_PHASE;
 const statePath = process.env.REGISTRY_PLACEMENT_STATE;
-const refusedMessage = "The selected PDS cannot accept a new account";
 let access;
 let config;
 
@@ -88,18 +89,30 @@ async function openSignupForm(page, label) {
   const email = `${label}@example.com`;
   const shown = await signInByEmail(page, config, email);
   await expect(shown.heading).toHaveText("Create your account");
-  const options = await page
-    .locator("#pdsId option:not([disabled])")
-    .evaluateAll((items) => items.map((item) => item.value));
-  return { email, options };
+  return { email };
+}
+
+/** Submits the signup form for a handle and lands on the account home. */
+async function submitSignupForm(page, label) {
+  const handle = `${label}${config.handleDomains[0]}`;
+  await page.getByLabel("Handle", { exact: true }).fill(handle);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  const did = await page.getByTestId("account-did").textContent();
+  expect(did).toMatch(/^did:plc:/);
+  return { handle, did };
 }
 
 if (phase === "accounts") {
-  test("the signup form lists the hosts in configured order", async ({
+  test("the browser signup form has no host choice and places the account on the first host in configured order", async ({
     page,
   }) => {
-    const { options } = await openSignupForm(page, accountLabel("order"));
-    expect(options).toEqual(["pds1", "pds2"]);
+    const label = accountLabel("order");
+    await openSignupForm(page, label);
+    await expect(page.getByLabel("Personal data server")).toHaveCount(0);
+    const { did } = await submitSignupForm(page, label);
+    expect(await hostsHolding(config, did)).toEqual(["pds1"]);
+    await expectPlcHost(config, access, did, "pds1");
   });
 
   test("an implicit signup lands on the first host in configured order", async () => {
@@ -114,19 +127,19 @@ if (phase === "accounts") {
     );
   });
 
-  test("an explicit browser signup on the second host lands there, and deleting it removes its repository", async ({
+  test("an explicit XRPC signup on the second host lands there, and deleting it from the browser removes its repository", async ({
     page,
   }) => {
     const label = accountLabel("second");
-    const { email, options } = await openSignupForm(page, label);
-    expect(options).toContain("pds2");
+    const email = `${label}@example.com`;
     const handle = `${label}${config.handleDomains[0]}`;
-    await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page.getByLabel("Personal data server").selectOption("pds2");
-    await page.getByRole("button", { name: "Create account" }).click();
-    await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
-    const did = await page.getByTestId("account-did").textContent();
-    expect(did).toMatch(/^did:plc:/);
+    const { did, password } = await createAccountOnHost(config, access, {
+      email,
+      handle,
+      pdsId: "pds2",
+    });
+    const shown = await signInByEmail(page, config, email);
+    await expect(shown.heading).toHaveText("Home");
     expect(await hostsHolding(config, did)).toEqual(["pds2"]);
     await expectPlcHost(config, access, did, "pds2");
 
@@ -147,6 +160,7 @@ if (phase === "accounts") {
       baseUrl: access.mailpitUrl,
     });
     await page.getByLabel("Deletion code").fill(code);
+    await page.getByLabel("Current password").fill(password);
     await page
       .getByRole("button", { name: "Permanently delete account", exact: true })
       .click();
@@ -171,34 +185,21 @@ if (phase === "drained") {
     await expectExplicitRefused("apiref", "pds1");
   });
 
-  test("the browser form offers only the eligible host, and a forged post for the drained one is refused", async ({
+  test("the browser form places the account on the eligible host, and a forged post naming the drained one is ignored", async ({
     page,
   }) => {
     const label = accountLabel("formref");
-    const { options } = await openSignupForm(page, label);
-    expect(options).toEqual(["pds2"]);
-    await page
-      .getByLabel("Handle", { exact: true })
-      .fill(`${label}${config.handleDomains[0]}`);
-    await page.getByLabel("Personal data server").evaluate((select) => {
-      select.add(new Option("pds1", "pds1"));
-      select.value = "pds1";
+    await openSignupForm(page, label);
+    await page.locator('form[action="/auth/account"]').evaluate((form) => {
+      const forged = document.createElement("input");
+      forged.type = "hidden";
+      forged.name = "pdsId";
+      forged.value = "pds1";
+      form.append(forged);
     });
-    const [response] = await Promise.all([
-      page.waitForResponse(
-        (candidate) =>
-          candidate.url().endsWith("/auth/account") &&
-          candidate.request().method() === "POST",
-      ),
-      page.getByRole("button", { name: "Create account" }).click(),
-    ]);
-    expect(response.status()).toBe(409);
-    await expect(page.getByText(refusedMessage)).toBeVisible();
-    await expectNoRepositoryForHandle(
-      config,
-      `${label}${config.handleDomains[0]}`,
-      ["pds1", "pds2"],
-    );
+    const { did } = await submitSignupForm(page, label);
+    expect(await hostsHolding(config, did)).toEqual(["pds2"]);
+    await expectPlcHost(config, access, did, "pds2");
   });
 
   test("an account created earlier on the drained host still signs in", async () => {

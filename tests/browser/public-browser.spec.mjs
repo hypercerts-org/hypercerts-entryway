@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
+import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 
 const config = await readSandboxConfig();
 const db = new DatabaseSync(
@@ -43,6 +44,15 @@ for (const { identity, existing } of cases) {
     page,
   }) => {
     test.setTimeout(180_000);
+    // The signup form places a new account on the registry default host. A
+    // new account on another host is created through XRPC; the browser then
+    // signs in to it.
+    if (!existing && identity.pdsId !== config.pds[0].id)
+      await createAccountOnHost(config, undefined, {
+        email: identity.email,
+        handle: identity.handle,
+        pdsId: identity.pdsId,
+      });
     const login = new URL("/client/login", config.clientUrl);
     login.searchParams.set("identifier", config.issuer);
     login.searchParams.set("prompt", existing ? "login" : "create");
@@ -74,9 +84,6 @@ for (const { identity, existing } of cases) {
         .isVisible()
     ) {
       await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-      await page
-        .getByLabel("Personal data server")
-        .selectOption(identity.pdsId);
       await page
         .getByRole("button", { name: /^(Create account|Retry account setup)$/ })
         .click();
