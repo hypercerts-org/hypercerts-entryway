@@ -69,14 +69,20 @@ failed-run guidance in RELEASING.md.
 
 ## 3. Candidate images and staging pointer
 
-Both runs must have succeeded for `$commit`:
+`Candidate images` must have succeeded on the push of `$tag` at `$commit`. Only
+that run adds the version to the images: a manual or `staging` run on the same
+commit can succeed without it, and does not count.
 
 ```sh
-gh run list --workflow "Candidate images" --commit "$commit"
+gh run list --workflow candidate.yml --event push --branch "$tag" \
+  --commit "$commit" --json conclusion,url \
+  --jq '.[] | select(.conclusion == "success") | .url'
 gh run list --workflow CI --commit "$commit"
 ```
 
-Then fast-forward `staging`:
+The first command must print the run URL. If it prints nothing, the tag run is
+missing, unfinished or failed: do not move `staging` or hand off. `CI` must also
+have succeeded. Then fast-forward `staging`:
 
 ```sh
 gh api -X PATCH repos/hypercerts-org/hypercerts-entryway/git/refs/heads/staging \
@@ -87,8 +93,8 @@ gh api -X PATCH repos/hypercerts-org/hypercerts-entryway/git/refs/heads/staging 
 
 These belong to the private infrastructure repository, and nothing here starts
 them. Load the `certified-infra` skill from that repository and let its skill map
-select the Entryway deployment skill. Give it the tag, `$commit` and the
-`Candidate images` run URL. If you cannot access it, stop and tell the
+select the Entryway deployment skill. Give it the tag, `$commit` and the URL of
+the tag's `Candidate images` run from step 3. If you cannot access it, stop and tell the
 maintainer that the deployment is still outstanding.
 
 ## 5. GitHub Release
@@ -97,6 +103,7 @@ Do this only after the deployment skill or the maintainer confirms that staging
 succeeded for `$commit`. Run from the tagged commit, in a clean checkout:
 
 ```sh
+git fetch --tags origin
 git switch --detach "$tag"
 node scripts/check-release-version.mjs --require-tag
 repo=hypercerts-org/hypercerts-entryway
