@@ -170,6 +170,7 @@ main[data-layout]:not([data-layout="oauth"])
   gap: 12px;
 }
 .consent-identity small,
+.consent-client code,
 .scope-list code {
   display: block;
   overflow-wrap: anywhere;

@@ -112,7 +112,7 @@ async function fixture(
   const flow = await flows.newFlow(browser, {
     requestUri: "request-uri",
     clientId,
-    clientName: "Example Client",
+    client: { trusted: false, name: "Example Client" },
     parameters,
     authEmail: account.email,
   });

@@ -188,6 +188,7 @@ async function fixture(
         client: {
           id: "client-id",
           metadata: { client_name: "Example Client" },
+          isTrusted: client.isTrusted,
         },
         requestUri: "request-uri",
         parameters,
@@ -226,14 +227,18 @@ async function fixture(
   const flow = await flows.newFlow(browser, {
     requestUri: "request-uri",
     clientId: "client-id",
-    clientName: "Example Client",
+    client: { trusted: false, name: "Example Client" },
     parameters,
     ...(authDid ? { authDid } : {}),
     ...(authEmail ? { authEmail, authUserId: identity.userId } : {}),
     ...(accountHint ? { accountHint } : {}),
   });
   await db.set("browser", browser.deviceId, { csrf, createdAt: new Date() });
-  const { authenticated, priorConsentSkip } = createConsent({
+  const {
+    authenticated,
+    priorConsentSkip,
+    consentForm: renderedConsentForm,
+  } = createConsent({
     pendingArrival: { isPending: async () => false },
     db,
     provider,
@@ -308,6 +313,7 @@ async function fixture(
     flows,
     browser,
     stores,
+    renderedConsentForm,
     approved,
     upserts,
     emailCodes,
@@ -1266,3 +1272,29 @@ test("initial refresh applies current session freshness and the request hint", a
   assert.doesNotMatch(refreshed.body, /did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/);
   assert.equal(f.authorizeCalls, 1);
 });
+
+for (const trusted of [false, true]) {
+  test(`consent shows the declared name only for a trusted client (trusted: ${trusted})`, async (t) => {
+    const f = await fixture(t, {
+      realAdmission: true,
+      client: { isConfidential: true, isTrusted: trusted },
+    });
+    await f.startAuthorization();
+    const record = await f.stores.readRequest("request-id");
+    const original = await f.db.get("auth-flows", record.entryFlowId);
+    const replacement = await f.db.transact(() =>
+      f.flows.replaceFlow(original, f.browser),
+    );
+    const html = f.renderedConsentForm(replacement, f.browser, {
+      did: hostedFirst.did,
+      handle: "account-1.example.test",
+    });
+    const text = html
+      .replace(/<!--.*?-->/gs, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ");
+    assert.match(text, /Application address: client-id/);
+    assert.equal(/Example Client requests access\./.test(text), trusted);
+    assert.equal(html.includes("Example Client"), trusted);
+  });
+}

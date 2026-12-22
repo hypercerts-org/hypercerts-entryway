@@ -141,11 +141,30 @@ test("preview routes return 404 when disabled and render branded light/dark prev
     "/preview/choose-handle",
     "/preview/recovery",
     "/preview/recovery-otp",
-    `/preview/consent?client_id=${encodeURIComponent(TRUSTED_CLIENT)}`,
   ]) {
     const res = await fetch(`${origin}${path}`);
     assert.equal(res.status, 200, path);
   }
+
+  const consentText = async (clientId) =>
+    (
+      await (
+        await fetch(
+          `${origin}/preview/consent?client_id=${encodeURIComponent(clientId)}`,
+        )
+      ).text()
+    )
+      .replace(/<!--.*?-->/gs, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\s+/g, " ");
+  const trustedConsent = await consentText(TRUSTED_CLIENT);
+  assert.match(trustedConsent, /Partner App requests access\./);
+  assert.ok(trustedConsent.includes(`Application address: ${TRUSTED_CLIENT}`));
+  const untrustedConsent = await consentText(UNTRUSTED_CLIENT);
+  assert.ok(
+    untrustedConsent.includes(`Application address: ${UNTRUSTED_CLIENT}`),
+  );
+  assert.doesNotMatch(untrustedConsent, /Untrusted App/);
 
   // Email preview renders trusted template and sets preview headers.
   const emailRes = await fetch(
