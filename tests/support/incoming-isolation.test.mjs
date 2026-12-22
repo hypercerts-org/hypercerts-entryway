@@ -280,7 +280,7 @@ exec "${realNode}" "$@"`,
     "aiab",
     `if [[ "$1" == init ]]; then
   mkdir -p "$2/compose"
-  # The launcher's layer-2 drift check reads the pinned checkout's compose/pds.yaml.
+  # install.py rewrites the one image line of the checkout's compose/pds.yaml.
   case "$MODE" in
     pds-compose-missing) ;;
     pds-compose-mismatch) printf 'services:\\n  pds:\\n    image: ghcr.io/bluesky-social/pds:latest\\n  other:\\n    image: ghcr.io/bluesky-social/pds:latest\\n' > "$2/compose/pds.yaml" ;;
