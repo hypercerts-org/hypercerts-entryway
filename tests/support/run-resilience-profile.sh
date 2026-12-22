@@ -65,7 +65,7 @@ cleanup() {
   printf '%s\n' "$status" > "$ACCEPTANCE_REPORT_DIR/profile.exit"
   if (( status == 0 )) && [[ "${KEEP_PROFILE_SANDBOX:-0}" != 1 ]]; then
     # The overlay's shipped-ingress container is an orphan here and is removed too.
-    compose down --volumes --remove-orphans
+    compose --profile '*' down --volumes --remove-orphans
     if [[ "$profile" == postgresql-multi-node ]]; then docker --context "$DOCKER_CONTEXT" image rm "$SANDBOX_PROJECT-shipped-ingress:local" > /dev/null; fi
   else echo "Preserved owned profile $SANDBOX_PROJECT" >&2; fi
 }
