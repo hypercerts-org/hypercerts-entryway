@@ -283,7 +283,7 @@ What a taken-down account can do at Entryway:
 | `refreshSession` | 401 `AccountTakedown`, or `ExpiredToken` for a revoked family |
 | App passwords, handle change, email change, recovery by backup email, managed move, activation | Refused, 401 `AccountTakedown` |
 | Requesting or confirming deletion | Refused. A scheduled deletion waits until the takedown is reversed. A deletion already confirmed finishes. |
-| Password reset by email | Allowed, as on the PDS, so a user without a password can still migrate away |
+| Password reset by email | Allowed, as on the PDS, so the user can still open the limited takendown session, for example to export the repository |
 | `requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount` | Allowed |
 | Moving to another PDS with a standard tool | Not possible while taken down: the stock PDS refuses the service token its `createAccount` needs (`getServiceAuth`, 400 `InvalidRequest`). An operator reverses the takedown first, or the user holds their own means. The repository export stays available. |
 | Handle resolution at Entryway | Not found |

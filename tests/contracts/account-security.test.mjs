@@ -3843,7 +3843,8 @@ test("a taken-down account cannot be deleted, changed or recovered by backup ema
     0,
   );
 
-  // Without a password a user could not migrate away, so reset stays open.
+  // As on the PDS, reset stays open so the user can still open the limited
+  // takendown session, for example to export the repository.
   await f.security.requestPasswordReset({ email: f.alice.email });
   await f.security.resetPassword({
     token: await f.token(f.alice.email),
