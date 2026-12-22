@@ -36,29 +36,25 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
 const account = { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" };
 const past = "2000-01-01T00:00:00.000Z";
 
-test("a retained source deactivates without ever scheduling deletion", async () => {
-  const { deactivate, statusCalls, revoked } = mounted();
-  await assert.rejects(
-    deactivate(
-      {
-        auth: { retainedSource: "did:key:former" },
-        body: { deleteAfter: past },
-      },
-      account,
-    ),
-    { status: 400, error: "InvalidRequest" },
-  );
-  assert.deepEqual(statusCalls, []);
-  assert.deepEqual(revoked, []);
+test("a deactivation from outside the fleet never schedules deletion", async () => {
+  for (const auth of [
+    { retainedSource: "did:key:former", outsideFleet: true },
+    { outsideFleet: true },
+  ]) {
+    const { deactivate, statusCalls, revoked } = mounted();
+    await assert.rejects(
+      deactivate({ auth, body: { deleteAfter: past } }, account),
+      { status: 400, error: "InvalidRequest" },
+    );
+    assert.deepEqual(statusCalls, []);
+    assert.deepEqual(revoked, []);
 
-  await deactivate(
-    { auth: { retainedSource: "did:key:former" }, body: {} },
-    account,
-  );
-  assert.deepEqual(statusCalls, [
-    { did: account.did, status: "deactivated", deleteAfter: undefined },
-  ]);
-  assert.deepEqual(revoked, [account.did]);
+    await deactivate({ auth, body: {} }, account);
+    assert.deepEqual(statusCalls, [
+      { did: account.did, status: "deactivated", deleteAfter: undefined },
+    ]);
+    assert.deepEqual(revoked, [account.did]);
+  }
 });
 
 test("a retained-source deactivation is refused when the former key stopped applying before the write", async () => {

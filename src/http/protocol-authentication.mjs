@@ -1,9 +1,10 @@
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { verifyJwt } from "@atproto/xrpc-server";
-import { getVerificationMaterial } from "@atproto/common";
+import { getPdsEndpoint, getVerificationMaterial } from "@atproto/common";
 import { getDidKeyFromMultibase } from "@atproto/identity";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { HttpError } from "./http-error.mjs";
+import { matchesManagedPlcEndpoint } from "../plc/departure-key-policy.js";
 import { isDirectoryOutage } from "../plc/observations.js";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
@@ -151,6 +152,19 @@ export async function createProtocolRouting({
       void accounts.maybeObserveDeparture(account.did);
     }
   };
+  /** Whether a DID document names a PDS of this fleet. Any fleet host counts:
+   * a managed move names the target before the account row does. */
+  const namesFleetHost = async (document) => {
+    const endpoint = getPdsEndpoint(document);
+    return (
+      endpoint !== undefined &&
+      (await accounts.associatedPds()).some(
+        ({ plcEndpoint }) =>
+          plcEndpoint !== null &&
+          matchesManagedPlcEndpoint(endpoint, plcEndpoint),
+      )
+    );
+  };
   const authenticate = async (req, nsid) => {
     const method = nsid.split(".").at(-1);
     if (schemeCredential(req.headers.authorization, "DPoP") !== undefined) {
@@ -222,6 +236,7 @@ export async function createProtocolRouting({
         "A supported authorization credential is required",
       );
     let did;
+    let document;
     try {
       const { typ } = decodeProtectedHeader(token);
       if (typ === "at+jwt") {
@@ -248,13 +263,13 @@ export async function createProtocolRouting({
             async (iss) => {
               if (iss.includes("#"))
                 throw new Error("Unsupported signing identity");
-              const doc = await accounts.plcClient
+              document = await accounts.plcClient
                 .getDocument(iss)
                 .catch((error) => {
                   if (!isDirectoryOutage(error)) throw error;
                   throw directoryUnavailable();
                 });
-              const material = getVerificationMaterial(doc, "atproto");
+              const material = getVerificationMaterial(document, "atproto");
               if (!material) throw new Error("Missing signing key");
               return getDidKeyFromMultibase(material);
             },
@@ -340,6 +355,23 @@ export async function createProtocolRouting({
       account.status === "departed"
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
+    // The document's key belongs to the host it names. Once that host is outside
+    // the fleet, its tokens may only deactivate the copy left here. The retained
+    // source's key was accepted because the DID is outside.
+    if (
+      req.auth.service &&
+      (req.auth.retainedSource || !(await namesFleetHost(document)))
+    ) {
+      if (method !== "deactivateAccount") {
+        triggerOpportunisticDeparture(account, method);
+        throw new HttpError(
+          401,
+          "InvalidToken",
+          "The DID document does not name a PDS of this Entryway",
+        );
+      }
+      req.auth.outsideFleet = true;
+    }
     // Covers service tokens, which is how the PDS forwards these methods. The
     // stock PDS also delivers operator mail to a taken-down recipient; only the
     // service token is let through, never a user credential.
