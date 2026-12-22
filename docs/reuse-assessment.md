@@ -98,7 +98,7 @@ Entryway reuses this onboarding sequence without adopting Rust-only peer-secret 
 
 ## Reserved handles
 
-The administrator-managed reserved handle labels (the `reservedHandles` runtime setting) intentionally overlap with the reference PDS's `com.atproto.temp.addReservedHandle`. That PDS method reserves a handle on one PDS; Entryway checks the label against the hosted domains before it assigns a handle to any host, so a reserved label cannot be taken through any PDS in the registry. Entryway does not call the PDS method and does not replace it.
+The administrator-managed reserved handle labels (the `reservedHandles` runtime setting) intentionally overlap in purpose with the upstream lexicon `com.atproto.temp.addReservedHandle`, which adds one handle. Entryway instead keeps a list of labels applied under every hosted domain before it assigns a handle to any host. The installed reference PDS ships the schema but registers no handler for the method, so Entryway neither calls nor replaces it.
 
 ## Source provenance
 

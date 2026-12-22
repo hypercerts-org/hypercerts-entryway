@@ -413,7 +413,7 @@ test("picker mode offers no random handle, and checks availability while typing"
   );
   assert.match(
     handleInput(body),
-    /data-check-url="\/auth\/check-handle\?flow=flow-1"/,
+    /data-check-url="\/auth\/check-handle\?flow=flow-1(?:&amp;|&)domain=entryway\.example\.test"/,
   );
   assert.match(body, /<p id="handle-status" role="status" aria-live="polite">/);
   assert.match(
@@ -585,13 +585,22 @@ test("random mode shows the stored full handle, whatever the domains are now", a
   assert.doesNotMatch(page.body, /id="handle-suffix"/);
 });
 
-test("the suffix a picker shows is stored on the flow for submit", async () => {
-  const render = signupFixture({
+test("each rendering names the domain it displays, whatever an earlier one showed", async () => {
+  const hiddenDomain = (page) =>
+    /<input[^>]*name="handleDomain"[^>]*value="([^"]*)"/.exec(page.body)?.[1] ??
+    /<input[^>]*value="([^"]*)"[^>]*name="handleDomain"/.exec(page.body)?.[1];
+  const first = await signupFixture({
     overrides: { config: { handleDomains: [".first.example.test"] } },
-  });
+  })({ handleMode: "picker" });
+  const second = await signupFixture({
+    overrides: { config: { handleDomains: [".second.example.test"] } },
+  })({ handleMode: "picker" });
 
-  const page = await render({ handleMode: "picker" });
-
-  assert.match(page.body, /<span id="handle-suffix">\.first\.example\.test</);
-  assert.equal(render.stored.get("flow-1").handleDomain, "first.example.test");
+  assert.match(first.body, /<span id="handle-suffix">\.first\.example\.test</);
+  assert.equal(hiddenDomain(first), "first.example.test");
+  assert.equal(hiddenDomain(second), "second.example.test");
+  assert.match(
+    first.body,
+    /check-handle\?flow=flow-1&amp;domain=first\.example\.test|domain=first\.example\.test/,
+  );
 });

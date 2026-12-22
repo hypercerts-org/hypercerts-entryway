@@ -3,7 +3,6 @@ import { renderSignup } from "#entryway-ssr/account-registration";
 import { registrationAccountForEmail } from "./create-account.js";
 import {
   assignHandle,
-  bindHandleDomain,
   effectiveHandleMode,
   hostedHandleDomain,
   hintedHandle,
@@ -183,14 +182,6 @@ export function createSignupForm({
       !locked && assigned === undefined && hostedDomain
         ? `.${hostedDomain}`
         : "";
-    if (suffix)
-      await bindHandleDomain({
-        db,
-        flows,
-        flow,
-        browser,
-        domain: hostedDomain,
-      });
     const placeholder =
       config.publicHandles?.[0] ?? (suffix ? "alice" : "alice.entryway.test");
     const hint = handleHint({
@@ -218,7 +209,7 @@ export function createSignupForm({
       handleMode: mode,
       ...(live
         ? {
-            checkHandleUrl: `/auth/check-handle?flow=${encodeURIComponent(flow.id)}`,
+            checkHandleUrl: `/auth/check-handle?flow=${encodeURIComponent(flow.id)}${suffix ? `&domain=${encodeURIComponent(hostedDomain)}` : ""}`,
           }
         : {}),
       handle: {

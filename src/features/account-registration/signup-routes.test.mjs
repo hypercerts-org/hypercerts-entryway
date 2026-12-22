@@ -21,11 +21,11 @@ function fixture({
   handleMode,
   validate,
   takenCreations = 0,
-  // A flow that displayed an earlier domain, and a stored handle under it.
-  handleDomain,
+  // A stored random handle under an earlier domain.
   assignedHandle,
   invalidCreations = 0,
   selectedPds = "placed",
+  handleDomains = ["entryway.example.test"],
 } = {}) {
   const handlers = new Map();
   const created = [];
@@ -37,7 +37,6 @@ function fixture({
     requestUri: "request-uri",
     authEmail: email,
     ...(handleMode ? { handleMode } : {}),
-    ...(handleDomain ? { handleDomain } : {}),
     ...(assignedHandle ? { assignedHandle } : {}),
     parameters: {
       redirect_uri: "https://client.example.test/callback",
@@ -55,10 +54,10 @@ function fixture({
         return await operation();
       },
     },
-    config: { handleDomains: ["entryway.example.test"] },
+    config: { handleDomains },
     defaultHandleMode: async () => undefined,
     accounts: {
-      handleDomains: async () => ["entryway.example.test"],
+      handleDomains: async () => handleDomains,
       storage: {
         async listByEmail() {
           return existing ? [existing] : [];
@@ -238,6 +237,7 @@ function lookupFixture({
   validate,
   readFlowError,
   adminMode,
+  handleDomains = ["entryway.example.test"],
 } = {}) {
   const handlers = new Map();
   const validated = [];
@@ -246,9 +246,9 @@ function lookupFixture({
   mountSignupRoutes({
     app: fakeApp(handlers),
     db: {},
-    config: { handleDomains: ["entryway.example.test"] },
+    config: { handleDomains },
     accounts: {
-      handleDomains: async () => ["entryway.example.test"],
+      handleDomains: async () => handleDomains,
       async validateHandle(handle) {
         validated.push(handle);
         await validate?.(handle, validated.length);
@@ -636,15 +636,51 @@ test("a failed replacement shows the retry form, not the taken handle", async ()
   assert.match(f.signupCalls[0].error, /Could not find a free handle/);
 });
 
-test("a typed name gets the domain the form displayed, not the first domain now", async () => {
-  const f = fixture({ handleDomain: "displayed.example.test" });
+test("a typed name gets the domain its page displayed, even after the list is reordered", async () => {
+  const f = fixture({
+    handleDomains: ["second.example.test", "first.example.test"],
+  });
 
-  await f.submit("karma");
+  // The page was rendered while first.example.test led the list.
+  await f.submit("karma", { handleDomain: "first.example.test" });
 
   assert.deepEqual(
     f.created.map((input) => input.handle),
-    ["karma.displayed.example.test"],
+    ["karma.first.example.test"],
   );
+});
+
+test("a page that displayed a domain that is no longer hosted creates nothing", async () => {
+  for (const handleDomain of ["removed.example.test", ["x"], "evil.test"]) {
+    const f = fixture();
+
+    await f.submit("karma", { handleDomain });
+
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.authenticatedCalls, []);
+    assert.deepEqual(
+      f.pages.map(({ status }) => status),
+      [409],
+    );
+  }
+});
+
+test("the availability check uses the domain its page displayed and refuses a removed one", async () => {
+  const f = lookupFixture({
+    handleDomains: ["second.example.test", "first.example.test"],
+  });
+  const query = { flow: "flow", handle: "karma" };
+
+  const shown = await f.check({ ...query, domain: "first.example.test" });
+  assert.deepEqual(shown.res.jsonBody, { available: true });
+  assert.deepEqual(f.validated, ["karma.first.example.test"]);
+
+  const removed = await f.check({ ...query, domain: "removed.example.test" });
+  assert.deepEqual(removed.res.jsonBody, {
+    available: false,
+    reason: "invalid",
+  });
+  assert.deepEqual(f.validated, ["karma.first.example.test"]);
 });
 
 test("a random handle under a removed domain is replaced and shown before anything is created under it", async () => {

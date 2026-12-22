@@ -7,10 +7,10 @@ import { registrationAccountForEmail } from "./create-account.js";
 import {
   HANDLE_GENERATION_FAILED_MESSAGE,
   assignHandle,
-  displayedHandleDomain,
   effectiveHandleMode,
   generateAvailableHandle,
   isHandleGenerationFailure,
+  submittedHandleDomain,
 } from "./handle-selection.mjs";
 
 // A handle taken between assigning and creating is replaced this many times.
@@ -185,13 +185,15 @@ export function mountSignupRoutes({
         : "";
     if (!HANDLE_QUERY.test(handle))
       return res.status(400).json({ error: "InvalidHandle" });
+    const domain = await submittedHandleDomain({
+      submitted: req.query.domain,
+      config,
+      accounts,
+    });
+    if (domain === null)
+      return res.json({ available: false, reason: "invalid" });
     try {
-      await accounts.validateHandle(
-        withHandleDomain(
-          handle,
-          await displayedHandleDomain({ flow, config, accounts }),
-        ),
-      );
+      await accounts.validateHandle(withHandleDomain(handle, domain));
       return res.json({ available: true });
     } catch (error) {
       // Taken, claimed and reserved handles all answer the same way, so the
@@ -296,6 +298,23 @@ export function mountSignupRoutes({
           return await retryPage(res, flow, browser, error.status);
         }
       }
+      const handleDomain = await submittedHandleDomain({
+        submitted: req.body.handleDomain,
+        config,
+        accounts,
+      });
+      // The page being submitted showed a domain that is no longer hosted.
+      if (
+        handleDomain === null &&
+        !existing &&
+        !savedIntent &&
+        !assignedHandle
+      ) {
+        const { title, body, policy } = await signupForm(flow, browser, {
+          error: "The handle domain changed. Check the handle and try again.",
+        });
+        return pageForFlow(res, title, body, flow, 409, policy);
+      }
       const input = await registrationInput({
         db,
         existing,
@@ -304,7 +323,7 @@ export function mountSignupRoutes({
         body: req.body,
         accounts,
         registrationIdentity,
-        handleDomain: await displayedHandleDomain({ flow, config, accounts }),
+        handleDomain,
         assignedHandle,
       });
       if (!input.pdsId) {

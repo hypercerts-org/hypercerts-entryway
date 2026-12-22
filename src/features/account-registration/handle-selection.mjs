@@ -23,23 +23,18 @@ export async function hostedHandleDomain({ config, accounts }) {
     : (await accounts.handleDomains())[0]?.replace(/^\./, "");
 }
 
-/** The domain the signup form displayed to this browser. A name typed in the
- * form gets this domain at submit, so reordering or removing domains after the
- * page rendered cannot change the handle the user saw; creation revalidates it.
- * A flow that never rendered a suffix falls back to the current first domain. */
-export async function displayedHandleDomain({ flow, config, accounts }) {
-  return flow.handleDomain ?? (await hostedHandleDomain({ config, accounts }));
-}
-
-/** Stores the domain being displayed on the flow, and on `flow` for the caller. */
-export async function bindHandleDomain({ db, flows, flow, browser, domain }) {
-  if (flow.handleDomain === domain) return;
-  flow.handleDomain = await db.transact(async () => {
-    const current = await flows.readFlow(flow.id, browser);
-    current.handleDomain = domain;
-    await flows.save(current);
-    return domain;
-  });
+/** The domain a submitted form or availability check names (the one its page
+ * displayed), so reordering domains after that page rendered cannot change the
+ * handle. Null when the named domain is no longer hosted; nothing may be created
+ * under it. Without a named domain the current first domain applies. */
+export async function submittedHandleDomain({ submitted, config, accounts }) {
+  if (submitted === undefined || submitted === "")
+    return await hostedHandleDomain({ config, accounts });
+  if (typeof submitted !== "string" || config.publicHandles) return null;
+  const hosted = (await accounts.handleDomains()).map((domain) =>
+    domain.replace(/^\./, ""),
+  );
+  return hosted.includes(submitted) ? submitted : null;
 }
 
 /** The handle the application asked for with a handle login_hint (not a DID). */
