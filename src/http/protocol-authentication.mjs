@@ -276,7 +276,17 @@ export async function createProtocolRouting({
             lxm === nsid &&
             Number.isInteger(exp) &&
             exp > Math.floor(Date.now() / 1000)
-              ? await accounts.retainedSourceSigningKey(iss)
+              ? await accounts.retainedSourceSigningKey(iss).catch((lookup) => {
+                  // Only an unreachable or failing directory is unavailable;
+                  // absent, invalid or mismatching history stays a refusal.
+                  if (lookup?.code !== "CustodyEvidenceUnavailable")
+                    throw lookup;
+                  throw new HttpError(
+                    503,
+                    "UpstreamUnavailable",
+                    "The identity directory is unavailable",
+                  );
+                })
               : null;
           if (!retainedKey) throw error;
           payload = await verifyJwt(
