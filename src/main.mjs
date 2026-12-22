@@ -15,6 +15,7 @@ import { readApplicationIdentity } from "./http/config-fingerprint.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
+import { createOAuthExpiry } from "./database/drizzle/oauth-state-rows.js";
 
 const config = await loadConfig();
 const dataDir = process.env.STATE_DIRECTORY ?? "/data";
@@ -124,6 +125,7 @@ let repairTimer,
   drainTimer,
   rotationTimer,
   mailTimer,
+  expiryTimer,
   healthTimer,
   healthNoticeTimer,
   healthSweepTimer,
@@ -178,6 +180,12 @@ if (mail) {
     () => runWorker("mail", () => mail.retryPending()),
     30_000,
   ).unref();
+  const removeExpired = createOAuthExpiry(db, lifecycle.isLeaving);
+  runWorker("oauth-expiry", removeExpired);
+  expiryTimer = setInterval(
+    () => runWorker("oauth-expiry", removeExpired),
+    60_000,
+  ).unref();
 }
 let stopping = false;
 for (const signal of ["SIGTERM", "SIGINT"])
@@ -190,6 +198,7 @@ for (const signal of ["SIGTERM", "SIGINT"])
     clearInterval(drainTimer);
     clearInterval(rotationTimer);
     clearInterval(mailTimer);
+    clearInterval(expiryTimer);
     clearInterval(healthTimer);
     clearInterval(healthNoticeTimer);
     clearInterval(healthSweepTimer);

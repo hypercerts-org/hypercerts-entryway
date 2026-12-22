@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { ipKeyGenerator, MemoryStore, rateLimit } from "express-rate-limit";
 import {
   AccessTokenMode,
   JoseKey,
@@ -101,6 +103,81 @@ export function createSignupConsentSkipReader(fetchMetadata) {
   };
 }
 
+const PUSHED_REQUEST_POLICY = "pushed-authorization-request";
+
+/**
+ * The provider's stock limits on pushed authorization requests: 3000 per
+ * authenticated client and 50 per public client and address, per 5 minutes.
+ * Counted in this process, so a flood never waits on the authority lock. The
+ * provider names each rule `oauth-<policy>-...`; every other policy (sign-in
+ * pages, authorization pages) stays unlimited, as it is without this option.
+ * A client ID has no maximum length, so counters are keyed by its digest.
+ */
+export function createOAuthRateLimits() {
+  return {
+    factory({ name, points, durationMs }) {
+      if (!name.startsWith(`oauth-${PUSHED_REQUEST_POLICY}-`))
+        return {
+          consume: async () => ({ remainingPoints: points, msBeforeNext: 0 }),
+        };
+      const hits = new MemoryStore();
+      hits.init({ windowMs: durationMs });
+      return {
+        async consume(key) {
+          const { totalHits, resetTime } = await hits.increment(
+            createHash("sha256").update(key).digest("base64url"),
+          );
+          return {
+            remainingPoints: points - totalHits,
+            msBeforeNext: resetTime.getTime() - Date.now(),
+          };
+        },
+      };
+    },
+  };
+}
+
+/**
+ * At most `limit` pushed authorization requests per address and 5 minutes, over
+ * all clients. A public client can name itself anything, so the provider's own
+ * rules do not bound one caller. This runs before the provider reads the body
+ * or fetches metadata, so a refused request costs one counter per address
+ * (IPv6 addresses count by their /56) and adds nothing per client. The refusal
+ * is the provider's own `rate_limit_exceeded` answer.
+ */
+export function createPushedRequestAddressLimit({ limit = 3000 } = {}) {
+  const limiter = rateLimit({
+    windowMs: 5 * 60_000,
+    limit,
+    standardHeaders: false,
+    legacyHeaders: false,
+    keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
+    handler(req, res) {
+      const wait = Math.max(
+        1,
+        Math.ceil((req.rateLimit.resetTime.getTime() - Date.now()) / 1000),
+      );
+      res
+        .status(429)
+        .set({
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Expose-Headers": "Retry-After",
+          "Cache-Control": "no-store",
+          Pragma: "no-cache",
+          "Retry-After": String(wait),
+        })
+        .json({
+          error: "rate_limit_exceeded",
+          error_description: "Too many requests, please try again later",
+        });
+    },
+  });
+  return (req, res, next) =>
+    req.method === "POST" && req.path === "/oauth/par"
+      ? limiter(req, res, next)
+      : next();
+}
+
 export async function createOAuth({
   app,
   db,
@@ -139,6 +216,7 @@ export async function createOAuth({
     accessTokenMode: AccessTokenMode.stateless,
     tokenMaxAge: config.accessTokenMaxAge ?? 5 * 60_000,
     store: stores,
+    rateLimits: createOAuthRateLimits(),
     cookie: {
       secure: new URL(config.issuer).protocol === "https:",
       sameSite: "lax",
@@ -194,6 +272,7 @@ export async function createOAuth({
     "/oauth/token",
     "/oauth/revoke",
   ]);
+  app.use(createPushedRequestAddressLimit());
   app.use((req, res, next) =>
     protocolPaths.has(req.path)
       ? stores.runExchange(() => protocol(req, res, next))

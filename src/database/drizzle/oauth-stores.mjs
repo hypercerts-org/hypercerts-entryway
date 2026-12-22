@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { findRequestByCode } from "./oauth-state-rows.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import {
   approvalVersion,
@@ -443,9 +444,7 @@ export function createOAuthStores(db, accounts) {
     },
     async consumeRequestCode(code) {
       return transaction(async () => {
-        const found = (await list("requests")).find(
-          ({ value }) => value.code === code,
-        );
+        const found = await findRequestByCode(db, code);
         if (!found || (await cannotAuthorize(found.value.did))) return null;
         await del("requests", found.key);
         const context = exchange.getStore();
