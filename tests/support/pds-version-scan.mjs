@@ -65,8 +65,11 @@ const SKIPPED_DIRECTORIES = new Set([
 const ROOT_ONLY_DIRECTORIES = new Set(["plans", "matrices"]);
 const SKIPPED_NAMES =
   /^(\.sandbox.*|\.env(\..*)?|.*-(token|secret)\.txt|package-lock\.json|pnpm-lock\.yaml|CHANGELOG\.md)$/;
+// Pending changesets are release notes, consumed into CHANGELOG.md (skipped
+// above) by the version pull request, so an allow-list entry naming one would
+// go stale on every release.
 const SKIPPED_PATHS =
-  /^(docs\/linear-(issues|mapping)\.md|tests\/atmosphere\/examples\/.*)$/;
+  /^(\.changeset\/.*|docs\/linear-(issues|mapping)\.md|tests\/atmosphere\/examples\/.*)$/;
 const TEXT_FILE = /\.(md|mjs|js|ts|svelte|py|sh|ya?ml|json|txt)$/;
 
 /** Repository-relative text files to scan, in path order. */

@@ -100,18 +100,6 @@ const allowed = [
     reason: KEM_FAKE,
   })),
   {
-    file: ".changeset/oauth-account-refusals.md",
-    version: "0.5.36",
-    reason:
-      "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
-  },
-  {
-    file: ".changeset/case-insensitive-authorization-scheme.md",
-    version: "0.5.36",
-    reason:
-      "pending note describing behaviour compared with stock 0.5.36 when written; not re-observed on the recorded release",
-  },
-  {
     file: "tests/support/outgoing-moover-fork-surface.mjs",
     version: "0.10.0",
     reason:
