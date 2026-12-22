@@ -28,6 +28,7 @@ const arrivalAdmission =
   "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error";
 const operationOwnership =
   "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error";
+const unexpectedFailure = "an unexpected failure is reported without its cause";
 
 // The four methods are answered by the real incoming adapters here, so every
 // answer must conform to the reference lexicons. The refusals listed are the
@@ -55,6 +56,7 @@ const conformance = await installProtocolConformance(
         "OperationRecoveryRequired 409": operationOwnership,
         "PdsLifecycleIneligible 409":
           "the destination PDS's lifecycle state refuses new arrivals; the lexicon declares no such error",
+        "RequestFailed 500": unexpectedFailure,
       },
       "com.atproto.server.activateAccount": {
         "ExpiredToken 400":
@@ -69,8 +71,7 @@ const conformance = await installProtocolConformance(
         "OperationConflict 409": operationOwnership,
         "OperationLeaseLost 409": operationOwnership,
         "OperationRecoveryRequired 409": operationOwnership,
-        "RequestFailed 500":
-          "an unexpected failure is reported without its cause",
+        "RequestFailed 500": unexpectedFailure,
       },
     },
   },
