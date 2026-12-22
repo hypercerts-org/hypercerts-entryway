@@ -1497,8 +1497,8 @@ function decodeJwtPayload(token) {
 }
 
 // Frank was taken down on pds3 before the export. Entryway must keep that, give
-// a taken-down user only what a migration away needs, and pass a reversal and
-// a new takedown on to the PDS.
+// a taken-down user only the PLC, deactivation and export methods, and pass a
+// reversal and a new takedown on to the PDS.
 async function verifyFrank({ config, hostsMeta, seed }) {
   const { frank } = seed;
   const pds3Url = hostsMeta.pds3.url;
@@ -1542,16 +1542,18 @@ async function verifyFrank({ config, hostsMeta, seed }) {
   assert.equal(takendown.body.active, false);
   assert.equal(takendown.body.status, "takendown");
 
-  // 2. The PDS accepts that token for what a migration away needs.
+  // 2. The stock PDS 0.7.1 refuses a takendown token the service token for
+  // createAccount (a privileged method), so a move to another PDS needs the
+  // takedown reversed first. That is the PDS's own rule, asserted here as its
+  // current behavior. The repository export stays open.
   const serviceAuth = (lxm) =>
     xrpcCall(pds3Url, "com.atproto.server.getServiceAuth", {
       token: takendown.body.accessJwt,
       params: { aud: hostsMeta.pds2.serviceDid, lxm },
     });
-  assert.equal(
-    (await serviceAuth("com.atproto.server.createAccount")).status,
-    200,
-  );
+  const migrationToken = await serviceAuth("com.atproto.server.createAccount");
+  assert.equal(migrationToken.status, 400, JSON.stringify(migrationToken.body));
+  assert.equal(migrationToken.body?.error, "InvalidRequest");
   assert.equal((await serviceAuth("com.atproto.repo.createRecord")).ok, false);
   const repo = await fetch(
     new URL(

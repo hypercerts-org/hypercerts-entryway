@@ -142,6 +142,42 @@ test("with the PDS down the takedown is in force, and the repair pass confirms i
   assert.deepEqual(await takedown.reconcile(), []);
 });
 
+test("a bare 404 from in front of the PDS is not an absent account and keeps the change pending", async (t) => {
+  // A proxy answers 404 without an XRPC error code while the PDS restarts.
+  let proxy = true;
+  const f = await fixture(t, ({ method }) => {
+    if (
+      proxy &&
+      (writes(method) || method === "com.atproto.admin.getSubjectStatus")
+    )
+      return { status: 404, body: {} };
+  });
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+
+  const applied = await takedown.set(account.did, { applied: true, ref: "r" });
+  assert.equal(applied.confirmed, false);
+  assert.equal((await f.accounts.get(account.did)).takedownSyncPending, true);
+  assert.equal(f.remote.get(account.did).takedown, undefined);
+
+  proxy = false;
+  assert.equal((await takedown.reconcile())[0].status, "complete");
+  assert.equal(f.remote.get(account.did).takedown, true);
+
+  // A reversal behind the same proxy stays pending and reaches the PDS later.
+  proxy = true;
+  const reversed = await takedown.set(account.did, { applied: false });
+  assert.equal(reversed.confirmed, false);
+  assert.equal(f.remote.get(account.did).takedown, true);
+  proxy = false;
+  await takedown.reconcile();
+  assert.equal(f.remote.get(account.did).takedown, false);
+  assert.equal(
+    (await f.accounts.get(account.did)).takedownSyncPending,
+    undefined,
+  );
+});
+
 test("a failing repair is left alone for a while instead of adding an operation per pass", async (t) => {
   let writeCalls = 0;
   const f = await fixture(t, ({ method }) => {

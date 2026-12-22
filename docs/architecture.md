@@ -343,7 +343,7 @@ The console enforces reconfirmation at action time through protected pages (`GET
 
 ### Account takedown
 
-An operator can take an account down at Entryway; the PDS follows and an import keeps the state. Sign-in, OAuth, the account console and every account change refuse a taken-down account, except the three methods a migration away needs. Entryway applies the state first, with the revocation of every session, and a worker tells the PDS until it confirms. See [Account takedown](data-custody.md#account-takedown) for the state, the order and what a taken-down account can still do.
+An operator can take an account down at Entryway; the PDS follows and an import keeps the state. Sign-in, OAuth, the account console and every account change refuse a taken-down account, except password reset by email and the three methods (`requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount`) a migration away needs from Entryway. Entryway applies the state first, with the revocation of every session, and a worker tells the PDS until it confirms. See [Account takedown](data-custody.md#account-takedown) for the state, the order and what a taken-down account can still do.
 
 ## PDS integration and fleet lifecycle
 

@@ -48,8 +48,9 @@
     <h2 id="accounts-heading">Find an account</h2>
     <p class="muted">
       A taken-down account cannot sign in, change its handle or be deleted, and
-      its handle stops resolving here. It can still move away with a standard
-      migration tool. Takedowns of records and blobs stay on the PDS.
+      its handle stops resolving here. The stock PDS refuses it the service
+      token a move to another PDS needs, so reverse the takedown first to let
+      the user move. Takedowns of records and blobs stay on the PDS.
     </p>
     <form method="get" action="/admin/accounts" class="admin-form">
       <label for="account-query">Handle or DID</label>

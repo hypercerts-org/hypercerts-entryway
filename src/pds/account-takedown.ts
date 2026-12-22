@@ -1,7 +1,6 @@
 import { HttpError } from "../http/http-error.mjs";
 import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { registryXrpc } from "./client.mjs";
-import { isAbsentAccountError } from "./departure-account-info.js";
 import {
   adminReadFailure,
   invalidAdminResponse,
@@ -22,6 +21,18 @@ export interface TakedownTarget extends PinnedAdminTarget {
   registryTransport?: typeof registryPdsFetch | undefined;
 }
 
+/** The stock PDS reports a missing account with the code `NotFound` (HTTP 400)
+ * and a PDS behind a proxy may use 404 with it. A 404 without that code is some
+ * other server's answer, such as a proxy while the PDS restarts, and says
+ * nothing about the account. */
+function isAbsentSubject(error: unknown): boolean {
+  return (
+    error instanceof HttpError &&
+    (error.status === 400 || error.status === 404) &&
+    (error.error === "NotFound" || error.error === "AccountNotFound")
+  );
+}
+
 /** Whether the PDS has the account taken down; null when it has no such
  * account. */
 export async function readTakedown(
@@ -39,7 +50,7 @@ export async function readTakedown(
       target.registryTransport ?? registryPdsFetch,
     );
   } catch (error: unknown) {
-    if (isAbsentAccountError(error)) return null;
+    if (isAbsentSubject(error)) return null;
     throw adminReadFailure(error, getSubjectStatusMethod);
   }
   rejectAdminCredentials(raw, getSubjectStatusMethod);
@@ -74,7 +85,7 @@ export async function writeTakedown(
       target.registryTransport ?? registryPdsFetch,
     );
   } catch (error: unknown) {
-    if (error instanceof HttpError && isAbsentAccountError(error)) return;
+    if (isAbsentSubject(error)) return;
     throw adminReadFailure(error, updateSubjectStatusMethod);
   }
 }

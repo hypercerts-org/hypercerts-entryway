@@ -98,6 +98,10 @@
           "description": "Accounts conflict with existing authority records; the body carries conflicts."
         },
         {
+          "name": "UpstreamUnavailable",
+          "description": "The source PDS answered a live account-info or takedown read with a server error."
+        },
+        {
           "name": "AccountUnavailable",
           "description": "The source PDS rejected a live account-info or takedown read."
         },

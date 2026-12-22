@@ -49,6 +49,7 @@ import {
   LEGACY_SCOPES,
 } from "../../dist/src/oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "../../dist/src/compose-account-security.mjs";
+import { createAccountTakedown } from "../../dist/src/features/account-takedown/set-takedown.js";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { mountAccountSettingsXrpc } from "../../dist/src/features/account-settings/xrpc-routes.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
@@ -3730,6 +3731,71 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
   );
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
+});
+
+test("reversing a takedown does not revive a session or token from before it", async (t) => {
+  const f = await fixture(t);
+  const password = "password before takedown";
+  await f.legacy.setPassword(f.alice.did, password);
+  const legacySession = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password,
+  });
+  await createApprovedOAuthToken(
+    f.oauth.stores,
+    "token-before",
+    { did: f.alice.did },
+    "refresh-before",
+  );
+  const browser = await f.signIn(f.alice.email);
+  assert.ok(await f.legacy.verifyAccess(legacySession.accessJwt));
+  assert.ok(await f.oauth.stores.readToken("token-before"));
+  assert.ok(
+    await f.oauth.requireSession({ headers: { cookie: browser.cookie } }),
+  );
+
+  // The PDS is a stand-in; the revocation under test is the real one.
+  let pdsRef = null;
+  const takedown = createAccountTakedown({
+    db: f.db,
+    storage: f.accounts.storage,
+    get: (id) => f.accounts.get(id),
+    pdsFor: async () => ({}),
+    pds: {
+      write: async (_pds, _did, ref) => {
+        pdsRef = ref;
+      },
+      read: async () => pdsRef !== null,
+    },
+    serialized: (_did, perform) => perform(),
+    assertNoMigration: async () => {},
+    revokeAccount: (did) => f.security.revokeAccount(did),
+  });
+
+  await takedown.set(f.alice.did, { applied: true, ref: "case-1" });
+  assert.equal(await f.oauth.stores.readToken("token-before"), null);
+  await takedown.set(f.alice.did, { applied: false });
+  assert.equal((await f.accounts.get(f.alice.did)).takedownRef, undefined);
+
+  // The account works again, but nothing issued before the takedown does.
+  await assert.rejects(f.legacy.verifyAccess(legacySession.accessJwt), {
+    error: "ExpiredToken",
+  });
+  await assert.rejects(f.legacy.refreshSession(legacySession.refreshJwt), {
+    error: "ExpiredToken",
+  });
+  assert.equal(await f.oauth.stores.readToken("token-before"), null);
+  assert.equal(
+    await f.oauth.stores.findTokenByRefreshToken("refresh-before"),
+    null,
+  );
+  assert.equal(
+    await f.oauth.requireSession({ headers: { cookie: browser.cookie } }),
+    null,
+  );
+  assert.ok(
+    await f.legacy.createSession({ identifier: f.alice.did, password }),
+  );
 });
 
 test("a taken-down account cannot be deleted, changed or recovered by backup email, but a password reset still works", async (t) => {
