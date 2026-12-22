@@ -97,6 +97,35 @@ test("a takedown and its finished operation leave the host's reference proof dec
   await referenced();
 });
 
+test("a status answer for any subject other than the account's repoRef is refused", async (t) => {
+  let subject;
+  const f = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.admin.getSubjectStatus")
+      return {
+        status: 200,
+        body: { subject, takedown: { applied: true } },
+      };
+  });
+  const account = await f.accounts.create(alice);
+  const client = createTakedownClient({
+    placement: f.accounts.placement,
+    registryVerifier: f.accounts.registryVerifier,
+    registryTransport: (url, options) => fetch(url, options),
+  });
+  const pds = await f.accounts.pdsFor(account);
+  for (const wrong of [
+    { $type: "com.atproto.admin.defs#repoBlobRef", did: account.did },
+    { did: account.did },
+  ]) {
+    subject = wrong;
+    await assert.rejects(client.read(pds, account.did), {
+      status: 502,
+    });
+  }
+  subject = { $type: "com.atproto.admin.defs#repoRef", did: account.did };
+  assert.equal(await client.read(pds, account.did), true);
+});
+
 test("an unknown account is not found and the status reads Entryway's own row", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);

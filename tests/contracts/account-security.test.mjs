@@ -1752,6 +1752,76 @@ test("removing a backup invalidates recovery already advanced to replacement-ema
   assert.equal((await f.accounts.get(f.alice.did)).email, f.alice.email);
 });
 
+async function backedUp(t) {
+  const f = await fixture(t);
+  await f.security.requestBackupEmail(f.actor, { email: "backup@example.com" });
+  await f.security.confirmBackupEmail(f.actor, {
+    email: "backup@example.com",
+    token: await f.token("backup@example.com"),
+  });
+  return f;
+}
+
+test("a takedown between asking for recovery and completing it refuses both recovery steps", async (t) => {
+  const f = await backedUp(t);
+  await f.security.requestRecovery({ email: "backup@example.com" });
+  const backupToken = await f.token("backup@example.com");
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+  await assert.rejects(
+    f.security.completeRecovery({
+      token: backupToken,
+      newEmail: "recovered@example.com",
+    }),
+    { error: "InvalidToken" },
+  );
+  assert.equal(await f.db.get("security:pending-email", f.alice.did), null);
+
+  // The same holds for a proof already advanced to the replacement email.
+  await f.accounts.storage.setTakedown(f.alice.did, null, false);
+  await f.security.requestRecovery({ email: "backup@example.com" });
+  await f.security.completeRecovery({
+    token: await f.token("backup@example.com"),
+    newEmail: "recovered@example.com",
+  });
+  const finalToken = await f.token("recovered@example.com");
+  await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+  await assert.rejects(
+    f.security.completeRecoveryEmail({ token: finalToken }),
+    {
+      error: "InvalidToken",
+    },
+  );
+  assert.equal((await f.accounts.get(f.alice.did)).email, f.alice.email);
+});
+
+test("a takedown that lands while a recovery proof is issued sends no proof, and a password reset still sends one", async (t) => {
+  const f = await backedUp(t);
+  const get = f.accounts.get.bind(f.accounts);
+  let reads = 0;
+  f.accounts.get = async (id) => {
+    const row = await get(id);
+    // The first read is the caller's; the takedown lands before issue() re-reads.
+    if (++reads === 1)
+      await f.accounts.storage.setTakedown(f.alice.did, "case-1", false);
+    return row;
+  };
+  const mailBefore = await f.db.get("outbox", "backup@example.com");
+  assert.deepEqual(
+    await f.security.requestRecovery({ email: "backup@example.com" }),
+    {},
+  );
+  f.accounts.get = get;
+  assert.deepEqual(await f.db.get("outbox", "backup@example.com"), mailBefore);
+  assert.equal(
+    (await f.db.list("security:challenges")).filter(
+      ({ value }) => value.purpose === "recovery-backup",
+    ).length,
+    0,
+  );
+  await f.security.requestPasswordReset({ email: f.alice.email });
+  assert.ok(await f.token(f.alice.email));
+});
+
 test("password reset works for passwordless accounts and revokes sessions; settings removal needs no current password", async (t) => {
   const f = await fixture(t);
   assert.deepEqual(

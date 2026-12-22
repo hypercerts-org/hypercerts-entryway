@@ -155,7 +155,10 @@ export function createSecurityPrimitives({
         !current ||
         current.did !== row.did ||
         current.email !== row.email ||
-        ["deleted", "provisioning", "departed"].includes(current.status)
+        ["deleted", "provisioning", "departed"].includes(current.status) ||
+        // A takedown that landed after the caller read the account ends
+        // recovery; password reset stays open.
+        (isTakenDown(current) && purpose.startsWith("recovery-"))
       )
         return false;
       const record = {

@@ -57,6 +57,7 @@ export async function readTakedown(
   if (
     !isRecord(raw) ||
     !isRecord(raw.subject) ||
+    raw.subject.$type !== "com.atproto.admin.defs#repoRef" ||
     raw.subject.did !== did ||
     !isRecord(raw.takedown) ||
     typeof raw.takedown.applied !== "boolean"

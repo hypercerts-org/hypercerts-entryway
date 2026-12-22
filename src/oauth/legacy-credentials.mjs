@@ -360,7 +360,12 @@ export async function createLegacy({
     };
   };
   const credentialScope = async (account, appPasswordId) => {
-    if (isTakenDown(account)) return LEGACY_SCOPES.takendown;
+    if (isTakenDown(account)) {
+      // Only the main password opens a takendown session, even when the
+      // takedown landed after the app password was verified.
+      if (appPasswordId) throw denied();
+      return LEGACY_SCOPES.takendown;
+    }
     if (!appPasswordId) return LEGACY_SCOPES.access;
     const app = (await appsFor(account.did)).find(
       ({ value }) => value.id === appPasswordId,

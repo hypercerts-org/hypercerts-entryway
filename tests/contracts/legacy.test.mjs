@@ -1367,6 +1367,28 @@ test("a sign-in that races the takedown gets no session", async (t) => {
   assert.deepEqual(await legacy.listSessions(alice.did), []);
 });
 
+test("an app-password sign-in that races the takedown gets no takendown session", async (t) => {
+  const { legacy, alice, accounts } = await fixture(t);
+  await legacy.setPassword(alice.did, PASSWORD);
+  const app = await legacy.createAppPassword(alice.did, { name: "phone" });
+  // The takedown lands after the app password was verified, before issuance.
+  const resourceFor = accounts.resourceFor;
+  accounts.resourceFor = async (row) => {
+    const resource = await resourceFor(row);
+    alice.takedownRef = "race";
+    return resource;
+  };
+  await assert.rejects(
+    legacy.createSession({
+      identifier: alice.did,
+      password: app.password,
+      allowTakendown: true,
+    }),
+    { status: 401, error: "AuthenticationRequired" },
+  );
+  assert.deepEqual(await legacy.listSessions(alice.did), []);
+});
+
 test("a taken-down account cannot create app passwords but can still reset its password", async (t) => {
   const { legacy, alice } = await fixture(t);
   alice.takedownRef = "case-1";

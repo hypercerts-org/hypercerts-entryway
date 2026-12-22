@@ -217,7 +217,7 @@ Telling the PDS about a takedown (see [Account takedown](data-custody.md#account
 
 - **Why it is not an external attempt.** The call is an absolute write (`applied` with a reference, or not applied) followed by a read that must match, so a lost reply, a repeat and a restart are all safe. Dispatching it as an attempt would leave an account locked after a lost reply until an operator approves recovery, which is the opposite of what a takedown needs. Key rotation uses the same pattern.
 - **Retries.** `takedown_sync_pending` stays set until a read matches. Each attempt adds a row to `authority_operations`, so after a failure a node skips that DID for five minutes.
-- **Limit.** A request that times out at Entryway but still reaches the PDS after a later reversal could take the account down there again; the next takedown or reversal corrects it. The window is the 15-second request limit. While another operation on the account waits for operator recovery, Entryway enforces the takedown but the PDS is told only after that recovery.
+- **Limit.** A request that times out at Entryway but still reaches the PDS after a later reversal could take the account down there again; the next takedown or reversal corrects it. The 15-second request limit only ends Entryway's wait; it does not bound when a delayed request lands, so the window has no fixed end. While another operation on the account waits for operator recovery, Entryway enforces the takedown but the PDS is told only after that recovery.
 
 ## Verification and limits
 

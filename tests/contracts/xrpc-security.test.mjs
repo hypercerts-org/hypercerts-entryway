@@ -630,6 +630,61 @@ test("a taken-down account's service token reaches only the three methods a migr
     );
 });
 
+// Every authenticated account route except the three a migration away needs.
+const takendownAuthenticatedRoutes = [
+  ["post", "server.requestEmailConfirmation"],
+  ["post", "server.confirmEmail"],
+  ["post", "server.requestEmailUpdate"],
+  ["post", "server.updateEmail"],
+  ["post", "server.activateAccount"],
+  ["post", "server.createAppPassword"],
+  ["post", "server.revokeAppPassword"],
+  ["post", "server.requestAccountDelete"],
+  ["post", "identity.submitPlcOperation"],
+  ["post", "identity.updateHandle"],
+  ["get", "server.checkAccountStatus"],
+  ["get", "server.listAppPasswords"],
+  ["get", "server.getAccountInviteCodes"],
+  ["get", "temp.checkSignupQueue"],
+];
+
+test("a taken-down account's service token and takendown session reach no other authenticated route", async (t) => {
+  const f = await fixture(t);
+  await f.legacy.setPassword(f.alice.did, PASSWORD_FOR_TAKEDOWN);
+  f.alice.takedownRef = "case-1";
+  const session = await f.legacy.createSession({
+    identifier: f.alice.did,
+    password: PASSWORD_FOR_TAKEDOWN,
+    allowTakendown: true,
+  });
+  for (const [method, name] of takendownAuthenticatedRoutes) {
+    const body = { name: "x", handle: "new.entryway.atmosbox.test" };
+    await assert.rejects(
+      f.invoke(name, {
+        method,
+        authorization: `Bearer ${await f.service(name)}`,
+        body,
+      }),
+      { status: 401, error: "AccountTakedown" },
+      `service token ${name}`,
+    );
+    await assert.rejects(
+      f.invoke(name, {
+        method,
+        authorization: `Bearer ${session.accessJwt}`,
+        body,
+      }),
+      { status: 401 },
+      `takendown session ${name}`,
+    );
+  }
+  assert.deepEqual(
+    (await f.legacy.listAppPasswords(f.alice.did)).passwords,
+    [],
+  );
+  assert.deepEqual(f.statusChanges, []);
+});
+
 test("a takendown session opens exactly the three migration methods and ends with the takedown", async (t) => {
   const f = await fixture(t, {
     protocolOperations: {

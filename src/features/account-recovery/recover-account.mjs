@@ -110,7 +110,10 @@ export function createAccountRecovery({
         {},
         async (proof) => {
           const backup = await authority.backupOwner(proof.email);
-          if (backup?.did !== proof.did)
+          if (
+            backup?.did !== proof.did ||
+            isTakenDown(await accounts.get(proof.did))
+          )
             throw fail(400, "InvalidToken", "Backup email is no longer valid");
           return authority.reservePendingEmail({
             did: proof.did,
@@ -148,7 +151,10 @@ export function createAccountRecovery({
             "Recovery request has expired or changed",
           );
         const backup = await authority.backupOwner(pending.backupEmail);
-        if (backup?.did !== proof.did)
+        if (
+          backup?.did !== proof.did ||
+          isTakenDown(await accounts.get(proof.did))
+        )
           throw fail(400, "InvalidToken", "Backup email is no longer valid");
         return changeEmailAuthority(proof.did, proof.email, { recovery: true });
       });

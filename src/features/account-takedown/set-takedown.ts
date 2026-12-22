@@ -1,4 +1,5 @@
 import { DomainError } from "../../accounts/errors.js";
+import { isTakenDown } from "../../accounts/takedown.js";
 import type { AccountRow } from "../../accounts/types.js";
 import type { AccountTransactor } from "../../database/accounts.port.js";
 import { HttpError } from "../../http/http-error.mjs";
@@ -61,7 +62,7 @@ const RETRY_AFTER_MS = 5 * 60_000;
 
 const stateOf = (row: AccountRow): TakedownState => ({
   did: row.did,
-  applied: row.takedownRef !== undefined,
+  applied: isTakenDown(row),
   ref: row.takedownRef ?? null,
   confirmed: row.takedownSyncPending !== true,
 });
@@ -121,7 +122,7 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
     await deps.db.transact(async () => {
       const row = await storage.getByDid(did);
       if (!row || row.status === "deleted") throw notFound();
-      const taken = row.takedownRef !== undefined;
+      const taken = isTakenDown(row);
       if (applied && row.status !== "active" && row.status !== "deactivated")
         throw new HttpError(
           409,
