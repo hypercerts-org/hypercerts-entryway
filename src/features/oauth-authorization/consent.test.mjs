@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
-
-const visibleText = (html) =>
-  html
-    .replace(/<!--.*?-->/gs, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/\s+/g, " ");
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 
 const render = (flow) =>
   createConsent({ flows: {} }).consentForm(
@@ -22,10 +17,10 @@ test("consent hides an untrusted client's declared name and prints its address",
     { clientName: "Bluesky" },
   ]) {
     const html = render({ clientId, ...extra });
-    assert.match(visibleText(html), /An application requests access\./);
+    assert.match(consentClientText(html), /An application requests access\./);
     assert.match(
-      visibleText(html),
-      /Application address: https:\/\/evil\.example\/c\.json\?a=1&amp;b=2/,
+      consentClientText(html),
+      /Application address: https:\/\/evil\.example\/c\.json\?a=1&b=2/,
     );
     assert.doesNotMatch(html, /Bluesky/);
   }
@@ -33,7 +28,7 @@ test("consent hides an untrusted client's declared name and prints its address",
 
 test("consent shows a trusted client's name with its address", () => {
   const clientId = "https://partner.example/c.json";
-  const named = visibleText(
+  const named = consentClientText(
     render({ clientId, client: { trusted: true, name: "Partner App" } }),
   );
   assert.match(named, /Partner App requests access\./);
@@ -42,13 +37,15 @@ test("consent shows a trusted client's name with its address", () => {
     /Application address: https:\/\/partner\.example\/c\.json/,
   );
   assert.match(
-    visibleText(render({ clientId, client: { trusted: true, name: "  " } })),
+    consentClientText(
+      render({ clientId, client: { trusted: true, name: "  " } }),
+    ),
     /An application requests access\./,
   );
 });
 
 test("consent describes a loopback client as an application on the device", () => {
-  const text = visibleText(
+  const text = consentClientText(
     render({
       clientId:
         "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%2F&scope=atproto",
@@ -58,15 +55,18 @@ test("consent describes a loopback client as an application on the device", () =
   assert.match(text, /An application on your device requests access\./);
   assert.match(
     text,
-    /http:\/\/localhost\/\?redirect_uri=http%3A%2F%2F127\.0\.0\.1%2F&amp;scope=atproto/,
+    /http:\/\/localhost\/\?redirect_uri=http%3A%2F%2F127\.0\.0\.1%2F&scope=atproto/,
   );
 });
 
 test("consent prints the parsed address and emphasizes the real host", () => {
   const homograph = render({ clientId: "https://b\u0455ky.app/c.json" });
-  assert.match(visibleText(homograph), /https:\/\/xn--bky-fhd\.app\/c\.json/);
+  assert.match(
+    consentClientText(homograph),
+    /https:\/\/xn--bky-fhd\.app\/c\.json/,
+  );
   const bidi = render({ clientId: "https://client.example/c.json?x=\u202E" });
-  assert.match(visibleText(bidi), /%E2%80%AE/);
+  assert.match(consentClientText(bidi), /%E2%80%AE/);
   assert.ok(!bidi.includes("\u202E"));
   const subdomain = render({
     clientId: "https://bsky.app.evil.example/https://bsky.app/c.json",
@@ -78,9 +78,9 @@ test("consent prints the parsed address and emphasizes the real host", () => {
 test("consent prints a very long client ID in full", () => {
   const path = `/${"a".repeat(3000)}`;
   assert.ok(
-    visibleText(render({ clientId: `https://client.example${path}` })).includes(
-      `client.example${path}`,
-    ),
+    consentClientText(
+      render({ clientId: `https://client.example${path}` }),
+    ).includes(`client.example${path}`),
   );
 });
 
@@ -260,8 +260,8 @@ test("consent identifies a nameless client and explains broad transitional acces
     { did: "did:plc:example", handle: "owner.example" },
   );
   assert.match(
-    visibleText(html),
-    /Application address: https:\/\/client\.example\/metadata\?x=1&amp;y=2/,
+    consentClientText(html),
+    /Application address: https:\/\/client\.example\/metadata\?x=1&y=2/,
   );
   assert.match(html, /transition:generic/);
   assert.match(html, /Create, update, and delete any repository records/);

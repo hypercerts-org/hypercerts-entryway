@@ -9,6 +9,7 @@ import { mountAuthorizationRoutes } from "../../../dist/src/features/oauth-autho
 import { authorizationRedirect } from "../../../dist/src/features/oauth-authorization/redirect.mjs";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
 import { maskEmail } from "../../../dist/src/features/email-login/page.mjs";
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
 
 const verifiedEmail = "owner@example.test";
@@ -1289,10 +1290,7 @@ for (const trusted of [false, true]) {
       did: hostedFirst.did,
       handle: "account-1.example.test",
     });
-    const text = html
-      .replace(/<!--.*?-->/gs, "")
-      .replace(/<[^>]+>/g, "")
-      .replace(/\s+/g, " ");
+    const text = consentClientText(html);
     assert.match(text, /Application address: client-id/);
     assert.equal(/Example Client requests access\./.test(text), trusted);
     assert.equal(html.includes("Example Client"), trusted);
