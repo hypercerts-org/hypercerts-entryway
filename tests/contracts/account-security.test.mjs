@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import { eq } from "drizzle-orm";
 import express from "express";
@@ -60,6 +60,36 @@ import { createOtpMessage } from "../../dist/src/mail/templates.js";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createAccountMigration } from "../../dist/src/features/pds-migration/move-between-pds.mjs";
+import { installProtocolConformance } from "../support/protocol-differences.mjs";
+
+// The HTTP test below mounts the real security operations behind these three
+// methods, so their answers must conform to the reference lexicons. The mount
+// also holds a stand-in for checkAccountStatus, which is not checked.
+const conformance = await installProtocolConformance(
+  express,
+  [
+    "com.atproto.server.requestEmailUpdate",
+    "com.atproto.server.updateEmail",
+    "com.atproto.server.confirmEmail",
+  ],
+  {
+    differences: new Map([
+      [
+        "com.atproto.server.requestEmailUpdate: undeclared error InsufficientScope (HTTP 403)",
+        "an app-password session is refused with 403 InsufficientScope; a stock server answers 400 InvalidToken",
+      ],
+      [
+        "com.atproto.server.updateEmail: undeclared error InsufficientScope (HTTP 403)",
+        "an app-password session is refused with 403 InsufficientScope; a stock server answers 400 InvalidToken",
+      ],
+    ]),
+  },
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+  assert.deepEqual(conformance.unused(), []);
+});
 
 async function fixture(
   t,

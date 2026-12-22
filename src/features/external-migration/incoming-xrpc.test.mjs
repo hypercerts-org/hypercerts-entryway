@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { after, test } from "node:test";
+import express from "express";
 import * as plc from "@did-plc/lib";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
@@ -19,6 +20,105 @@ import {
   parseArrivalRequest,
 } from "../../../dist/src/features/external-migration/arrival-request.js";
 import { createInvites } from "../../../dist/src/features/account-registration/invites.mjs";
+import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
+
+// The four methods are answered by the real incoming adapters here, so every
+// answer must conform to the reference lexicons. The refusals listed are the
+// ones this file reaches that no other file does.
+const conformance = await installProtocolConformance(
+  express,
+  [
+    "com.atproto.identity.submitPlcOperation",
+    "com.atproto.server.createAccount",
+    "com.atproto.server.refreshSession",
+    "com.atproto.server.activateAccount",
+  ],
+  {
+    differences: new Map([
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error AccountMismatch (HTTP 403)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error ArrivalDestinationChanged (HTTP 409)",
+        "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error ArrivalExpired (HTTP 409)",
+        "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error EmailNotAvailable (HTTP 409)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error HandleNotAvailable (HTTP 409)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error IdentityConflict (HTTP 409)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error InvalidPlcOperation (HTTP 400)",
+        "the handoff operation is refused under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error OperationConflict (HTTP 409)",
+        "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error OperationRecoveryRequired (HTTP 409)",
+        "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.identity.submitPlcOperation: undeclared error PdsLifecycleIneligible (HTTP 409)",
+        "the destination PDS's lifecycle state refuses new arrivals; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.activateAccount: undeclared error ExpiredToken (HTTP 400)",
+        "an arrival credential that expired or was revoked; the lexicon declares no error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error AccountMismatch (HTTP 403)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error AccountUnavailable (HTTP 502)",
+        "the destination PDS could not take the account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error ArrivalExpired (HTTP 409)",
+        "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error InvalidAccount (HTTP 400)",
+        "an account-rule refusal under Entryway's own name; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error OperationConflict (HTTP 409)",
+        "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error OperationLeaseLost (HTTP 409)",
+        "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error OperationRecoveryRequired (HTTP 409)",
+        "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error",
+      ],
+      [
+        "com.atproto.server.createAccount: undeclared error RequestFailed (HTTP 500)",
+        "an unexpected failure is reported without its cause",
+      ],
+    ]),
+  },
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+  assert.deepEqual(conformance.unused(), []);
+});
 
 const submitPath = "/xrpc/com.atproto.identity.submitPlcOperation";
 const createPath = "/xrpc/com.atproto.server.createAccount";

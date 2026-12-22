@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Lexicons, parseLexiconDoc } from "@atproto/lexicon";
 
 export const lexiconsDirectory = fileURLToPath(
@@ -41,16 +42,114 @@ const standardErrors = new Set([
   "InternalServerError",
 ]);
 
+/** What a stock XRPC server answers for a method without declaring it: the
+ * names its server library derives from the HTTP status. */
+export const stockServerErrors = new Set([
+  "InvalidRequest",
+  "AuthenticationRequired",
+  "Forbidden",
+  "RateLimitExceeded",
+  "InternalServerError",
+  "PayloadTooLarge",
+  "MethodNotImplemented",
+  "UpstreamFailure",
+  "NotEnoughResources",
+  "UpstreamTimeout",
+]);
+
+/**
+ * The `com.atproto` methods of the reference PDS this repository pins, read
+ * from the schemas that `@atproto/pds` ships compiled, so a bump of the PDS
+ * moves the contract. It answers like `Lexicons`: `getDef`,
+ * `assertValidXrpcParams`, `assertValidXrpcInput` and `assertValidXrpcOutput`.
+ * Only queries and procedures are loaded.
+ */
+export async function loadProtocolLexicons() {
+  const require = createRequire(import.meta.url);
+  const packageFile = require.resolve("@atproto/pds/package.json");
+  const { version } = JSON.parse(readFileSync(packageFile, "utf8"));
+  const directory = join(dirname(packageFile), "dist", "lexicons");
+  const methods = new Map();
+  const walk = async (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      else if (entry.name.endsWith(".defs.js")) {
+        const { main } = await import(pathToFileURL(path).href);
+        if (main?.type === "query" || main?.type === "procedure")
+          methods.set(main.nsid, main);
+      }
+    }
+  };
+  await walk(join(directory, "com", "atproto"));
+  const method = (nsid, ...types) => {
+    const main = methods.get(nsid);
+    if (!main || !types.includes(main.type))
+      throw new Error(`Lexicon not found: ${nsid}`);
+    return main;
+  };
+  const assertValid = (result) => {
+    if (!result.success) throw new Error(result.message);
+  };
+  return {
+    version,
+    nsids: [...methods.keys()].sort(),
+    getDef(nsid) {
+      const main = methods.get(nsid);
+      return (
+        main && {
+          type: main.type,
+          errors: (main.errors ?? []).map((name) => ({ name })),
+          output: main.output.encoding ? {} : undefined,
+        }
+      );
+    },
+    assertValidXrpcParams(nsid, query) {
+      const { parameters } = method(nsid, "query", "procedure");
+      const search = new URLSearchParams();
+      for (const [key, value] of Object.entries(query))
+        for (const one of [value].flat()) search.append(key, String(one));
+      assertValid(parameters.safeParse(parameters.fromURLSearchParams(search)));
+    },
+    assertValidXrpcInput(nsid, body) {
+      const { input } = method(nsid, "procedure");
+      if (input.encoding) assertValid(input.schema.safeParse(body));
+    },
+    assertValidXrpcOutput(nsid, body) {
+      const { output } = method(nsid, "query", "procedure");
+      if (output.encoding) assertValid(output.schema.safeParse(body));
+    },
+  };
+}
+
 /**
  * Checks the traffic of every Express app in this process against the
  * lexicons for as long as it is installed: a 200 answer's query parameters,
  * JSON body and output, and an error answer's name. A mismatch is recorded in
  * `violations` instead of thrown, so the test under observation still runs to
  * its own assertions. Call `restore` when the test file is done.
+ *
+ * `methods` selects what is checked: one entry or several, each either a full
+ * NSID or an NSID prefix ending in a dot. A method that declares no output is
+ * not made to answer an empty body, but one that answers a non-empty body is
+ * listed in `unlistedOutput`. An error name that the method does not declare
+ * is a violation unless `undeclaredErrors` has it.
  */
-export function installLexiconConformance(express, lexicons, prefix) {
+export function installLexiconConformance(
+  express,
+  lexicons,
+  methods,
+  { undeclaredErrors = standardErrors } = {},
+) {
+  const marker = "/xrpc/";
+  const selected = [methods].flat();
+  const isChecked = (nsid) =>
+    selected.some((entry) =>
+      entry.endsWith(".") ? nsid.startsWith(entry) : nsid === entry,
+    );
   const violations = [];
   const exercised = new Set();
+  const unlistedOutput = new Set();
   const original = express.response.json;
   const assertSuccess = (nsid, definition, req, body) => {
     exercised.add(nsid);
@@ -61,21 +160,22 @@ export function installLexiconConformance(express, lexicons, prefix) {
       lexicons.assertValidXrpcInput(nsid, input);
     }
     lexicons.assertValidXrpcOutput(nsid, body);
+    if (!definition.output && Object.keys(body ?? {}).length)
+      unlistedOutput.add(nsid);
   };
   const undeclaredError = (definition, status, body) =>
     status >= 400 &&
     typeof body?.error === "string" &&
-    !standardErrors.has(body.error) &&
+    !undeclaredErrors.has(body.error) &&
     !definition.errors?.some((error) => error.name === body.error)
       ? `undeclared error ${body.error} (HTTP ${status})`
       : null;
   express.response.json = function conformingJson(body) {
-    const marker = "/xrpc/";
     const path = this.req.originalUrl.split("?")[0];
-    if (path.startsWith(`${marker}${prefix}`)) {
-      const nsid = path.slice(marker.length);
-      const definition = lexicons.getDef(nsid);
+    const nsid = path.slice(marker.length);
+    if (path.startsWith(marker) && isChecked(nsid)) {
       try {
+        const definition = lexicons.getDef(nsid);
         let problem = null;
         if (definition?.type !== "query" && definition?.type !== "procedure")
           problem = "no lexicon";
@@ -94,6 +194,7 @@ export function installLexiconConformance(express, lexicons, prefix) {
   return {
     violations,
     exercised,
+    unlistedOutput,
     restore() {
       express.response.json = original;
     },

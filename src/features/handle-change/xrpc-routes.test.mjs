@@ -1,9 +1,30 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { once } from "node:events";
 import express from "express";
 import { mountHandleChangeXrpc } from "../../../dist/src/features/handle-change/xrpc-routes.mjs";
 import { requestFailureEvent } from "../../../dist/src/logging/request-event.js";
+import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
+
+// resolveHandle is answered by the real route handler here, so its answers
+// must conform to the reference lexicon.
+const conformance = await installProtocolConformance(
+  express,
+  "com.atproto.identity.resolveHandle",
+  {
+    differences: new Map([
+      [
+        "com.atproto.identity.resolveHandle: undeclared error RequestFailed (HTTP 500)",
+        "an unexpected failure is reported as RequestFailed without its cause; a stock server answers InternalServerError",
+      ],
+    ]),
+  },
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+  assert.deepEqual(conformance.unused(), []);
+});
 
 test("resolveHandle forwards a rejected reader through Express and serves the next request", async (t) => {
   const app = express();

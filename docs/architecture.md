@@ -347,7 +347,7 @@ An operator can take an account down at Entryway; the PDS follows and an import 
 
 ## PDS integration and fleet lifecycle
 
-Maintain a protocol matrix for every applicable Entryway hook and XRPC method recording the serving host, credential type, request and response schemas, error behavior, and side effects across PDS callbacks, handle resolution, account lifecycle, identity operations, and scope references. Reference PDS source and tests define the contract; endpoint presence alone does not establish conformance.
+Maintain a protocol matrix for every applicable Entryway hook and XRPC method recording the serving host, credential type, request and response schemas, error behavior, and side effects across PDS callbacks, handle resolution, account lifecycle, identity operations, and scope references. Reference PDS source and tests define the contract; endpoint presence alone does not establish conformance. `tests/contracts/protocol-lexicons.test.mjs` checks a success answer from every `com.atproto` method Entryway serves against the lexicons of the pinned PDS, and the refusals its tests reach. A refusal name the lexicon does not declare is listed with its reason in `tests/support/protocol-differences.mjs`, or in the test file that alone reaches it. Extra fields on a declared output are allowed by the lexicon and are not reported.
 
 ### Operator onboarding
 
