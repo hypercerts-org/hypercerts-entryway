@@ -14,7 +14,7 @@
   } = $props();
   // Older dates can carry an offset, so every one goes through Date.
   const scheduled = $derived.by(() => {
-    if (!deleteAfter) return undefined;
+    if (status !== "deactivated" || !deleteAfter) return undefined;
     const date = new Date(deleteAfter);
     return Number.isFinite(date.getTime())
       ? `${date.toISOString().replace("T", " ").slice(0, 16)} UTC`
@@ -25,7 +25,7 @@
 <section id="lifecycle" aria-labelledby="lifecycle-title">
   <h2 id="lifecycle-title">Account lifecycle</h2>
   <p>Status: {status}</p>
-  {#if status === "deactivated" && scheduled}
+  {#if scheduled}
     <p>
       This account will be deleted after <strong>{scheduled}</strong>, with its
       repository and blobs. To keep it, reactivate it before then.

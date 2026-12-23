@@ -42,17 +42,18 @@ export function createDeletionActions({ security, console, accounts }) {
   const codeStep = (
     res,
     { browser, accountContext, account, passwordEnabled },
-    { challengeId, when, error },
+    { challengeId, scheduled = false, when, error },
   ) =>
     page(
       res,
-      when ? "Confirm scheduled deletion" : "Confirm account deletion",
+      scheduled ? "Confirm scheduled deletion" : "Confirm account deletion",
       renderDeleteConfirmation({
         csrf: browser.csrf,
         did: accountContext.did,
         handle: account.handle,
         challengeId,
         passwordEnabled,
+        scheduled,
         ...(when ? { when } : {}),
         ...(error ? { error: error.message, errorField: error.field } : {}),
       }).body,
@@ -102,6 +103,7 @@ export function createDeletionActions({ security, console, accounts }) {
         { ...ctx, passwordEnabled: state.passwordEnabled },
         {
           challengeId: issued.challengeId,
+          scheduled: true,
           when: stamp(issued.deleteAfter),
         },
       );
@@ -128,13 +130,17 @@ export function createDeletionActions({ security, console, accounts }) {
         if (!retryable(error)) throw error;
         // A used code with a change waiting for recovery is not a wrong code.
         if (await accounts.ownership?.pendingExternal(account.did)) throw error;
-        const state = await security.summary(principal);
+        const [state, deleteAfter] = await Promise.all([
+          security.summary(principal),
+          security.scheduledDeletionDate?.(principal, challengeId),
+        ]);
         return codeStep(
           res,
           { ...ctx, passwordEnabled: state.passwordEnabled },
           {
             challengeId,
-            when: value("when"),
+            scheduled: true,
+            ...(deleteAfter ? { when: stamp(deleteAfter) } : {}),
             error: { ...retryMessages[error.error], status: error.status },
           },
         );

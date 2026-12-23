@@ -1,4 +1,9 @@
-import { createHmac, randomBytes, randomInt } from "node:crypto";
+import {
+  createHmac,
+  randomBytes,
+  randomInt,
+  timingSafeEqual,
+} from "node:crypto";
 import { HttpError } from "../http/http-error.mjs";
 import { z } from "zod";
 import { accountEmailSchema } from "./input-schema.js";
@@ -136,6 +141,20 @@ export function createSecurityPrimitives({
     createHmac("sha256", config.betterAuthSecret)
       .update(`${id}\0${purpose}\0${secret}`)
       .digest("hex");
+  const matchesProof = (challenge, token) => {
+    const [id, code, excess] = String(token ?? "").split(".");
+    if (!challenge || excess || id !== challenge.id) return false;
+    const expected = Buffer.from(String(challenge.hash ?? ""), "hex");
+    const candidate = Buffer.from(
+      digest(id, challenge.purpose, code ?? ""),
+      "hex",
+    );
+    return (
+      expected.length > 0 &&
+      expected.length === candidate.length &&
+      timingSafeEqual(expected, candidate)
+    );
+  };
   const issue = async (
     purpose,
     row,
@@ -156,9 +175,9 @@ export function createSecurityPrimitives({
         current.did !== row.did ||
         current.email !== row.email ||
         ["deleted", "provisioning", "departed"].includes(current.status) ||
-        // A takedown that landed after the caller read the account ends
-        // recovery; password reset stays open.
-        (isTakenDown(current) && purpose.startsWith("recovery-"))
+        // A takedown that landed after the caller read the account blocks every
+        // proof except password reset.
+        (isTakenDown(current) && purpose !== "password-reset")
       )
         return false;
       const record = {
@@ -408,6 +427,7 @@ export function createSecurityPrimitives({
     rate,
     issue,
     activeChallengeId,
+    matchesProof,
     consume,
     commitProof,
     revokeAccount,

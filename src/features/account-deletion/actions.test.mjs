@@ -13,7 +13,11 @@ const WHEN = "2027-01-22 10:15 UTC";
 
 function harness(security, { pending = false } = {}) {
   const actions = createDeletionActions({
-    security: { summary: async () => ({ passwordEnabled: true }), ...security },
+    security: {
+      summary: async () => ({ passwordEnabled: true }),
+      scheduledDeletionDate: async () => DUE,
+      ...security,
+    },
     console: { needed() {} },
     accounts: { ownership: { pendingExternal: async () => pending } },
   });
@@ -132,9 +136,40 @@ test("a failed entry shows the code step again and marks only the field it is ab
         name,
       );
     }
+    assert.ok(res.html.includes('action="/account/delete-later-confirm"'));
     assert.ok(res.html.includes('value="challenge-1"'));
     assert.ok(res.html.includes(`<strong>${WHEN}</strong>`));
     assert.ok(!res.html.includes("typed password"));
+  }
+});
+
+test("a failed retry never trusts a posted date or switches to immediate deletion", async () => {
+  for (const [body, storedDate, expectedText] of [
+    [
+      { ...confirmBody, when: "2020-01-01 00:00 UTC" },
+      DUE,
+      `<strong>${WHEN}</strong>`,
+    ],
+    [{ ...confirmBody, when: "" }, null, "the scheduled date"],
+  ]) {
+    const { run } = harness({
+      scheduledDeletionDate: async () => storedDate,
+      scheduleDeletion: async () => {
+        throw new HttpError(
+          400,
+          "InvalidToken",
+          "Invalid or already used token",
+        );
+      },
+    });
+    const res = await run("delete-later-confirm", body);
+    assert.equal(res.statusCode, 400);
+    assert.ok(res.html.includes('action="/account/delete-later-confirm"'));
+    assert.ok(!res.html.includes('action="/account/delete-confirm"'));
+    assert.ok(res.html.includes("Schedule deletion"));
+    assert.ok(!res.html.includes("Permanently delete account"));
+    assert.ok(res.html.includes(expectedText));
+    assert.ok(!res.html.includes("2020-01-01"));
   }
 });
 
@@ -197,7 +232,15 @@ test("the lifecycle panel shows a scheduled date only for a deactivated account"
       delays: [7, 30, 90],
     }).body;
   assert.ok(panel("deactivated", DUE).includes(`<strong>${WHEN}</strong>`));
+  assert.ok(
+    panel("deactivated", DUE).includes(
+      "The new date replaces the current one.",
+    ),
+  );
   assert.ok(!panel("active", DUE).includes(WHEN));
+  assert.ok(
+    !panel("active", DUE).includes("The new date replaces the current one."),
+  );
   assert.ok(!panel("deactivated", undefined).includes("will be deleted after"));
 });
 

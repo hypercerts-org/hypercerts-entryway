@@ -3,14 +3,14 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import express from "express";
 import { exportJWK, generateKeyPair } from "jose";
-import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
-import { createApprovedOAuthToken } from "../../../tests/support/approved-oauth-token.mjs";
-import { createOAuth } from "../../../dist/src/features/oauth-authorization/provider.mjs";
-import { createAccountAccess } from "../../../dist/src/accounts/account-access.mjs";
-import { createAccountSecurity } from "../../../dist/src/compose-account-security.mjs";
-import { createMailOutbox } from "../../../dist/src/database/drizzle/mail-outbox.js";
-import { createMailFeature } from "../../../dist/src/mail/create-mail.js";
-import { createLegacy } from "../../../dist/src/oauth/legacy-credentials.mjs";
+import { fixture, alice } from "../support/account-fixture.mjs";
+import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
+import { createOAuth } from "../../dist/src/features/oauth-authorization/provider.mjs";
+import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs";
+import { createAccountSecurity } from "../../dist/src/compose-account-security.mjs";
+import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
+import { createMailFeature } from "../../dist/src/mail/create-mail.js";
+import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 
 const PASSWORD = "the main password";
 
@@ -326,6 +326,54 @@ test("the recovery journal commits in the same transaction as code consumption",
   assert.ok(challengeTx > 0, "Expected challenge consumption in a transaction");
   assert.equal(pendingJournalTx, challengeTx);
   assert.equal((await row(s)).deleteAfter, request.deleteAfter);
+});
+
+test("an interruption after confirmation before PDS dispatch stays pending and reconciles", async (t) => {
+  const s = await setup(t);
+  const request = await s.security.requestScheduledDeletion(s.actor, {
+    days: 30,
+  });
+  const token = `${request.challengeId}.${s.otp(s.mails[0])}`;
+  const dispatch = s.accounts.ownership.dispatch;
+  let stopped = false;
+  s.accounts.ownership.dispatch = async (...args) => {
+    if (!stopped && args[0].step === "com.atproto.admin.updateSubjectStatus") {
+      stopped = true;
+      throw new Error("Host unavailable before dispatch");
+    }
+    return dispatch(...args);
+  };
+  await assert.rejects(
+    s.security.scheduleDeletion(s.actor, { token, password: PASSWORD }),
+    /Host unavailable before dispatch/,
+  );
+  assert.equal((await row(s)).status, "active");
+  assert.equal((await row(s)).deleteAfter, undefined);
+
+  const reconciled = await s.accounts.reconcile();
+  assert.equal(reconciled[0]?.status, "complete");
+  const current = await row(s);
+  assert.equal(current.status, "deactivated");
+  assert.equal(current.deleteAfter, request.deleteAfter);
+});
+
+test("resubmitting the challenge with a wrong code after success is refused", async (t) => {
+  const s = await setup(t);
+  const request = await s.security.requestScheduledDeletion(s.actor, {
+    days: 7,
+  });
+  const code = s.otp(s.mails[0]);
+  await s.security.scheduleDeletion(s.actor, {
+    token: `${request.challengeId}.${code}`,
+    password: PASSWORD,
+  });
+  await assert.rejects(
+    s.security.scheduleDeletion(s.actor, {
+      token: `${request.challengeId}.${wrongCode(code)}`,
+      password: PASSWORD,
+    }),
+    { error: "InvalidToken" },
+  );
 });
 
 test("a plain deactivation never revives an old date and is not deleted", async (t) => {

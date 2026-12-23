@@ -35,8 +35,7 @@ export function mountAccountUi(context) {
     renderRecentLogin,
     renderAccountError,
   });
-  const revokeApps = (did) => revokeAppAccess(context, did);
-  const dependencies = { ...context, console, revokeApps };
+  const dependencies = { ...context, console };
   mountAccountSettingsPage({
     ...dependencies,
     loadConnections: (req, did, view) =>
@@ -89,17 +88,23 @@ export function mountAccountUi(context) {
         recoveryRequired,
       }).body,
   });
-  console.mountActions(createAccountSettingsActions(dependencies), {
-    "backup-request": "&view=account#recovery",
-    "backup-confirm": "&view=account#recovery",
-    "backup-remove": "&view=account#recovery",
-    "email-request": "&view=account#identity",
-    "email-update": "&view=account#identity",
-    "email-confirm": "&view=account#identity",
-    "password-set": "&view=account#passwords",
-    "password-remove": "&view=account#passwords",
-    status: "&view=account#lifecycle",
-  });
+  console.mountActions(
+    createAccountSettingsActions({
+      ...dependencies,
+      revokeApps: (did) => revokeAppAccess(context, did),
+    }),
+    {
+      "backup-request": "&view=account#recovery",
+      "backup-confirm": "&view=account#recovery",
+      "backup-remove": "&view=account#recovery",
+      "email-request": "&view=account#identity",
+      "email-update": "&view=account#identity",
+      "email-confirm": "&view=account#identity",
+      "password-set": "&view=account#passwords",
+      "password-remove": "&view=account#passwords",
+      status: "&view=account#lifecycle",
+    },
+  );
   console.mountActions(createConnectedAppsActions(dependencies), {
     revoke: "&view=apps#applications",
     "grant-revoke": "&view=apps#applications",

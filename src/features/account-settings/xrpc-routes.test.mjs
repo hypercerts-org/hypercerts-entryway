@@ -48,12 +48,14 @@ test("no credential schedules a deletion through deactivateAccount", async () =>
   ])
     for (const deleteAfter of [past, future]) {
       const { deactivate, statusCalls, revoked } = mounted();
+      const expectedMessage =
+        'Deletion is scheduled in account settings, with a code sent by email. Sign in at https://entryway.example/account and open Account, then "Account status and deletion". To deactivate only, leave out deleteAfter';
       await assert.rejects(
         deactivate({ auth, body: { deleteAfter } }, account),
         (error) =>
           error.status === 400 &&
           error.error === "InvalidRequest" &&
-          error.message.includes("https://entryway.example/account"),
+          error.message === expectedMessage,
       );
       assert.deepEqual(statusCalls, []);
       assert.deepEqual(revoked, []);

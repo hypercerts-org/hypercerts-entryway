@@ -34,7 +34,7 @@ export function mountAccountSettingsXrpc({
     authenticatedRoute("post", `server.${name}`, async (req, a) => {
       // A token never schedules a deletion. The user chooses the date in
       // account settings and confirms it with a code sent by email.
-      if (req.body?.deleteAfter !== undefined)
+      if (status === "deactivated" && req.body?.deleteAfter !== undefined)
         throw new HttpError(
           400,
           "InvalidRequest",

@@ -5,6 +5,7 @@
     handle,
     challengeId,
     passwordEnabled,
+    scheduled = false,
     when,
     error,
     errorField,
@@ -14,6 +15,7 @@
     handle: string;
     challengeId: string;
     passwordEnabled: boolean;
+    scheduled?: boolean;
     when?: string;
     error?: string;
     errorField?: "token" | "password";
@@ -22,13 +24,13 @@
 
 <p>Selected account: <strong>{handle}</strong> (<code>{did}</code>)</p>
 {#if error}<p role="alert" id="deletion-error">{error}</p>{/if}
-{#if when}
+{#if scheduled}
   <p role="status">
     A code was sent to your primary email. When you enter it, the account is
     deactivated and connected apps are signed out. The code expires in ten
     minutes. The account will be deleted after
-    <strong>{when}</strong>, with its repository and blobs. Until then you can
-    keep it by reactivating it.
+    {#if when}<strong>{when}</strong>{:else}the scheduled date{/if}, with its
+    repository and blobs. Until then you can keep it by reactivating it.
   </p>
 {:else}
   <p role="status">
@@ -38,7 +40,9 @@
 {/if}
 <form
   method="post"
-  action={when ? "/account/delete-later-confirm" : "/account/delete-confirm"}
+  action={scheduled
+    ? "/account/delete-later-confirm"
+    : "/account/delete-confirm"}
 >
   <input type="hidden" name="csrf" value={csrf} /><input
     type="hidden"
@@ -48,7 +52,7 @@
     type="hidden"
     name="challengeId"
     value={challengeId}
-  />{#if when}<input type="hidden" name="when" value={when} />{/if}
+  />
   <label>
     Deletion code<input
       name="token"
@@ -74,7 +78,7 @@
       />
     </label>{/if}
   <button type="submit">
-    {when ? "Schedule deletion" : "Permanently delete account"}
+    {scheduled ? "Schedule deletion" : "Permanently delete account"}
   </button>
 </form>
 <a href={`/account?did=${encodeURIComponent(did)}&view=account#lifecycle`}>

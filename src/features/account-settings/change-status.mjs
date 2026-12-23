@@ -8,6 +8,7 @@ export function createStatusChange({
   serialized,
   assertNoMigration,
   admin,
+  ownership,
 }) {
   // `confirm` re-checks request authority under the account's lock, after
   // the row is read and before the PDS or the row changes. Callers that
@@ -41,6 +42,11 @@ export function createStatusChange({
         let recorded = false;
         const recordPending = async () => {
           await journal(op);
+          await ownership?.checkpoint("pds-pending", {
+            did,
+            status,
+            deleteAfter: deleteAfter ?? null,
+          });
           recorded = true;
         };
         if (confirm && !(await confirm(recordPending)))
@@ -49,7 +55,7 @@ export function createStatusChange({
             "InvalidToken",
             "Token no longer authorizes this account",
           );
-        if (!recorded) await journal(op);
+        if (!recorded) await db.transact(recordPending);
         await admin(row, "com.atproto.admin.updateSubjectStatus", {
           subject: { $type: "com.atproto.admin.defs#repoRef", did },
           deactivated: { applied: status === "deactivated" },

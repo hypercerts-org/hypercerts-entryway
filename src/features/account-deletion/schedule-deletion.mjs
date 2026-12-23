@@ -15,8 +15,22 @@ export function createScheduledDeletion({
   oauth,
   legacy,
 }) {
-  const { principal, issue, commitProof, currentPassword } = proofs;
+  const { principal, issue, commitProof, currentPassword, matchesProof } =
+    proofs;
   return {
+    async scheduledDeletionDate(actor, challengeId) {
+      const row = await principal(actor);
+      const challenge = challengeId
+        ? await db.get("security:challenges", String(challengeId))
+        : null;
+      if (
+        challenge?.purpose !== PURPOSE ||
+        challenge.did !== row.did ||
+        typeof challenge.data?.deleteAfter !== "string"
+      )
+        return null;
+      return challenge.data.deleteAfter;
+    },
     async requestScheduledDeletion(actor, { days }) {
       const row = await principal(actor);
       if (!DELETION_DELAYS.includes(days))
@@ -56,10 +70,11 @@ export function createScheduledDeletion({
           db.get("security:challenges", challenge.id),
           accounts.get(row.did),
         ]);
-        return (
+        return Boolean(
           used?.consumedAt &&
-          current.status === "deactivated" &&
-          current.deleteAfter === deleteAfter
+          matchesProof(used, token) &&
+          current?.status === "deactivated" &&
+          current.deleteAfter === deleteAfter,
         );
       };
       if (await saved()) return { deleteAfter };
