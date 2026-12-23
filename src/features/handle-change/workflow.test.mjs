@@ -391,6 +391,66 @@ test("a change the PDS already applied is finished by reconciliation after the c
   assert.equal(signed.length, 0);
 });
 
+test("an interrupted PDS write when the DID document already names the domain stays pending and recovers without re-proving", async (t) => {
+  let loseResponse = true;
+  let f;
+  f = await fixture(t, ({ method, body }) => {
+    if (method === "com.atproto.admin.updateAccountHandle" && loseResponse) {
+      loseResponse = false;
+      // The PDS applied the handle before the response was lost.
+      f.remote.get(body.did).handle = body.handle;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+  });
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const key = await Secp256k1Keypair.import(f.config.plcRotationKeyHex);
+  await f.accounts.plcClient.sendOperation(
+    row.did,
+    await plc.updateHandleOp(f.plcHeads.get(row.did), key, ownDomain),
+  );
+  const signed = trackSigning(f);
+  await assert.rejects(f.accounts.updateHandle(row.did, ownDomain));
+
+  // Entryway saved durable pending state before sending the PDS update.
+  assert.equal((await operation(f, row.did)).phase, "pds-pending");
+  assert.ok(await f.accounts.ownership.pendingExternal(row.did));
+  assert.equal((await f.accounts.get(row.did)).handle, ownDomain);
+
+  // Even after the domain stops answering, recovery observes the PDS and finishes.
+  f.domains.records.delete(ownDomain);
+  await f.recover(row.did);
+  assert.equal((await f.accounts.reconcile())[0].status, "complete");
+  assert.equal((await operation(f, row.did)).phase, "complete");
+  assert.equal(f.remote.get(row.did).handle, ownDomain);
+  assert.equal(await f.accounts.storage.getHandleClaim(alice.handle), null);
+  assert.equal(signed.length, 0);
+  assert.deepEqual(f.domains.lookups, [ownDomain]);
+});
+
+test("lease loss during own-domain lookup aborts before probing the PDS", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const before = f.calls.length;
+  const assertActive = f.accounts.ownership.assertActive;
+  let checkedAfterLookup = false;
+  f.accounts.ownership.assertActive = async () => {
+    if (f.domains.lookups.includes(ownDomain)) {
+      checkedAfterLookup = true;
+      throw Object.assign(new Error("Lease lost"), {
+        code: "OperationLeaseLost",
+      });
+    }
+    return assertActive();
+  };
+  await assert.rejects(f.accounts.updateHandle(row.did, ownDomain), {
+    code: "OperationLeaseLost",
+  });
+  assert.equal(checkedAfterLookup, true);
+  assert.equal(f.calls.length, before);
+});
+
 test("a change stopped before signing leaves no claim even when nothing can release one", async (t) => {
   const f = await fixture(t);
   const row = await f.accounts.create(alice);

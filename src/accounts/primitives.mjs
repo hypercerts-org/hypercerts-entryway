@@ -90,6 +90,10 @@ export function createAccountPrimitives({
         "AccountUnavailable",
         "The saved data server is unavailable",
       );
+    const basicCredentials = Buffer.from(
+      `admin:${credentials.adminPassword}`,
+    ).toString("base64");
+    const authorization = `Basic ${basicCredentials}`;
     const call = async (method, input) => {
       await pdsFor(row);
       return registryXrpc(
@@ -101,10 +105,6 @@ export function createAccountPrimitives({
         registryTransport,
       );
     };
-    const basicCredentials = Buffer.from(
-      `admin:${credentials.adminPassword}`,
-    ).toString("base64");
-    const authorization = `Basic ${basicCredentials}`;
     return { p, call };
   };
   const admin = async (row, nsid, body, { previousHandle } = {}) => {
@@ -211,7 +211,7 @@ export function createAccountPrimitives({
     )
       throw new HttpError(409, "HandleNotAvailable", "This handle is reserved");
   };
-  const validateHandle = async (handle, did, { ownDomain = false } = {}) => {
+  const assertHandleSyntax = (handle) => {
     if (typeof handle !== "string")
       throw new HttpError(400, "InvalidHandle", "Invalid handle");
     if (config.publicHandles && !config.publicHandles.includes(handle))
@@ -227,6 +227,37 @@ export function createAccountPrimitives({
     } catch {
       throw new HttpError(400, "InvalidHandle", "Invalid handle");
     }
+  };
+  const assertUnclaimedHandlePolicy = (
+    handle,
+    domains,
+    { hosted, ownDomain },
+  ) => {
+    if (!hosted && !ownDomain)
+      throw new HttpError(
+        400,
+        "InvalidHandle",
+        "This service does not host that handle domain",
+      );
+    if (!hosted && !isValidTld(handle))
+      throw new HttpError(
+        400,
+        "InvalidHandle",
+        "This top-level domain cannot be used in a handle",
+      );
+    if (!hosted) return;
+    try {
+      validateHostedHandle(handle, domains);
+    } catch {
+      throw new HttpError(
+        400,
+        "InvalidHandle",
+        "Hosted handle labels must contain 3 to 18 characters",
+      );
+    }
+  };
+  const validateHandle = async (handle, did, { ownDomain = false } = {}) => {
+    assertHandleSyntax(handle);
     const claim = await storage.getHandleClaim(handle);
     // One snapshot serves both checks, so the hosted-domain and reservation
     // decisions cannot see different lists.
@@ -235,31 +266,8 @@ export function createAccountPrimitives({
     const claimed = Boolean(did) && claim === did;
     // A handle this DID already holds was admitted earlier. Changing the domain
     // list must not strand it or a pending change that has claimed it.
-    if (!claimed) {
-      if (!hosted && !ownDomain)
-        throw new HttpError(
-          400,
-          "InvalidHandle",
-          "This service does not host that handle domain",
-        );
-      if (!hosted && !isValidTld(handle))
-        throw new HttpError(
-          400,
-          "InvalidHandle",
-          "This top-level domain cannot be used in a handle",
-        );
-      if (hosted) {
-        try {
-          validateHostedHandle(handle, domains);
-        } catch {
-          throw new HttpError(
-            400,
-            "InvalidHandle",
-            "Hosted handle labels must contain 3 to 18 characters",
-          );
-        }
-      }
-    }
+    if (!claimed)
+      assertUnclaimedHandlePolicy(handle, domains, { hosted, ownDomain });
     await assertHandleNotReserved(handle, did, claim, domains);
     if (claim && claim !== did)
       throw new HttpError(
@@ -285,15 +293,17 @@ export function createAccountPrimitives({
       );
   };
   /** Everything that must hold before a domain handle is signed: the domain names
-   * the account, for Entryway and for its PDS. The PDS makes its own lookup and
-   * compares the DID document last. Normally the document cannot name the handle
-   * yet, and that one refusal means the PDS will accept it once it is published:
-   * the answer is `false`. When the document already names the handle the PDS
-   * applies the change itself and answers 200: the answer is `true`, and the
-   * caller must carry the change through at Entryway. */
-  const proveOwnDomain = async (row, handle) => {
+   * the account, for Entryway and for its PDS. When `probePds` is true, the PDS
+   * makes its own lookup and compares the DID document last. Normally the
+   * document cannot name the handle yet, and that one refusal means the PDS will
+   * accept it once it is published: the answer is `false`. When the document
+   * already names the handle before the probe, callers pass `probePds: false` so
+   * the PDS write runs only after Entryway records durable pending state. */
+  const proveOwnDomain = async (row, handle, { probePds = true } = {}) => {
     await rateLimit(`own-domain:${row.did}`, 10, 300_000);
     await assertDomainNames(handle, row.did);
+    await ownership.assertActive();
+    if (!probePds) return false;
     const { call } = await pdsAdmin(row);
     try {
       await call("com.atproto.admin.updateAccountHandle", {
@@ -302,6 +312,11 @@ export function createAccountPrimitives({
       });
       return true;
     } catch (error) {
+      if (
+        (error instanceof HttpError && error.status === 409) ||
+        error?.code === "PdsTargetNotAllowed"
+      )
+        throw error;
       if (error.status !== 400)
         throw new HttpError(
           503,
@@ -324,6 +339,15 @@ export function createAccountPrimitives({
     const { hosted, claimed } = await validateHandle(handle, did, {
       ownDomain: true,
     });
+    if (
+      storage.hasForeignHandleReservation &&
+      (await storage.hasForeignHandleReservation(handle, did))
+    )
+      throw new HttpError(
+        409,
+        "HandleNotAvailable",
+        "This handle is already reserved",
+      );
     if (!hosted && !claimed) await assertDomainNames(handle, did);
   };
   const serialized = (

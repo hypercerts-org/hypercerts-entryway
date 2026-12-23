@@ -462,8 +462,33 @@ export function createAccountStorage(
       throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
     return existing;
   };
-  const assertHandleReservable = async (handle: string, did: string) => {
-    await claimableHandle(handle.trim().toLowerCase(), did);
+  const assertHandleReservable = async (handle: string, did: string) =>
+    db.transact(async () => {
+      assertNotDeparted((await accountByDid(did))?.status);
+      await claimableHandle(handle.trim().toLowerCase(), did);
+    });
+  const hasForeignHandleReservation = async (handle: string, did: string) => {
+    const normalized = handle.trim().toLowerCase();
+    const [arrival, external] = await Promise.all([
+      one(
+        "arrivals",
+        and(
+          eq(t.arrivals.active, 1),
+          isNotNull(t.arrivals.did_root),
+          eq(sql`lower(${t.arrivals.handle})`, normalized),
+          ne(t.arrivals.did, did),
+        )!,
+      ),
+      one(
+        "migration_reservations",
+        and(
+          eq(sql`lower(${t.migration_reservations.handle})`, normalized),
+          ne(t.migration_reservations.state, "complete"),
+          ne(t.migration_reservations.did, did),
+        )!,
+      ),
+    ]);
+    return Boolean(arrival || external);
   };
   const reserveHandle = async (handle: string, did: string) =>
     db.transact(async () => {
@@ -855,6 +880,7 @@ export function createAccountStorage(
     listEmailClaims,
     getEmailClaim,
     getHandleClaim,
+    hasForeignHandleReservation,
     getVerifiedBinding,
     getVerifiedOwner,
     listExternalReservationsByEmail,

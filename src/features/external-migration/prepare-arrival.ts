@@ -47,6 +47,15 @@ export type PrepareArrivalInput = {
   retireRotationKeys?: string[];
 };
 
+function operationPending(existing: { operationId: string; version: number }) {
+  const pending = new DomainError(
+    "OperationPending",
+    409,
+    "An incoming migration is already pending",
+  );
+  return Object.assign(pending, { existing });
+}
+
 export function createIncomingPreparation({
   arrivals,
   authentication,
@@ -115,17 +124,6 @@ export function createIncomingPreparation({
       throw error;
     }
   };
-  function operationPending(existing: {
-    operationId: string;
-    version: number;
-  }) {
-    const pending = new DomainError(
-      "OperationPending",
-      409,
-      "An incoming migration is already pending",
-    );
-    return Object.assign(pending, { existing });
-  }
   /** Only after the full proof sequence. When the SAME saved user's own claimed
    * arrival holds the DID (`OperationPending`), the refusal also carries that
    * arrival's operation ID and version so a lost response can be continued.

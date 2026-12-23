@@ -230,12 +230,13 @@ test("a domain Entryway cannot sign for is refused before the PDS is asked", asy
 // Arriving accounts (migrating in from another host) meet the same rules.
 
 const arriver = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-const arrivalRules = (claim) =>
+const arrivalRules = (claim, { foreignReservation = false } = {}) =>
   createAccountPrimitives({
     config: {},
     storage: {
       getHandleClaim: async () => claim,
       getByHandle: async () => null,
+      hasForeignHandleReservation: async () => foreignReservation,
     },
     handleDomains: async () => [".example.test"],
     reservedHandles: async () => [],
@@ -259,10 +260,16 @@ test("an arriving account asks no domain about a hosted handle or one it holds",
 });
 
 test("an arriving account cannot take a handle another DID holds", async () => {
+  const looked = world.domains.lookups.length;
   await assert.rejects(
     arrivalRules("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb")(own("taken"), arriver),
     { status: 409, error: "HandleNotAvailable" },
   );
+  await assert.rejects(
+    arrivalRules(null, { foreignReservation: true })(own("reserved"), arriver),
+    { status: 409, error: "HandleNotAvailable" },
+  );
+  assert.equal(world.domains.lookups.length, looked);
 });
 
 test("an arriving user's own claimed arrival is returned before the handle is checked", async () => {

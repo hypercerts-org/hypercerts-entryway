@@ -36,7 +36,11 @@ interface Context {
     options?: { ownDomain?: boolean },
   ): Promise<{ hosted: boolean }>;
   /** True when the PDS already applied the handle, as the DID document names it. */
-  proveOwnDomain(row: AccountRow, handle: string): Promise<boolean>;
+  proveOwnDomain(
+    row: AccountRow,
+    handle: string,
+    options?: { probePds?: boolean },
+  ): Promise<boolean>;
   journal(operation: HandleOperation): Promise<void>;
   serialized<T>(
     did: string,
@@ -79,6 +83,12 @@ export function createHandleChange({
   plcSigner,
   ownership,
 }: Context) {
+  const authorityNotDelegated = () =>
+    new HttpError(
+      409,
+      "AuthorityNotDelegated",
+      "This entryway cannot sign identity changes for this account until its PLC rotation key is added",
+    );
   const changesHandle = (row: AccountRow | null): row is AccountRow =>
     row?.status === "active" || row?.status === "deactivated";
   const loadEligibleChange = async (did: string, handle: string) => {
@@ -106,21 +116,25 @@ export function createHandleChange({
     // A pending change was proven before it was signed.
     const resumed = existingOp !== null && existingOp.phase !== "complete";
     let pdsApplied = false;
+    let docNamesHandle = false;
     if (!hosted && !resumed && row.handle !== handle) {
-      // The PDS probe can change the PDS, so Entryway must be able to finish.
+      // Confirm delegation before contacting the domain or PDS.
       const last = await plcClient.getLastOp(did);
-      if (
-        last.type === "plc_tombstone" ||
-        !normalizeOp(last).rotationKeys.includes(plcSigner.publicKey())
-      )
-        throw new HttpError(
-          409,
-          "AuthorityNotDelegated",
-          "This entryway cannot sign identity changes for this account until its PLC rotation key is added",
-        );
-      pdsApplied = await proveOwnDomain(row, handle);
+      if (last.type === "plc_tombstone") throw authorityNotDelegated();
+      const normalized = normalizeOp(last);
+      if (!normalized.rotationKeys.includes(plcSigner.publicKey()))
+        throw authorityNotDelegated();
+      // When the DID document already names the handle, skip the unjournaled
+      // PDS probe and commit durable pending state before dispatching the PDS
+      // handle update so interrupted calls can recover automatically.
+      docNamesHandle =
+        normalized.alsoKnownAs.find((alias) => alias.startsWith("at://")) ===
+        `at://${handle}`;
+      pdsApplied = await proveOwnDomain(row, handle, {
+        probePds: !docNamesHandle,
+      });
     }
-    return { row, existingOp, pdsApplied };
+    return { row, existingOp, pdsApplied, docNamesHandle };
   };
   const completePdsUpdate = async (row: AccountRow, op: HandleOperation) => {
     const { did, handle } = op;
@@ -224,18 +238,14 @@ export function createHandleChange({
       return await signing;
     } catch (error: unknown) {
       if (error instanceof PlcError && error.code === "AuthorityNotDelegated")
-        throw new HttpError(
-          409,
-          "AuthorityNotDelegated",
-          "This entryway cannot sign identity changes for this account until its PLC rotation key is added",
-        );
+        throw authorityNotDelegated();
       throw error;
     }
   }
   const commitLocalHandle = async (
     row: AccountRow,
     op: HandleOperation,
-    reserve = false,
+    { reserveHandle = false }: { reserveHandle?: boolean } = {},
   ) => {
     const { did, handle } = op;
     let refreshPending = false;
@@ -256,12 +266,13 @@ export function createHandleChange({
     // Commit authority with its pending callback so recovery can finish PDS sync.
     row.handle = handle;
     await db.transact(async () => {
-      if (reserve) await claimHandle(handle, did);
+      if (reserveHandle) await claimHandle(handle, did);
       await save(row);
       await journal({ ...op, phase: "pds-pending" });
       // Without a signed change to checkpoint, this is what marks the operation
       // pending, so reconciliation finishes the PDS callback after a stop.
-      if (reserve) await ownership.checkpoint("pds-pending", { did, handle });
+      if (reserveHandle)
+        await ownership.checkpoint("pds-pending", { did, handle });
       // Recovery must retain the deferred observation whenever the handle commits.
       if (refreshPending)
         await db.set("custody:refresh-pending", did, {
@@ -276,10 +287,8 @@ export function createHandleChange({
     return serialized(
       did,
       async () => {
-        const { row, existingOp, pdsApplied } = await loadEligibleChange(
-          did,
-          handle,
-        );
+        const { row, existingOp, pdsApplied, docNamesHandle } =
+          await loadEligibleChange(did, handle);
         if (row.handle === handle) {
           const pendingOp = (await db.get(
             "operations",
@@ -288,31 +297,31 @@ export function createHandleChange({
           // Local authority can already match while the PDS callback is pending.
           if (pendingOp?.phase === "pds-pending")
             await completePdsUpdate(row, pendingOp);
-          return row;
-        }
-        const op: HandleOperation =
-          existingOp?.phase === "plc-pending"
-            ? existingOp
-            : {
-                id: `handle:${did}`,
-                kind: "handle",
-                did,
-                handle,
-                previousHandle: row.handle,
-                phase: "plc-pending",
-                at: new Date(),
-              };
-        if (pdsApplied) {
-          // The DID document already names the handle and the PDS applied it:
-          // nothing is left to sign or publish, only Entryway's own record.
-          await commitLocalHandle(row, op, true);
+        } else {
+          const skipPlc = docNamesHandle || pdsApplied;
+          const op: HandleOperation =
+            existingOp?.phase === "plc-pending"
+              ? existingOp
+              : {
+                  id: `handle:${did}`,
+                  kind: "handle",
+                  did,
+                  handle,
+                  previousHandle: row.handle,
+                  phase: skipPlc ? "pds-pending" : "plc-pending",
+                  at: new Date(),
+                };
+          if (skipPlc) {
+            // The DID document already names the handle: nothing is left to
+            // sign or publish, only Entryway's own record and PDS sync.
+            await commitLocalHandle(row, op, { reserveHandle: true });
+          } else {
+            const signed = await prepareSignedIntent(row, op);
+            await publishSignedIntent(signed);
+            await commitLocalHandle(row, op);
+          }
           await completePdsUpdate(row, op);
-          return row;
         }
-        const signed = await prepareSignedIntent(row, op);
-        await publishSignedIntent(signed);
-        await commitLocalHandle(row, op);
-        await completePdsUpdate(row, op);
         return row;
       },
       { kind: "handle", request: { handle } },

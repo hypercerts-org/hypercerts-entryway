@@ -27,3 +27,16 @@ test("a lookup that never ends counts as no record", async () => {
   assert.equal(await domainNamesDid("a.test", did, silent, 20), false);
   assert.ok(Date.now() - started < 2_000);
 });
+
+test("a lookup that rejects after timing out does not surface an unhandled rejection", async () => {
+  let rejectLookup;
+  const lateFailure = {
+    resolve: () =>
+      new Promise((_, reject) => {
+        rejectLookup = reject;
+      }),
+  };
+  assert.equal(await domainNamesDid("a.test", did, lateFailure, 10), false);
+  rejectLookup(new Error("late DNS failure"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});

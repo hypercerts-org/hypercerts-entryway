@@ -14,8 +14,14 @@ export async function domainNamesDid(
 ): Promise<boolean> {
   const settled = new AbortController();
   try {
+    // HandleResolver.resolve does not accept an AbortSignal (its internal HTTP
+    // fetch already applies a timeout); attach a rejection handler so a late
+    // failure after timeout cannot surface as an unhandled rejection.
+    const resolution = Promise.resolve()
+      .then(() => lookup.resolve(handle))
+      .catch(() => undefined);
     const found = await Promise.race([
-      lookup.resolve(handle),
+      resolution,
       delay(timeoutMs, undefined, { signal: settled.signal }),
     ]);
     return found === did;
