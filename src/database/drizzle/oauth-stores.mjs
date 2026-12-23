@@ -15,6 +15,10 @@ import {
 
 /** Constructor-injected upstream persistence, with database-owned transactions. */
 export function createOAuthStores(db, accounts) {
+  // Failures of this store's own replay check. The provider wraps any error
+  // raised while verifying a request as an invalid token; this lets the caller
+  // tell a storage failure from a bad credential.
+  const replayFailures = new WeakSet();
   const exchange = new AsyncLocalStorage();
   const authorization = new AsyncLocalStorage();
   const admission = new AsyncLocalStorage();
@@ -559,13 +563,21 @@ export function createOAuthStores(db, accounts) {
       await del("lexicons", nsid);
     },
     async unique(namespace, nonce, timeFrame) {
-      return transaction(async () => {
-        const key = `${namespace}/${nonce}`,
-          expiresAt = await get("replay", key);
-        if (expiresAt && expiresAt > Date.now()) return false;
-        await set("replay", key, Date.now() + timeFrame);
-        return true;
-      });
+      try {
+        return await transaction(async () => {
+          const key = `${namespace}/${nonce}`,
+            expiresAt = await get("replay", key);
+          if (expiresAt && expiresAt > Date.now()) return false;
+          await set("replay", key, Date.now() + timeFrame);
+          return true;
+        });
+      } catch (error) {
+        if (error && typeof error === "object") replayFailures.add(error);
+        throw error;
+      }
     },
+    /** Whether `error` is a failure of this store's replay check. */
+    isReplayFailure: (error) =>
+      Boolean(error) && typeof error === "object" && replayFailures.has(error),
   };
 }

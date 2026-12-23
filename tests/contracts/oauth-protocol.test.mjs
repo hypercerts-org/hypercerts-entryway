@@ -10,6 +10,7 @@ import {
   newKey,
   publicKey,
 } from "../support/oauth-client.mjs";
+import { DomainError } from "../../dist/src/accounts/errors.js";
 import { createProtocolWorld } from "../support/protocol-world.mjs";
 
 // What Entryway adds to the OAuth library: how it wires it, stores its data
@@ -235,32 +236,51 @@ test("a revoked or malformed token is refused as the stock PDS refuses it", asyn
     /^DPoP .*error="invalid_token"/,
   );
 
-  const malformed = await client.resource(getSession, "not-a-token");
-  assert.equal(malformed.status, 401);
-  assert.equal(malformed.body?.error, "invalid_token");
-  assert.match(malformed.headers["www-authenticate"] ?? "", /^DPoP/);
+  const { access_token: live } = await client.signedIn(browser);
+  const forged = `${live.slice(0, -4)}${live.endsWith("AAAA") ? "BBBB" : "AAAA"}`;
+  for (const [what, bad] of [
+    ["a malformed token", "not-a-token"],
+    ["a bad signature", forged],
+  ]) {
+    const refused = await client.resource(getSession, bad);
+    assert.equal(refused.status, 401, what);
+    assert.equal(refused.body?.error, "invalid_token", what);
+    assert.match(refused.headers["www-authenticate"] ?? "", /^DPoP/, what);
+  }
 });
 
-test("a storage failure while authenticating a DPoP token is a server error", async () => {
+test("a storage failure while authenticating a DPoP token keeps its own status", async () => {
   const client = await publicClient();
   const { access_token: token } = await client.signedIn(browser);
-  // One failure while the library verifies the token (reading the hosts it
-  // may be issued for) and one after, when the stored token is read.
+  const busy = new DomainError(
+    "AuthorityBusy",
+    503,
+    "The account authority is busy; retry shortly",
+  );
+  // The replay check runs inside the OAuth library, which reports every
+  // failure it meets as an invalid token; the stored token is read afterwards.
   const failures = [
-    ["transact", () => true],
-    ["get", (namespace) => namespace === "oauth:tokens"],
+    ["get", "oauth:replay", new Error("storage unavailable"), 500],
+    ["set", "oauth:replay", new Error("storage unavailable"), 500],
+    ["get", "oauth:replay", busy, 503],
+    ["get", "oauth:tokens", new Error("storage unavailable"), 500],
   ];
-  for (const [method, applies] of failures) {
+  for (const [method, namespace, failure, status] of failures) {
+    const what = `${method} ${namespace} ${failure.message}`;
     const original = world.db[method].bind(world.db);
     const failing = mock.method(world.db, method, async (...args) => {
-      if (applies(...args)) throw new Error("storage unavailable");
+      if (args[0] === namespace) throw failure;
       return original(...args);
     });
     try {
       const answer = await client.resource(getSession, token);
-      assert.equal(answer.status, 500, method);
-      assert.notEqual(answer.body?.error, "invalid_token", method);
-      assert.equal(answer.headers["www-authenticate"], undefined, method);
+      assert.equal(answer.status, status, what);
+      assert.notEqual(answer.body?.error, "invalid_token", what);
+      assert.equal(answer.headers["www-authenticate"], undefined, what);
+      if (status === 503) {
+        assert.equal(answer.body?.error, "AuthorityBusy", what);
+        assert.equal(answer.headers["retry-after"], "1", what);
+      }
     } finally {
       failing.mock.restore();
     }

@@ -3,8 +3,8 @@ import { HttpError } from "./http-error.mjs";
 /**
  * The body parser's own failures carry a `type`, not an XRPC error name, and
  * the parse failure's message quotes part of the body. Answer them with the
- * names a stock PDS sends and fixed messages. Any other error is returned
- * unchanged.
+ * standard XRPC names for their statuses and fixed messages. Any other error
+ * is returned unchanged.
  */
 export function bodyParserFailure(error: unknown): unknown {
   if (!error || typeof error !== "object" || !("type" in error)) return error;

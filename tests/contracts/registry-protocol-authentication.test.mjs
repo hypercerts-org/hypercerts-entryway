@@ -75,10 +75,12 @@ test("registry OAuth authentication binds token audience to the subject's associ
       .did,
     alice.did,
   );
+  // The account's PDS is no longer associated: no resource to compare the
+  // audience with, which is the server's state and not a bad token.
   associated = [hostB];
   await assert.rejects(
     routing.authenticate(request(), "com.atproto.identity.updateHandle"),
-    { error: "invalid_token" },
+    { status: 403, error: "AccountUnavailable" },
   );
   assert.deepEqual(acceptedAudiences, [hostB.did]);
 });

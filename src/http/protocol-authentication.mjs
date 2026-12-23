@@ -191,8 +191,11 @@ export async function createProtocolRouting({
           },
         );
       } catch (error) {
-        // Anything that is not an OAuth refusal, such as a storage failure,
-        // is not the caller's fault and stays a server error.
+        // A failure of our own storage is not the caller's fault. The library
+        // wraps whatever it meets as an invalid token, so look for the failure
+        // in the cause; it keeps its own status (a lock conflict is a 503).
+        if (oauth.stores.isReplayFailure(error?.cause)) throw error.cause;
+        // Anything else that is not an OAuth refusal is also a server error.
         if (!(error instanceof OAuthError)) throw error;
         throw oauthRefusal(req.res, error);
       }
@@ -212,8 +215,11 @@ export async function createProtocolRouting({
       )
         throw new HttpError(403, "AccountUnavailable", "Account unavailable");
       const resource = await accounts.resourceFor(account);
+      // No current PDS for the account is the server's state, not a fault of
+      // the token.
+      if (!resource)
+        throw new HttpError(403, "AccountUnavailable", "Account unavailable");
       if (
-        !resource ||
         !(Array.isArray(payload.aud)
           ? payload.aud.includes(resource.did)
           : payload.aud === resource.did)
