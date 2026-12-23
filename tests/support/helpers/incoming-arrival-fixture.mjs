@@ -517,6 +517,12 @@ export async function fixture(
             { message: "DID not registered" },
             "Request failed with status code 412",
           );
+        if (publicationMode === "stale-predecessor")
+          throw new plc.PlcClientError(
+            412,
+            { message: "If-Match does not match the most recent operation" },
+            "Request failed with status code 412",
+          );
         audit.push({
           did,
           cid: String(await cidForCbor(operation)),

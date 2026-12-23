@@ -60,8 +60,11 @@ This settlement path is excluded if another unfinished obligation, a staged work
 Entryway submits PLC operations directly to the configured directory in four places: PLC key rotation of imported accounts, handle changes, incoming handoffs and staged cutovers, and retained returns. All four use the shared `CustodyPlcClient`, which enforces the following precondition rules:
 
 - **Update-only header.** `CustodyPlcClient.sendOperation` attaches `If-Match: "<prev-cid>"` (quoting the submitted operation's `prev` CID, matching `@atproto/pds` 0.7.1 / `@did-plc/lib` 1.0.0) whenever `prev` is a non-empty string. Creations never carry `If-Match`, and Entryway submits no creation to the directory itself.
-- **Directory behavior.** Sending `If-Match: "<prev-cid>"` tells supporting directories to apply their update rate limits rather than identifier-creation limits and to reject the request with HTTP 412 when the directory does not hold the DID or when the current head no longer equals `prev` (including for a duplicate submission that is already the head). Directories without support for the header ignore it.
-- **HTTP 412 outcomes.** `sendOperation` never repeats a request. Dispatched writes (handle changes, incoming handoffs and staged cutovers, and retained returns) stay pending and are not resent without operator recovery, whose observation step distinguishes an already-applied head from an unapplied or diverged head. Key rotation reads the directory head again after any send error: if Entryway's keys are already present it verifies the account; otherwise it records `PlcRejected`, continues with the remaining due accounts in the batch, and starts a new attempt later with backoff.
+- **Directory behavior.** Sending `If-Match: "<prev-cid>"` marks the request as an update, as the reference PDS does, and tells supporting directories to reject the request with HTTP 412 when the directory does not hold the DID or when the current head no longer equals `prev` (including for a duplicate submission that is already the head). Directories without support for the header ignore it.
+- **HTTP 412 outcomes.** `sendOperation` never repeats a request. Key rotation reads the directory head again after any send error: if Entryway's keys are already present it verifies the account; otherwise it records `PlcRejected`, continues with the remaining due accounts in the batch, and starts a new attempt later with backoff. Dispatched writes (handle changes, incoming handoffs and staged cutovers, and retained returns) are never resent automatically; what happens next depends on what the directory shows:
+  - Head is this operation: operator recovery completes it.
+  - Head is still `prev`: operator `retry-if-safe` can resend it.
+  - Head moved elsewhere: operator recovery refuses a diverged head and the operation stays pending for investigation, except for an overtaken default-path incoming handoff (released by one **Resume saved steps** when superseded by an equal-or-higher-priority signer, see below) and a staged cutover (which follows its reapproval path below).
 - **Alignment with hosted `submitPlcOperation`.** The pinned PDS sends the same `If-Match: "<prev-cid>"` header on hosted `submitPlcOperation` (documented above, where the PDS relays the directory's refusal as HTTP 400 `InvalidRequest`). On Entryway's own direct submissions, the directory's HTTP 412 is never auto-settled as a completed rejection.
 
 ### Local completion and custody refresh markers
@@ -217,7 +220,7 @@ The worker that adds Entryway's keys to imported accounts (see [Onboard an exist
 
 ### Why a late or repeated send is safe
 
-The directory accepts an operation whose `prev` is not the head only when its signer outranks the signer of the operation it displaces.
+A directory that enforces `If-Match: "<prev-cid>"` refuses every stale `prev` from Entryway directly with HTTP 412. For directories that ignore the header, the directory accepts an operation whose `prev` is not the head only when its signer outranks the signer of the operation it displaces:
 
 - **Repeating a rotation.** The same signer never outranks itself, so a duplicate is refused.
 - **A delayed rotation signed with the PDS key.** Until it lands, Entryway's keys are not listed, so no Entryway operation exists for it to displace.

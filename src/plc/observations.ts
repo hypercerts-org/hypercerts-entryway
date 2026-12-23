@@ -70,8 +70,8 @@ export class CustodyPlcClient extends plc.Client {
   }
 
   /** Matches `@did-plc/lib` 1.0.0 / `@atproto/pds` 0.7.1: `If-Match: "<prev>"`
-   * marks the request as an update (for directory update rate limits) and
-   * rejects with HTTP 412 when the DID is missing or its head moved. */
+   * marks the request as an update, as the reference PDS does, and rejects
+   * with HTTP 412 when the DID is missing or its head moved. */
   override async sendOperation(
     did: string,
     operation: plc.OpOrTombstone,
