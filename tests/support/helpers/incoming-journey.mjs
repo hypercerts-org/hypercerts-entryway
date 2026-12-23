@@ -145,8 +145,8 @@ export async function prepareArrival(
 ) {
   const since = Date.now();
   await page.goto(`${issuer}/login`);
-  await page.getByLabel("Email address").first().fill(email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByLabel("Email", { exact: true }).first().fill(email);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const login = await waitForMailpitCode({
     recipient: email,
     since,
@@ -155,7 +155,7 @@ export async function prepareArrival(
   await page.getByLabel("Sign-in code").evaluate((input, code) => {
     input.value = code;
   }, login.code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   // A verified session exists even though no account does yet.
   await page.goto(`${issuer}/incoming`);
   await expect(

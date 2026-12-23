@@ -19,18 +19,18 @@ test.describe("Atmosphere handle sign-in hand-off", () => {
     const toggle = page.getByRole("button", {
       name: "Sign in with Atmosphere",
     });
-    await expect(page.getByLabel("Email address")).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
     await expect(toggle).toBeVisible();
     await expect(page.getByLabel("Atmosphere handle")).toBeHidden();
 
     await toggle.click();
     await expect(page.getByLabel("Atmosphere handle")).toBeVisible();
     await expect(page.getByLabel("Atmosphere handle")).toBeFocused();
-    await expect(page.getByLabel("Email address")).toBeHidden();
+    await expect(page.getByLabel("Email", { exact: true })).toBeHidden();
 
     await page.getByRole("button", { name: "Sign in with email" }).click();
-    await expect(page.getByLabel("Email address")).toBeVisible();
-    await expect(page.getByLabel("Email address")).toBeFocused();
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toBeFocused();
     await expect(page.getByLabel("Atmosphere handle")).toBeHidden();
   });
 
@@ -38,9 +38,7 @@ test.describe("Atmosphere handle sign-in hand-off", () => {
     await beginAuthorization(page, { client: "public" });
     await page.getByRole("button", { name: "Sign in with Atmosphere" }).click();
     await page.getByLabel("Atmosphere handle").fill(` ${handle} `);
-    await page
-      .getByRole("button", { name: "Continue with Atmosphere" })
-      .click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
     await page.waitForURL(`${config.clientUrl}/client/atmosphere-handoff?**`);
     const params = new URL(page.url()).searchParams;
@@ -51,7 +49,7 @@ test.describe("Atmosphere handle sign-in hand-off", () => {
 
   test("a client without epds_handle_login_url offers email sign-in only", async () => {
     await beginAuthorization(page, { client: "primary" });
-    await expect(page.getByLabel("Email address")).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Sign in with Atmosphere" }),
     ).toHaveCount(0);

@@ -309,7 +309,7 @@ export async function cutover({
 /**
  * The user's own mailbox, read through the sandbox Mailpit. The source is a
  * managed PDS: it forwards `requestPlcOperationSignature` to Entryway, which
- * mails its own eight-digit code ("Your Entryway verification code") and
+ * mails its own eight-digit code ("Your Certified verification code") and
  * consumes it as the `token` of `signPlcOperation`. The stock PDS message
  * ("Your <service> PLC update code is <code>") never arrives. The message is bound to
  * the request by uniqueness, not by wording: it must be for the recipient,

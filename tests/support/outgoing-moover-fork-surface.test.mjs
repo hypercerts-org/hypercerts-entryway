@@ -383,10 +383,10 @@ test("the UI contract names the two controls that are never pressed, and no driv
       wizard.reviewHeading.name,
     ],
     [
-      "Send sign-in code",
-      "Verify code",
-      "Allow access",
-      "PDS MOOver",
+      "Continue",
+      "Verify",
+      "Authorize",
+      "moover.atmosbox.internal",
       "Sign the papers",
     ],
   );

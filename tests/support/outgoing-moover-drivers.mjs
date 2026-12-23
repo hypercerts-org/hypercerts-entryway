@@ -137,7 +137,9 @@ export async function signInThroughFork(page, { access, identity, step }) {
     identity.did,
   );
   step("await-consent-client-name-visible");
-  await locate(page, ui.issuer.clientName).first().waitFor();
+  await locate(consent, ui.issuer.clientName).first().waitFor();
+  step("await-identity-access-acknowledged");
+  await consent.locator(ui.issuer.acknowledge.selector).check();
   step("await-allow-access-clicked");
   await locate(consent, ui.issuer.allowAccess).click();
   step("await-callback-returned-to-fork");

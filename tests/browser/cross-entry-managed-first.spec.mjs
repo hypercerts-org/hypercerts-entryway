@@ -64,16 +64,15 @@ test("pending managed migration refuses incoming preparation on the replica", as
         headers: nodes.headers(1),
       }));
       await page.goto(`${config.issuer}/login`);
-      await page.getByLabel("Email address", { exact: true }).fill(email);
+      await page.getByLabel("Email", { exact: true }).fill(email);
       const since = Date.now();
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       const login = await waitForMailpitCode({
         recipient: email,
         since,
         baseUrl: access.mailpitUrl,
       });
       await page.getByLabel("Sign-in code").fill(login.code);
-      await page.getByRole("button", { name: "Verify code" }).click();
       await expect(
         page.getByRole("heading", { name: "Home", exact: true }),
       ).toBeVisible();

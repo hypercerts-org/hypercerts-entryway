@@ -6,7 +6,9 @@ import { waitForMailpitCode } from "./mailpit.mjs";
 export const config = await readSandboxConfig();
 export const browserUrl = "https://browser.atmosbox.internal";
 
-// Unlike fill(value), evaluate does not include the OTP in the report step title.
+// Unlike fill(value), evaluate does not include the OTP in the report step
+// title, and it dispatches no input event, so the code page does not submit
+// by itself: the caller presses Verify.
 export async function enterSignInCode(page, code) {
   await page.getByLabel("Sign-in code").evaluate((input, value) => {
     input.value = value;
@@ -18,20 +20,20 @@ export async function createAccount(page, label = "browser") {
   const email = `${label}-${suffix}@example.test`;
   const handle = `web-${randomUUID().replaceAll("-", "").slice(0, 14)}.entryway.atmosbox.test`;
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address").fill(email);
+  await page.getByLabel("Email", { exact: true }).fill(email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code } = await waitForMailpitCode({ recipient: email, since });
   await enterSignInCode(page, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Create your account" }),
+    page.getByRole("heading", { name: "Choose your handle" }),
   ).toBeVisible();
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();
   expect(did).toMatch(/^did:plc:/);
@@ -40,18 +42,18 @@ export async function createAccount(page, label = "browser") {
 
 export async function signInAccount(page, identity) {
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address").fill(identity.email);
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await enterSignInCode(page, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   await expect(page.getByTestId("account-did")).toHaveText(identity.did);
 }
@@ -64,8 +66,10 @@ export async function authorizeBrowserApp(page, identity) {
   await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
   await page.getByRole("button", { name: "Continue" }).click();
   try {
+    // The handle hint names this browser's remembered session, which goes
+    // straight to that account's consent page.
     await expect(
-      page.getByRole("heading", { name: "Sign in to authorize" }),
+      page.getByRole("heading", { name: "Authorize", exact: true }),
     ).toBeVisible({ timeout: 10_000 });
   } catch {
     const origin = new URL(page.url()).origin;
@@ -89,7 +93,7 @@ export async function authorizeBrowserApp(page, identity) {
     has: page.locator(`input[name="did"][value="${identity.did}"]`),
   });
   await expect(form).toBeVisible();
-  await form.getByRole("button", { name: "Allow access" }).click();
+  await form.getByRole("button", { name: "Authorize", exact: true }).click();
   try {
     await expect(page.locator("#verified-did")).toHaveText(identity.did);
   } catch {
@@ -127,7 +131,7 @@ export async function completeAuthorizationWithHintedCode(
   since,
 ) {
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   await expect(page.locator('form[action="/auth/consent"]')).toHaveCount(0);
   const html = await page.content();
@@ -138,12 +142,12 @@ export async function completeAuthorizationWithHintedCode(
     since,
   });
   await enterSignInCode(page, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   const form = page.locator('form[action="/auth/consent"]').filter({
     has: page.locator(`input[name="did"][value="${identity.did}"]`),
   });
   await expect(form).toBeVisible();
-  await form.getByRole("button", { name: "Allow access" }).click();
+  await form.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(page.locator("#verified-did")).toHaveText(identity.did);
 }
 

@@ -984,14 +984,17 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const message = await waitForMailpitSubject({
       recipient: email,
       since,
-      subject: "Your Entryway verification code",
+      subject: "Your Certified verification code",
     });
     assert.notEqual(message.ID, oauthMail);
     assert.ok(!preCutoverMailIds.includes(message.ID));
-    const proof = /^Use (\d{8}) to continue with your Entryway account\./.exec(
-      message.Text,
-    )?.[1];
+    const proof = /^(\d{8})$/m.exec(message.Text)?.[1];
     assert.ok(proof);
+    // The mail says what the code is for.
+    assert.match(
+      message.Text,
+      /^Use this code to continue with your Certified account\.$/m,
+    );
     const preCutoverServiceAuth = responseBody(
       await call(source, "com.atproto.server.getServiceAuth", {
         token: sourceSession.accessJwt,

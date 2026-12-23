@@ -25,21 +25,23 @@ test("prepare isolated authority drill identities on both PDSs", async ({
       const byForm = pds.id === config.pds[0].id;
       if (!byForm) await createAccountOnHost(config, undefined, identity);
       await page.goto(`${config.issuer}/login`);
-      await page.getByLabel("Email address").fill(identity.email);
+      await page.getByLabel("Email", { exact: true }).fill(identity.email);
       const since = Date.now();
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       const { code } = await waitForMailpitCode({
         recipient: identity.email,
         since,
       });
       await page.getByLabel("Sign-in code").fill(code);
-      await page.getByRole("button", { name: "Verify code" }).click();
       if (byForm) {
         await expect(
-          page.getByRole("heading", { name: "Create your account" }),
+          page.getByRole("heading", {
+            name: "Choose your handle",
+            exact: true,
+          }),
         ).toBeVisible();
         await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-        await page.getByRole("button", { name: "Create account" }).click();
+        await page.getByRole("button", { name: "Create", exact: true }).click();
       }
       await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
       identity.did = await page.getByTestId("account-did").textContent();

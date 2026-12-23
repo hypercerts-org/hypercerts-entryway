@@ -299,7 +299,7 @@ test("email-code sign-in of a pending account succeeds and shows the pending not
     expect(shown.status).toBe(200);
     await expect(page.getByText(pendingText)).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "Create account" }),
+      page.getByRole("button", { name: "Create", exact: true }),
     ).toHaveCount(0);
     // A session exists: the owner's status page opens.
     expect(
@@ -320,14 +320,12 @@ async function authorizeByDid(client) {
   await client.getByLabel("Handle", { exact: true }).fill(run.source.did);
   const since = Date.now();
   await client.getByRole("button", { name: "Continue" }).click();
-  const signIn = client.getByRole("heading", {
-    name: "Sign in to authorize",
-  });
-  const codeStep = client.getByRole("heading", { name: "Check your email" });
+  const signIn = client.getByRole("heading", { name: "Sign in", exact: true });
+  const codeStep = client.getByRole("heading", { name: "Enter your code" });
   await expect(signIn.or(codeStep)).toBeVisible();
   if (await signIn.isVisible()) {
-    await client.getByLabel("Email address").fill(destinationEmail);
-    await client.getByRole("button", { name: "Send sign-in code" }).click();
+    await client.getByLabel("Email", { exact: true }).fill(destinationEmail);
+    await client.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(codeStep).toBeVisible();
   }
   const { code } = await waitForMailpitCode({
@@ -341,7 +339,7 @@ async function authorizeByDid(client) {
         response.url().endsWith("/auth/verify") &&
         response.request().method() === "POST",
     ),
-    client.getByRole("button", { name: "Verify code" }).click(),
+    client.getByRole("button", { name: "Verify", exact: true }).click(),
   ]);
   expect(new URL(client.url()).origin).toBe(new URL(config.issuer).origin);
   return verified.status();
@@ -350,7 +348,7 @@ async function authorizeByDid(client) {
 const noConsent = async (client) => {
   await expect(client.locator('form[action="/auth/consent"]')).toHaveCount(0);
   await expect(
-    client.getByRole("button", { name: "Allow access" }),
+    client.getByRole("button", { name: "Authorize", exact: true }),
   ).toHaveCount(0);
 };
 

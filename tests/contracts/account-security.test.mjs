@@ -248,7 +248,7 @@ async function fixture(
         deliver: async (message) => {
           f.sends++;
           if (f.failMail) throw new MailTransportError("permanent");
-          const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+          const otp = /^(\d{8})$/m.exec(message.text)?.[1];
           const token = /confirmation token is ([A-Za-z0-9_-]+\.\d{8})/.exec(
             message.text,
           )?.[1];
@@ -3015,8 +3015,9 @@ test("the confirmation email names its purpose and keeps the code format", () =>
     "12345678",
     "reconfirm",
   );
-  assert.match(message.text, /^Use 12345678 to confirm it's you\. /);
-  assert.match(message.html, /Use this code to confirm it's you\./);
+  assert.equal(message.text.split("\n")[2], "12345678");
+  assert.match(message.text, /Use this code to confirm it's you\./);
+  assert.match(message.html, /Use this code to confirm it&#39;s you\./);
 });
 
 test("reset and recovery remain neutral during transport outage and only eligible requests queue", async (t) => {

@@ -357,7 +357,7 @@ process.on("message", async ({ id, command, args }) => {
             outbox: mail,
             transport: {
               async deliver(message) {
-                const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+                const otp = /^(\d{8})$/m.exec(message.text)?.[1];
                 const token =
                   /confirmation token is ([A-Za-z0-9_-]+\.\d{8})/.exec(
                     message.text,
@@ -409,7 +409,7 @@ process.on("message", async ({ id, command, args }) => {
             outbox: mail,
             transport: {
               async deliver(message) {
-                const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+                const otp = /^(\d{8})$/m.exec(message.text)?.[1];
                 const token =
                   /confirmation token is ([A-Za-z0-9_-]+\.\d{8})/.exec(
                     message.text,

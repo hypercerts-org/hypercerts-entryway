@@ -17,7 +17,8 @@
 //   oauth-provider  @atproto/oauth-provider@0.22.5, the issuer's provider
 //                   package as this repository resolves it
 //   oauth-scopes    @atproto/oauth-scopes@0.5.10, likewise
-//   entryway        this repository, line numbers as of 22bc144 (the base of the C2 commit)
+//   entryway        this repository, line numbers checked against the sign-in
+//                   screen rebuild on top of 34cdfdf4
 // `line` is a line number or an inclusive range written "start-end".
 // Re-derive the whole table when `forkRevision` changes.
 
@@ -168,16 +169,16 @@ export const forkSurface = deepFreeze({
       method: "POST",
       pathname: "/auth/email",
       provenance: [
-        at("entryway", "src/features/email-login/routes.mjs", 204),
-        at("entryway", "src/features/email-login/EmailForm.svelte", 12),
+        at("entryway", "src/features/email-login/routes.mjs", 375),
+        at("entryway", "src/features/email-login/EmailForm.svelte", 28),
       ],
     },
     {
       method: "POST",
       pathname: "/auth/verify",
       provenance: [
-        at("entryway", "src/features/email-login/routes.mjs", 220),
-        at("entryway", "src/features/email-login/CodeForm.svelte", 29),
+        at("entryway", "src/features/email-login/routes.mjs", 425),
+        at("entryway", "src/features/email-login/CodeForm.svelte", 41),
       ],
     },
     {
@@ -187,9 +188,9 @@ export const forkSurface = deepFreeze({
         at(
           "entryway",
           "src/features/oauth-authorization/authorization-routes.mjs",
-          498,
+          705,
         ),
-        at("entryway", "src/features/oauth-authorization/Consent.svelte", 40),
+        at("entryway", "src/features/oauth-authorization/Consent.svelte", 204),
       ],
     },
     {
@@ -485,64 +486,91 @@ export const forkSurface = deepFreeze({
       emailForm: {
         selector: 'form[action="/auth/email"]:has(input#email)',
         provenance: [
-          at("entryway", "src/features/email-login/EmailForm.svelte", "12-17"),
+          at("entryway", "src/features/email-login/EmailForm.svelte", "28-47"),
         ],
       },
       emailLabel: {
-        text: "Email address",
+        text: "Email",
         provenance: [
-          at("entryway", "src/features/email-login/EmailForm.svelte", 15),
+          at("entryway", "src/features/email-login/EmailForm.svelte", 37),
         ],
       },
       sendCode: {
         role: "button",
-        name: "Send sign-in code",
+        name: "Continue",
         provenance: [
-          at("entryway", "src/features/email-login/EmailForm.svelte", 24),
+          at("entryway", "src/features/email-login/EmailForm.svelte", "61-63"),
         ],
       },
       signInCode: {
         // The field the shared helper enterSignInCode finds by this label.
         text: "Sign-in code",
         provenance: [
-          at("entryway", "src/features/email-login/CodeForm.svelte", 32),
-          at("entryway", "src/features/email-login/CodeForm.svelte", 40),
+          at("entryway", "src/features/email-login/CodeForm.svelte", 46),
+          at("entryway", "src/features/email-login/CodeForm.svelte", 61),
         ],
       },
       codeForm: {
         selector: 'form[action="/auth/verify"]',
         provenance: [
-          at("entryway", "src/features/email-login/CodeForm.svelte", 29),
+          at("entryway", "src/features/email-login/CodeForm.svelte", 41),
         ],
       },
       verifyCode: {
         role: "button",
-        name: "Verify code",
+        name: "Verify",
         provenance: [
-          at("entryway", "src/features/email-login/CodeForm.svelte", 63),
+          at("entryway", "src/features/email-login/CodeForm.svelte", "89-91"),
         ],
       },
       consentForm: {
         selector: 'form[action="/auth/consent"]',
         provenance: [
-          at("entryway", "src/features/oauth-authorization/Consent.svelte", 40),
+          at(
+            "entryway",
+            "src/features/oauth-authorization/Consent.svelte",
+            204,
+          ),
         ],
       },
       consentDid: {
         selector: 'input[name="did"]',
         provenance: [
-          at("entryway", "src/features/oauth-authorization/Consent.svelte", 43),
+          at(
+            "entryway",
+            "src/features/oauth-authorization/Consent.svelte",
+            207,
+          ),
         ],
       },
+      // The fork is not a trusted client, so consent names it by the host of
+      // its client ID and never by the name it declares.
       clientName: {
-        text: "PDS MOOver",
-        provenance: [forkAt("web-ui/src/lib/oauth/clientMetadata.ts", 27)],
+        text: "moover.atmosbox.internal",
+        provenance: [
+          at("entryway", "src/features/oauth-authorization/client-name.ts", 64),
+        ],
+      },
+      // Required because the fork asks for full control of the identity.
+      acknowledge: {
+        selector: 'input[name="acknowledge"]',
+        provenance: [
+          at(
+            "entryway",
+            "src/features/oauth-authorization/Consent.svelte",
+            351,
+          ),
+        ],
       },
       allowAccess: {
         role: "button",
-        name: "Allow access",
+        name: "Authorize",
         provenance: [
-          at("entryway", "src/features/oauth-authorization/Consent.svelte", 45),
+          at(
+            "entryway",
+            "src/features/oauth-authorization/Consent.svelte",
+            "378-386",
+          ),
         ],
       },
     },

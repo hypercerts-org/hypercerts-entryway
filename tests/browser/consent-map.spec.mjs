@@ -44,26 +44,32 @@ test.afterAll(async () => {
   await context?.close();
 });
 
-const loginUrl = ({ client, email, prompt }) => {
+const loginUrl = ({ client, email, prompt, scope }) => {
   const url = new URL("/client/login", config.clientUrl);
   url.searchParams.set("identifier", config.issuer);
   url.searchParams.set("client", client);
   if (email) url.searchParams.set("email", email);
   if (prompt) url.searchParams.set("prompt", prompt);
+  if (scope) url.searchParams.set("scope", scope);
   return url.href;
 };
 const consentFor = (target, did) =>
   target
     .locator('form[action="/auth/consent"]')
     .filter({ has: target.locator(`input[name="did"][value="${did}"]`) });
-const checkYourEmail = (target) =>
-  target.getByRole("heading", { name: "Check your email" });
+const chooserRow = (target, did) =>
+  target.locator(
+    `form[action="/auth/remembered-login"] button[name="did"][value="${did}"]`,
+  );
+const enterYourCode = (target) =>
+  target.getByRole("heading", { name: "Enter your code" });
 const signedInAs = (target) => target.getByTestId("signed-in-did");
 
+// Types the emailed code. The complete code submits the page by itself, so
+// the caller waits for what follows instead of pressing Verify.
 async function enterEmailedCode(target, email, since) {
   const { code } = await waitForMailpitCode({ recipient: email, since });
   await target.getByLabel("Sign-in code").fill(code);
-  await target.getByRole("button", { name: "Verify code" }).click();
 }
 
 // No new sign-in email arrives within a few seconds.
@@ -73,20 +79,20 @@ async function expectNoCodeSent(email, since) {
   ).rejects.toThrow(NoMailpitMessageError);
 }
 
-// Signs up through `client` with prompt=create and stops after "Create
-// account", leaving the page on whatever comes next.
+// Signs up through `client` with prompt=create and stops after "Create",
+// leaving the page on whatever comes next.
 async function signUp(target, client, account) {
   const since = Date.now();
   await target.goto(loginUrl({ client, prompt: "create" }));
-  await target.getByLabel("Email address").fill(account.email);
-  await target.getByRole("button", { name: "Send sign-in code" }).click();
-  await expect(checkYourEmail(target)).toBeVisible();
+  await target.getByLabel("Email", { exact: true }).fill(account.email);
+  await target.getByRole("button", { name: "Continue" }).click();
+  await expect(enterYourCode(target)).toBeVisible();
   await enterEmailedCode(target, account.email, since);
   await expect(
-    target.getByRole("heading", { name: "Create your account" }),
+    target.getByRole("heading", { name: "Choose your handle" }),
   ).toBeVisible();
   await target.getByLabel("Handle", { exact: true }).fill(account.handle);
-  await target.getByRole("button", { name: "Create account" }).click();
+  await target.getByRole("button", { name: "Create", exact: true }).click();
 }
 
 // Backdates this account's remembered sessions past the seven-day freshness
@@ -120,7 +126,7 @@ test("setup: carol signs up through the primary app and allows it", async () => 
   const consent = page.locator('form[action="/auth/consent"]');
   await expect(consent).toBeVisible();
   carol.did = await consent.locator('input[name="did"]').inputValue();
-  await consent.getByRole("button", { name: "Allow access" }).click();
+  await consent.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(signedInAs(page)).toHaveText(carol.did);
 });
 
@@ -132,11 +138,13 @@ test("email hint, browser not signed in: code, then consent even for an allowed 
     const other = await fresh.newPage();
     const since = Date.now();
     await other.goto(loginUrl({ client: "primary", email: carol.email }));
-    await expect(checkYourEmail(other)).toBeVisible();
+    await expect(enterYourCode(other)).toBeVisible();
     await enterEmailedCode(other, carol.email, since);
     const consent = consentFor(other, carol.did);
     await expect(consent).toBeVisible();
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     await expect(signedInAs(other)).toHaveText(carol.did);
   } finally {
     await fresh.close();
@@ -156,33 +164,78 @@ test("email hint from a public app: consent without a code, even after allowing 
     await page.goto(loginUrl({ client: "public", email: carol.email }));
     const consent = consentFor(page, carol.did);
     await expect(consent).toBeVisible();
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     await expect(signedInAs(page)).toHaveText(carol.did);
   }
   await expectNoCodeSent(carol.email, since);
 });
 
-test("no hint, signed in within 7 days: the remembered account is offered with Allow access", async () => {
+test("no hint, signed in within 7 days: the remembered account is offered, consent until the app is allowed, then signed straight in", async () => {
+  // The chooser alone comes first, naming the account and its full address.
   await page.goto(loginUrl({ client: "untrusted" }));
   await expect(
-    page.getByRole("heading", { name: "Sign in to authorize" }),
+    page.getByRole("heading", { name: "Continue with an existing account" }),
   ).toBeVisible();
-  await expect(page.getByLabel("Email address")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toHaveCount(0);
+  const row = chooserRow(page, carol.did);
+  await expect(row).toHaveAccessibleName(`Sign in as @${carol.handle}`);
+  await expect(row.locator(".account-row-email")).toHaveText(carol.email);
+  await expect(consentFor(page, carol.did)).toHaveCount(0);
+  // An app the account never allowed gets consent for the chosen account.
+  await row.click();
   const consent = consentFor(page, carol.did);
-  await consent.getByRole("button", { name: "Allow access" }).click();
+  await expect(consent).toBeVisible();
+  await consent.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(signedInAs(page)).toHaveText(carol.did);
+  // Once a confidential client holds every scope, the same choice signs in
+  // with no consent page.
+  await page.goto(loginUrl({ client: "untrusted" }));
+  await chooserRow(page, carol.did).click();
+  await expect(signedInAs(page)).toHaveText(carol.did);
+  await expect(page.locator('form[action="/auth/consent"]')).toHaveCount(0);
 });
 
 test("email hint, signed in over 7 days ago: code, then consent", async () => {
   await ageRememberedSessions(carol.did);
   const since = Date.now();
   await page.goto(loginUrl({ client: "primary", email: carol.email }));
-  await expect(checkYourEmail(page)).toBeVisible();
+  await expect(enterYourCode(page)).toBeVisible();
   await enterEmailedCode(page, carol.email, since);
   const consent = consentFor(page, carol.did);
   await expect(consent).toBeVisible();
-  await consent.getByRole("button", { name: "Allow access" }).click();
+  await consent.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(signedInAs(page)).toHaveText(carol.did);
+});
+
+test("an approved app that asks for a new scope sees consent again, and only for what it lacks", async () => {
+  // The first request is narrow: the app was never allowed, so consent shows.
+  const since = Date.now();
+  await page.goto(
+    loginUrl({ client: "secondary", email: carol.email, scope: "atproto" }),
+  );
+  const first = consentFor(page, carol.did);
+  await expect(first).toBeVisible();
+  await first.getByRole("button", { name: "Authorize", exact: true }).click();
+  await expect(signedInAs(page)).toHaveText(carol.did);
+  // The same narrow request is now covered by the approval: no consent.
+  await page.goto(
+    loginUrl({ client: "secondary", email: carol.email, scope: "atproto" }),
+  );
+  await expect(signedInAs(page)).toHaveText(carol.did);
+  await expect(page.locator('form[action="/auth/consent"]')).toHaveCount(0);
+  // The app's default request adds scopes the approval never covered.
+  await page.goto(loginUrl({ client: "secondary", email: carol.email }));
+  const widened = consentFor(page, carol.did);
+  await expect(widened).toBeVisible();
+  await widened.getByRole("button", { name: "Authorize", exact: true }).click();
+  await expect(signedInAs(page)).toHaveText(carol.did);
+  // Now that it holds them all, the wider request signs straight in.
+  await page.goto(loginUrl({ client: "secondary", email: carol.email }));
+  await expect(signedInAs(page)).toHaveText(carol.did);
+  await expect(page.locator('form[action="/auth/consent"]')).toHaveCount(0);
+  await expectNoCodeSent(carol.email, since);
 });
 
 test("new account through a trusted app that opts in skips consent, while returning still sees consent", async ({
@@ -205,13 +258,15 @@ test("new account through a trusted app that opts in skips consent, while return
     const other = await returning.newPage();
     const since = Date.now();
     await other.goto(loginUrl({ client: "secondary" }));
-    await other.getByLabel("Email address").fill(skipped.email);
-    await other.getByRole("button", { name: "Send sign-in code" }).click();
-    await expect(checkYourEmail(other)).toBeVisible();
+    await other.getByLabel("Email", { exact: true }).fill(skipped.email);
+    await other.getByRole("button", { name: "Continue" }).click();
+    await expect(enterYourCode(other)).toBeVisible();
     await enterEmailedCode(other, skipped.email, since);
     const consent = consentFor(other, skipped.did);
     await expect(consent).toBeVisible();
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     await expect(signedInAs(other)).toHaveText(skipped.did);
   } finally {
     await returning.close();
@@ -232,7 +287,9 @@ for (const [client, name] of [
       const consent = other.locator('form[action="/auth/consent"]');
       await expect(consent).toBeVisible();
       const did = await consent.locator('input[name="did"]').inputValue();
-      await consent.getByRole("button", { name: "Allow access" }).click();
+      await consent
+        .getByRole("button", { name: "Authorize", exact: true })
+        .click();
       await expect(signedInAs(other)).toHaveText(did);
     } finally {
       await fresh.close();
