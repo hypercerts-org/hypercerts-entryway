@@ -1356,9 +1356,9 @@ async function verifyDave({ browser, config, hostsMeta, seed }) {
     // A main-password session token, which apps give to their PDS, cannot
     // change an unconfirmed email; the refusal names the page that can.
     const formUrl = new URL("/recover/email", config.issuer).href;
-    for (const [method, body] of [
-      ["requestEmailUpdate", undefined],
-      ["updateEmail", { email: verifiedEmail }],
+    for (const { method, body } of [
+      { method: "requestEmailUpdate", body: undefined },
+      { method: "updateEmail", body: { email: verifiedEmail } },
     ]) {
       const refused = await xrpcCall(
         config.issuer,

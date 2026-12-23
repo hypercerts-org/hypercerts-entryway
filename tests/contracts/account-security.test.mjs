@@ -3618,6 +3618,44 @@ test("a password changed after it was verified is refused and sends no mail", as
   assert.equal(f.sends, 0);
 });
 
+test("confirming or taking down the account mid-flight refuses setting the email", async (t) => {
+  const f = await fixture(t, { initialLogin: false });
+  const confirmedMid = await seedNamedUnconfirmed(f, "confirmedmid");
+  const authenticate = f.legacy.authenticate;
+  f.legacy.authenticate = async (...args) => {
+    const result = await authenticate(...args);
+    await f.accounts.save({
+      ...(await f.accounts.get(confirmedMid.did)),
+      emailVerified: true,
+    });
+    return result;
+  };
+  await assert.rejects(
+    f.security.startSetEmail({
+      identifier: confirmedMid.handle,
+      password: "confirmedmid-password",
+      email: "confirmedmid-new@example.com",
+      deviceId: "browser-a",
+    }),
+    { status: 409, error: "EmailConfirmed" },
+  );
+  assert.equal(f.sends, 0);
+  f.legacy.authenticate = authenticate;
+
+  const takenDownMid = await seedNamedUnconfirmed(f, "takendownmid");
+  const { complete } = await setEmail(f, {
+    identifier: takenDownMid.handle,
+    password: "takendownmid-password",
+    email: "takendownmid-new@example.com",
+  });
+  await f.accounts.storage.setTakedown(takenDownMid.did, "case-mid", false);
+  await assert.rejects(complete(), { status: 401, error: "AccountTakedown" });
+  assert.equal(
+    (await f.accounts.get(takenDownMid.did)).email,
+    takenDownMid.email,
+  );
+});
+
 test("the main password confirms the address on file without ending sessions", async (t) => {
   const f = await fixture(t, { initialLogin: false });
   const account = await seedNamedUnconfirmed(f, "onfile");
@@ -3798,30 +3836,32 @@ test("no token changes an unconfirmed email, while the console and a mailed conf
   );
 
   // Confirming the address on file with a code mailed to it stays possible
-  // through a PDS even while a pending email change exists, and ends the
-  // unconfirmed state.
-  const pendingConfirm = await seedUnconfirmedImportedAccount(f, {
-    did: "did:plc:svcpendingconfirm44444444",
-    email: "svc-pending-confirm@example.com",
-    handle: "svc-pending-confirm.entryway.atmosbox.test",
-    password: "svc-pending-confirm-password",
-  });
-  await f.security.updateEmail(
-    {
-      did: pendingConfirm.did,
-      kind: "legacy",
-      scope: LEGACY_SCOPES.access,
-      authenticatedAt: new Date(),
-    },
-    { email: "svc-pending-confirm-new@example.com" },
-  );
-  const [pendingService] = serviceActors(pendingConfirm.did);
-  await f.security.requestEmailConfirmation(pendingService);
-  await f.security.confirmEmail(pendingService, {
-    email: pendingConfirm.email,
-    token: await f.token(pendingConfirm.email),
-  });
-  assert.equal((await f.accounts.get(pendingConfirm.did)).emailVerified, true);
+  // through a PDS or main-password session even while a pending email change
+  // exists, and ends the unconfirmed state.
+  for (const { name, actorFor } of [
+    { name: "svcpendingconfirm", actorFor: (did) => serviceActors(did)[0] },
+    { name: "legacyconfirm", actorFor: (did) => mainPasswordActor(did) },
+  ]) {
+    const pendingConfirm = await seedNamedUnconfirmed(f, name);
+    const consoleActor = (await f.signIn(pendingConfirm.email)).actor;
+    await markUnconfirmed(f, pendingConfirm.did);
+    await f.security.requestEmailUpdate(consoleActor);
+    await f.security.updateEmail(consoleActor, {
+      email: `${name}-new@example.com`,
+      token: await f.token(pendingConfirm.email),
+    });
+    await markUnconfirmed(f, pendingConfirm.did);
+    const actor = actorFor(pendingConfirm.did);
+    await f.security.requestEmailConfirmation(actor);
+    await f.security.confirmEmail(actor, {
+      email: pendingConfirm.email,
+      token: await f.token(pendingConfirm.email),
+    });
+    assert.equal(
+      (await f.accounts.get(pendingConfirm.did)).emailVerified,
+      true,
+    );
+  }
 
   const [service] = serviceActors(unbound.did);
   await f.security.requestEmailConfirmation(service);

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
-import { isTakenDown } from "../../accounts/takedown.js";
+import { accountTakenDown, isTakenDown } from "../../accounts/takedown.js";
 
 const SET_EMAIL = "recovery-set-email";
 const assertUnconfirmed = (row) => {
@@ -199,15 +199,18 @@ export function createAccountRecovery({
         row.did,
         { kind: "security:startSetEmail", request: { did: row.did, email } },
         async () => {
-          await legacy.assertPasswordCurrent(row.did, passwordRevision);
-          if (email !== row.email)
-            await assertEmailAvailable(email, row.did, {
+          const current = await account(row.did);
+          if (isTakenDown(current)) throw accountTakenDown();
+          assertUnconfirmed(current);
+          await legacy.assertPasswordCurrent(current.did, passwordRevision);
+          if (email !== current.email)
+            await assertEmailAvailable(email, current.did, {
               purpose: "pending",
               allowSameOwnerActiveMigrationReservation: true,
             });
           return issue(
             SET_EMAIL,
-            row,
+            current,
             email,
             { deviceId },
             { exposeChallengeId: true },
@@ -239,6 +242,7 @@ export function createAccountRecovery({
         { did: challenge.did },
         async (proof) => {
           const row = await account(proof.did);
+          if (isTakenDown(row)) throw accountTakenDown();
           // Confirming the address on file does not void this code, so check again.
           assertUnconfirmed(row);
           if (row.email === proof.email) {

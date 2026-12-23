@@ -549,14 +549,14 @@ export function mountEmailLogin({
         '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>',
       status: 403,
     });
-  // An imported account whose email was never confirmed has no binding yet, so
-  // the code just verified cannot sign in. Its owner sets the email with the
-  // main password on the recovery page.
+  // An existing account without a binding cannot sign in by email code alone.
+  // If its email was never confirmed (for example after an import), its owner
+  // can set the address with the main password; other unbound accounts need support.
   const accountRequiresRepairPage = (res, flow) =>
     pageForFlow(
       res,
       "Account requires repair",
-      `<p role="alert">This email belongs to an account that never confirmed it, so you cannot sign in with it yet.</p><p><a href="/recover/email">Set your account email</a> with your handle and main password. If you have no password, contact support.${flow.requestUri ? " Then start signing in again from your app." : ""}</p>`,
+      `<p role="alert">This email is associated with an existing account that needs repair before sign-in can continue. Signup is unavailable for this email.</p><p>If your account's email was never confirmed, use your handle and main password: <a href="/recover/email">Set your account email</a>.${flow.requestUri ? " Then start signing in again from your app." : ""} Otherwise, or if you have no password, contact support for help.</p>`,
       flow,
       409,
     );
