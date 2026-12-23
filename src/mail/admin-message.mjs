@@ -23,15 +23,15 @@ export async function createAdminMessage({ mail }) {
       fail("InvalidRequest", "Provide a bounded email subject");
     // Like the stock PDS, HTML content is the HTML part with a text copy.
     // Content without markup stays plain text, line breaks and all.
-    const html = looksLikeHtml(content);
-    const text = html ? htmlToPlainText(content) : content;
+    const isHtml = looksLikeHtml(content);
+    const text = isHtml ? htmlToPlainText(content) : content;
     if (!text.trim())
       fail("InvalidRequest", "Provide email content with readable text");
     const sent = await mail.sendAdmin({
       email: row.email,
       subject,
       text,
-      ...(html ? { html: content } : {}),
+      ...(isHtml ? { html: content } : {}),
     });
     return { sent };
   };

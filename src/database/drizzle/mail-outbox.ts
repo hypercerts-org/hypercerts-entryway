@@ -20,10 +20,9 @@ import type {
   MailPayload,
 } from "../mail-outbox.port.js";
 const OUTBOX_RETENTION_MS = 24 * 60 * 60_000;
-function toEntry(row: StoredRow<"mail_outbox">): MailOutboxEntry {
-  let payload: MailPayload;
+function toPayload(row: StoredRow<"mail_outbox">): MailPayload {
   if (row.message_kind === "otp" && row.code)
-    payload = {
+    return {
       kind: "otp",
       code: row.code,
       ...(row.subject ? { subject: row.subject } : {}),
@@ -31,21 +30,23 @@ function toEntry(row: StoredRow<"mail_outbox">): MailOutboxEntry {
       ...(row.html ? { html: row.html } : {}),
       ...(row.from_name ? { fromName: row.from_name } : {}),
     };
-  else if (row.message_kind === "proof" && row.proof_token)
-    payload = { kind: "proof", token: row.proof_token };
-  else if (row.message_kind === "admin" && row.subject && row.text)
-    payload = {
+  if (row.message_kind === "proof" && row.proof_token)
+    return { kind: "proof", token: row.proof_token };
+  if (row.message_kind === "admin" && row.subject && row.text)
+    return {
       kind: "admin",
       subject: row.subject,
       text: row.text,
       ...(row.html ? { html: row.html } : {}),
     };
-  else throw new Error("InvalidMailPayload");
+  throw new Error("InvalidMailPayload");
+}
+function toEntry(row: StoredRow<"mail_outbox">): MailOutboxEntry {
   return {
     id: row.id,
     recipient: row.recipient,
     purpose: row.purpose,
-    payload,
+    payload: toPayload(row),
     createdAt: row.created_at,
     expiresAt: row.expires_at,
     attemptCount: row.attempt_count,
@@ -79,18 +80,21 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
     claim_attempt: null,
     lease_expires_at: null,
   };
+  const redacted = {
+    code: null,
+    subject: null,
+    text: null,
+    html: null,
+    from_name: null,
+    proof_token: null,
+  };
   async function supersede(recipient: string, purpose: string) {
     return db.transact(async () => {
       const changed = await db.update(
         "mail_outbox",
         {
           state: "expired",
-          code: null,
-          subject: null,
-          text: null,
-          html: null,
-          from_name: null,
-          proof_token: null,
+          ...redacted,
           last_error_code: "Superseded",
           delivery_uncertain: sql`${t.delivery_uncertain} OR ${t.state}='sending'`,
           ...released,
@@ -111,12 +115,7 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
         "mail_outbox",
         {
           state: "expired",
-          code: null,
-          subject: null,
-          text: null,
-          html: null,
-          from_name: null,
-          proof_token: null,
+          ...redacted,
           last_error_code: sql`coalesce(${t.last_error_code},'Expired')`,
           delivery_uncertain: sql`${t.delivery_uncertain} OR ${t.state}='sending'`,
           ...released,
@@ -129,12 +128,7 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
         "mail_outbox",
         {
           state: "failed",
-          code: null,
-          subject: null,
-          text: null,
-          html: null,
-          from_name: null,
-          proof_token: null,
+          ...redacted,
           last_error_code: "DeliveryUnknown",
           delivery_uncertain: true,
           ...released,
@@ -322,12 +316,7 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
           {
             state: "delivered",
             delivered_at: now,
-            code: null,
-            subject: null,
-            text: null,
-            html: null,
-            from_name: null,
-            proof_token: null,
+            ...redacted,
             last_error_code: null,
             ...released,
           },
@@ -356,16 +345,7 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
               : now >= row.expires_at
                 ? "expired"
                 : "failed",
-            ...(retry
-              ? { next_attempt_at: retryAt }
-              : {
-                  code: null,
-                  subject: null,
-                  text: null,
-                  html: null,
-                  from_name: null,
-                  proof_token: null,
-                }),
+            ...(retry ? { next_attempt_at: retryAt } : redacted),
             last_error_code:
               outcome === "unknown"
                 ? "DeliveryUnknown"
