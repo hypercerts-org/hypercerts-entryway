@@ -370,7 +370,6 @@ export async function createProtocolRouting({
           "The DID document does not name a PDS of this Entryway",
         );
       }
-      req.auth.outsideFleet = true;
     }
     // Covers service tokens, which is how the PDS forwards the three methods.
     if (isTakenDown(account) && !takendownMethods.has(method))

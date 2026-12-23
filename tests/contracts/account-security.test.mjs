@@ -3342,7 +3342,7 @@ test("unbound imported account with emailVerified: false and atproto-scrypt-v1 s
   assert.equal(browserLogin.user.id, binding.userId);
 });
 
-test("unbound imported account fixes typo'd email without old-email token via direct main-password and PDS service auth (Path B)", async (t) => {
+test("unbound imported account fixes typo'd email without old-email token via direct main-password session (Path B)", async (t) => {
   const scenarios = [
     {
       name: "direct main-password legacy session",
@@ -3354,19 +3354,6 @@ test("unbound imported account fixes typo'd email without old-email token via di
         did,
         kind: "legacy",
         scope: LEGACY_SCOPES.access,
-        authenticatedAt: new Date(),
-      }),
-    },
-    {
-      name: "PDS-proxied service auth",
-      did: "did:plc:pathb2222222222222222222",
-      typoEmail: "typo-service@example.com",
-      fixedEmail: "fixed-service@example.com",
-      handle: "pathb-service.entryway.atmosbox.test",
-      actorFor: (did) => ({
-        did,
-        kind: "legacy",
-        service: true,
         authenticatedAt: new Date(),
       }),
     },
@@ -3452,7 +3439,119 @@ test("unbound imported account fixes typo'd email without old-email token via di
   }
 });
 
-test("tokenless unconfirmed email-update guards refuse app passwords, confirmed accounts, browser/OAuth, retainedSource, and bare legacy actors", async (t) => {
+test("a PDS service token cannot set or replace an unconfirmed email, while Entryway's own sign-ins can", async (t) => {
+  const f = await fixture(t, { initialLogin: false });
+  const serviceActors = (did) => [
+    { did, kind: "legacy", service: true, authenticatedAt: new Date() },
+    {
+      did,
+      kind: "legacy",
+      service: true,
+      retainedSource: "did:key:zQ3shretainedSourceKey",
+      authenticatedAt: new Date(),
+    },
+  ];
+  const refused = { status: 400, error: "InvalidRequest" };
+
+  // The console signs in by a code sent to the address on file, which proves
+  // it, so its change needs only the old-email code that reaches the user.
+  const bound = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:svcbound1111111111111111",
+    email: "svc-bound@example.com",
+    handle: "svc-bound.entryway.atmosbox.test",
+    password: "svc-bound-password",
+  });
+  const consoleActor = (await f.signIn(bound.email)).actor;
+  assert.deepEqual(await f.security.requestEmailUpdate(consoleActor), {
+    tokenRequired: true,
+  });
+  await f.security.updateEmail(consoleActor, {
+    email: "svc-console-fixed@example.com",
+    token: await f.token(bound.email),
+  });
+  await f.security.confirmEmail(consoleActor, {
+    email: "svc-console-fixed@example.com",
+    token: await f.token("svc-console-fixed@example.com"),
+  });
+  assert.equal(
+    (await f.accounts.get(bound.did)).email,
+    "svc-console-fixed@example.com",
+  );
+
+  const unbound = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:svcunbound22222222222222",
+    email: "svc-unbound@example.com",
+    handle: "svc-unbound.entryway.atmosbox.test",
+    password: "svc-unbound-password",
+  });
+  for (const actor of serviceActors(unbound.did)) {
+    await assert.rejects(f.security.requestEmailUpdate(actor), refused);
+    for (const token of [undefined, "challenge.00000000"])
+      await assert.rejects(
+        f.security.updateEmail(actor, {
+          email: "svc-host-chosen@example.com",
+          token,
+        }),
+        refused,
+      );
+  }
+  assert.equal(
+    (await f.security.summary(serviceActors(unbound.did)[0])).pendingEmail,
+    null,
+  );
+  assert.equal(await f.db.get("outbox", "svc-host-chosen@example.com"), null);
+
+  // A change the user started from a main-password session is also not
+  // completed by a PDS while the current address is unconfirmed.
+  const pending = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:svcpending3333333333333333",
+    email: "svc-pending@example.com",
+    handle: "svc-pending.entryway.atmosbox.test",
+    password: "svc-pending-password",
+  });
+  const direct = {
+    did: pending.did,
+    kind: "legacy",
+    scope: LEGACY_SCOPES.access,
+    authenticatedAt: new Date(),
+  };
+  await f.security.updateEmail(direct, {
+    email: "svc-pending-new@example.com",
+  });
+  const pendingToken = await f.token("svc-pending-new@example.com");
+  for (const actor of serviceActors(pending.did))
+    await assert.rejects(
+      f.security.confirmEmail(actor, {
+        email: "svc-pending-new@example.com",
+        token: pendingToken,
+      }),
+      refused,
+    );
+  assert.equal((await f.accounts.get(pending.did)).email, pending.email);
+  await f.security.confirmEmail(direct, {
+    email: "svc-pending-new@example.com",
+    token: pendingToken,
+  });
+  assert.equal(
+    (await f.accounts.get(pending.did)).email,
+    "svc-pending-new@example.com",
+  );
+
+  // Confirming the address on file with a code mailed to it stays possible
+  // through a PDS, and ends the unconfirmed state.
+  const [service] = serviceActors(unbound.did);
+  await f.security.requestEmailConfirmation(service);
+  await f.security.confirmEmail(service, {
+    email: unbound.email,
+    token: await f.token(unbound.email),
+  });
+  assert.equal((await f.accounts.get(unbound.did)).emailVerified, true);
+  assert.deepEqual(await f.security.requestEmailUpdate(service), {
+    tokenRequired: true,
+  });
+});
+
+test("tokenless unconfirmed email-update guards refuse app passwords, confirmed accounts, browser/OAuth and bare legacy actors", async (t) => {
   const f = await fixture(t, { initialLogin: false });
   const unconfirmed = await seedUnconfirmedImportedAccount(f, {
     did: "did:plc:guard1111111111111111111",
@@ -3522,13 +3621,6 @@ test("tokenless unconfirmed email-update guards refuse app passwords, confirmed 
     {
       did: unconfirmed.did,
       kind: "oauth",
-      authenticatedAt: new Date(),
-    },
-    {
-      did: unconfirmed.did,
-      kind: "legacy",
-      service: true,
-      retainedSource: "did:key:zQ3shretainedSourceKey",
       authenticatedAt: new Date(),
     },
     {
@@ -3736,7 +3828,7 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
   assert.equal((await f.accounts.get(directDid)).emailVerified, true);
   assert.ok(await f.accounts.storage.getVerifiedBinding(directDid));
 
-  // 3. PDS-proxied service JWT completes tokenless email typo fix + binding.
+  // 3. A PDS-proxied service JWT cannot change the unconfirmed address.
   const serviceToken = (method) =>
     createServiceJwt({
       iss: serviceDid,
@@ -3744,46 +3836,54 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
       lxm: `com.atproto.${method}`,
       keypair: keypairs.get(serviceDid),
     });
+  const serviceRefusal = (message) => ({
+    status: 400,
+    json: { error: "InvalidRequest", message },
+  });
+  const onlyDirectly =
+    "An unconfirmed email cannot be changed through a PDS. Confirm the current address first, or send the change to Entryway's own address with a main-password session";
   assert.deepEqual(
     await postXrpc(
       "server.requestEmailUpdate",
       await serviceToken("server.requestEmailUpdate"),
     ),
-    { status: 200, json: { tokenRequired: false } },
+    serviceRefusal(onlyDirectly),
   );
-  assert.equal(await f.db.get("outbox", "http-typo-service@example.com"), null);
   assert.deepEqual(
     await postXrpc(
       "server.updateEmail",
       await serviceToken("server.updateEmail"),
-      { email: "http-fixed-service@example.com" },
+      { email: "http-host-chosen@example.com" },
     ),
-    { status: 200, json: { pending: true } },
+    serviceRefusal(onlyDirectly),
   );
-  assert.deepEqual(
-    await postXrpc(
-      "server.confirmEmail",
-      await serviceToken("server.confirmEmail"),
-      {
-        email: "http-fixed-service@example.com",
-        token: await f.token("http-fixed-service@example.com"),
-      },
-    ),
-    {
-      status: 200,
-      json: {
-        did: serviceDid,
-        email: "http-fixed-service@example.com",
-        reauthenticationRequired: true,
-      },
-    },
-  );
+  assert.equal(await f.db.get("outbox", "http-host-chosen@example.com"), null);
   assert.equal(
     (await f.accounts.get(serviceDid)).email,
-    "http-fixed-service@example.com",
+    "http-typo-service@example.com",
+  );
+  // Confirming the address on file with its mailed code stays possible.
+  assert.deepEqual(
+    await postXrpc(
+      "server.requestEmailConfirmation",
+      await serviceToken("server.requestEmailConfirmation"),
+    ),
+    { status: 200, json: {} },
+  );
+  assert.equal(
+    (
+      await postXrpc(
+        "server.confirmEmail",
+        await serviceToken("server.confirmEmail"),
+        {
+          email: "http-typo-service@example.com",
+          token: await f.token("http-typo-service@example.com"),
+        },
+      )
+    ).status,
+    200,
   );
   assert.equal((await f.accounts.get(serviceDid)).emailVerified, true);
-  assert.ok(await f.accounts.storage.getVerifiedBinding(serviceDid));
 
   // 4. Confirmed account still gets tokenRequired: true and 400 TokenRequired without token.
   const confirmedSession = await f.legacy.createSession({
@@ -3801,6 +3901,29 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc supports unconfirmed
   );
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
+
+  // 5. A PDS-forwarded deactivation never carries a scheduled deletion.
+  const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
+  const confirmedServiceToken = await createServiceJwt({
+    iss: confirmedDid,
+    aud: f.config.serviceDid,
+    lxm: "com.atproto.server.deactivateAccount",
+    keypair: keypairs.get(confirmedDid),
+  });
+  assert.deepEqual(
+    await postXrpc("server.deactivateAccount", confirmedServiceToken, {
+      deleteAfter,
+    }),
+    {
+      status: 400,
+      json: {
+        error: "InvalidRequest",
+        message:
+          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
+      },
+    },
+  );
+  assert.equal((await f.accounts.get(confirmedDid)).status, "active");
 });
 
 test("reversing a takedown does not revive a session or token from before it", async (t) => {

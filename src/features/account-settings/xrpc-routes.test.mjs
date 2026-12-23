@@ -36,10 +36,10 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
 const account = { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" };
 const past = "2000-01-01T00:00:00.000Z";
 
-test("a deactivation from outside the fleet never schedules deletion", async () => {
+test("a deactivation through a PDS never schedules deletion", async () => {
   for (const auth of [
-    { retainedSource: "did:key:former", outsideFleet: true },
-    { outsideFleet: true },
+    { service: true, retainedSource: "did:key:former" },
+    { service: true },
   ]) {
     const { deactivate, statusCalls, revoked } = mounted();
     await assert.rejects(

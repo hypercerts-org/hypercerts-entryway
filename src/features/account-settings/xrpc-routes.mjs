@@ -31,13 +31,13 @@ export function mountAccountSettingsXrpc({
     ["deactivateAccount", "deactivated"],
   ])
     authenticatedRoute("post", `server.${name}`, async (req, a) => {
-      // A deactivation from outside the fleet only finishes a move; it never
-      // schedules erasure of the copy Entryway keeps after a departure.
-      if (req.auth?.outsideFleet && req.body?.deleteAfter !== undefined)
+      // A PDS never schedules erasure of the copy Entryway keeps; only the
+      // account's password session or OAuth token used at Entryway does.
+      if (req.auth?.service && req.body?.deleteAfter !== undefined)
         throw new HttpError(
           400,
           "InvalidRequest",
-          "An account hosted elsewhere cannot schedule deletion",
+          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
         );
       if (
         req.body?.deleteAfter &&

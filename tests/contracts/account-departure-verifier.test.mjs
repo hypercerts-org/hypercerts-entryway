@@ -786,10 +786,9 @@ test("a retained source deactivates its own account with the former repository k
   f.setPlcReply(() => [...f.managedHistory, f.move]);
   const account = await serviceRequest(f.oldRepo, deactivate);
   assert.equal(account.did, f.did);
-  // The route refuses deleteAfter for requests marked as a retained source
-  // and re-checks this key under the status lock.
+  // The route re-checks this key under the status lock.
   assert.equal(last().auth.retainedSource, f.oldRepo.did());
-  assert.equal(last().auth.outsideFleet, true);
+  assert.equal(last().auth.service, true);
   await assert.rejects(
     serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
     refused,
@@ -824,7 +823,7 @@ test("once a DID names an outside PDS its key only deactivates, and a refusal st
     "com.atproto.server.deactivateAccount",
   );
   assert.equal(deactivated.did, f.did);
-  assert.equal(last().auth.outsideFleet, true);
+  assert.equal(last().auth.service, true);
   assert.deepEqual(checks.dids, []);
 
   await assert.rejects(
