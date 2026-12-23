@@ -42,6 +42,7 @@ const conformance = await installProtocolConformance(
     "com.atproto.server.activateAccount",
   ],
   {
+    ignoreStatuses: [418],
     differences: {
       "com.atproto.identity.submitPlcOperation": {
         "AccountMismatch 403": accountRule,

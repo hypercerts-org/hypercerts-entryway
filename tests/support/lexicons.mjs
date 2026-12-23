@@ -138,8 +138,9 @@ export function installLexiconConformance(
   express,
   lexicons,
   methods,
-  { undeclaredErrors = standardErrors } = {},
+  { undeclaredErrors = standardErrors, ignoreStatuses = [] } = {},
 ) {
+  const ignored = new Set(ignoreStatuses);
   const marker = "/xrpc/";
   const selected = [methods].flat();
   const isChecked = (nsid) =>
@@ -162,17 +163,23 @@ export function installLexiconConformance(
     if (!definition.output && Object.keys(body ?? {}).length)
       unlistedOutput.add(nsid);
   };
-  const undeclaredError = (definition, status, body) =>
-    status >= 400 &&
-    typeof body?.error === "string" &&
-    !undeclaredErrors.has(body.error) &&
-    !definition.errors?.some((error) => error.name === body.error)
+  const errorProblem = (definition, status, body) => {
+    if (status < 400) return `unexpected status ${status}`;
+    if (typeof body?.error !== "string" || !body.error)
+      return `missing error name (HTTP ${status})`;
+    return !undeclaredErrors.has(body.error) &&
+      !definition.errors?.some((error) => error.name === body.error)
       ? `undeclared error ${body.error} (HTTP ${status})`
       : null;
+  };
   express.response.json = function conformingJson(body) {
     const path = this.req.originalUrl.split("?")[0];
     const nsid = path.slice(marker.length);
-    if (path.startsWith(marker) && isChecked(nsid)) {
+    if (
+      path.startsWith(marker) &&
+      isChecked(nsid) &&
+      !ignored.has(this.statusCode)
+    ) {
       try {
         const definition = lexicons.getDef(nsid);
         let problem = null;
@@ -180,7 +187,7 @@ export function installLexiconConformance(
           problem = "no lexicon";
         else if (this.statusCode === 200)
           assertSuccess(nsid, definition, this.req, body);
-        else problem = undeclaredError(definition, this.statusCode, body);
+        else problem = errorProblem(definition, this.statusCode, body);
         if (problem) violations.push(`${nsid}: ${problem}`);
       } catch (error) {
         violations.push(

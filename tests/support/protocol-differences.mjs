@@ -110,14 +110,14 @@ export const differentOutput = new Map(
 export async function installProtocolConformance(
   express,
   methods,
-  { differences: table = {} } = {},
+  { differences: table = {}, ignoreStatuses = [] } = {},
 ) {
   const differences = refusalTable(table);
   const conformance = installLexiconConformance(
     express,
     await loadProtocolLexicons(),
     methods,
-    { undeclaredErrors: stockServerErrors },
+    { undeclaredErrors: stockServerErrors, ignoreStatuses },
   );
   const explained = (violation) =>
     differentErrors.has(violation) || differences.has(violation);
