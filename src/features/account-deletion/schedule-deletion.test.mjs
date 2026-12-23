@@ -285,6 +285,49 @@ test("a PDS failure keeps the confirmed date for recovery", async (t) => {
   assert.equal(current.deleteAfter, request.deleteAfter);
 });
 
+test("the recovery journal commits in the same transaction as code consumption", async (t) => {
+  const s = await setup(t);
+  const request = await s.security.requestScheduledDeletion(s.actor, {
+    days: 30,
+  });
+  const token = `${request.challengeId}.${s.otp(s.mails[0])}`;
+  const originalSet = s.db.set.bind(s.db);
+  const originalTransact = s.db.transact.bind(s.db);
+  let txId = 0;
+  let activeTx = 0;
+  let challengeTx = 0;
+  let pendingJournalTx = 0;
+  s.db.transact = (fn) =>
+    originalTransact(async () => {
+      const prev = activeTx;
+      if (activeTx === 0) activeTx = ++txId;
+      try {
+        return await fn();
+      } finally {
+        activeTx = prev;
+      }
+    });
+  s.db.set = async (ns, key, value) => {
+    if (
+      ns === "security:challenges" &&
+      key === request.challengeId &&
+      value?.consumedAt
+    )
+      challengeTx = activeTx;
+    if (
+      ns === "operations" &&
+      key === `status:${s.account.did}` &&
+      value?.phase === "pds-pending"
+    )
+      pendingJournalTx = activeTx;
+    return originalSet(ns, key, value);
+  };
+  await s.security.scheduleDeletion(s.actor, { token, password: PASSWORD });
+  assert.ok(challengeTx > 0, "Expected challenge consumption in a transaction");
+  assert.equal(pendingJournalTx, challengeTx);
+  assert.equal((await row(s)).deleteAfter, request.deleteAfter);
+});
+
 test("a plain deactivation never revives an old date and is not deleted", async (t) => {
   const s = await setup(t);
   await s.accounts.save({

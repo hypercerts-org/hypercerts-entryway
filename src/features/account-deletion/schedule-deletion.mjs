@@ -67,10 +67,11 @@ export function createScheduledDeletion({
         .setStatus(row.did, "deactivated", {
           deleteAfter,
           // Under the account's lock, before the PDS or the account changes.
-          // The code, the end of connected apps' access and of the app passwords
-          // commit together, as for an immediate deletion. The browser session
+          // The code, the end of connected apps' access, app-password removal
+          // and the pending status journal commit together, so an interruption
+          // right after confirmation is always recoverable. The browser session
           // that proved the mailbox stays, so the user can reactivate.
-          confirm: () =>
+          confirm: (recordPending) =>
             commitProof(
               token,
               PURPOSE,
@@ -78,6 +79,7 @@ export function createScheduledDeletion({
               async () => {
                 await oauth.stores.revokeAllGrants(row.did);
                 await legacy.revokeAccount(row.did, { credentials: true });
+                await recordPending();
                 return true;
               },
             ),
