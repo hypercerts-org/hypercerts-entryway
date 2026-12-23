@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { matchDepartureAttempts } from "./helpers/outgoing-moover.mjs";
+import {
+  hasDpopError,
+  matchDepartureAttempts,
+} from "./helpers/outgoing-moover.mjs";
 import { isStepToken } from "./outgoing-moover-preflight.mjs";
 import {
   evaluateSpacesAdmission,
@@ -342,7 +345,7 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
 
 const tokenWrite = issuerWrite("/oauth/token");
 const isNonceHeaderChallenge = (record) =>
-  /\buse_dpop_nonce\b/i.test(record.facts?.rejection?.wwwAuthenticate ?? "");
+  hasDpopError(record.facts?.rejection?.wwwAuthenticate, "use_dpop_nonce");
 const isNonceRejection = (record) =>
   record.facts?.rejection?.error === "use_dpop_nonce";
 

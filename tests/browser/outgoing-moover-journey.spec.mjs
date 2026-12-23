@@ -23,6 +23,7 @@ import {
   callWithDpop,
   checkPausedImport,
   formatFailureSummary,
+  hasDpopError,
   isAuthRefusal,
   isDepartedDeletionRefusal,
   isDepartedLegacyAccessRefusal,
@@ -1027,7 +1028,8 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       (response) =>
         response.request().method() === "POST" &&
         response.url() === `${source}${xrpc("server.deactivateAccount")}` &&
-        !/\buse_dpop_nonce\b/.test(response.headers()["www-authenticate"]),
+        !(response.status() === 401 && response.headers()["dpop-nonce"]) &&
+        !hasDpopError(response.headers()["www-authenticate"], "use_dpop_nonce"),
       { timeout: 90_000 },
     );
     // Awaited below; an earlier failure must not leave it unhandled.
