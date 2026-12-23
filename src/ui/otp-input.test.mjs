@@ -57,6 +57,7 @@ test("a partial paste is inserted at the selection and filtered", () => {
 // Minimal stand-in for the input and document the script touches.
 function fakeOtpInput({ length = 8, charset = "numeric", value = "" } = {}) {
   const handlers = {};
+  const announced = [];
   const attributes = {
     "data-otp-length": String(length),
     "data-otp-charset": charset,
@@ -73,15 +74,21 @@ function fakeOtpInput({ length = 8, charset = "numeric", value = "" } = {}) {
       this.selectionStart = start;
       this.selectionEnd = end;
     },
+    dispatchEvent(event) {
+      announced.push([event.type, this.value]);
+      handlers[event.type]?.(event);
+    },
   };
   runInNewContext(otpInputScript(), {
     document: { querySelectorAll: () => [input] },
     Array,
     Number,
+    Event,
   });
   return {
     input,
     handlers,
+    announced,
     type(text) {
       input.value = text;
       handlers.input();
@@ -122,6 +129,12 @@ test("pasting is handled by the page, keeping only allowed characters", () => {
   assert.equal(page.input.selectionStart, 3);
   page.paste("987654321");
   assert.equal(page.input.value, "987654");
+  // The page's other scripts learn of a paste as of typing, so a pasted code
+  // fills the boxes and submits.
+  assert.deepEqual(page.announced, [
+    ["input", "123"],
+    ["input", "987654"],
+  ]);
 });
 
 test("an input without a usable length is left alone", () => {

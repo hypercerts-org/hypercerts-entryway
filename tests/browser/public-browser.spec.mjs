@@ -64,35 +64,31 @@ for (const { identity, existing } of cases) {
         .fill(config.issuer);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
     }
-    await expect(page.getByLabel("Email address")).toBeVisible();
-    await page.getByLabel("Email address").fill(identity.email);
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+    await page.getByLabel("Email", { exact: true }).fill(identity.email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByLabel("Sign-in code")).toBeVisible();
     const { code } = await waitForMailpitCode({
       recipient: identity.email,
       since,
     });
     await page.getByLabel("Sign-in code").fill(code);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(page.locator("h1")).toHaveText(
-      /Create your account|Authorize application/,
+      /^(Choose your handle|Create your account|Authorize)$/,
     );
-    if (
-      await page
-        .getByRole("heading", { name: "Create your account" })
-        .isVisible()
-    ) {
+    if ((await page.locator("h1").textContent()) !== "Authorize") {
+      // A first signup chooses its handle; an unfinished one retries it.
       await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
       await page
-        .getByRole("button", { name: /^(Create account|Retry account setup)$/ })
+        .getByRole("button", { name: /^(Create|Retry account setup)$/ })
         .click();
     }
     await expect(
-      page.getByRole("heading", { name: "Authorize application" }),
+      page.getByRole("heading", { name: "Authorize", exact: true }),
     ).toBeVisible();
     identity.did = await page.locator('input[name="did"]').inputValue();
-    await page.getByRole("button", { name: "Allow access" }).click();
+    await page.getByRole("button", { name: "Authorize", exact: true }).click();
     await expect(page.getByTestId("signed-in-did")).toHaveText(identity.did);
     const sessionResponse = await page.request.get(
       `${config.clientUrl}/client/session`,

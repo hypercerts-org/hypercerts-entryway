@@ -599,7 +599,8 @@ export const hostFreeState = {
       "Scope text behind a reference; a client-supplied audience in it is displayed, never used for placement.",
     "security:challenges":
       "Proof challenge; the migration proof holds the requested host id, which only gates the proof and is re-checked by placement when a move is admitted.",
-    "security:events": "Audit record of an email change or recovery.",
+    "security:events":
+      "Audit record of an email change, a recovery or an operator's deletion.",
     "security:limits": "Rate-limit counter; a bare number.",
     "security:pending-email":
       "Pending email change: addresses, expiry and security version; no host field.",

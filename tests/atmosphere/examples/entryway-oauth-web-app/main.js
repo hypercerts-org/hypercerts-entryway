@@ -10,6 +10,9 @@ const showError = (id, error) => {
   element(id).textContent = String(error);
 };
 
+// What the page asks for unless its "Requested scope" field says otherwise.
+const DEFAULT_SCOPE = "atproto repo:app.bsky.feed.post?action=create";
+
 async function signIn(identifier, options = {}) {
   const resolved = await client.identityResolver.resolve(identifier);
   if (
@@ -19,6 +22,7 @@ async function signIn(identifier, options = {}) {
     throw new Error("The identifier did not resolve to a valid DID");
   }
   await client.signIn(resolved.did, {
+    scope: DEFAULT_SCOPE,
     ...options,
     state: JSON.stringify({ expectedDid: resolved.did }),
   });
@@ -137,8 +141,10 @@ element("reauthorize-form").onsubmit = async (event) => {
   button.disabled = true;
   try {
     const prompt = element("reauthorize-prompt").value;
+    const scope = element("reauthorize-scope").value.trim();
     await signIn(element("reauthorize-identifier").value.trim(), {
       ...(prompt ? { prompt } : {}),
+      ...(scope ? { scope } : {}),
     });
   } catch (error) {
     showError("reauthorize-error", error);

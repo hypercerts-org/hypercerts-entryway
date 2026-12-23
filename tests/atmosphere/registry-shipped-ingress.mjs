@@ -91,7 +91,11 @@ if (mode === "stale") {
   console.log("shipped-ingress stale: stale nodes withdrawn, ingress refuses");
   const page = await viaIngress({ accept: "text/html" });
   assert.equal(page.status, 503);
-  assert.deepEqual(anchorHrefs(page.body), [statusUrl]);
+  // The status page, then the "Powered by Certified" link every page carries.
+  assert.deepEqual(anchorHrefs(page.body), [
+    statusUrl,
+    "https://certified.app/",
+  ]);
   console.log("shipped-ingress stale: browsers get the unavailable page");
   for (const target of Object.values(nodes)) {
     await assertAliveBootstrap(target);

@@ -1,7 +1,10 @@
 import { test, expect } from "@playwright/test";
 import { captureGallery } from "./support/visual-gallery.mjs";
 import { assertChooserStyle } from "./support/chooser-style.mjs";
-import { assertIdentityLayout } from "./support/visual-layout.mjs";
+import {
+  assertChooserRowLayout,
+  assertConsentLongIdentity,
+} from "./support/visual-layout.mjs";
 import {
   createRealAccount,
   createSharedEmailPair,
@@ -14,6 +17,8 @@ import {
   finishConsent,
   requestVisibleCode,
   selectionForm,
+  selectionRow,
+  selectionRows,
   verifyVisibleCode,
 } from "./support/oauth-client.mjs";
 
@@ -30,19 +35,25 @@ test.beforeAll(async ({ browser }) => {
 /** Open the client sign-in and verify the shared email, ending at the chooser. */
 async function reachChooser(page, pair = shared, { capture = false } = {}) {
   await beginAuthorization(page, { prompt: "consent" });
-  await expect(page.getByLabel("Email address")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
   if (capture)
     await captureGallery(page, {
       name: "oauth-email",
       description: "Shared pair primary client fresh email entry",
-      heading: "Sign in to authorize",
+      heading: "Sign in",
     });
   const message = await requestVisibleCode(page, pair.email);
+  // The code page names the address masked, even one this browser typed: the
+  // pair's two-letter prefix is all that stays of the local part.
+  const prefix = pair.email.slice(0, pair.email.indexOf("-"));
+  await expect(page.locator("#otp-help")).toHaveText(
+    `We sent an 8-digit code to ${prefix}***@example.test`,
+  );
   if (capture)
     await captureGallery(page, {
       name: "oauth-code",
       description: "Shared pair primary client empty code entry",
-      heading: "Check your email",
+      heading: "Enter your code",
     });
   const beforeProof = await page.content();
   for (const account of [pair.first, pair.second])
@@ -77,40 +88,72 @@ for (const which of ["first", "second"]) {
         });
       }
       await reachChooser(page, shared, { capture: which === "first" });
-      await expect(page.locator('form[action="/auth/select"]')).toHaveCount(2);
+      await expect(selectionRows(page)).toHaveCount(2);
       for (const account of [first, second])
-        await expect(selectionForm(page, account.did)).toHaveCount(1);
+        await expect(selectionRow(page, account.did)).toHaveCount(1);
 
       await captureGallery(page, {
         name: `oauth-chooser-${which}`,
         description: `Shared pair primary client chooser for ${which} continuation`,
         heading: "Choose an account",
-        did: chosen.did,
       });
-      const form = selectionForm(page, chosen.did);
-      await assertIdentityLayout(form.getByRole("button"), {
-        handle: chosen.handle,
-        did: chosen.did,
-      });
-      await assertChooserStyle(page, form.getByRole("button"), {
+      const row = selectionRow(page, chosen.did);
+      await expect(row).toHaveAccessibleName(`Sign in as @${chosen.handle}`);
+      await assertChooserRowLayout(row, { handle: chosen.handle });
+      await assertChooserStyle(page, row, {
         foreground: "rgb(25, 35, 61)",
         focus: "rgb(40, 68, 172)",
+        muted: "rgb(102, 102, 102)",
       });
-      const submitted = await form.evaluate((element) =>
+      // The chooser's hidden fields, as the page posts them.
+      const submitted = await selectionForm(page).evaluate((element) =>
         Object.fromEntries(new FormData(element).entries()),
       );
 
-      await form.getByRole("button").click();
+      await row.click();
       await expect(consentForm(page, chosen.did)).toBeVisible();
-      await assertIdentityLayout(page.locator(".consent-identity"), {
-        handle: chosen.handle,
-        did: chosen.did,
-      });
+      await expect(
+        page.getByRole("heading", { name: "Authorize", exact: true }),
+      ).toBeVisible();
+      // The page names the account that is asked for, and the rows are the
+      // ones the reference shows for the client's default scope.
+      await expect(page.locator(".consent-subtitle")).toHaveText(
+        `Grant access to your account: @${chosen.handle}`,
+      );
+      await expect(page.locator(".consent-app .permission-title")).toHaveText(
+        "Hypercerts test client",
+      );
+      await expect(
+        page.locator(".consent-app .permission-description"),
+      ).toHaveText("wants to access your account");
+      await expect(
+        page.locator(".permission-list .permission-title"),
+      ).toHaveText([
+        "Email",
+        "Identity",
+        "Bluesky",
+        "Repository",
+        "Authenticate",
+      ]);
+      // The technical details name the client, this account and the raw scopes.
+      await page.getByRole("button", { name: "Technical details" }).click();
+      const details = page.locator("#consent-details");
+      await expect(details).toBeVisible();
+      await expect(details).toContainText(chosen.did);
+      await expect(details).toContainText(
+        `${config.clientUrl}/client-metadata.json`,
+      );
+      await expect(details).toContainText(
+        "atproto transition:generic transition:email identity:handle",
+      );
+      // A long handle and DID stay inside the page at this narrow width.
+      await assertConsentLongIdentity(page);
+      await details.getByRole("button", { name: "Close" }).click();
+      await expect(details).toBeHidden();
       await captureGallery(page, {
         name: `oauth-consent-${which}`,
         description: `Shared pair primary client consent for ${which} account`,
-        heading: "Authorize application",
-        did: chosen.did,
+        heading: "Authorize",
       });
 
       await finishConsent(page, chosen.did);
@@ -123,7 +166,7 @@ for (const which of ["first", "second"]) {
       const replay = await page.request.post(`${config.issuer}/auth/select`, {
         maxRedirects: 0,
         headers: { origin: config.issuer },
-        form: submitted,
+        form: { ...submitted, did: chosen.did },
       });
       expect(replay.status()).toBe(400);
       expect(await replay.text()).toContain("This sign-in has expired");
@@ -150,14 +193,12 @@ test("another email completes the original authorization as its own account", as
   try {
     const page = await context.newPage();
     await reachChooser(page);
-    await page
-      .getByRole("button", { name: "Use another email address" })
-      .click();
+    await page.getByRole("button", { name: "Another account" }).click();
     // Reload the redirected GET to verify the replacement sign-in opens
     // without re-posting the retired flow id.
     await expect(page).toHaveURL(/\/oauth\/authorize\?/);
     await page.reload();
-    await expect(page.getByLabel("Email address")).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
     await captureGallery(page, {
       name: "oauth-another-email",
       description:
@@ -183,7 +224,7 @@ test("another email completes the original authorization as its own account", as
   }
 });
 
-test("each linked account has its own button and status, and consent can return to the chooser", async ({
+test("each linked account has its own row, and consent can return to the chooser", async ({
   browser,
 }) => {
   test.setTimeout(180_000);
@@ -193,37 +234,31 @@ test("each linked account has its own button and status, and consent can return 
     const page = await context.newPage();
     await reachChooser(page);
     for (const account of [first, second]) {
-      await expect(
-        page.getByText(account.handle, { exact: true }),
-      ).toBeVisible();
-      await expect(
-        page.getByText(`${account.did} · active`, { exact: true }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", {
-          name: `Continue with this account: ${account.handle}, ${account.did}`,
-        }),
-      ).toHaveCount(1);
+      // One row per account, named by its handle. The handle is what the
+      // person sees; the DID and an ordinary "active" status stay out of sight.
+      const row = selectionRow(page, account.did);
+      await expect(row).toHaveAccessibleName(`Sign in as @${account.handle}`);
+      await expect(row.locator("strong")).toBeVisible();
+      await expect(row.locator("strong")).toHaveText(account.handle);
+      await expect(row.locator("small")).toBeHidden();
+      await expect(row).not.toContainText(account.did, { useInnerText: true });
     }
 
-    await selectionForm(page, first.did).getByRole("button").click();
+    await selectionRow(page, first.did).click();
     await expect(consentForm(page, first.did)).toBeVisible();
-    await page
-      .getByRole("button", { name: "Choose a different account" })
-      .click();
+    await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Choose an account" }),
     ).toBeVisible();
-    await expect(page.locator('form[action="/auth/select"]')).toHaveCount(2);
+    await expect(selectionRows(page)).toHaveCount(2);
     await captureGallery(page, {
       name: "oauth-choose-again",
       description:
         "Shared pair primary client returned from first consent to chooser",
       heading: "Choose an account",
-      did: first.did,
     });
 
-    await selectionForm(page, second.did).getByRole("button").click();
+    await selectionRow(page, second.did).click();
     await expect(consentForm(page, second.did)).toBeVisible();
     await expect(consentForm(page, first.did)).toHaveCount(0);
     // The client shows the last chosen account, not the first one.
@@ -365,40 +400,55 @@ test("OAuth code fits and pastes at 320 pixels without JavaScript", async ({
       });
       const outline = parseFloat(style.outlineWidth);
       const offset = parseFloat(style.outlineOffset);
-      return (
-        glyphsFit &&
-        element.matches(":focus-visible") &&
-        style.outlineStyle !== "none" &&
-        outline > 0 &&
-        inputRect.left - outline - offset >= 0 &&
-        inputRect.right + outline + offset <=
-          document.documentElement.clientWidth
-      );
+      return {
+        glyphsFit,
+        focusRing:
+          element.matches(":focus-visible") &&
+          style.outlineStyle !== "none" &&
+          outline > 0 &&
+          inputRect.left - outline - offset >= 0 &&
+          inputRect.right + outline + offset <=
+            document.documentElement.clientWidth,
+      };
     });
-    expect(aligned).toBe(true);
+    // Each character sits in its own box.
+    expect(aligned.glyphsFit, "glyphs centered in their boxes").toBe(true);
+    // The focused field shows its focus ring without JavaScript, and the
+    // ring stays inside the viewport.
+    expect(aligned.focusRing, "focus ring on the focused code input").toBe(
+      true,
+    );
     const fits = await input.evaluate((element) => {
       const style = getComputedStyle(element);
+      const inputRect = element.getBoundingClientRect();
       const canvas = document.createElement("canvas");
       const context = canvas.getContext("2d");
       context.font = style.font;
-      const textWidth =
+      const spacing = parseFloat(style.letterSpacing) || 0;
+      // The characters start after the left padding and advance one box
+      // each; the spacing after the last one is empty.
+      const drawn =
+        inputRect.left +
+        parseFloat(style.borderLeftWidth) +
+        parseFloat(style.paddingLeft) -
+        element.scrollLeft +
         context.measureText(element.value).width +
-        (parseFloat(style.letterSpacing) || 0) * (element.value.length - 1);
+        spacing * (element.value.length - 1);
       return (
-        textWidth <=
-          element.clientWidth -
-            parseFloat(style.paddingLeft) -
+        drawn <=
+          inputRect.right -
+            parseFloat(style.borderRightWidth) -
             parseFloat(style.paddingRight) &&
         document.documentElement.scrollWidth <=
           document.documentElement.clientWidth
       );
     });
-    expect(fits).toBe(true);
+    expect(fits, "the pasted code fits inside its input").toBe(true);
     await page.keyboard.press("Enter");
     await expect(
       page.getByRole("heading", { name: "Choose an account" }),
     ).toBeVisible();
-    const second = selectionForm(page, pair.second.did).getByRole("button");
+    const second = selectionRow(page, pair.second.did);
     await expect(second).toBeVisible();
     await second.focus();
     await expect(second).toBeFocused();
@@ -423,10 +473,10 @@ test("OAuth denial returns to the independent client", async ({ browser }) => {
   try {
     const page = await context.newPage();
     await reachChooser(page, pair);
-    await selectionForm(page, pair.first.did).getByRole("button").click();
+    await selectionRow(page, pair.first.did).click();
     await expect(consentForm(page, pair.first.did)).toBeVisible();
     await consentForm(page, pair.first.did)
-      .getByRole("button", { name: "Cancel" })
+      .getByRole("button", { name: "Deny access" })
       .click();
     expect(new URL(page.url()).origin).toBe(new URL(config.clientUrl).origin);
     await expect(
@@ -460,17 +510,16 @@ test("untrusted OAuth client uses neutral chooser colors", async ({
     await beginAuthorization(page, { client: "untrusted", prompt: "consent" });
     const message = await requestVisibleCode(page, pair.email);
     await verifyVisibleCode(page, message.code);
-    const button = selectionForm(page, pair.second.did).getByRole("button");
+    const button = selectionRow(page, pair.second.did);
     await assertChooserStyle(page, button, {
       foreground: "rgb(26, 19, 15)",
-      background: "rgb(247, 247, 247)",
       focus: "rgb(26, 19, 15)",
+      muted: "rgb(102, 102, 102)",
     });
     await captureGallery(page, {
       name: "oauth-untrusted-chooser",
       description: "Shared pair untrusted client neutral chooser",
       heading: "Choose an account",
-      did: pair.second.did,
     });
   } finally {
     await context.close();

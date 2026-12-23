@@ -11,13 +11,18 @@ export interface SmtpTransportConfig {
   password?: string;
 }
 
-function senderWithDisplayName(sender: string, fromName?: string): string {
-  if (!fromName) return sender;
-  const cleanName = fromName.replace(/[\r\n"<>]+/g, " ").trim();
-  if (!cleanName) return sender;
+/** What a bare MAIL_FROM address is called; a configured display name is kept. */
+export const DEFAULT_SENDER_NAME = "Certified";
+
+export function senderWithDisplayName(
+  sender: string,
+  fromName?: string,
+): string {
   const angle = /<([^<>]+)>\s*$/.exec(sender);
   const address = (angle?.[1] ?? sender).trim();
-  return `"${cleanName}" <${address}>`;
+  const cleanName = fromName?.replace(/[\r\n"<>]+/g, " ").trim();
+  if (cleanName) return `"${cleanName}" <${address}>`;
+  return angle ? sender : `"${DEFAULT_SENDER_NAME}" <${address}>`;
 }
 
 export function createSmtpMailTransport({
@@ -51,6 +56,7 @@ export function createSmtpMailTransport({
           subject: message.subject,
           text: message.text,
           html: message.html,
+          ...(message.headers ? { headers: message.headers } : {}),
         });
       } catch (error) {
         const response =

@@ -32,6 +32,7 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
+- **Deleting an account.** Call `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials, never on the PDS; see [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -631,6 +632,7 @@ Rotation ends and discarding work as follows:
 
 ### Documented limits
 
+- **Delete accounts only after the import completes.** A batch that is sent again is checked against the PDS, and a deleted account makes the whole batch fail with `PdsAccountNotFound`.
 - **Pre-existing PLC `rotationKeys` are preserved, and Entryway's keys are added.** Rotation never removes or reorders an existing key.
   - The old PDS key stays listed and outranks Entryway's keys, so whoever holds the PDS configuration can still change those identities.
   - Until an account is rotated (it is blocked or excluded), Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for that DID.
@@ -651,7 +653,7 @@ Takedowns are carried into Entryway, and scheduled deletions stay on the PDS. Th
 
 - **Taken-down accounts.** The export marks a taken-down account with `takenDown: true`, and the `summary` counts them. The import keeps the account taken down at Entryway without telling the PDS, which already has it.
 - **Pending deletions.** A pending-deletion account is imported as active or deactivated, following `deactivatedAt`. Its scheduled deletion stays on the PDS.
-- **New scheduled deletions.** Entryway does not accept a new scheduled deletion from a PDS. A forwarded `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest`, so applications that schedule deletion through the PDS get an error and must call Entryway directly.
+- **New scheduled deletions.** `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest`; users schedule a deletion in account settings.
 - **Live verification.** It reads every account's takedown from the PDS. A difference in either direction is `PdsTakedownMismatch`, which refuses the whole batch.
 - **Exports without marks.** An export without marks, such as an old one, expects every account not taken down.
 - **After the import.** Apply and reverse takedowns through Entryway ([Account takedown](data-custody.md#account-takedown)), not on the PDS. A takedown made directly on the PDS stops writes but is not seen by Entryway, so the user can still sign in here.

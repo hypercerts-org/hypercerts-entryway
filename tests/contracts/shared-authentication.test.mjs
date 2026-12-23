@@ -320,7 +320,7 @@ test("resending replaces same-timestamp sign-in proofs without invalidating othe
     outbox: createMailOutbox(db),
     transport: {
       async deliver(message) {
-        const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+        const otp = /^(\d{8})$/m.exec(message.text)?.[1];
         await db.set("fixture:mail", message.recipient, { otp });
       },
     },
@@ -368,7 +368,7 @@ test("sign-in codes follow the live policy and earlier codes stay verifiable aft
     outbox: createMailOutbox(db),
     transport: {
       async deliver(message) {
-        const otp = /Use ([A-Z0-9]+) to/.exec(message.text)?.[1];
+        const otp = /^([A-Z0-9]+)$/m.exec(message.text)?.[1];
         await db.set("fixture:mail", message.recipient, { otp });
       },
     },
@@ -451,7 +451,7 @@ test("independent authentication instances order wrong guesses with replacement 
     outbox: createMailOutbox(db),
     transport: {
       async deliver(message) {
-        const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+        const otp = /^(\d{8})$/m.exec(message.text)?.[1];
         await db.set("fixture:mail", message.recipient, { otp });
       },
     },

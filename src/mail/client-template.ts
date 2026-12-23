@@ -1,5 +1,9 @@
 import type { ClientMetadata } from "../oauth/client-metadata.js";
-import { createOtpMessage } from "./templates.js";
+import {
+  SERVICE_NAME,
+  createOtpMessage,
+  sanitizeHeaderValue,
+} from "./templates.js";
 import type { MailMessage, OtpEmailBranding } from "./types.js";
 
 const MAX_TEMPLATE_SIZE = 100_000;
@@ -16,11 +20,6 @@ function escapeHtml(value: string): string {
     };
     return map[ch] ?? ch;
   });
-}
-
-/** Strip CR/LF from values that reach SMTP headers (Subject, From display name). */
-export function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").trim();
 }
 
 export function normalizeAllowedTemplateDomains(raw: unknown): string[] {
@@ -175,10 +174,10 @@ export function createClientEmailRenderer({
       return () => ({ isNewUser });
     }
     const metadata = await resolveClientMetadata(clientId, { noCache });
-    const appName =
-      sanitizeHeaderValue(metadata.client_name ?? "") || "Entryway";
-    const fromName =
-      sanitizeHeaderValue(metadata.client_name ?? "") || undefined;
+    // `client_name` is optional. The mail then names the service, as a
+    // template-less client's mail does; only a real name becomes the sender.
+    const clientName = sanitizeHeaderValue(metadata.client_name ?? "");
+    const appName = clientName || SERVICE_NAME;
     const rawTemplate = metadata.email_template_uri
       ? await fetchTemplate(metadata.email_template_uri, noCache)
       : null;
@@ -198,21 +197,25 @@ export function createClientEmailRenderer({
             isNewUser,
           })
         : undefined;
+      if (!customHtml) {
+        // Without its own HTML template a client is named in the body only:
+        // Certified sends the mail. A subject template of its own still applies.
+        return {
+          isNewUser,
+          ...(customSubject ? { subject: customSubject } : {}),
+          ...(clientName ? { appName: clientName } : {}),
+        };
+      }
       return {
         isNewUser,
-        ...(fromName ? { fromName } : {}),
-        ...(customSubject ? { subject: customSubject } : {}),
-        ...(customHtml
-          ? {
-              html: customHtml,
-              subject:
-                customSubject ??
-                (isNewUser
-                  ? `Welcome to ${appName} — your sign-in code`
-                  : `Your ${appName} sign-in code`),
-              text: `Your ${appName} verification code is ${code}. This code expires in 10 minutes. If you did not request it, ignore this message.`,
-            }
-          : {}),
+        ...(clientName ? { fromName: clientName } : {}),
+        subject:
+          customSubject ??
+          (isNewUser
+            ? `Welcome to ${appName} — your sign-in code`
+            : `Your ${appName} sign-in code`),
+        html: customHtml,
+        text: `Your ${appName} verification code is ${code}. This code expires in 10 minutes. If you did not request it, ignore this message.`,
       };
     };
   }

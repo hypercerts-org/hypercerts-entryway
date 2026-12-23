@@ -11,4 +11,6 @@ export const renderDeleteConfirmation = (
   props: ComponentProps<typeof DeleteConfirmation>,
 ) => render(DeleteConfirmation, { props });
 
-export const renderDeleteResult = () => render(DeleteResult);
+export const renderDeleteResult = (
+  props: ComponentProps<typeof DeleteResult> = {},
+) => render(DeleteResult, { props });

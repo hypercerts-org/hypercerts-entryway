@@ -7,6 +7,7 @@ import { createSecurityPrimitives } from "./accounts/security-primitives.mjs";
 import { createAccountSettingsSecurity } from "./features/account-settings/security.mjs";
 import { createAccountRecovery } from "./features/account-recovery/recover-account.mjs";
 import { createDeletionAuthorization } from "./features/account-deletion/authorize-deletion.mjs";
+import { createScheduledDeletion } from "./features/account-deletion/schedule-deletion.mjs";
 import { createMigrationProof } from "./features/pds-migration/proof.mjs";
 
 export async function createAccountSecurity(dependencies) {
@@ -49,6 +50,7 @@ export async function createAccountSecurity(dependencies) {
     ...createAccountSettingsSecurity(context),
     ...createAccountRecovery(context),
     ...createDeletionAuthorization(context),
+    ...createScheduledDeletion(context),
     ...createMigrationProof(context),
   };
   dependencies.oauth.setAccountSecurity?.(security);

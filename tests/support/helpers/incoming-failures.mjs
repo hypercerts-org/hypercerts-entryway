@@ -183,11 +183,11 @@ export async function inviteFields(config) {
  * the code is accepted; the code goes through `evaluate`, never a step title. */
 export async function signInByEmail(page, config, email) {
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address").first().fill(email);
+  await page.getByLabel("Email", { exact: true }).first().fill(email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code } = await waitForMailpitCode({ recipient: email, since });
   await enterCode(page, "Sign-in code", code);
@@ -197,7 +197,7 @@ export async function signInByEmail(page, config, email) {
         response.url().endsWith("/auth/verify") &&
         response.request().method() === "POST",
     ),
-    page.getByRole("button", { name: "Verify code" }).click(),
+    page.getByRole("button", { name: "Verify", exact: true }).click(),
   ]);
   return { status: verified.status(), heading: page.locator("h1") };
 }
@@ -353,9 +353,9 @@ export const arrivalStates = {
  * first fixture host. Returns the new account's DID and its PLC head. */
 export async function signUpOrdinary(page, { config, access, email, handle }) {
   const shown = await signInByEmail(page, config, email);
-  await expect(shown.heading).toHaveText("Create your account");
+  await expect(shown.heading).toHaveText("Choose your handle");
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();
   expect(did).toMatch(/^did:plc:/);

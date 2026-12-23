@@ -54,7 +54,8 @@ export function pasteOtpInput(
 /**
  * Progressive enhancement for the inputs carrying `data-otp-length` and
  * `data-otp-charset`; the page that renders them appends this script under its
- * script nonce. Without it the native `maxlength`, `pattern` and `inputmode` still apply and the server
+ * script nonce. A paste is announced as an `input` event, as the browser's own paste
+ * would be, for the page's other scripts. Without it the native `maxlength`, `pattern` and `inputmode` still apply and the server
  * ignores case.
  */
 export function otpInputScript(): string {
@@ -79,6 +80,7 @@ var end=input.selectionEnd;
 var result=pasteOtpInput(input.value,start===null?input.value.length:start,end===null?input.value.length:end,data.getData('text'),charset,length);
 input.value=result.value;
 input.setSelectionRange(result.caret,result.caret);
+input.dispatchEvent(new Event('input',{bubbles:true}));
 });
 });
 })();`;

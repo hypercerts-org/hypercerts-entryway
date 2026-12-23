@@ -261,6 +261,24 @@ The following custody boundaries apply when recovering a DID without Entryway:
   - **AppView preferences and external state.** Preferences live outside Entryway and the PDS repository.
   - **Spaces (permissioned data).** Entryway does not support Spaces yet, so recovery does not preserve or transfer Spaces data.
 
+## Scheduled deletion
+
+A user can delete the account at a later date instead of at once. The account is deactivated when the date is saved and deleted after it, with its repository and blobs; the DID history remains.
+
+- **Where.** In account settings, under **Account status and deletion**, **Delete later**. The user chooses 7, 30 or 90 days and types the account's handle. Entryway mails a code to the primary email. The user enters the code and, if the account has a main password, the password. Only then is the account deactivated, connected apps signed out, app passwords deleted and the date saved. Reactivating the account does not restore the app passwords; the user creates new ones. The date is shown in account settings and on the confirmation page.
+- **Tokens.** `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest` for every session and token that may deactivate the account (a main-password session, an OAuth token, a service token) and changes nothing. The message names account settings. Deactivation without `deleteAfter` is unchanged.
+- **Cancelling and repeating.** Reactivating the account cancels the deletion. Deactivating it again does not change the date. A new code changes nothing until it is entered; then its date replaces the old one.
+- **Takedown and moves.** A takedown holds a saved date back until it is reversed, and refuses a new one. An unfinished move refuses it with `409 MigrationPending`.
+- **Unconfirmed email.** A user whose imported account has an unconfirmed email first uses `/recover/email`, then signs in and schedules the deletion. Without a main password an operator is needed.
+- **Known limit.** If the PDS cannot be reached while a date is being saved, the account cannot be reactivated until an operator recovers it, and a date that has passed by then is deleted on the next pass.
+- **Dates saved before this release stay valid.** They were scheduled with a main-password session, an OAuth token or a service token from a PDS, and reactivation still cancels them. A completed move to another PDS removes a date, and so does reactivation. The query lists every scheduled deletion, old and new, and cannot tell them apart; run it before the upgrade to see only the old ones (SQLite and PostgreSQL):
+
+  ```sql
+  SELECT did, handle, data FROM accounts WHERE status = 'deactivated' AND data LIKE '%"deleteAfter"%';
+  ```
+
+  The date is the `deleteAfter` value in `data`. To hold one back while asking its user, take the account down.
+
 ## Account takedown
 
 Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it) or on **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
@@ -283,6 +301,7 @@ What a taken-down account can do at Entryway:
 | `createSession` with an app password | Refused like a wrong password |
 | `refreshSession` | 401 `AccountTakedown`, or `ExpiredToken` for a revoked family |
 | App passwords, handle change, email change, recovery by backup email, managed move, activation | Refused, 401 `AccountTakedown` |
+| Deletion by an operator | Allowed |
 | Requesting or confirming deletion | Refused. A scheduled deletion that has not started waits until the takedown is reversed. A deletion already confirmed, or one that has started, finishes. |
 | Password reset by email | Allowed, as on the PDS, so the user can still open the limited takendown session, for example to export the repository |
 | `requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount` | Allowed |
@@ -293,6 +312,34 @@ What a taken-down account can do at Entryway:
 | PLC key rotation after an import | Continues, so that signing a move away works |
 
 The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
+
+## Account deletion by an operator
+
+Call `com.atproto.admin.deleteAccount` **at Entryway**, with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). **Never call it on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
+
+Deletion cannot be undone and asks for no confirmation. A takedown can be undone. There is no button in the admin console, because a page would let every listed administrator delete accounts permanently.
+
+| Account | Answer |
+| --- | --- |
+| Active or deactivated, with or without a takedown or a scheduled deletion | 200 `{}` |
+| Already deleted (a repeat) | 200 `{}`, with no second call to the PDS and no second audit record |
+| Deleted directly on the PDS but still active here | 200 `{}`; this repairs the difference. A PDS with S3 blob storage answers an error for a missing account instead, so the answer is 503 `PdsDeletionPending`; approve recovery with `observe`, which finds the account gone and finishes the deletion. |
+| Unknown DID, or one that has departed (its old copy stays) | 404 `AccountNotFound` |
+| Unfinished move or incoming arrival | 409 `MigrationPending` |
+| Account not set up yet | 409 `AccountUnavailable` |
+| Unresolved departure hold | 409 `DepartureHeld` |
+| Another operation on the account is pending or running | 409 `OperationPending` |
+| The PDS failed or did not answer | 503 `PdsDeletionPending` |
+| The same call again before recovery | 409 `OperationRecoveryRequired` |
+| Missing or wrong credential, including a PDS admin password or a service token | 401 `AuthRequired` |
+| `did` missing or malformed | 400 `InvalidRequest` |
+
+A refusal changes nothing. An account with an unresolved departure hold is refused because the copy at Entryway may be the only complete one; no tool clears a hold yet, so such an account can only be taken down, or deleted by its owner. If a DID may already have moved away, first run `org.hypercerts.entryway.admin.reconcile` with that `did`: a verified departure then answers 404 and the old copy is kept.
+
+- **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. Backup and pending email addresses are released. The same holds when users delete their own account.
+- **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
+- **Recovery.** Deletion is the same operation as the user's own, so it uses the same recovery; see [Supported operator recovery](shared-operations.md#supported-operator-recovery). If the status answers `no-uncertain-attempt`, no request reached the PDS: repeat the call, or wait for the worker, which finishes any authorized deletion every 30 seconds.
+- **Audit record.** `security:events`, type `admin-delete`, with the DID, the operation ID and the time. It names no person, because the password is shared. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
 
 ## Migration and whole-PDS joining
 
@@ -401,7 +448,7 @@ The database, verification, and reconciliation layers implement departure storag
   - **Opportunistic auth-path check.** Authenticated protocol requests, and service tokens refused because the DID left the fleet (except for `submitPlcOperation`), trigger a non-blocking, per-DID debounced check. Ordinary active accounts and transient PLC outages acquire no locks, write no operations, and never block authentication.
   - **Cooperative reconciliation.** Every 30 seconds, the reconciliation worker (and `POST /xrpc/org.hypercerts.entryway.admin.reconcile` without a body) checks each account whose departure Entryway signed and that has neither a receipt nor a hold.
   - **In-flight moves.** A move whose PLC update already points away while the source PDS is not yet deactivated is the normal state between a tool's PLC submission and its source deactivation. Reconciliation reports it as `deferred` and checks again on the next pass while the directory's `createdAt` for the move is within 15 minutes of Entryway's database clock; after that, or for a move dated further ahead, it holds the account with `source-pds-not-deactivated`. The drain pre-check and the auth-path check defer this state without a time limit, and also defer a PLC head that changes during verification and a source deactivated before any PLC move; reconciliation and operator `observeDeparture(did)` (`POST /xrpc/org.hypercerts.entryway.admin.reconcile` with `{ "did": "<did>" }`) hold those.
-- **Service tokens after a move.** A PDS signs its calls to Entryway with the account's repository key. Entryway accepts such a token only while the DID document names an associated host that is not retired; it may be another host than the account's, because a managed move changes the document first. Once the document names any other PDS, or none, every account method answers `401 InvalidToken`, also while the departure is held. The one exception is `deactivateAccount`, which finishes a move. Once the departure is recorded, every method, `deactivateAccount` included, answers `401 AccountNotFound`. A refused token starts the opportunistic departure check, except for `submitPlcOperation`. A PDS cannot schedule deletion for any account, wherever the DID document points: a `deactivateAccount` that carries `deleteAfter` through a service token answers `400 InvalidRequest` before anything changes, so an application that schedules deletion through a PDS now gets this error. Deactivation without `deleteAfter` is unchanged. Scheduled deletion remains possible with the account's main-password session or an OAuth token, each used at Entryway's own address; the console deactivates without a date. Two limits are accepted: a password-session token that an application sends to a host can be used by that host until it expires, but not to change an unconfirmed email, whereas OAuth tokens are bound to the application's key; and a PDS can still create app passwords and deactivate the account with its service tokens. Password sessions and OAuth tokens come from Entryway, not from a PDS, and work until the departure is recorded. Incoming migrations check source tokens separately. The check relies on the DID document, so a party that holds a PLC rotation key for the DID controls what the document says.
+- **Service tokens after a move.** A PDS signs its calls to Entryway with the account's repository key. Entryway accepts such a token only while the DID document names an associated host that is not retired; it may be another host than the account's, because a managed move changes the document first. Once the document names any other PDS, or none, every account method answers `401 InvalidToken`, also while the departure is held. The one exception is `deactivateAccount`, which finishes a move. Once the departure is recorded, every method, `deactivateAccount` included, answers `401 AccountNotFound`. A refused token starts the opportunistic departure check, except for `submitPlcOperation`. No token can schedule a deletion; see [Scheduled deletion](#scheduled-deletion). Deactivation without `deleteAfter` is unchanged. Two limits are accepted: a password-session token that an application sends to a host can be used by that host until it expires, but not to change an unconfirmed email, whereas OAuth tokens are bound to the application's key; and a PDS can still create app passwords and deactivate the account with its service tokens. Password sessions and OAuth tokens come from Entryway, not from a PDS, and work until the departure is recorded. Incoming migrations check source tokens separately. The check relies on the DID document, so a party that holds a PLC rotation key for the DID controls what the document says.
 - **Retained-source deactivation.** A migration tool deactivates the old account after the PLC move. The managed PDS forwards that `deactivateAccount` to Entryway with a service token signed by the account's former repository key, which the moved DID document no longer names. Entryway accepts that signature only for `deactivateAccount`, only while the current PLC operation names a PDS outside every managed host, never for a `departed` account, and only with the `atproto` key of the operation on the account's managed host that the move to the current destination followed (later updates on that destination are allowed; any other host in between is not). Like every service token, it cannot set `deleteAfter` (`400 InvalidRequest`), so it never schedules erasure of the retained copy. Every other method needs the key the DID document names and a document that names a managed host. Entryway checks the same key again under the account's status lock, so a request whose DID moved again, for example back to a managed host, after authentication is refused with `401 InvalidToken` before the PDS or the account changes. A directory failure during this second check is refused the same way; the tool can repeat the call with a new token. If the source host is retired, dissociated or has no PLC endpoint, the former key is not accepted and the tool gets `401 InvalidToken`; if the directory is unreachable or failing, whether for the DID document or for its audit log, the tool gets `503 UpstreamUnavailable` and can retry, and a `401` remains when the directory answers but its history is missing, invalid or does not match; the departure then needs operator reconciliation.
 - **Cutoff.** Inside the settlement transaction, Entryway removes or withdraws all local credentials and active flows for the departed DID:
   - Removes the login binding (`account_bindings`), ending browser access to that DID.

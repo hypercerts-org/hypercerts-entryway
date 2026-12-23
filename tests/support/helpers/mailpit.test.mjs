@@ -61,12 +61,12 @@ test("a code pattern reads codes the default eight-digit match would miss", asyn
       ? Response.json({ messages: [message] })
       : Response.json({
           ...message,
-          Text: "Use 7F3K9Q to sign in. Reference 12345678.",
+          Text: "Your Certified sign-in code:\n\n7F3K9Q\n\nUse this code to sign in with Certified. Reference 12345678.\n",
         }),
   );
   const alphanumeric = await waitForMailpitCode({
     ...options,
-    codePattern: /Use ([A-Z0-9]+) to/,
+    codePattern: /^([A-Z0-9]+)$/m,
   });
   assert.equal(alphanumeric.code, "7F3K9Q");
   assert.equal((await waitForMailpitCode(options)).code, "12345678");

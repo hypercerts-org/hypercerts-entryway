@@ -78,7 +78,7 @@ Every application instance runs the same vertical features. Each feature owns it
 | `email-login` | Email proof, login flow, and browser-session ending |
 | `account-registration` | Reservation and provisioning, signup proof, invitations, and signup page |
 | `account-settings` | Email, backup, and password changes, status, and account summary |
-| `account-deletion` | Deletion proof and durable PDS deletion completion |
+| `account-deletion` | Deletion proof, scheduled deletion, operator deletion, and durable PDS deletion completion |
 | `handle-change` | Hosted-handle validation, PLC publication, and PDS callback |
 | `account-recovery` | Backup proof, replacement email recovery, and setting an unconfirmed email with the main password |
 | `oauth-authorization` | Provider configuration, authorization and consent, and scope references |
@@ -95,7 +95,7 @@ Browser pages are Svelte 5 components rendered on the server inside Express:
 
 - **Module and rendering isolation.** Each feature exposes its components through one `ssr.ts` module imported as `#entryway-ssr/<feature>`, while shared UI lives in `src/ui`. Express retains routing, cookies, status codes, headers, and redirects. Components receive typed display data, the CSRF token, and the selected DID, and render native HTML forms that work without JavaScript. Binding checks, fresh proof checks, and credential writes stay in feature handlers.
 - **Static enforcement and escaping.** The architecture checker rejects components that import database, HTTP, protocol, or account modules, or server packages. Components escape output by default, and `createRawSnippet` combines only markup already rendered by Svelte.
-- **Shells and branding.** `src/ui/page.ts` wraps page bodies in a handler-chosen shell: `oauth` (497px), `standalone` (420px), `settings` (640px), or the full `account` console. Admin and signed-in account screens use the Hypercerts theme: the `settings` and `account` shells always, a `standalone` page when its handler sets `theme: "hypercerts"`. The Hypercerts brand has no dark mode, so its dark values are Entryway's own, in `src/ui/svelte-layout.css`. Sign-in and consent screens use the Certified theme. The server selects branding from the validated client ID; client metadata never alters the palette. Trusted-client `branding.css` can theme the email typo suggestion banner with `--email-typo-bg`, `--email-typo-border`, and `--email-typo-foreground`; each falls back to the page palette, so unthemed clients keep matching light and dark schemes.
+- **Shells and branding.** `src/ui/page.ts` wraps page bodies in a handler-chosen shell: the sign-in shell in three screens (`sign-in`, 497px card; `handle`; `authorize`, 448px card) for `oauth` and `standalone` pages, `settings` (640px), or the full `account` console. Admin and signed-in account screens use the Hypercerts theme: the `settings` and `account` shells always, a `standalone` page when its handler sets `theme: "hypercerts"`. The Hypercerts brand has no dark mode, so its dark values are Entryway's own, in `src/ui/svelte-layout.css`. Sign-in screens are light and use ePDS's class names, so an ePDS `branding.css` applies; the server selects the palette from the validated client ID, and client metadata never alters it beyond a trusted client's own `branding.css`. See [Sign-in screens](#sign-in-screens) for the layout, names, logos and the terms line. Trusted-client `branding.css` can theme the email typo suggestion banner with `--email-typo-bg`, `--email-typo-border`, and `--email-typo-foreground`; each falls back to the page palette, so unthemed clients keep matching light and dark schemes.
 - **Email typo guard.** The sign-in email form suggests a correction when the domain is one edit (including one swapped pair of letters) from `gmail.com`, `hotmail.com`, `outlook.com`, `yahoo.com`, or `icloud.com`. A small script, which the page that renders the form appends under that response's script nonce, shows the suggestion and holds the form until the person accepts the corrected address or keeps their own; the server never corrects an address. Without scripts the form submits as typed. Pages that ship script draw a nonce with `newScriptNonce()` (`src/ui/page-script.ts`), append each `scriptTag`, and pass the nonce as `scriptNonce` in the page policy (`pageForFlow` takes it as a trailing option); the decision to emit a script is never inferred from rendered markup.
 - **Emailed proof forms.** Browser forms for emailed account proofs carry the opaque challenge ID in a hidden field separately from the visible code and combine them server-side; the server never infers a selector by searching for a code. The primary-email change flow serves as the reference for browser-only proof issuance, while default protocol and XRPC proof-token behavior stays unchanged.
 
@@ -138,16 +138,16 @@ The `external-migration` feature owns both the mounted public incoming-arrival s
 
 ## Login and application authorization
 
-The implemented sign-in path serves established account bindings after email OTP verification. Zero associated DIDs (`unbound`) route to the account-creation page, one binding (`single`) continues directly, and multiple bindings (`selection-required`) display an explicit account chooser. Established bindings come from Entryway account registration, confirmed incoming migration, or `existing-stock` PDS import (confirmed PDS emails bind on import). Unconfirmed PDS emails remain unbound by default and are refused with `account-requires-repair`; only an operator attestation with `trustUnconfirmedEmails: true` binds them at import. Any association absent from `account_bindings` cannot sign in via Email OTP; the resolver never chooses an account from an email match alone. For identity rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+A browser signs in with an email code. Entryway then resolves the account bindings of the verified address: zero associated DIDs (`unbound`) go to the handle page and a new account, one binding (`single`) continues directly, and several bindings (`selection-required`) show an explicit chooser. On a device that remembers accounts, `/oauth/authorize` shows those accounts first and a fresh one needs no code (see [Choosing an account](#choosing-an-account)). Established bindings come from Entryway account registration, confirmed incoming migration, or `existing-stock` PDS import (confirmed PDS emails bind on import). Unconfirmed PDS emails remain unbound by default and are refused with `account-requires-repair`; only an operator attestation with `trustUnconfirmedEmails: true` binds them at import. Any association absent from `account_bindings` cannot sign in via Email OTP; the resolver never chooses an account from an email match alone. For identity rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 Freshness and consent follow explicit policies:
 
 - **Remembered devices.** A remembered device stays fresh for seven days. Stale device authentication returns to email OTP for the selected DID, and the check revalidates the live DID binding before refreshing device membership.
 - **Authorization-code replay.** Exchanging an already-used authorization code fails with `invalid_grant` and revokes the session issued for that code. As in the stock OAuth provider, the replay does not sign the browser out: a fresh remembered device can authorize again without a new email code.
 - **Sensitive console actions.** Account-console changes enforce a separate ten-minute freshness rule on the Better Auth session, renewable via email code (see [Confirm it's you](#confirm-its-you)).
-- **Consent skips.** Client trust uses one Entryway-wide list. Consent is skipped only through the opt-in [signup consent skip](#client-trust-and-signup-consent-skip), provider silent sign-on, or [email-hint sign-on](#email-hint-sign-on). Local public and confidential client tests verify hint acceptance, seven-day freshness, and consent behavior; full ePDS production parity remains open.
+- **Consent skips.** Client trust uses one Entryway-wide list. Consent is skipped only through the opt-in [signup consent skip](#client-trust-and-signup-consent-skip), provider silent sign-on, [email-hint sign-on](#email-hint-sign-on), or a remembered account with a fresh session when the existing approval policy allows it ([Choosing an account](#choosing-an-account)). Local public and confidential client tests verify hint acceptance, seven-day freshness, and consent behavior; full ePDS production parity remains open.
 
-The following sequence diagram traces an OAuth authorization flow from Pushed Authorization Request (PAR) through email OTP verification, optional account choice, token exchange, and DPoP-protected PDS access.
+The following sequence diagram traces an OAuth authorization flow from Pushed Authorization Request (PAR) through the account chooser or email code verification, consent when it is required, token exchange, and DPoP-protected PDS access.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"primaryTextColor":"#172B4D","lineColor":"#45556C","actorBkg":"#DBEAFE","actorBorderColor":"#315582","actorTextColor":"#172B4D","signalColor":"#45556C","signalTextColor":"#172B4D","noteBkgColor":"#FFF1D6","noteTextColor":"#172B4D","noteBorderColor":"#8A5A2B","activationBkgColor":"#EDE9FE","activationBorderColor":"#65538A","fontFamily":"Arial"}}}%%
@@ -161,19 +161,41 @@ sequenceDiagram
   C->>E: PAR with scope and PKCE challenge
   E-->>C: Request URI
   C->>B: Navigate to authorization endpoint
-  B->>E: Enter email in the original authorization flow
-  E->>A: Request and verify email OTP
-  A-->>E: Verified email and email-level browser session
-  E->>E: Resolve DIDs from established email associations
-  alt One associated DID
-    E->>E: Select the associated DID directly
-  else Multiple associated DIDs
-    E-->>B: Show associated accounts
-    B->>E: Explicitly choose a DID
+  alt The device remembers accounts
+    E-->>B: Account chooser
+    B->>E: Choose an account
+    alt Fresh session and an approval can be reused
+      E->>E: Skip the code and consent (priorConsentSkip)
+    else Fresh session, consent needed
+      E-->>B: Consent page
+      B->>E: Approve or deny
+    else Stale session
+      E->>A: Send a code to the masked address
+      B->>E: Enter the code
+      E->>A: Verify the code
+      A-->>E: Verified email and email-level browser session
+      E-->>B: Consent page
+      B->>E: Approve or deny
+    end
+  else No remembered account
+    B->>E: Enter email
+    E->>A: Request and verify email OTP
+    A-->>E: Verified email and email-level browser session
+    E->>E: Resolve DIDs from established email associations
+    alt No associated DID
+      E-->>B: Choose your handle
+      B->>E: Create the account
+    else One associated DID
+      E->>E: Select the associated DID directly
+    else Multiple associated DIDs
+      E-->>B: Show associated accounts
+      B->>E: Explicitly choose a DID
+    end
+    E-->>B: Consent page, unless consent is skipped
+    B->>E: Approve or deny when consent is required
   end
-  E->>E: Resume original flow with selected DID and PDS placement
+  E->>E: Resume the request with the selected DID and PDS placement
   Note over B,E: Complete account authentication and apply freshness policy
-  B->>E: Approve or deny when consent is required
   E->>E: On success, establish selected-DID session
   E-->>C: Authorization callback with code, state and issuer
   C->>E: Exchange code with PKCE and DPoP
@@ -183,7 +205,7 @@ sequenceDiagram
   P-->>C: Account or repository result
 ```
 
-The Better Auth session proves email identity only; it does not select or authenticate a DID. The email chooser differs from the OAuth device-account picker: it appears only after OTP verification and binds the pending flow to that verified browser identity. Submitting a choice re-reads live bindings, requires a bound DID, and scopes consent to that DID while preserving the original PAR, client, and requested scope. Until consent is approved or denied, the verified session can switch to another bound DID from the consent page, and consent applies only to the latest choice. Stale selected accounts re-enter the visible email-OTP flow.
+The Better Auth session proves email identity only; it does not select or authenticate a DID. The email chooser differs from the OAuth device-account picker: it appears only after OTP verification and binds the pending flow to that verified browser identity. Submitting a choice re-reads live bindings, requires a bound DID, and scopes consent to that DID while preserving the original PAR, client, and requested scope. Until consent is approved or denied, the verified session can switch to another bound DID from the consent page (Back goes to `/auth/choose`), and consent applies only to the latest choice. Stale selected accounts re-enter the visible email-OTP flow.
 
 ### Sign-in code policy
 
@@ -212,9 +234,61 @@ Administrators set the reserved handles on **Clients & Settings** or through `up
 - **Where it applies.** Sign-up, handle change and incoming migration (at preparation) refuse a reserved handle with `409 HandleNotAvailable`, the answer a stock PDS gives. Import never checks the list, and a handle that its DID already holds or has claimed stays valid.
 - **Service host names.** Add the first label of every service host under a handle domain, such as `entryway` for `entryway.example.org`.
 
+### Sign-in screens
+
+Sign-in pages follow the ePDS layout and work without JavaScript; scripts only add feedback. The shell (`src/ui/page.ts`, styles in `src/ui/auth-pages.css`) is light unless a page sets `colorScheme`, and a trusted client's `branding.css` still overrides it. Admin and signed-in account screens keep the Hypercerts theme.
+
+- **Three screens.** `sign-in` (email form, code form), `handle` (choose a handle) and `authorize` (both account choosers and consent). Each is one card with a logo, one heading, one primary button and a "Learn more" popover at the end that opens with the native `popover` attribute.
+- **Wording.** The email form is "Sign in" with the label "Email" and the button "Continue" ("Sign in" in handle mode). The code form is "Enter your code", "We sent a N-digit code to <masked address>", one box per character, "Verify", then "Send a new code" and "Use a different email" side by side and "Recover with backup email" under them. The handle page is "Choose your handle" with "Create". Consent is "Authorize" with "Authorize", "Deny access" and "Back".
+- **Names.** People see "Certified". "Entryway" stays on Admin screens, in operator mail, logs, code and `data-brand`.
+- **Applications.** An application's self-declared name and logo are shown only when it is a trusted client (see [Client trust and signup consent skip](#client-trust-and-signup-consent-skip)). Otherwise the sign-in page names its client ID host, the consent page calls it "An application" (or "An application on your device" for a loopback client), and the Certified brandmark stays. The consent page prints the full client ID as the application's address for every application, trusted or not. A logo must be an `https` URL without credentials; its origin joins the page's `img-src`.
+- **Permission size.** The flow keeps the parts of permission sets and space declarations that consent shows, up to 64 KiB. A larger request is refused with `invalid_scope` instead of being shown in part.
+- **Terms line.** Only the email form and the `authorize` screens read the [terms links](#terms-of-service-and-privacy-policy-links), and only when set: the email form shows "By signing in, you agree to Certified's Terms of Use and Privacy Policy" under its card, as ePDS does; both account choosers and the consent page offer the two as short links inside the card. The code form, the handle page and notices and error pages never read the setting. A failed read shows the page without the line and logs one line with a stable code and the operation ID.
+- **Keyboard and feedback.** Enter in a text field submits the form's primary action. A script under the page's nonce shows the pressed button as busy (its `data-busy-label`) and blocks a second submit; a page restored from the back-forward cache gets its buttons back. Without the script the form simply submits.
+
+### Choosing an account
+
+A device keeps remembering the accounts it signed in to; a sign-in to one stays fresh for seven days, after which a new code is required. The authorization endpoint decides what to show from the device's remembered accounts and the request, in this order:
+
+| Situation on `GET /oauth/authorize` | What the browser shows |
+| --- | --- |
+| A PAR `login_hint` (a handle or DID) names one fresh remembered session, and the request has no `prompt=select_account` | Consent for that account directly; no "Another account" |
+| The device remembers one or more accounts | The account chooser alone: a row per account with its handle (DID when it has none), email and an optional note, then "Another account" and "Cancel" |
+| The device remembers no account, or "Another account" | The email form |
+| A row with a fresh session is chosen (`/auth/remembered-login`) | No code. Consent is skipped only when the existing approval policy (`priorConsentSkip`) allows: the client already holds every requested scope, no `prompt=consent`, and it is not an untrusted public client. Otherwise the account is bound and the answer is `303` to this entry, which then shows the consent page, so a reload works |
+| A row with a stale session is chosen, or the request has `prompt=login` | A code is sent and "Enter your code" shows |
+| A typed address has no account, once its code is verified | "Choose your handle", then consent unless the [signup consent skip](#client-trust-and-signup-consent-skip) applies |
+| A typed address belongs to several linked accounts | The linked-account chooser; the consent page's Back returns to it (`/auth/choose`) |
+| An untrusted public client, `prompt=consent`, or a scope the client does not hold | The consent page, whatever was chosen |
+
+Choosing a remembered account reuses an earlier approval through `priorConsentSkip`, unchanged: no new grant is created and nothing is recorded as accepted that the person did not see. `/auth/another-account` is the one way back to the email form from the chooser, the code form or consent: it discards the unverified code and the address in one transaction, keeps the pushed request and the code counters, and answers `303`; for a standalone sign-in it deletes the flow, since `/login` starts a fresh one. A refused send for a newly typed address shows the email form with that address, never the code form for the old one; a refused send for the address the flow already holds, or a refused resend, keeps the code form.
+
+Restarting an expired sign-in (`/auth/restart`, or `/login`) always shows the email form, even when the browser remembers accounts; an account the person selected stays bound to the restarted flow.
+
+- **Masking.** Chooser rows show the full address for a fresh device session and a masked one when a new code is required. The code form always masks. Masking follows ePDS: the local part keeps its first 0, 1 or 2 characters when it has 1–2, 3–4 or 5+ characters (`al***@example.com`).
+- **Codes and limits.** Errors sit between the code boxes and "Verify". A resend shows "Sent! …"; a cooldown or an email budget that is spent states the time left. The single input behind the boxes has `autocomplete="one-time-code"`, the accessible name "Sign-in code" and `data-1p-ignore`.
+
+### Sign-in code mail
+
+`src/mail/templates.ts` writes the mail and the outbox delivers it (see [Durable mail attempts](shared-operations.md#durable-mail-attempts)). The code never appears in the subject of an Entryway-written mail.
+
+- **Layout.** The code stands alone near the top: on its own line in text, centered in a light gray block in HTML, so it copies as the plain code, and no sentence repeats it. Separate paragraphs follow: what the code is for, "This code expires in 10 minutes.", "If you didn't request this, you can safely ignore this email.", then a "Certified" footer. Account-proof mail adds its own paragraph `Your confirmation token is <token>.`, which other tools read. The HTML follows ePDS with inline styles (white page, 600px maximum width) because many mail clients drop `<style>`; it has no dark-mode rules.
+- **Subjects and wording.** Sign-in mail has the subject "Your Certified sign-in code"; for a first sign-in its body opens with "Welcome to Certified!" and says "Enter this code to confirm your email and create your Certified account." The returning sentence is "Use this code to sign in with Certified."; for a trusted client either sentence ends " and continue to <application name>". Other proofs are "Your Certified verification code" with "Use this code to <purpose>."
+- **Sender.** A bare `MAIL_FROM` address is sent as `Certified <address>`; a display name you configured is kept. An application's name becomes the sender only when that application is a trusted client with its own HTML email template, as in ePDS. Only the trusted-client path supplies an application name; it is stripped of CR and LF and escaped in HTML. A client's own subject template still renders.
+- **Threading.** Each delivery carries a fresh random `X-Entity-Ref-ID` that holds nothing about the recipient or the code, so a provider does not group a resent code with the earlier one. Mail queued by an earlier release is delivered as it was written.
+
+### Terms of service and privacy policy links
+
+Administrators set the deployment's terms of service and privacy policy on **Clients & Settings** or through `updateRuntimeSettings` under the keys `termsOfServiceUrl` and `privacyPolicyUrl`. They are runtime settings, never environment variables:
+
+- **Valid values.** Each is an `https` URL without credentials, spaces or control characters, at most 2048 characters long. An invalid value is refused with `400 InvalidRequest`.
+- **Both or nothing on the page.** The email form and the `authorize` screens (both account choosers and the consent page) read both on each request (`readLegalLinks`) and show their terms line or links only when both are valid. One link without the other is saved; the Admin page then says the line is hidden until both are set. A blank field removes that link.
+- **Not recorded.** The line informs; Entryway does not record that a person saw or accepted the terms. The code form, the handle page and notices carry none.
+
+
 ### Hinted login and code budgets
 
-When an authorization request includes a handle or DID `login_hint` for an active account with an email that this browser does not remember, Entryway skips the email-entry screen and sends an automatic code to the masked address. If the hint matches one fresh remembered session, the OAuth provider performs silent sign-on instead. Unknown hints, stale sessions, `prompt=create`, and `prompt=select_account` display the standard sign-in page. Untrusted public clients store every prompt except `create` as `consent`, making `select_account` undetectable for those clients.
+When an authorization request includes a handle or DID `login_hint` for an active account with an email that this browser does not remember, Entryway skips the email-entry screen and sends an automatic code to the masked address. If the hint matches one fresh remembered session, the OAuth provider signs in silently when the app is already approved and otherwise that account's consent page shows. Unknown hints and `prompt=create` show the email form. `prompt=select_account` and a hint matching only a stale session show the account chooser (the email form when this browser remembers no matching account). Untrusted public clients store every prompt except `create` as `consent`, making `select_account` undetectable for those clients.
 
 Automatic codes and user-entered email codes use two separate ten-minute rate-limit budgets that reset at fixed ten-minute boundaries:
 
@@ -228,19 +302,19 @@ flowchart TD
     A["Hinted login<br/>login_hint = handle or DID<br/>(first load or reload)"] --> E{"[Account budget: 2/10m]<br/>Fewer than 2 automatic codes<br/>sent to this account<br/>in this 10-minute window?"}
 
     E -- yes --> S1["[Account budget: 2/10m]<br/>Send code automatically"]
-    S1 --> CP["Check your email<br/>(masked address)"]
-    E -- no --> EF["Email form<br/>'We recently sent codes to ***a.***t@...'<br/>nothing sent"]
+    S1 --> CP["Enter your code<br/>(masked address)"]
+    E -- no --> EF["Email form, still bound to the account,<br/>with a note naming the masked address;<br/>nothing sent"]
 
     CP -- "Send a new code" --> E
-    CP -- "Change email (typed)" --> SH
+    CP -- "Use a different email" --> SH
     EF -- "User types email" --> SH{"[Email budget: 5/10m]<br/>Fewer than 5 codes<br/>sent to this email<br/>in this 10-minute window?"}
 
     SH -- yes --> S2["[Email budget: 5/10m]<br/>Send code"]
-    SH -- no --> L["'Too many codes for this email.<br/>Wait ten minutes.'"]
-    S2 --> CP2["Check your email"]
+    SH -- no --> L["Email form: too many codes<br/>for this email, with the time left"]
+    S2 --> CP2["Enter your code"]
     CP --> V["Verify code"]
     CP2 --> V
-    V --> CON["Consent page"] --> OK["Signed in"]
+    V --> CON["Consent page, when an<br/>approval is not reused"] --> OK["Signed in"]
 
     classDef auto fill:#fde68a,stroke:#b45309,color:#000
     classDef shared fill:#bfdbfe,stroke:#1d4ed8,color:#000
@@ -277,7 +351,7 @@ The consent page always shows the full client ID as the application's address, i
 Consent-skip rules differ between new signups and returning accounts:
 
 - **New signups.** A newly created account skips consent only when the client is trusted and its metadata document contains `"epds_skip_consent_on_signup": true`. Matching ePDS behavior, `prompt=consent` does not override this opt-in. If checking the skip or reading client metadata fails, Entryway shows consent instead. A failure while issuing the authorization code occurs after the sign-in is claimed, requiring the user to restart from the client. A skipped consent still records the granted scopes.
-- **Returning accounts.** Signing in with an email code or selecting an account in the chooser always shows consent, matching stock PDS sign-in behavior, even when the client already holds every requested scope. Consent is skipped for a returning account only without an Entryway page: through provider silent sign-on (`prompt=none`, or a handle or DID hint matching one fresh remembered session) or through [email-hint sign-on](#email-hint-sign-on). Email-hint sign-on applies the stock provider policy (`checkConsentRequired`): the client must already hold every requested scope, `prompt=consent` must be absent, and untrusted public clients never qualify. Entryway checks that policy directly without relying on provider prompt rewriting and repeats the check inside the authorization transaction so a concurrent revocation in Connected Apps still prompts for consent.
+- **Returning accounts.** Choosing a remembered account with a fresh session sends no code and skips consent only when the existing approval policy (`priorConsentSkip`) allows: the client already holds every requested scope, `prompt=consent` is absent, and an untrusted public client never qualifies. Entryway checks that policy directly without relying on provider prompt rewriting and repeats the check inside the authorization transaction so a concurrent revocation in Connected Apps still prompts for consent. A stale session shows the code form, and signing in with a code shows consent unless [email-hint sign-on](#email-hint-sign-on) applies. Email-hint sign-on applies the same stock provider policy (`checkConsentRequired`). See [Choosing an account](#choosing-an-account).
 
 Confidential clients must also supply client authentication where required. The account console distinguishes ending a browser session, forgetting a device membership, and revoking application access, and states revocation effects explicitly, including outstanding access-token lifetime.
 
@@ -316,7 +390,7 @@ The following table classifies account-console actions by their confirmation rul
 | Rule | Actions | Why |
 | --- | --- | --- |
 | Needs a recent session | `password-set`, `password-remove`, `app-password-create`, `backup-request`, `backup-confirm`, `backup-remove`, `status`, `migration-confirm` | These changes have no separate email proof: a backup email can recover the account, an app password is a long-lived credential, and `status` deactivates or reactivates the account. `migration-confirm` contacts the target PDS before checking its code, and continuing a saved migration checks no code. |
-| Own primary-email code | `email-request`, `email-update`, `email-confirm`, `delete`, `delete-confirm` | Each flow requires a code sent to the primary email before applying changes, providing the same proof as reconfirmation. |
+| Own primary-email code | `email-request`, `email-update`, `email-confirm`, `delete`, `delete-confirm`, `delete-later`, `delete-later-confirm` | Each flow requires a code sent to the primary email before applying changes, providing the same proof as reconfirmation. |
 | Never asks | Viewing settings, `handle`, `revoke`, `grant-revoke`, `oauth-session-revoke`, `legacy-session-revoke`, `browser-session-revoke`, `browsers-revoke`, `device-revoke`, `app-password-revoke` | Revocations only reduce access, and an OAuth client with handle scope can already update the handle. |
 
 Flows that send their own primary-email code skip the recent-session gate so the user enters one code rather than two, as shown in the following flowchart.

@@ -1973,7 +1973,11 @@ export async function createAccountMigration({
               );
           }
           await security.revokeAccount(operation.did, { credentials: true });
-          const row = await accounts.get(operation.did);
+          // A completed move reactivates the account, which cancels a
+          // scheduled deletion.
+          const { deleteAfter: _cancelled, ...row } = await accounts.get(
+            operation.did,
+          );
           await accounts.save({
             ...row,
             pdsId: target.id,

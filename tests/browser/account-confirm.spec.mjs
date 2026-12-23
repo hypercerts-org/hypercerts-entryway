@@ -59,25 +59,22 @@ const posted = (page, path) =>
 async function signIn(page, identity, { create = false } = {}) {
   const since = Date.now();
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address", { exact: true }).fill(identity.email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await page.getByLabel("Sign-in code").fill(code);
-  await page.getByRole("button", { name: "Verify code" }).click();
   if (create) {
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
   }
   await expect(
     page.getByRole("heading", { name: "Home", exact: true }),

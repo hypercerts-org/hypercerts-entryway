@@ -70,6 +70,7 @@ await copyFile(
 );
 
 await copyFile("src/ui/svelte-layout.css", "dist/ssr/svelte-layout.css");
+await copyFile("src/ui/auth-pages.css", "dist/ssr/auth-pages.css");
 
 await copyFile(
   "src/ui/assets/certified-brandmark.svg",

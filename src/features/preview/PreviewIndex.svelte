@@ -15,19 +15,20 @@
   let { clientId = "", scheme = "system", cacheEntries = [] }: Props = $props();
 
   const routes = [
-    { path: "/preview/login", label: "Login — email entry" },
-    { path: "/preview/login-otp", label: "Login — OTP code entry" },
-    { path: "/preview/signup", label: "Signup / choose handle" },
+    { path: "/preview/login", label: "Sign in — email" },
+    { path: "/preview/login-otp", label: "Sign in — code" },
+    { path: "/preview/choose-handle", label: "Choose your handle" },
     { path: "/preview/recovery", label: "Account recovery — email step" },
     { path: "/preview/recovery-otp", label: "Account recovery — OTP step" },
+    { path: "/preview/chooser", label: "Continue with an existing account" },
     { path: "/preview/consent", label: "OAuth consent screen" },
     {
       path: "/preview/emails/otp",
-      label: "OTP email template (returning user)",
+      label: "Sign-in code email (returning user)",
     },
     {
       path: "/preview/emails/otp?new_user=1",
-      label: "OTP email template (new user)",
+      label: "Sign-in code email (new user)",
     },
   ];
 

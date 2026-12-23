@@ -86,9 +86,15 @@ const consent = (did) =>
     .locator('form[action="/auth/consent"]')
     .filter({ has: page.locator(`input[name="did"][value="${did}"]`) });
 async function completeConsent(did) {
-  await consent(did).getByRole("button", { name: "Allow access" }).click();
+  await consent(did)
+    .getByRole("button", { name: "Authorize", exact: true })
+    .click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(did);
 }
+const chooserRow = (did) =>
+  page.locator(
+    `form[action="/auth/remembered-login"] button[name="did"][value="${did}"]`,
+  );
 async function session(client = "primary") {
   const response = await page.request.get(
     `${config.clientUrl}/client/session?client=${client}`,
@@ -179,7 +185,7 @@ async function captureCode(identity) {
   try {
     await begin({ identifier: identity.handle, prompt: "consent" });
     await consent(identity.did)
-      .getByRole("button", { name: "Allow access" })
+      .getByRole("button", { name: "Authorize", exact: true })
       .click();
     await expect.poll(() => Boolean(callback)).toBe(true);
   } finally {
@@ -219,33 +225,56 @@ async function signup(identity, { negativeOtp = false } = {}) {
       .fill(config.issuer);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
   } else await begin(placedByForm ? { prompt: "create" } : {});
-  await expect(page.getByLabel("Email address")).toBeVisible();
-  await page.getByLabel("Email address").fill(identity.email);
-  const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  // This browser may remember an earlier account, in which case the page opens
+  // on the chooser alone; "Another account" leads to the email form.
+  const anotherAccount = page.getByRole("button", { name: "Another account" });
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByLabel("Email", { exact: true }).or(anotherAccount),
+  ).toBeVisible();
+  if (await anotherAccount.isVisible()) await anotherAccount.click();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
+  const since = Date.now();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code: otp } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   if (negativeOtp) {
-    await page
-      .getByLabel("Sign-in code")
-      .fill(otp === "00000000" ? "11111111" : "00000000");
-    await page.getByRole("button", { name: "Verify code" }).click();
-    // The code page also holds the PAR heartbeat's alert region, empty until
-    // the sign-in expires, so name the code error itself.
-    await expect(
-      page.getByRole("alert").and(page.locator("#otp-error")),
-    ).toHaveText("Error: Invalid or expired code. Please try again.");
+    // Each answer to the code is counted, so a refused page is seen to submit
+    // nothing by itself once it re-renders.
+    const verifications = [];
+    const count = (response) => {
+      if (
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/auth/verify"
+      )
+        verifications.push(response.status());
+    };
+    page.on("response", count);
+    try {
+      // The complete code submits the page by itself.
+      await page
+        .getByLabel("Sign-in code")
+        .fill(otp === "00000000" ? "11111111" : "00000000");
+      // The code page also holds the PAR heartbeat's alert region, empty until
+      // the sign-in expires, so name the code's own error, between the boxes
+      // and the button.
+      await expect(
+        page.locator('form[action="/auth/verify"] [role="alert"]'),
+      ).toHaveText("Invalid or expired code. Please try again.");
+      expect(verifications).toEqual([400]);
+    } finally {
+      page.off("response", count);
+    }
   }
   await page.getByLabel("Sign-in code").fill(otp);
-  await page.getByRole("button", { name: "Verify code" }).click();
   if (placedByForm)
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle" }),
     ).toBeVisible();
   if (negativeOtp) {
     // The signup page also carries the random-handle form with its own copy.
@@ -260,12 +289,10 @@ async function signup(identity, { negativeOtp = false } = {}) {
   }
   if (placedByForm) {
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
   }
   await expect(
-    page.getByRole("heading", { name: "Authorize application" }),
+    page.getByRole("heading", { name: "Authorize", exact: true }),
   ).toBeVisible();
   const consented = await page.locator('input[name="did"]').inputValue();
   if (placedByForm) identity.did = consented;
@@ -333,7 +360,7 @@ test("an email hint for a remembered account goes straight to consent for a new 
   url.searchParams.set("client", "untrusted");
   await page.goto(url.href);
   await expect(
-    page.getByRole("heading", { name: "Authorize application" }),
+    page.getByRole("heading", { name: "Authorize", exact: true }),
   ).toBeVisible();
   await completeConsent(bob.did);
   expect((await session("untrusted")).did).toBe(bob.did);
@@ -358,7 +385,7 @@ test("a returning account that approved a client still sees consent after a code
     const since = Date.now();
     await hinted.goto(url.href);
     await expect(
-      hinted.getByRole("heading", { name: "Check your email" }),
+      hinted.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     const html = await hinted.content();
     expect(html).not.toContain(alice.email);
@@ -367,12 +394,14 @@ test("a returning account that approved a client still sees consent after a code
       recipient: alice.email,
       since,
     });
+    // The complete code submits the page by itself.
     await hinted.getByLabel("Sign-in code").fill(code);
-    await hinted.getByRole("button", { name: "Verify code" }).click();
     const approval = hinted.locator('form[action="/auth/consent"]').filter({
       has: hinted.locator(`input[name="did"][value="${alice.did}"]`),
     });
-    await approval.getByRole("button", { name: "Allow access" }).click();
+    await approval
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     await expect(hinted.getByTestId("signed-in-did")).toHaveText(alice.did);
     expect(new URL(hinted.url()).origin).toBe(new URL(config.clientUrl).origin);
   } finally {
@@ -381,14 +410,25 @@ test("a returning account that approved a client still sees consent after a code
 });
 
 test("multiple accounts can be selected without sharing entryway cookies with PDSs", async () => {
+  // select_account offers every remembered account as its own row, alone.
   await begin({ prompt: "select_account" });
-  await expect(consent(identities[0].did)).toBeVisible();
-  await expect(consent(identities[1].did)).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Continue with an existing account" }),
+  ).toBeVisible();
+  for (const identity of identities.slice(0, 2))
+    await expect(chooserRow(identity.did)).toHaveAccessibleName(
+      `Sign in as @${identity.handle}`,
+    );
+  await expect(page.getByLabel("Email", { exact: true })).toHaveCount(0);
+  await expect(page.locator('form[action="/auth/consent"]')).toHaveCount(0);
   await page.screenshot({
     path: "artifacts/browser-multiple-accounts.png",
     fullPage: true,
   });
-  await completeConsent(identities[1].did);
+  // Bob already holds every scope for this trusted client, so his choice
+  // signs him straight in.
+  await chooserRow(identities[1].did).click();
+  await expect(page.getByTestId("signed-in-did")).toHaveText(identities[1].did);
   const cookies = await context.cookies();
   const providerCookies = cookies.filter((c) =>
     ["dev-id", "ses-id"].includes(c.name),
@@ -408,7 +448,7 @@ test("consent can be denied and the callback preserves an existing client sessio
     prompt: "consent",
   });
   await consent(identities[0].did)
-    .getByRole("button", { name: "Cancel" })
+    .getByRole("button", { name: "Deny access" })
     .click();
   await expect(
     page.getByRole("heading", { name: "Application request failed" }),
@@ -610,7 +650,11 @@ test("handle update, deactivate, reactivate, revoke and delete use a disposable 
   // A client's cached DID document may still advertise the old handle just
   // after a rename. Issuer discovery and account selection avoid that cache.
   await begin({ prompt: "select_account" });
+  await chooserRow(disposable.did).click();
+  // Deactivating withdrew the client's earlier approval, so consent is shown
+  // again; the client is not signed in on the strength of the old grant.
   await completeConsent(disposable.did);
+  await expect(page.getByTestId("signed-in-did")).toHaveText(disposable.did);
   expect((await session()).session.handle).toBe(updated);
   const current = await session();
   await page.goto(`${config.issuer}/account`);
@@ -625,6 +669,55 @@ test("handle update, deactivate, reactivate, revoke and delete use a disposable 
   );
   expect(revoked.ok()).toBe(false);
   await openAccountView(page, "Account");
+  await openAccountSection(page, "Account status and deletion");
+  // Deleting later asks for a mailed code before it deactivates anything.
+  const scheduleSince = Date.now();
+  await page.getByLabel("Delete the account in").selectOption("30");
+  await page
+    .getByLabel("Type your handle to schedule the deletion")
+    .fill(updated);
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Confirm scheduled deletion" }),
+  ).toBeVisible();
+  const scheduleMail = await waitForMailpitCode({
+    recipient: disposable.email,
+    since: scheduleSince,
+  });
+  await page
+    .getByLabel("Deletion code")
+    .fill(scheduleMail.code === "00000000" ? "11111111" : "00000000");
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(page.locator("#deletion-error")).toBeVisible();
+  await page.getByLabel("Deletion code").fill(scheduleMail.code);
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Deletion scheduled" }),
+  ).toBeVisible();
+  const scheduledFor = await page
+    .locator("p", { hasText: "will be deleted after" })
+    .locator("strong")
+    .innerText();
+  await page.getByRole("link", { name: "Open account settings" }).click();
+  await openAccountSection(page, "Account status and deletion");
+  await expect(page.locator("main")).toContainText("Status: deactivated");
+  await expect(page.locator("#lifecycle")).toContainText(
+    `This account will be deleted after ${scheduledFor}`,
+  );
+  await page
+    .getByRole("link", { name: "Reactivate account", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Reactivate account", exact: true })
+    .click();
+  await expect(page.locator("main")).toContainText("Status: active");
+  await expect(page.locator("main")).not.toContainText("will be deleted after");
   await openAccountSection(page, "Account status and deletion");
   await page
     .getByLabel("Type your handle to delete this test account")
@@ -643,6 +736,7 @@ test("handle update, deactivate, reactivate, revoke and delete use a disposable 
   const { code } = await waitForMailpitCode({
     recipient: disposable.email,
     since: deletionSince,
+    excludeIds: [scheduleMail.messageId],
   });
   expect(await page.content()).not.toContain(`${challengeId}.${code}`);
   await page.getByLabel("Deletion code").fill(code);

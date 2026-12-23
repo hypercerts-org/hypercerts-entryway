@@ -22,6 +22,7 @@ export function authorizationRedirect(res, issuer, parameters, redirect) {
     return page(res, "Return to application", body, 200, {
       formOrigin: destination.origin,
       scriptNonce: nonce,
+      submitFeedback: false,
       layout: "oauth",
     });
   }

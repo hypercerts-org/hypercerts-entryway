@@ -1,11 +1,3 @@
-import {
-  AccountPermission,
-  BlobPermission,
-  IdentityPermission,
-  RepoPermission,
-  RpcPermission,
-  SpacePermission,
-} from "@atproto/oauth-scopes";
 import { approvalVersion } from "../../database/oauth-approval.mjs";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { renderNotice } from "#entryway-ssr/ui";
@@ -17,6 +9,74 @@ import {
 } from "./complete-authorization.mjs";
 import { pendingArrivalMessage } from "../../accounts/pending-arrival.js";
 import { isTakenDown, takenDownMessage } from "../../accounts/takedown.js";
+import { describeClient, httpsUrl } from "./client-name.js";
+import { describePermissions, hasDangerousPermissions } from "./permissions.js";
+
+// The checkbox that acknowledges dangerous access (full identity control, every
+// space on the network), as the reference's consent form words it. Its value
+// is what /auth/consent requires for such a request.
+export const ACKNOWLEDGE = {
+  name: "acknowledge",
+  value: "acknowledged",
+  label: "I trust this app with sensitive access to my account",
+  // Shown when a request that needed it arrived without it.
+  error: "Confirm that you trust this app before you authorize it.",
+};
+
+/**
+ * The consent page's markup for one request. `client` holds what the provider
+ * resolved (`trusted`, `name`, `tosUri`, `policyUri`) and is treated as
+ * untrusted when absent, so nothing it declared is shown. `context` holds the
+ * permission sets and space declarations the rows need. The account's DID is
+ * added here, since a space the account owns reads differently.
+ */
+export function renderConsentPage({
+  flow,
+  csrf,
+  account,
+  clientId,
+  client,
+  scope,
+  context,
+  backAction,
+  error,
+}) {
+  const trust = {
+    clientTrusted: client?.trusted === true,
+    clientFirstParty: false,
+  };
+  const rowContext = { ...context, userDid: account.did };
+  const { rows } = describePermissions(scope, rowContext, trust);
+  const termsUrl = httpsUrl(client?.tosUri);
+  const policyUrl = httpsUrl(client?.policyUri);
+  return renderConsent({
+    flow,
+    csrf,
+    did: account.did,
+    handle: account.handle ? `@${account.handle}` : account.did,
+    client: {
+      id: clientId,
+      // A self-declared name is shown only for a trusted client; any other is
+      // "An application" (or "An application on your device" for a loopback
+      // client). The page prints the client ID itself as the address.
+      name: describeClient({
+        clientId,
+        name: client?.name,
+        trusted: trust.clientTrusted,
+      }),
+      ...(termsUrl ? { termsUrl } : {}),
+      ...(policyUrl ? { policyUrl } : {}),
+    },
+    scope,
+    rows,
+    ...(hasDangerousPermissions(scope ?? "", trust, rowContext)
+      ? { acknowledge: ACKNOWLEDGE }
+      : {}),
+    ...(backAction ? { backAction } : {}),
+    ...(error ? { error } : {}),
+  });
+}
+
 export function createConsent({
   db,
   config,
@@ -29,68 +89,41 @@ export function createConsent({
   clientRequestsSignupConsentSkip,
 }) {
   const { save, readCurrentIntent, pageForFlow } = flows;
-  const describeScope = (value) => {
-    if (value === "atproto") return "Sign in with your AT Protocol account.";
-    if (value === "transition:generic")
-      return "Create, update, and delete any repository records, upload media, read and change preferences, and use most services except chat. This does not include account management.";
-    if (value === "transition:email") return "Read your account email address.";
-    if (value === "transition:chat.bsky")
-      return "Call chat.bsky service methods.";
-    const repo = RepoPermission.fromString(value);
-    if (repo)
-      return `Permitted record actions: ${repo.action.join(", ")} in ${repo.collection.join(", ")}.`;
-    const rpc = RpcPermission.fromString(value);
-    if (rpc) return `Call ${rpc.lxm.join(", ")} on ${rpc.aud}.`;
-    const account = AccountPermission.fromString(value);
-    if (account)
-      return `${account.action.join(" and ")} account ${account.attr}.`;
-    const identity = IdentityPermission.fromString(value);
-    if (identity) return `Change identity ${identity.attr}.`;
-    const blob = BlobPermission.fromString(value);
-    if (blob) return `Upload media with types ${blob.accept.join(", ")}.`;
-    const space = SpacePermission.fromString(value);
-    if (space) {
-      const type = space.spaceType === "*" ? "any type" : space.spaceType;
-      const authority =
-        space.authority === "*" ? "any authority" : space.authority;
-      return `Permitted space actions: ${space.action.join(", ")} in spaces of ${type} from ${authority}.`;
-    }
-    return "Review the exact permission requested below.";
-  };
-  const scopeGroups = (scope) => {
-    const groups = new Map();
-    const labels = {
-      atproto: "AT Protocol account access",
-      account: "Account data permissions",
-      blob: "Blob permissions",
-      identity: "Identity permissions",
-      include: "Included permission sets",
-      repo: "Repository permissions",
-      rpc: "Service permissions",
-      space: "Space permissions",
-      transition: "Legacy permissions",
-    };
-    for (const value of (scope ?? "").split(" ").filter(Boolean)) {
-      const label = labels[value.split(":", 1)[0]] ?? "Requested permissions";
-      const values = groups.get(label) ?? [];
-      if (!values.some((item) => item.value === value))
-        values.push({ value, description: describeScope(value) });
-      groups.set(label, values);
-    }
-    return [...groups].map(([label, values]) => ({ label, values }));
-  };
-  const consentForm = (flow, browser, account) =>
-    renderConsent({
+  // The consent page for `account`: its markup and the page policy, which
+  // every caller passes on. `error` is a refusal shown above the buttons.
+  const consentForm = async (flow, browser, account, { error } = {}) => {
+    const { body } = renderConsentPage({
       flow: flow.id,
       csrf: browser.csrf,
-      did: account.did,
-      handle: account.handle ?? account.did,
+      account,
       clientId: flow.clientId,
-      // Any client can claim any name, so only a trusted client's is shown.
-      clientName: flow.client?.trusted ? flow.client.name?.trim() : "",
-      scopes: scopeGroups(flow.parameters?.scope),
-      canChoose: Boolean(flow.authUserId && flow.authBindings > 1),
-    }).body;
+      client: flow.client,
+      scope: flow.parameters?.scope,
+      context: flow.consentContext,
+      // Back returns to the account choice. A PAR login_hint binds the
+      // request to one account, so there is no choice to go back to.
+      ...(flow.parameters?.login_hint ? {} : { backAction: "/auth/choose" }),
+      ...(error ? { error } : {}),
+    });
+    // The consent card carries the deployment's short terms links.
+    return {
+      title: "Authorize",
+      body,
+      policy: { screen: "authorize", terms: true },
+    };
+  };
+  // Whether approving `flow` for `did` needs the acknowledgment checkbox. The
+  // consent route checks it server-side too, for a request that skips the
+  // browser's own `required` validation.
+  const requiresAcknowledgment = (flow, did) =>
+    hasDangerousPermissions(
+      flow.parameters?.scope ?? "",
+      {
+        clientTrusted: flow.client?.trusted === true,
+        clientFirstParty: false,
+      },
+      { ...flow.consentContext, userDid: did },
+    );
   const getFreshDeviceAccount = async (deviceId, did) => {
     const session = await provider.accountManager.getDeviceAccount(
       deviceId,
@@ -153,8 +186,9 @@ export function createConsent({
     !provider.checkConsentRequired(request.parameters, grant);
   // The grant read here may be revoked before completeAuthorization commits, so
   // completion reruns the same policy on the grant it reads in its transaction.
-  // A sign-in that showed Entryway's own pages (code, chooser) always shows
-  // consent instead, as a stock PDS does after its sign-in page.
+  // Only a sign-in without an Entryway page uses this: a fresh remembered
+  // account chosen in the chooser or named by an email hint. A code sign-in
+  // always shows consent, as a stock PDS does after its sign-in page.
   const priorConsentSkip = async (flow, browser, did) => {
     const skip = await consentSkip(flow, browser, did, (found) =>
       priorGrantApproves(
@@ -188,10 +222,6 @@ export function createConsent({
       commitCookies = () => {},
       fromChooser = false,
       newAccount = false,
-      // How many accounts the verified identity is bound to (0 when the caller
-      // does not know), so the consent page knows whether another choice
-      // exists.
-      bindingCount = 0,
     } = {},
   ) => {
     const displayAccount =
@@ -225,10 +255,6 @@ export function createConsent({
       // authorization URL resumes at this consent form instead of asking for
       // another code.
       current.authUserId = identity.userId;
-      // The caller supplies the identity's current binding count whenever it
-      // knows it, so a binding lost between chooser and selection also
-      // lowers the recorded count here.
-      if (bindingCount) current.authBindings = bindingCount;
       // The latest choice wins. An unavailable account still replaces the
       // earlier selection, so that account's consent form no longer matches.
       current.authDid =
@@ -339,15 +365,18 @@ export function createConsent({
         if (!(error instanceof GrantNoLongerApprovedError)) throw error;
       }
     }
+    const consent = await consentForm(
+      authorized.current,
+      browser,
+      displayAccount ?? authorized.account,
+    );
     return pageForFlow(
       res,
-      "Authorize application",
-      consentForm(
-        authorized.current,
-        browser,
-        displayAccount ?? authorized.account,
-      ),
+      consent.title,
+      consent.body,
       authorized.current,
+      200,
+      consent.policy,
     );
   };
   return {
@@ -355,5 +384,6 @@ export function createConsent({
     authenticated,
     priorConsentSkip,
     getFreshDeviceAccount,
+    requiresAcknowledgment,
   };
 }

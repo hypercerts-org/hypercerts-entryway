@@ -25,21 +25,20 @@ test("real HTTP signup survives SIGKILL before or after PDS commit", async ({
   });
   try {
     await page.goto(`${config.issuer}/login`);
-    await page.getByLabel("Email address").fill(identity.email);
+    await page.getByLabel("Email", { exact: true }).fill(identity.email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const { code } = await waitForMailpitCode({
       recipient: identity.email,
       since,
     });
     await page.getByLabel("Sign-in code").fill(code);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
     await page
-      .getByRole("button", { name: "Create account" })
+      .getByRole("button", { name: "Create", exact: true })
       .click({ noWaitAfter: true });
     await expect
       .poll(() => existsSync(`${path}-ready.json`), { timeout: 30000 })
@@ -64,17 +63,16 @@ test("real HTTP signup survives SIGKILL before or after PDS commit", async ({
     // The old process is gone; a new login must retain the saved signup context
     // and explain why retry cannot clear an unacknowledged upstream request.
     await page.goto(`${config.issuer}/login`);
-    await page.getByLabel("Email address").fill(identity.email);
+    await page.getByLabel("Email", { exact: true }).fill(identity.email);
     const retrySince = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const retryMail = await waitForMailpitCode({
       recipient: identity.email,
       since: retrySince,
     });
     await page.getByLabel("Sign-in code").fill(retryMail.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Create your account", exact: true }),
     ).toBeVisible();
     await expect(page.getByLabel("Handle", { exact: true })).toHaveValue(
       identity.handle,

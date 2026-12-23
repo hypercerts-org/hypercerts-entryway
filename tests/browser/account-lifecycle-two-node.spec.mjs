@@ -11,7 +11,11 @@ import { createAccount } from "../support/helpers/browser-oauth.mjs";
 import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
 import { createSharedEmailPair } from "./support/email-chooser-fixture.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
-import { beginAuthorization, finishConsent } from "./support/oauth-client.mjs";
+import {
+  beginAuthorization,
+  chooserRow,
+  finishConsent,
+} from "./support/oauth-client.mjs";
 import { refresh, write } from "./support/dpop-session.mjs";
 
 // Process configuration (database selection) plus the fixture sandbox hosts.
@@ -35,6 +39,8 @@ test("cross-node grant revocation and held access token expiry", async ({
         identifier: config.issuer,
         prompt: "consent",
       });
+      // This browser remembers the account, so the picker comes before consent.
+      await chooserRow(page, identity.did).click();
       await finishConsent(page, identity.did);
     }
     const primary = await db.get("client:primary:sessions", identity.did);
@@ -169,17 +175,16 @@ test("a form opened on one node cannot issue after a mailbox change on the other
       pair.first.did,
       async () => {
         await stale.goto(`${config.issuer}/login`);
-        await stale
-          .getByLabel("Email address", { exact: true })
-          .fill(pair.email);
+        await stale.getByLabel("Email", { exact: true }).fill(pair.email);
         const since = Date.now();
-        await stale.getByRole("button", { name: "Send sign-in code" }).click();
+        await stale
+          .getByRole("button", { name: "Continue", exact: true })
+          .click();
         const code = await waitForMailpitCode({ recipient: pair.email, since });
         await stale.getByLabel("Sign-in code", { exact: true }).fill(code.code);
-        await stale.getByRole("button", { name: "Verify code" }).click();
         await stale
           .getByRole("button", {
-            name: `Continue with this account: ${pair.first.handle}, ${pair.first.did}`,
+            name: `Sign in as @${pair.first.handle}`,
           })
           .click();
         await openAccountView(stale, "Apps");
@@ -269,12 +274,11 @@ test("a form opened on one node cannot issue after a mailbox change on the other
     const sibling = await context.newPage();
     const signIn = async (page, email) => {
       await page.goto(`${config.issuer}/login`);
-      await page.getByLabel("Email address", { exact: true }).fill(email);
+      await page.getByLabel("Email", { exact: true }).fill(email);
       const since = Date.now();
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       const code = await waitForMailpitCode({ recipient: email, since });
       await page.getByLabel("Sign-in code", { exact: true }).fill(code.code);
-      await page.getByRole("button", { name: "Verify code" }).click();
     };
     try {
       await nodes.stage(

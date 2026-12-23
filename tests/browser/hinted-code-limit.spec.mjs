@@ -35,7 +35,8 @@ test("a hinted account gets two automatic codes, then an email form that sends a
     await owner.close();
   }
   const [localPart] = account.email.split("@");
-  const maskedNote = `We recently sent codes to ***${localPart.slice(-1)}@***e.***t. Enter your email to get another.`;
+  // ePDS masking: two leading characters of the local part stay.
+  const maskedNote = `We recently sent codes to hi***@example.test. Enter your email to get another.`;
   const since = Date.now();
   const seen = [];
 
@@ -62,7 +63,7 @@ test("a hinted account gets two automatic codes, then an email form that sends a
     const { context, page } = await startHintedAuthorization();
     try {
       await expect(
-        page.getByRole("heading", { name: "Check your email" }),
+        page.getByRole("heading", { name: "Enter your code" }),
       ).toBeVisible();
       await nextCode();
     } finally {
@@ -78,14 +79,14 @@ test("a hinted account gets two automatic codes, then an email form that sends a
     expect(html).not.toContain(localPart);
     await expect(nextCode(3_000)).rejects.toThrow(NoMailpitMessageError);
 
-    await page.getByLabel("Email address").fill(account.email);
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByLabel("Email", { exact: true }).fill(account.email);
+    await page.getByRole("button", { name: "Continue" }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
+    // The complete code submits the page by itself.
     await page.getByLabel("Sign-in code").fill(await nextCode());
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await page.getByRole("button", { name: "Allow access" }).click();
+    await page.getByRole("button", { name: "Authorize", exact: true }).click();
     await expect(page.getByTestId("signed-in-did")).toHaveText(account.did);
   } finally {
     await context.close();

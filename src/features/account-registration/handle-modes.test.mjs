@@ -3,6 +3,7 @@ import test from "node:test";
 import { createRandomHandleProvisioner } from "../../../dist/src/features/account-registration/auto-provision.mjs";
 import { createSignupForm } from "../../../dist/src/features/account-registration/page.mjs";
 import { handlePickerScript } from "../../../dist/src/features/account-registration/handle-picker-script.mjs";
+import { renderSignup } from "../../../dist/ssr/account-registration.js";
 
 const email = "owner@example.test";
 const identity = { userId: "user-1", email, emailVerified: true };
@@ -415,14 +416,139 @@ test("picker mode offers no random handle, and checks availability while typing"
     handleInput(body),
     /data-check-url="\/auth\/check-handle\?flow=flow-1(?:&amp;|&)domain=entryway\.example\.test"/,
   );
-  assert.match(body, /<p id="handle-status" role="status" aria-live="polite">/);
+  // The status is announced politely and is the field's only description:
+  // the suffix is explained in "Learn more", not under the field.
   assert.match(
-    handleInput(body),
-    /aria-describedby="handle-help handle-status"/,
+    body,
+    /<p id="handle-status"[^>]*role="status"[^>]*aria-live="polite">/,
   );
+  assert.match(handleInput(body), /aria-describedby="handle-status"/);
+  assert.doesNotMatch(markup({ body, policy }), /id="handle-help"/);
   // The nonce is base64, so compare it as text, not as a pattern.
   assert.ok(body.includes(`<script nonce="${policy.scriptNonce}">`));
   assert.equal(policy.connectSelf, true);
+});
+
+// Strip Svelte's comment markers without a regex so element order is checked
+// plainly.
+function withoutComments(html) {
+  let result = "";
+  let index = 0;
+  while (index < html.length) {
+    const start = html.indexOf("<!--", index);
+    if (start === -1) return result + html.slice(index);
+    result += html.slice(index, start);
+    const end = html.indexOf("-->", start + 4);
+    if (end === -1) return result;
+    index = end + 3;
+  }
+  return result;
+}
+
+test("the handle page is the ePDS screen: title, text, suffix in the field, Create", async () => {
+  const { title, body, policy } = await signupFixture()({
+    handleMode: "picker",
+  });
+  // Without Svelte's fragment markers, so the elements read in order.
+  const html = withoutComments(markup({ body, policy }));
+
+  assert.equal(title, "Choose your handle");
+  assert.equal(policy.screen, "handle");
+  assert.equal(policy.connectSelf, true);
+  assert.match(
+    html,
+    /<p class="subtitle">Your handle is your public username\. People can use it to find you across apps on the AT Protocol network\.<\/p>/,
+  );
+  // The suffix sits in the field with the input, before the status.
+  assert.match(
+    html,
+    /<div class="handle-row">\s*<input[^>]*id="handle"[^>]*>\s*<span id="handle-suffix" class="handle-suffix">\.entryway\.example\.test<\/span>\s*<input[^>]*name="handleDomain"[^>]*value="entryway\.example\.test"[^>]*>\s*<\/div>/,
+  );
+  assert.match(
+    html,
+    /<button type="submit" id="signup-submit" class="btn-primary" data-busy-label="Creating…">Create<\/button>/,
+  );
+  // "Learn more" is last in the card and explains the dot.
+  assert.match(
+    html,
+    /popovertarget="learn-handles"[\s\S]*A name containing a dot is used as your full handle, as typed\./,
+  );
+  assert.ok(html.trimEnd().endsWith("</div>"), "Learn more is last");
+  assert.doesNotMatch(html, /Your email is verified/);
+});
+
+test("every state that is not a choice keeps the account page and its own text", async () => {
+  const cases = [
+    [
+      "saved setup",
+      { pending: { handle: "saved.example.test" } },
+      {},
+      /Your account setup is unfinished\. Retry the saved handle\./,
+      />Retry account setup</,
+    ],
+    [
+      "assigned handle",
+      {},
+      { handleMode: "random" },
+      /A handle was picked for you\./,
+      />Create account</,
+    ],
+    [
+      "no free handle",
+      {
+        validate: () => {
+          throw taken();
+        },
+      },
+      { handleMode: "random" },
+      /We could not pick a handle for you just now\./,
+      />Try again</,
+    ],
+    [
+      "operator recovery",
+      { dispatched: true },
+      { handleMode: "picker" },
+      /waiting for operator recovery/,
+      />Waiting for operator recovery</,
+    ],
+    [
+      "requested handle",
+      {},
+      { parameters: { login_hint: "bob.entryway.example.test" } },
+      /Your email is verified\. Choose your handle\./,
+      />Create account</,
+    ],
+  ];
+  for (const [name, options, flow, intro, button] of cases) {
+    const page = await signupFixture(options)(flow);
+    assert.equal(page.title, "Create your account", name);
+    assert.equal(page.policy?.screen, undefined, name);
+    assert.match(page.body, intro, name);
+    assert.match(page.body, button, name);
+    assert.doesNotMatch(page.body, /Your handle is your public username/, name);
+    // The "Learn more" text about handles is there all the same.
+    assert.match(page.body, /A handle is the name other people see/, name);
+  }
+  const saved = await signupFixture(cases[0][1])(cases[0][2]);
+  assert.equal(saved.policy?.scriptNonce, undefined);
+  assert.match(saved.body, /data-busy-label="Retrying…">Retry account setup</);
+});
+
+test("without a suffix the hint under the field stays and Learn more has no dot text", async () => {
+  const page = await signupFixture({
+    overrides: { config: { handleDomains: [] } },
+  })({ handleMode: "picker" });
+
+  assert.doesNotMatch(page.body, /id="handle-suffix"/);
+  assert.match(
+    page.body,
+    /<small id="handle-help" class="handle-hint">Use a name ending in \.entryway\.test\.<\/small>/,
+  );
+  assert.match(
+    handleInput(page.body),
+    /aria-describedby="handle-help handle-status"/,
+  );
+  assert.doesNotMatch(page.body, /containing a dot/);
 });
 
 test("picker-with-random mode adds a generate button that works without the script", async () => {
@@ -460,7 +586,7 @@ test("random mode shows a generated, read-only handle with no picker script", as
   );
   assert.doesNotMatch(page.body, /random-handle|handle-status|<script/);
   assert.match(page.body, /A handle was picked for you/);
-  assert.equal(page.policy, undefined);
+  assert.deepEqual(page.policy, {});
 });
 
 test("random mode keeps the handle it assigned across renders", async () => {
@@ -560,6 +686,78 @@ test("the Admin default applies to a flow that stores no mode", async () => {
   assert.doesNotMatch(markup(picker), /random-handle/);
 });
 
+test("public test handles are listed under the field of the handle page", async () => {
+  const page = await signupFixture({
+    overrides: {
+      config: {
+        handleDomains: ["x.test"],
+        publicHandles: ["a.x.test", "b.x.test"],
+      },
+    },
+  })({ handleMode: "picker" });
+
+  assert.equal(page.title, "Choose your handle");
+  assert.equal(page.policy?.screen, "handle");
+  assert.match(
+    page.body,
+    /<small id="handle-help" class="handle-hint">Available public test handles: a\.x\.test, b\.x\.test\.<\/small>/,
+  );
+  assert.match(
+    withoutComments(page.body),
+    /<datalist id="public-handles">\s*<option value="a\.x\.test"><\/option>\s*<option value="b\.x\.test"><\/option>\s*<\/datalist>/,
+  );
+  assert.match(page.body, /data-busy-label="Creating…">Create</);
+});
+
+test("an optional or required invite code is asked for above Create", async () => {
+  for (const [settings, label, required] of [
+    [{ invites: "anyone" }, "\\s*\\(optional\\)", false],
+    [{ inviteCodeRequired: true }, "", true],
+  ]) {
+    const page = await signupFixture({
+      overrides: { config: { ...config, ...settings } },
+    })({ handleMode: "picker" });
+    const field = /<label for="inviteCode">[\s\S]*?<input[^>]*>/.exec(
+      page.body,
+    )?.[0];
+    assert.ok(field, "the invite field is rendered");
+    const plain = withoutComments(field);
+    assert.match(plain, new RegExp(`Invite code\\s*${label}</label>`));
+    assert.match(plain, /<input[^>]*id="inviteCode" name="inviteCode"/);
+    assert.equal(/ required/.test(field), required);
+    assert.ok(
+      page.body.indexOf('id="inviteCode"') <
+        page.body.indexOf('id="signup-submit"'),
+    );
+  }
+});
+
+test("the field points only at the descriptions that exist", () => {
+  const render = (handle, extra = {}) =>
+    handleInput(renderSignup({ flow: "f", csrf: "c", handle, ...extra }).body);
+  const bare = {
+    value: "",
+    placeholder: "alice",
+    readonly: false,
+    suffix: "",
+    hint: "",
+    suggestions: null,
+  };
+
+  // Nothing to describe: no empty attribute.
+  assert.doesNotMatch(render(bare), /aria-describedby/);
+  const hinted = { ...bare, hint: "Use a name." };
+  assert.match(render(hinted), /aria-describedby="handle-help"/);
+  assert.match(
+    render(bare, { checkHandleUrl: "/c" }),
+    /aria-describedby="handle-status"/,
+  );
+  assert.match(
+    render(hinted, { checkHandleUrl: "/c" }),
+    /aria-describedby="handle-help handle-status"/,
+  );
+});
+
 test("the form offers no data server choice", async () => {
   const page = await signupFixture()(
     { handleMode: "picker-with-random" },
@@ -596,7 +794,10 @@ test("each rendering names the domain it displays, whatever an earlier one showe
     overrides: { config: { handleDomains: [".second.example.test"] } },
   })({ handleMode: "picker" });
 
-  assert.match(first.body, /<span id="handle-suffix">\.first\.example\.test</);
+  assert.match(
+    first.body,
+    /<span id="handle-suffix" class="handle-suffix">\.first\.example\.test</,
+  );
   assert.equal(hiddenDomain(first), "first.example.test");
   assert.equal(hiddenDomain(second), "second.example.test");
   assert.match(

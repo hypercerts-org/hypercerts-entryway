@@ -38,15 +38,15 @@ const receipt = (shape) =>
 
 async function signIn(page, email, create, handle, pending = false) {
   await page.goto(`${config.issuer}/login`);
-  await page.getByLabel("Email address", { exact: true }).fill(email);
+  await page.getByLabel("Email", { exact: true }).fill(email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const { code } = await waitForMailpitCode({ recipient: email, since });
+  // Set without an input event, so only Verify submits the page.
   await page.getByLabel("Sign-in code").evaluate((input, value) => {
     input.value = value;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
   }, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   if (create) {
     await page.getByLabel("Handle", { exact: true }).fill(handle);
     const creation = page.waitForResponse(
@@ -54,9 +54,7 @@ async function signIn(page, email, create, handle, pending = false) {
         response.request().method() === "POST" &&
         new URL(response.url()).pathname.includes("account"),
     );
-    await page
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
     console.log(`transfer-history signup-status=${(await creation).status()}`);
     const alert = page.getByRole("alert");
     if (await alert.count())

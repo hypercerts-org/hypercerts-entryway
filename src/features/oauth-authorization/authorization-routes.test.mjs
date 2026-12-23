@@ -8,9 +8,13 @@ import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
 import { mountAuthorizationRoutes } from "../../../dist/src/features/oauth-authorization/authorization-routes.mjs";
 import { authorizationRedirect } from "../../../dist/src/features/oauth-authorization/redirect.mjs";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
-import { maskEmail } from "../../../dist/src/features/email-login/page.mjs";
+import {
+  createLoginForms,
+  maskEmail,
+} from "../../../dist/src/features/email-login/page.mjs";
 import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
+import { mountEmailLogin } from "../../../dist/src/features/email-login/routes.mjs";
 
 const verifiedEmail = "owner@example.test";
 const hostedFirst = {
@@ -65,6 +69,12 @@ async function fixture(
     // the metadata fails, and the Admin default handle mode.
     metadataHandleMode,
     adminHandleMode,
+    // The request's scope; the default asks for sign-in only.
+    scope = "atproto",
+    // What the provider resolved for the consent rows: permission sets, spaces and authority handles.
+    consent,
+    // Mount the real resume of the authorization entry instead of a stub.
+    realResume = false,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -86,7 +96,7 @@ async function fixture(
   const browser = { deviceId: "test-browser", deviceMetadata: {} };
   const parameters = {
     redirect_uri: "https://client.example.test/callback",
-    scope: "atproto",
+    scope,
     state: "original-state",
     ...(loginHint ? { login_hint: loginHint } : {}),
     ...(prompt ? { prompt } : {}),
@@ -119,6 +129,10 @@ async function fixture(
   for (const did of dids) if (!remembered.includes(did)) sessions.delete(did);
   const upserts = [];
   const emailCodes = [];
+  // The scope each completed authorization narrowed its request to, and the
+  // grants written back.
+  const scopeOverrides = [];
+  const grants = [];
   let authorizeCalls = 0;
   let requestGets = 0;
   const authorizationContexts = [];
@@ -142,9 +156,29 @@ async function fixture(
           throw new AccessDeniedError(parameters, "This request has expired");
         return { parameters };
       },
-      async setAuthorized(_uri, _client, account) {
+      // The stock narrowing: the override is intersected with the request.
+      async setAuthorized(
+        _uri,
+        _client,
+        account,
+        _device,
+        _meta,
+        scopeOverride,
+      ) {
         approved.push(account.did);
-        return { code: "authorization-code", parameters };
+        scopeOverrides.push(scopeOverride);
+        return {
+          code: "authorization-code",
+          parameters: scopeOverride
+            ? {
+                ...parameters,
+                scope: scopeOverride
+                  .split(" ")
+                  .filter((item) => parameters.scope.split(" ").includes(item))
+                  .join(" "),
+              }
+            : parameters,
+        };
       },
       async delete() {},
     },
@@ -174,7 +208,9 @@ async function fixture(
       async upsertDeviceAccount(deviceId, did) {
         upserts.push({ deviceId, did });
       },
-      async setAuthorizedClient() {},
+      async setAuthorizedClient(_account, client, data) {
+        grants.push({ clientId: client.id, ...data });
+      },
     },
     async authorize() {
       authorizeCalls++;
@@ -193,6 +229,7 @@ async function fixture(
         },
         requestUri: "request-uri",
         parameters,
+        ...(consent ?? {}),
         sessions: [...sessions.values()].map((session) => ({
           account: session.account,
           loginRequired: provider.checkLoginRequired(session),
@@ -228,7 +265,8 @@ async function fixture(
   const flow = await flows.newFlow(browser, {
     requestUri: "request-uri",
     clientId: "client-id",
-    client: { trusted: false, name: "Example Client" },
+    // What admission stores from the provider's resolved client.
+    client: { trusted: client.isTrusted === true, name: "Example Client" },
     parameters,
     ...(authDid ? { authDid } : {}),
     ...(authEmail ? { authEmail, authUserId: identity.userId } : {}),
@@ -238,6 +276,8 @@ async function fixture(
   const {
     authenticated,
     priorConsentSkip,
+    requiresAcknowledgment,
+    getFreshDeviceAccount,
     consentForm: renderedConsentForm,
   } = createConsent({
     pendingArrival: { isPending: async () => false },
@@ -251,6 +291,33 @@ async function fixture(
       },
     },
   });
+  const consentForm = async (
+    consentFlow,
+    _browser,
+    account,
+    { error } = {},
+  ) => ({
+    title: "Authorize",
+    body: `<form method="post" action="/auth/consent"><input name="did" value="${account.did}"><input name="account-hint" value="${consentFlow.accountHint ?? ""}">${error ? `<p role="alert">${error}</p>` : ""}</form>`,
+    policy: { screen: "authorize", terms: true },
+  });
+  // The real resume: what a GET of the authorization entry shows for a flow.
+  const { resumeFlow: realResumeFlow } = realResume
+    ? mountEmailLogin({
+        app: fakeApp(),
+        db,
+        issuer: config.issuer,
+        flows,
+        authentication: {},
+        mail: {},
+        forms: createLoginForms(flows),
+        signupForm: async () => ({}),
+        authenticated: async () => {},
+        consentForm,
+        getFreshDeviceAccount,
+        getAccountSecurity: () => undefined,
+      })
+    : {};
   mountAuthorizationRoutes({
     app: fakeApp(handlers),
     db,
@@ -272,15 +339,17 @@ async function fixture(
         pageFlow,
         status,
       ),
-    consentForm: (consentFlow, _browser, account) =>
-      `<form method="post" action="/auth/consent"><input name="did" value="${account.did}"><input name="account-hint" value="${consentFlow.accountHint ?? ""}"></form>`,
-    resumeFlow: async (_req, res, flow, browser) =>
-      flows.pageForFlow(
-        res,
-        "Sign in",
-        `<form method="post" action="/auth/email">${flows.fields(flow, browser)}</form>`,
-        flow,
-      ),
+    consentForm,
+    requiresAcknowledgment,
+    resumeFlow: realResume
+      ? realResumeFlow
+      : async (_req, res, flow, browser) =>
+          flows.pageForFlow(
+            res,
+            "Sign in",
+            `<form method="post" action="/auth/email">${flows.fields(flow, browser)}</form>`,
+            flow,
+          ),
     async startEmailCode(res, codeFlow, _browser, email, options) {
       if (automaticLimit && options?.automatic) return "auto-limit";
       emailCodes.push({
@@ -319,6 +388,8 @@ async function fixture(
     upserts,
     emailCodes,
     authorizationContexts,
+    scopeOverrides,
+    grants,
     forget(did) {
       sessions.delete(did);
     },
@@ -396,12 +467,12 @@ async function fixture(
       );
       return res;
     },
-    async approve(did, flowId = flow.id, decision = "approve") {
+    async approve(did, flowId = flow.id, decision = "approve", extra = {}) {
       const res = response();
       await handlers.get("/auth/consent")(
         {
           headers: { origin: "https://entryway.example.test" },
-          body: { flow: flowId, csrf, did, decision },
+          body: { flow: flowId, csrf, did, decision, ...extra },
         },
         res,
         (error) => {
@@ -508,7 +579,7 @@ test("restart requires renewed proof even for a remembered hinted DID", async (t
   const restarted = await f.restart();
 
   assert.equal(restarted.statusCode, 200);
-  assert.match(restarted.body, /Sign in to authorize/);
+  assert.match(restarted.body, /<h1>Sign in<\/h1>/);
   assert.equal(f.authorizeCalls, 0);
   assert.match(restarted.body, /action="\/auth\/email"/);
 });
@@ -702,23 +773,23 @@ test("stale remembered accounts start email OTP bound to the selected DID", asyn
   const page = await f.startAuthorization();
 
   assert.equal(page.statusCode, 200, page.body);
-  assert.ok(page.body.includes('action="/auth/remembered-login"'));
-  assert.ok(
-    page.body.includes(
-      `action="/auth/remembered-login"><input type="hidden" name="flow"`,
-    ),
+  // The chooser alone: one form for both accounts, no consent form and no
+  // email form while an account can be chosen.
+  assert.equal(
+    page.body.match(/action="\/auth\/remembered-login"/g)?.length,
+    1,
   );
   assert.ok(page.body.includes(`name="did" value="${staleDid}"`));
-  assert.ok(
-    page.body.includes(
-      `action="/auth/consent"><input name="did" value="${freshDid}"`,
-    ),
+  assert.ok(page.body.includes(`name="did" value="${freshDid}"`));
+  assert.doesNotMatch(
+    page.body,
+    /action="\/auth\/consent"|action="\/auth\/email"/,
   );
-  assert.ok(
-    !page.body.includes(
-      `action="/auth/consent"><input name="did" value="${staleDid}"`,
-    ),
-  );
+  // The stale row needs a new code, so its address is masked; the fresh
+  // one is signed in as it is.
+  assert.match(page.body, /fi\*\*\*@example\.test/);
+  assert.doesNotMatch(page.body, /first@example\.test/);
+  assert.match(page.body, /Sign in with an email code/);
 
   const flow = page.body.match(/name="flow" value="([^"]+)"/)?.[1];
   const csrf = page.body.match(/name="csrf" value="([^"]+)"/)?.[1];
@@ -881,15 +952,17 @@ test("unusable redirect login_hints fall back to the sign-in page without reflec
     const response = await f.startAuthorization(extraQuery);
 
     assert.deepEqual(f.emailCodes, [], extraQuery);
-    assert.match(response.body, /action="\/auth\/email"/, extraQuery);
-    assert.equal(
-      [...response.body.matchAll(/<svg\b/g)].length,
-      2,
-      "only the two packaged brand assets are rendered",
+    // The entry page: this browser remembers accounts, so the chooser.
+    assert.match(
+      response.body,
+      /action="\/auth\/remembered-login"/,
+      extraQuery,
     );
+    assert.doesNotMatch(response.body, /action="\/auth\/email"/, extraQuery);
+    // Only the page's own script, which carries its nonce, may appear.
     assert.doesNotMatch(
       response.body,
-      /<script|<svg\s+onload|alert\(1\)|login_hint|x\.test|owner\.example/,
+      /<script(?! nonce=")|<svg\s+onload|alert\(1\)|login_hint|x\.test|owner\.example/,
       extraQuery,
     );
   }
@@ -956,9 +1029,9 @@ test("a login_hint whose automatic-code budget is spent sends nothing and shows 
   assert.equal(response.statusCode, 200);
   assert.match(
     response.body,
-    /We recently sent codes to <strong>\*\*\*t@\*\*\*e\.\*\*\*t<\/strong>\. Enter your email to get another\..*action="\/auth\/email"/,
+    /We recently sent codes to <strong>fi\*\*\*@example\.test<\/strong>\. Enter your email to get another\..*action="\/auth\/email"/,
   );
-  assert.doesNotMatch(response.body, /first@|example/);
+  assert.doesNotMatch(response.body, /first@/);
   const flowId = response.body.match(/name="flow" value="([^"]+)"/)?.[1];
   const bound = await f.db.get("auth-flows", flowId);
   assert.equal(bound.accountHint, hostedFirst.did);
@@ -997,7 +1070,14 @@ for (const [name, options] of [
     const response = await f.startAuthorization();
 
     assert.deepEqual(f.emailCodes, []);
-    assert.match(response.body, /action="\/auth\/email"/);
+    // A stale remembered session matching the hint is offered in the chooser;
+    // every other case falls back to the email form.
+    assert.match(
+      response.body,
+      name === "a stale remembered session already matches it"
+        ? /action="\/auth\/remembered-login"/
+        : /action="\/auth\/email"/,
+    );
   });
 }
 
@@ -1180,7 +1260,9 @@ test("authorization refresh resumes only the current request flow", async (t) =>
   });
   const refresh = await f.startAuthorization();
   assert.equal(refresh.statusCode, 200);
-  assert.match(refresh.body, /action="\/auth\/email"/);
+  // The replacement is still the entry attempt, so the remembered accounts'
+  // chooser returns rather than a second authorization.
+  assert.match(refresh.body, /action="\/auth\/remembered-login"/);
   assert.match(refresh.body, /name="flow" value="replacement"/);
   assert.equal(f.authorizeCalls, 1);
   assert.equal(
@@ -1274,6 +1356,425 @@ test("initial refresh applies current session freshness and the request hint", a
   assert.equal(f.authorizeCalls, 1);
 });
 
+// The account picker of the reference: the first page of an authorization on
+// a browser that remembers an account, and nothing else until it chooses.
+test("first entry shows the chooser alone, with Another account and Cancel", async (t) => {
+  const f = await fixture(t);
+  const page = await f.startAuthorization();
+
+  assert.equal(page.statusCode, 200, page.body);
+  assert.match(page.body, /<h1>Continue with\s+an existing account<\/h1>/);
+  assert.equal(
+    page.body.match(/action="\/auth\/remembered-login"/g)?.length,
+    1,
+  );
+  assert.ok(
+    page.body.includes('name="did" value="did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"'),
+  );
+  assert.ok(
+    page.body.includes('name="did" value="did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"'),
+  );
+  assert.match(page.body, /formaction="\/auth\/another-account"/);
+  assert.match(page.body, /formaction="\/auth\/abort\?reason=cancelled"/);
+  assert.doesNotMatch(
+    page.body,
+    /action="\/auth\/consent"|action="\/auth\/email"/,
+  );
+  // Both sessions are fresh, so the one stored address shows in full.
+  assert.match(page.body, /first@example\.test/);
+  assert.doesNotMatch(page.body, /\*\*\*@/);
+  assert.deepEqual(f.emailCodes, []);
+  // Without a remembered account the email form is the first page.
+  const plain = await fixture(t, { remembered: [] });
+  const entry = await plain.startAuthorization();
+  assert.match(entry.body, /<h1>Sign in<\/h1>/);
+  assert.match(entry.body, /action="\/auth\/email"/);
+  assert.doesNotMatch(entry.body, /remembered-login/);
+});
+
+// A fresh remembered account reuses an earlier approval only through the
+// unchanged priorConsentSkip policy; anything else continues to consent, and
+// a stale session or prompt=login needs a code.
+for (const [name, options, outcome] of [
+  [
+    "a confidential client holding every requested scope",
+    { approvedScopes: ["atproto"] },
+    "code",
+  ],
+  [
+    "a trusted public client holding every requested scope",
+    {
+      approvedScopes: ["atproto"],
+      client: { isConfidential: false, isTrusted: true },
+    },
+    "code",
+  ],
+  [
+    "an untrusted public client holding every requested scope",
+    {
+      approvedScopes: ["atproto"],
+      client: { isConfidential: false, isTrusted: false },
+    },
+    "consent",
+  ],
+  ["a client that lacks a requested scope", { approvedScopes: [] }, "consent"],
+  [
+    "a confidential client with prompt=consent",
+    { approvedScopes: ["atproto"], prompt: "consent" },
+    "consent",
+  ],
+  [
+    "a confidential client with prompt=login",
+    { approvedScopes: ["atproto"], prompt: "login" },
+    "email code",
+  ],
+]) {
+  test(`choosing a fresh remembered account ends in ${outcome} for ${name}`, async (t) => {
+    // The account with a stored email, so a code can be sent to it.
+    const did = hostedFirst.did;
+    const f = await fixture(t, options);
+    const page = await f.startAuthorization();
+    const flow = page.body.match(/name="flow" value="([^"]+)"/)?.[1];
+    const csrf = page.body.match(/name="csrf" value="([^"]+)"/)?.[1];
+    assert.ok(flow && csrf);
+
+    const chosen = await f.chooseRemembered({ flow, csrf, did });
+
+    if (outcome === "code") {
+      assert.equal(chosen.statusCode, 303);
+      assert.match(chosen.redirectUrl, /code=authorization-code/);
+      assert.match(chosen.redirectUrl, /state=original-state/);
+      assert.deepEqual(f.approved, [did]);
+      assert.deepEqual(f.emailCodes, []);
+    } else if (outcome === "consent") {
+      // The POST binds the account and answers with a redirect to the
+      // authorization entry, so a reload cannot re-post the retired flow id.
+      assert.equal(chosen.statusCode, 303);
+      assert.equal(
+        chosen.redirectUrl,
+        "/oauth/authorize?client_id=client-id&request_uri=request-uri",
+      );
+      assert.deepEqual(f.approved, []);
+      assert.deepEqual(f.emailCodes, []);
+      const bound = (await f.db.list("auth-flows")).find(
+        ({ value }) => value.consentDid === did,
+      )?.value;
+      assert.ok(bound, "the account is bound to a successor flow");
+      assert.equal(await f.db.get("auth-flows", flow), null);
+      assert.equal(bound.deviceId, f.browser.deviceId);
+    } else {
+      assert.equal(chosen.body, "<check-your-email>");
+      assert.deepEqual(
+        f.emailCodes.map(({ email, options }) => [email, options]),
+        [["first@example.test", { maskEmail: true }]],
+      );
+      assert.deepEqual(f.approved, []);
+    }
+  });
+}
+
+test("a stale remembered account always needs a code, even for an approved confidential client", async (t) => {
+  const staleDid = hostedFirst.did;
+  const f = await fixture(t, { staleDid, approvedScopes: ["atproto"] });
+  const page = await f.startAuthorization();
+  const flow = page.body.match(/name="flow" value="([^"]+)"/)?.[1];
+  const csrf = page.body.match(/name="csrf" value="([^"]+)"/)?.[1];
+
+  const chosen = await f.chooseRemembered({ flow, csrf, did: staleDid });
+
+  assert.equal(chosen.body, "<check-your-email>");
+  assert.equal(f.emailCodes[0].email, "first@example.test");
+  assert.deepEqual(f.approved, []);
+});
+
+// A PAR login_hint binds the request to one account.
+test("a PAR login_hint naming one fresh remembered session shows consent for it directly", async (t) => {
+  const f = await fixture(t, { loginHint: "account-1.example.test" });
+
+  const page = await f.startAuthorization();
+
+  assert.equal(page.statusCode, 200);
+  assert.match(
+    page.body,
+    new RegExp(
+      `action="/auth/consent"><input name="did" value="${hostedFirst.did}"><input name="account-hint" value="${hostedFirst.did}">`,
+    ),
+  );
+  assert.doesNotMatch(page.body, /did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/);
+  assert.doesNotMatch(page.body, /another-account/);
+  assert.deepEqual(f.emailCodes, []);
+});
+
+for (const [name, options] of [
+  ["its session is stale", { staleDid: hostedFirst.did }],
+  ["the request has prompt=select_account", { prompt: "select_account" }],
+]) {
+  test(`a PAR login_hint shows a one-account chooser with no Another account when ${name}`, async (t) => {
+    const f = await fixture(t, {
+      loginHint: "account-1.example.test",
+      ...options,
+    });
+
+    const page = await f.startAuthorization();
+
+    assert.equal(page.statusCode, 200);
+    assert.match(page.body, /action="\/auth\/remembered-login"/);
+    assert.ok(page.body.includes(`name="did" value="${hostedFirst.did}"`));
+    assert.doesNotMatch(page.body, /did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/);
+    assert.doesNotMatch(page.body, /formaction="\/auth\/another-account"/);
+    assert.match(page.body, /formaction="\/auth\/abort\?reason=cancelled"/);
+    assert.doesNotMatch(page.body, /action="\/auth\/consent"/);
+    assert.deepEqual(f.emailCodes, []);
+  });
+}
+
+// The consent form's one scope control. `request` is the scope the stored
+// request asked for; `post` is what the browser sent.
+const emailScope = "atproto account:email identity:handle";
+for (const [name, request, post, grant] of [
+  [
+    "a switched-off email switch",
+    emailScope,
+    { "scope-email": "offer" },
+    ["atproto", "identity:handle"],
+  ],
+  [
+    "a switched-on email switch",
+    emailScope,
+    { "scope-email": "offer", email: "share" },
+    ["atproto", "account:email", "identity:handle"],
+  ],
+  [
+    "a post from an older page without the switch",
+    emailScope,
+    {},
+    ["atproto", "account:email", "identity:handle"],
+  ],
+  [
+    "a field naming a scope, which the post cannot choose",
+    emailScope,
+    { "scope-email": "offer", scope: "atproto" },
+    ["atproto", "identity:handle"],
+  ],
+  [
+    "a request that uses transition scopes, which cannot drop the email",
+    "atproto transition:generic account:email",
+    { "scope-email": "offer" },
+    ["atproto", "transition:generic", "account:email"],
+  ],
+]) {
+  test(`the granted scope drops only the email permission for ${name}`, async (t) => {
+    const did = hostedFirst.did;
+    const f = await fixture(t, { scope: request });
+
+    const approved = await f.approve(did, f.flow.id, "approve", post);
+
+    assert.equal(approved.statusCode, 303);
+    assert.deepEqual(f.scopeOverrides, [
+      grant.join(" ") === request ? undefined : grant.join(" "),
+    ]);
+    assert.deepEqual(f.grants, [
+      { clientId: "client-id", authorizedScopes: grant },
+    ]);
+  });
+}
+
+for (const [name, scope] of [
+  ["full identity control", "atproto identity:*"],
+  ["every space on the network", "atproto space:*?authority=*&action=read"],
+]) {
+  test(`approving ${name} needs the acknowledgment`, async (t) => {
+    const did = hostedFirst.did;
+    const f = await fixture(t, { scope });
+    const refused = await f.approve(did);
+    // The consent page returns, with 400 and what is missing above its buttons.
+    assert.equal(refused.statusCode, 400);
+    assert.match(refused.body, /Confirm that you trust this app/);
+    assert.match(
+      refused.body,
+      new RegExp(`action="/auth/consent"><input name="did" value="${did}">`),
+    );
+    assert.doesNotMatch(refused.body, /Unable to continue/);
+    assert.deepEqual(f.approved, []);
+
+    const approved = await f.approve(did, f.flow.id, "approve", {
+      acknowledge: "acknowledged",
+    });
+    assert.equal(approved.statusCode, 303);
+    assert.deepEqual(f.approved, [did]);
+  });
+}
+
+test("an ordinary request needs no acknowledgment", async (t) => {
+  const f = await fixture(t, {
+    scope: "atproto identity:handle account:email",
+  });
+  assert.equal((await f.approve(hostedFirst.did)).statusCode, 303);
+});
+
+test("an untrusted client's declared name never reaches the page; a trusted one's does", async (t) => {
+  const did = hostedFirst.did;
+  const untrusted = await fixture(t, {
+    authDid: did,
+    authEmail: verifiedEmail,
+    client: { isConfidential: true, isTrusted: false },
+  });
+  const page = await untrusted.select(did);
+  assert.equal(page.statusCode, 200);
+  assert.match(page.body, /<h1>Authorize<\/h1>/);
+  // Named by its client ID instead.
+  assert.match(page.body, /client-id/);
+  assert.doesNotMatch(page.body, /Example Client/);
+
+  const trusted = await fixture(t, {
+    authDid: did,
+    authEmail: verifiedEmail,
+    client: { isConfidential: true, isTrusted: true },
+  });
+  const named = await trusted.select(did);
+  assert.match(named.body, /Example Client/);
+});
+
+test("reloading after choosing a remembered account shows its consent page, and the posted flow id is dead", async (t) => {
+  const did = hostedFirst.did;
+  // The real admission, so a GET resumes the stored flow instead of a new one.
+  const f = await fixture(t, { realResume: true, realAdmission: true });
+  const page = await f.startAuthorization();
+  const flow = page.body.match(/name="flow" value="([^"]+)"/)?.[1];
+  const csrf = page.body.match(/name="csrf" value="([^"]+)"/)?.[1];
+
+  const chosen = await f.chooseRemembered({ flow, csrf, did });
+  assert.equal(chosen.statusCode, 303);
+  assert.equal(await f.db.get("auth-flows", flow), null);
+
+  // The redirect's target, and with it a reload of the entry.
+  const reloaded = await f.startAuthorization();
+  assert.equal(reloaded.statusCode, 200, reloaded.body);
+  assert.match(
+    reloaded.body,
+    new RegExp(`action="/auth/consent"><input name="did" value="${did}">`),
+  );
+  assert.doesNotMatch(
+    reloaded.body,
+    /action="\/auth\/remembered-login"|action="\/auth\/email"/,
+  );
+  const bound = (await f.db.list("auth-flows")).find(
+    ({ value }) => value.consentDid === did,
+  )?.value;
+  assert.ok(bound);
+  // Still this browser's flow, so the device binding survives the reload.
+  assert.equal(bound.deviceId, f.browser.deviceId);
+  // Re-posting the retired flow id is refused as expired.
+  const stale = await f.approve(did, flow);
+  assert.equal(stale.statusCode, 400);
+  assert.deepEqual(f.approved, []);
+});
+
+// A permission set as the provider resolves it: the whole lexicon document
+// is in memory; the flow keeps only what the consent rows read.
+function permissionSet(nsid, size = 0) {
+  return {
+    type: "permission-set",
+    title: `${nsid} title`,
+    detail: `${nsid} detail`,
+    permissions: [
+      {
+        type: "permission",
+        resource: "repo",
+        collection: `${nsid}.item`,
+        action: "read",
+      },
+      ...Array.from({ length: size }, () => ({
+        type: "permission",
+        padding: "x".repeat(1000),
+      })),
+    ],
+    "title:lang": { en: `${nsid} title` },
+    lexicon: { defs: { main: { bloated: true } } },
+  };
+}
+
+test("the flow stores only what the consent rows read of each permission set and space", async (t) => {
+  const f = await fixture(t, {
+    consent: {
+      permissionSets: new Map([
+        ["com.example.set", permissionSet("com.example.set")],
+      ]),
+      spaces: new Map([
+        [
+          "com.example.space",
+          {
+            type: "space",
+            title: "Space",
+            "title:lang": { en: "Space" },
+            collections: ["com.example.record"],
+          },
+        ],
+      ]),
+      spaceHandles: new Map([
+        ["did:plc:cccccccccccccccccccccccc", "authority.example.test"],
+      ]),
+    },
+  });
+  await f.startAuthorization();
+  const flow = (await f.db.list("auth-flows"))
+    .map(({ value }) => value)
+    .find((value) => value.initialEntry);
+  assert.deepEqual(flow.consentContext, {
+    permissionSets: {
+      "com.example.set": {
+        title: "com.example.set title",
+        detail: "com.example.set detail",
+        permissions: [
+          {
+            type: "permission",
+            resource: "repo",
+            collection: "com.example.set.item",
+            action: "read",
+          },
+        ],
+      },
+    },
+    spaces: {
+      "com.example.space": {
+        title: "Space",
+        collections: ["com.example.record"],
+      },
+    },
+    spaceHandles: {
+      "did:plc:cccccccccccccccccccccccc": "authority.example.test",
+    },
+  });
+});
+
+test("a request whose permissions are too large to show is refused, never shown in part", async (t) => {
+  // Forty sets of 2 KB each: small for the provider, over the cap together.
+  const sets = Array.from({ length: 40 }, (_, index) => [
+    `com.example.set${index}`,
+    permissionSet(`com.example.set${index}`, 2),
+  ]);
+  const f = await fixture(t, {
+    consent: {
+      permissionSets: new Map(sets),
+      spaces: new Map([
+        [
+          "com.example.space",
+          { type: "space", title: "Space", collections: [] },
+        ],
+      ]),
+      spaceHandles: new Map([
+        ["did:plc:cccccccccccccccccccccccc", "authority.example.test"],
+      ]),
+    },
+  });
+  const before = (await f.db.list("auth-flows")).length;
+  const refused = await f.startAuthorization();
+  // The client learns why; the person is never asked to approve it.
+  assert.match(refused.redirectUrl, /error=invalid_scope/);
+  assert.match(refused.redirectUrl, /state=original-state/);
+  assert.equal((await f.db.list("auth-flows")).length, before);
+});
+
 for (const trusted of [false, true]) {
   test(`consent shows the declared name only for a trusted client (trusted: ${trusted})`, async (t) => {
     const f = await fixture(t, {
@@ -1286,13 +1787,13 @@ for (const trusted of [false, true]) {
     const replacement = await f.db.transact(() =>
       f.flows.replaceFlow(original, f.browser),
     );
-    const html = f.renderedConsentForm(replacement, f.browser, {
+    const { body: html } = await f.renderedConsentForm(replacement, f.browser, {
       did: hostedFirst.did,
       handle: "account-1.example.test",
     });
     const text = consentClientText(html);
     assert.match(text, /Application address: client-id/);
-    assert.equal(/Example Client requests access\./.test(text), trusted);
+    assert.equal(/^Example Client wants to /.test(text), trusted);
     assert.equal(html.includes("Example Client"), trusted);
   });
 }
