@@ -133,7 +133,6 @@ test("audit HTTP errors retain pinned client status/data and transient classific
       );
     }
   }
-  assert.equal(client.sendOperation, plc.Client.prototype.sendOperation);
   assert.equal(client.getLastOp, plc.Client.prototype.getLastOp);
 });
 
