@@ -705,17 +705,39 @@ for (const [label, offsetMs] of [
   });
 }
 
-test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
-  const f = await fixture(t);
+/** `f.accounts` with every departure check started by a request recorded. */
+function recordDepartureChecks(f) {
+  const dids = [];
+  const pending = [];
+  const accounts = {
+    ...f.accounts,
+    maybeObserveDeparture(did) {
+      dids.push(did);
+      const check = f.accounts.maybeObserveDeparture(did);
+      pending.push(check);
+      return check;
+    },
+  };
+  return { accounts, dids, pending };
+}
+
+/** Service-token authentication against a directory whose document already
+ * names the destination's repository key and host, so only the retained-source
+ * lookup can accept the former key. `last()` is the most recent request. */
+async function serviceAuthentication(
+  f,
+  { endpoint = "https://outside.example.test", accounts = f.accounts } = {},
+) {
   const serviceDid = "did:web:entryway.example.test";
-  // The directory document already names the destination's repository key.
   f.accounts.plcClient.getDocument = async () =>
     plc.formatDidDoc({
       did: f.did,
       alsoKnownAs: [],
       rotationKeys: [],
       verificationMethods: { atproto: f.newRepo.did() },
-      services: {},
+      services: endpoint
+        ? { atproto_pds: { type: "AtprotoPersonalDataServer", endpoint } }
+        : {},
     });
   const routing = await createProtocolRouting({
     app: {},
@@ -725,22 +747,33 @@ test("a retained source deactivates its own account with the former repository k
       serviceDid,
       adminPassword: "admin-password",
     },
-    accounts: f.accounts,
+    accounts,
     accountAccess: {},
     oauth: { provider: {}, stores: {} },
     legacy: {},
   });
   let lastRequest;
-  const serviceRequest = async (keypair, lxm) => {
-    const jwt = await createServiceJwt({
-      iss: f.did,
-      aud: serviceDid,
-      lxm,
-      keypair,
-    });
-    lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
-    return routing.authenticate(lastRequest, lxm);
+  return {
+    last: () => lastRequest,
+    nameHost(next) {
+      endpoint = next;
+    },
+    serviceRequest: async (keypair, lxm) => {
+      const jwt = await createServiceJwt({
+        iss: f.did,
+        aud: serviceDid,
+        lxm,
+        keypair,
+      });
+      lastRequest = { headers: { authorization: `Bearer ${jwt}` }, body: {} };
+      return routing.authenticate(lastRequest, lxm);
+    },
   };
+}
+
+test("a retained source deactivates its own account with the former repository key only after the DID left the fleet", async (t) => {
+  const f = await fixture(t);
+  const { serviceRequest, last } = await serviceAuthentication(f);
   const deactivate = "com.atproto.server.deactivateAccount";
   const refused = { status: 401, error: "InvalidToken" };
 
@@ -753,9 +786,9 @@ test("a retained source deactivates its own account with the former repository k
   f.setPlcReply(() => [...f.managedHistory, f.move]);
   const account = await serviceRequest(f.oldRepo, deactivate);
   assert.equal(account.did, f.did);
-  // The route refuses deleteAfter for requests marked as a retained source
-  // and re-checks this key under the status lock.
-  assert.equal(lastRequest.auth.retainedSource, f.oldRepo.did());
+  // The route re-checks this key under the status lock.
+  assert.equal(last().auth.retainedSource, f.oldRepo.did());
+  assert.equal(last().auth.service, true);
   await assert.rejects(
     serviceRequest(f.oldRepo, "com.atproto.server.getSession"),
     refused,
@@ -766,10 +799,126 @@ test("a retained source deactivates its own account with the former repository k
   );
   // The destination's current key still verifies through the normal path.
   assert.equal((await serviceRequest(f.newRepo, deactivate)).did, f.did);
-  assert.equal(lastRequest.auth.retainedSource, undefined);
+  assert.equal(last().auth.retainedSource, undefined);
   // A departed account never takes the former key.
   assert.equal((await f.accounts.observeDeparture(f.did)).kind, "applied");
   await assert.rejects(serviceRequest(f.oldRepo, deactivate), refused);
+});
+
+const outsideFleet = {
+  status: 401,
+  error: "InvalidToken",
+  message: "The DID document does not name a PDS of this Entryway",
+};
+
+test("once a DID names an outside PDS its key only deactivates, and a refusal still finds the departure", async (t) => {
+  const f = await fixture(t);
+  f.setPlcReply(() => [...f.managedHistory, f.move]);
+  const checks = recordDepartureChecks(f);
+  const { serviceRequest, last } = await serviceAuthentication(f, checks);
+  const createAppPassword = "com.atproto.server.createAppPassword";
+
+  const deactivated = await serviceRequest(
+    f.newRepo,
+    "com.atproto.server.deactivateAccount",
+  );
+  assert.equal(deactivated.did, f.did);
+  assert.equal(last().auth.service, true);
+  assert.deepEqual(checks.dids, []);
+
+  await assert.rejects(
+    serviceRequest(f.newRepo, "com.atproto.identity.submitPlcOperation"),
+    outsideFleet,
+  );
+  assert.deepEqual(checks.dids, []);
+
+  await assert.rejects(
+    serviceRequest(f.newRepo, createAppPassword),
+    outsideFleet,
+  );
+  assert.deepEqual(checks.dids, [f.did]);
+  assert.equal((await checks.pending[0]).kind, "applied");
+  await assert.rejects(serviceRequest(f.newRepo, createAppPassword), {
+    status: 401,
+    error: "AccountNotFound",
+  });
+});
+
+test("a service token needs a DID document that names a host of the fleet", async (t) => {
+  const f = await fixture(t);
+  // The background check sees an unmoved DID and leaves the account alone.
+  f.setPlcReply(() => [...f.managedHistory]);
+  const checks = recordDepartureChecks(f);
+  const { serviceRequest, nameHost } = await serviceAuthentication(f, checks);
+  const getSession = () =>
+    serviceRequest(f.newRepo, "com.atproto.server.getSession");
+
+  for (const endpoint of [
+    sourceOrigin,
+    source.url,
+    "https://SOURCE.example.test:443",
+    // A managed move names the target before the account row does.
+    new URL(unrelated.url).origin,
+  ]) {
+    nameHost(endpoint);
+    assert.equal((await getSession()).did, f.did, endpoint);
+  }
+  for (const endpoint of [
+    `${sourceOrigin}.outside.example.test`,
+    `${sourceOrigin}/pds`,
+    "http://source.example.test",
+    null,
+  ]) {
+    nameHost(endpoint);
+    await assert.rejects(getSession(), outsideFleet, String(endpoint));
+  }
+  await Promise.all(checks.pending);
+});
+
+test("a retained-source deactivation is unavailable while the audit log cannot be read, and refused when the log says otherwise", async (t) => {
+  const f = await fixture(t);
+  const { serviceRequest } = await serviceAuthentication(f);
+  const request = () =>
+    serviceRequest(f.oldRepo, "com.atproto.server.deactivateAccount");
+  const unavailable = { status: 503, error: "UpstreamUnavailable" };
+  const refused = { status: 401, error: "InvalidToken" };
+
+  for (const status of [500, 503, 429, 408])
+    await t.test(`directory answers ${status}`, async () => {
+      f.setPlcReply(() => {
+        throw new plc.PlcClientError(status, {}, "private upstream text");
+      });
+      await assert.rejects(request(), unavailable);
+    });
+  await t.test("directory connection fails", async () => {
+    f.setPlcReply(() => {
+      throw Object.assign(new Error("connect"), {
+        cause: { code: "ECONNREFUSED" },
+      });
+    });
+    await assert.rejects(request(), unavailable);
+  });
+  await t.test("directory does not know the account", async () => {
+    f.setPlcReply(() => {
+      throw new plc.PlcClientError(404, {}, "DID not registered");
+    });
+    await assert.rejects(request(), refused);
+  });
+  await t.test("directory history is invalid", async () => {
+    f.setPlcReply(() => [{ not: "an audit entry" }]);
+    await assert.rejects(request(), refused);
+  });
+  await t.test("directory history does not match", async () => {
+    f.setPlcReply(() => [...f.managedHistory]);
+    await assert.rejects(request(), refused);
+  });
+  await t.test(
+    "the same request is accepted once the log is readable",
+    async () => {
+      f.setPlcReply(() => [...f.managedHistory, f.move]);
+      assert.equal((await request()).did, f.did);
+    },
+  );
 });
 
 test("non-qualifying account classes (moved/returned, incoming arrival, user-signed) persist a hold on departure signal without revoking credentials", async (t) => {
@@ -1208,18 +1357,11 @@ test("Option 2A opportunistic auth-path trigger debounces, contains PLC outages,
   f.setPlcReply(() => {
     throw new plc.PlcClientError(503, {}, "PLC down");
   });
-  const triggeredDids = [];
-  const pendingTriggers = [];
-  const originalMaybeObserve = f.accounts.maybeObserveDeparture;
-  const wrappedAccounts = {
-    ...f.accounts,
-    maybeObserveDeparture(targetDid) {
-      triggeredDids.push(targetDid);
-      const promise = originalMaybeObserve(targetDid);
-      pendingTriggers.push(promise);
-      return promise;
-    },
-  };
+  const {
+    accounts: wrappedAccounts,
+    dids: triggeredDids,
+    pending: pendingTriggers,
+  } = recordDepartureChecks(f);
   const routing = await createProtocolRouting({
     app: {},
     db: f.db,

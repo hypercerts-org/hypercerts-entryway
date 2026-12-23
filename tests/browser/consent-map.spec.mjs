@@ -120,6 +120,11 @@ test("setup: carol signs up through the primary app and allows it", async () => 
   const consent = page.locator('form[action="/auth/consent"]');
   await expect(consent).toBeVisible();
   carol.did = await consent.locator('input[name="did"]').inputValue();
+  const client = page.locator(".consent-client");
+  await expect(client).toContainText("Hypercerts test client requests access.");
+  await expect(client).toContainText(
+    `${new URL(config.clientUrl).origin}/client-metadata.json`,
+  );
   await consent.getByRole("button", { name: "Allow access" }).click();
   await expect(signedInAs(page)).toHaveText(carol.did);
 });
@@ -218,9 +223,9 @@ test("new account through a trusted app that opts in skips consent, while return
   }
 });
 
-for (const [client, name] of [
-  ["untrusted", "u"],
-  ["public", "p"],
+for (const [client, name, displayName] of [
+  ["untrusted", "u", "Hypercerts untrusted test client"],
+  ["public", "p", "Hypercerts public test client"],
 ]) {
   test(`new account through the ${client} app that opts in still sees consent`, async ({
     browser,
@@ -232,6 +237,22 @@ for (const [client, name] of [
       const consent = other.locator('form[action="/auth/consent"]');
       await expect(consent).toBeVisible();
       const did = await consent.locator('input[name="did"]').inputValue();
+      const shown = other.locator(".consent-client");
+      await expect(shown).toContainText(
+        `${new URL(config.clientUrl).origin}/client-metadata-${client}.json`,
+      );
+      await expect(other.getByText(displayName)).toHaveCount(0);
+      await other.setViewportSize({ width: 320, height: 640 });
+      await shown
+        .locator("code")
+        .evaluate((code) => code.append("a".repeat(600)));
+      expect(
+        await other.evaluate(
+          () =>
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
       await consent.getByRole("button", { name: "Allow access" }).click();
       await expect(signedInAs(other)).toHaveText(did);
     } finally {

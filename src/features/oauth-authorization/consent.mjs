@@ -85,7 +85,9 @@ export function createConsent({
       csrf: browser.csrf,
       did: account.did,
       handle: account.handle ?? account.did,
-      clientName: flow.clientName?.trim() || flow.clientId,
+      clientId: flow.clientId,
+      // Any client can claim any name, so only a trusted client's is shown.
+      clientName: flow.client?.trusted ? flow.client.name?.trim() : "",
       scopes: scopeGroups(flow.parameters?.scope),
       canChoose: Boolean(flow.authUserId && flow.authBindings > 1),
     }).body;

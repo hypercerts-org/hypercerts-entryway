@@ -14,6 +14,13 @@ Replicas serve one issuer and share authority state; they are not independent id
 - **Behavior of already-issued tokens.** Existing tokens can continue supporting PDS-local operations while valid and while the PDS can verify signature, audience, scope, proof, account state, and expiry locally. Endpoints requiring an Entryway callback fail while Entryway is unavailable, and token expiry or failed local checks end access.
 - **Verification scope.** The current resilience profiles verify their named node and database fault cases rather than every endpoint or arbitrary outage duration.
 
+## PLC directory outages
+
+Entryway waits at most three seconds for a DID document, the stock PDS's default.
+
+- **Password sessions keep working.** `createSession`, `refreshSession` and `getSession` answer without the optional `didDoc`, as the stock PDS does, and log `session.did-doc-omitted`. An application that uses Entryway's address instead of the PDS's learns the PDS address from `didDoc`, so its repository calls fail until it refreshes the session after the outage.
+- **Checks stay strict.** Account methods a PDS forwards with a service token, including `getSession`, need the account's signing key from the directory. They answer `503 UpstreamUnavailable`, and the same token can be retried until it expires. A migration tool's retained-source deactivation also gets `503 UpstreamUnavailable` and can retry, whether the directory fails on the DID document or on its audit log; a `401` remains when the directory answers but its history is missing, invalid or does not match, or when the directory fails only during the second check just before the change. Nothing is changed in that last case, and the tool can repeat the call with a new token. Incoming migrations refuse a source service token they cannot verify, and handle changes, PLC operations and migrations fail or stay pending until the directory answers.
+
 ## Admission and shutdown
 
 Entryway separates liveness, ingress readiness, and authenticated operator diagnostics across three endpoints:

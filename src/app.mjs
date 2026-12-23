@@ -383,6 +383,7 @@ export async function createApp({
     legacy,
     security,
     migration,
+    rateLimit: protocolOperations.rateLimit,
   });
   app.use(express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {

@@ -154,7 +154,6 @@ Four `tests/local.sh` targets test incoming migration through Entryway's public 
 Current coverage boundaries for incoming migration:
 
 - No unmodified third-party migration tool has been qualified; patched `goat` and forked PDS MOOver serve as corroborating harnesses outside core acceptance.
-- Two known defects are pinned as observed (`observed today:`) with four `test.fail` assertions for intended behavior: pending-account email-code sign-in returning 404 (blocking live reach of the OAuth consent pending page), and superseded non-staged handoffs holding the arrival claim with no `/incoming` unresolved-request notice.
 - Abandoned published handoffs still leave Entryway's rotation key on the DID until manually removed at the source.
 - Not yet covered live: single-guard activation across every entrypoint, interruption mid-provisioning, source writes after export, multi-node failure/CORS-preflight cases, and invitation-required sandboxes.
 - Lost-lease continuation is covered only by contract tests (refusing the stale owner, not completing the move under the successor); a DID becoming hosted after preparation is covered by unit tests.
@@ -212,10 +211,10 @@ Run the failure and restart suite after `up`:
 
 This runs three browser phases selected by `INCOMING_PUBLIC_FAILURES=1` and `INCOMING_FAILURES_PHASE`:
 
-- **`cases`** (`incoming-public-failures.spec.mjs` and `incoming-public-identity.spec.mjs`): expired and foreign source JWTs, taken email/handle/DID, lost `createAccount` response and `/incoming/recover`, pending account guards, creation without `recoveryKey`, and source `updateHandle` PLC head divergence before creation or before handoff submission. Four `test.fail` cases pin expected failures for the two known defects (`scripts/ci-summary.py` prints stripped text without Playwright's green cross, so read those four lines as expected failures).
+- **`cases`** (`incoming-public-failures.spec.mjs` and `incoming-public-identity.spec.mjs`): expired and foreign source JWTs, taken email/handle/DID, lost `createAccount` response and `/incoming/recover`, pending account guards, creation without `recoveryKey`, and source `updateHandle` PLC head divergence before creation or before handoff submission.
 - **`before-restart` and `after-restart`** (`incoming-public-restart.spec.mjs`): publishes a handoff, restarts the Entryway container (verifying `.State.StartedAt` changed or failing with `RESTART_NOT_OBSERVED`), renews the arrival code, replays the handoff, and runs `createAccount` (first asserting 403 `AccountMismatch` with a `submitPlcOperation` JWT). Inter-phase state lives in a temporary mode-`0600` file outside `ACCEPTANCE_REPORT_DIR` that is removed on exit.
 
-Rate-limit headroom matters when editing this suite: `cases` plus the preceding journey stay within the fixed 10-minute database-backed per-IP limits (30 for `/incoming/prepare` and `createAccount`) and the 5-code per-address email limit (the `cases` destination address already uses up to 5 codes, so add no extra sign-in to that address).
+Rate-limit headroom matters when editing this suite: `cases` plus the preceding journey stay within the fixed 10-minute database-backed per-IP limits (30 for `/incoming/prepare` and `createAccount`) and the 5-code per-address email limit (the `cases` destination address uses 4 codes: preparation, email sign-in, OAuth sign-in by DID and recovery, so add at most one more sign-in to that address).
 
 List the three selections without a sandbox:
 

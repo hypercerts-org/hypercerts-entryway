@@ -15,6 +15,8 @@ import {
   permittedWhilePending,
   refusedWhilePending,
 } from "../../dist/src/accounts/pending-arrival.js";
+import { createAccountSecurity } from "../../dist/src/compose-account-security.mjs";
+import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs";
 import { createAccountPrimitives } from "../../dist/src/accounts/primitives.mjs";
 import { createStatusChange } from "../../dist/src/features/account-settings/change-status.mjs";
 import { createRegistration } from "../../dist/src/features/account-registration/create-account.js";
@@ -384,7 +386,54 @@ test("the signup form never offers to retry or complete a pending arrival", asyn
     { authEmail: email },
     { csrf: "c" },
   );
-  assert.equal(title, "Create your account");
+  assert.equal(title, "Migration in progress");
   assert.match(html, /unfinished incoming migration/);
+  assert.match(html, /href="\/incoming"/);
   assert.doesNotMatch(html, /Retry account setup|Create account|<form/);
+});
+
+test("email sign-in resolves a pending arrival without changing it, and account security still refuses it", async (t) => {
+  const { f, session } = await pending(t);
+  const security = await createAccountSecurity({
+    db: f.db,
+    config: f.config,
+    accounts: {
+      storage: f.storage,
+      ownership: f.ownership,
+      placement: f.placement,
+      get: (did) => f.storage.getByDid(did),
+      list: () => f.storage.listAccounts(),
+    },
+    accountAccess: createAccountAccess(f.storage),
+    oauth: {},
+    legacy: f.legacy,
+    mail: {},
+  });
+  const before = await f.storage.getByDid(f.did);
+  assert.equal(before.emailVerified, true);
+  assert.deepEqual(await security.assertLoginEmail(f.principal), {
+    kind: "single",
+    account: before,
+  });
+  assert.deepEqual(await f.storage.getByDid(f.did), before);
+
+  const actor = { ...f.principal, did: f.did };
+  for (const [name, attempt] of Object.entries({
+    summary: () => security.summary(actor),
+    email: () => security.requestEmailUpdate(actor),
+    backup: () =>
+      security.requestBackupEmail(actor, { email: "backup@example.test" }),
+    deletion: () => security.requestAccountDelete(actor),
+    move: () => security.requestMigrationProof(actor, { pdsId: "pds2" }),
+  }))
+    await assert.rejects(attempt(), hasCode("AccountNotFound", 404), name);
+  await assert.rejects(
+    f.legacy.createAppPassword(f.did, { name: "client" }),
+    hasCode("AccountUnavailable", 403),
+  );
+
+  await f.composed.activateArrivalWithCredential(session.accessJwt);
+  const active = await security.assertLoginEmail(f.principal);
+  assert.equal(active.kind, "single");
+  assert.equal(active.account.status, "active");
 });

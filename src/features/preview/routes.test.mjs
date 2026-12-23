@@ -8,6 +8,7 @@ import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsent } from "#entryway-ssr/oauth-authorization";
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 
 const TRUSTED_CLIENT = "https://partner.example.org/client-metadata.json";
 const UNTRUSTED_CLIENT = "https://untrusted.example.org/client-metadata.json";
@@ -141,11 +142,27 @@ test("preview routes return 404 when disabled and render branded light/dark prev
     "/preview/choose-handle",
     "/preview/recovery",
     "/preview/recovery-otp",
-    `/preview/consent?client_id=${encodeURIComponent(TRUSTED_CLIENT)}`,
   ]) {
     const res = await fetch(`${origin}${path}`);
     assert.equal(res.status, 200, path);
   }
+
+  const consentText = async (clientId) =>
+    consentClientText(
+      await (
+        await fetch(
+          `${origin}/preview/consent?client_id=${encodeURIComponent(clientId)}`,
+        )
+      ).text(),
+    );
+  const trustedConsent = await consentText(TRUSTED_CLIENT);
+  assert.match(trustedConsent, /Partner App requests access\./);
+  assert.ok(trustedConsent.includes(`Application address: ${TRUSTED_CLIENT}`));
+  const untrustedConsent = await consentText(UNTRUSTED_CLIENT);
+  assert.ok(
+    untrustedConsent.includes(`Application address: ${UNTRUSTED_CLIENT}`),
+  );
+  assert.doesNotMatch(untrustedConsent, /Untrusted App/);
 
   // Email preview renders trusted template and sets preview headers.
   const emailRes = await fetch(

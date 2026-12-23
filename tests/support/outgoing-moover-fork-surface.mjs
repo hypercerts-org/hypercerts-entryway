@@ -534,10 +534,6 @@ export const forkSurface = deepFreeze({
           at("entryway", "src/features/oauth-authorization/Consent.svelte", 43),
         ],
       },
-      clientName: {
-        text: "PDS MOOver",
-        provenance: [forkAt("web-ui/src/lib/oauth/clientMetadata.ts", 27)],
-      },
       allowAccess: {
         role: "button",
         name: "Allow access",

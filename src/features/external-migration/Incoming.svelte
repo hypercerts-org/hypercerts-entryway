@@ -167,8 +167,8 @@
   <p role="status">{status}</p>
   {#if summary.unresolvedAttempt}
     <ErrorMessage>
-      A saved server request is unresolved. Contact the service operator;
-      retrying alone cannot settle it.
+      A saved server request is unresolved. Choose "Resume saved steps" once; if
+      this notice stays, contact the service operator.
     </ErrorMessage>
   {/if}
   {#if awaitingHandoff}

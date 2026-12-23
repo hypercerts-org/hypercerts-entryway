@@ -1,20 +1,32 @@
 <script lang="ts">
   import { Avatar, Button } from "@hypercerts-org/ui-svelte";
+  import { clientAddress } from "./client-address.js";
 
   interface Props {
     flow: string;
     csrf: string;
     did: string;
     handle: string;
-    clientName: string;
+    clientId: string;
+    /** The app's own name. Pass it only for a trusted client. */
+    clientName?: string;
     scopes: {
       label: string;
       values: { value: string; description: string }[];
     }[];
     canChoose: boolean;
   }
-  let { flow, csrf, did, handle, clientName, scopes, canChoose }: Props =
-    $props();
+  let {
+    flow,
+    csrf,
+    did,
+    handle,
+    clientId,
+    clientName = "",
+    scopes,
+    canChoose,
+  }: Props = $props();
+  const address = $derived(clientAddress(clientId));
 </script>
 
 <div class="consent-identity">
@@ -23,7 +35,16 @@
     <strong>{handle}</strong><small>{did}</small>
   </div>
 </div>
-<p><strong>{clientName}</strong> requests access:</p>
+<div class="consent-client">
+  <p>
+    {#if clientName}<strong>{clientName}</strong>{:else if address.loopback}An
+      application on your device{:else}An application{/if} requests access.
+  </p>
+  <p>
+    Application address:
+    <code>{address.scheme}<strong>{address.host}</strong>{address.rest}</code>
+  </p>
+</div>
 <ul class="scope-list">
   {#each scopes as scope (scope)}
     <li>

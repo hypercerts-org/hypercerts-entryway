@@ -1131,38 +1131,93 @@ test("every failed sign-in runs the same credential derivations for unknown, nat
   ];
   for (const account of accounts) {
     for (const input of inputs) {
-      const calls = { betterAuth: 0, atprotoMain: 0, atprotoApp: 0 };
-      const legacy = await createLegacy({
-        db: f.db,
-        config: f.config,
-        accounts: f.accounts,
-        checks: {
-          betterAuthPassword(...args) {
-            calls.betterAuth += 1;
-            return verifyPassword(...args);
+      for (const mainPasswordOnly of [false, true]) {
+        const calls = { betterAuth: 0, atprotoMain: 0, atprotoApp: 0 };
+        const legacy = await createLegacy({
+          db: f.db,
+          config: f.config,
+          accounts: f.accounts,
+          checks: {
+            betterAuthPassword(...args) {
+              calls.betterAuth += 1;
+              return verifyPassword(...args);
+            },
+            atprotoPassword(...args) {
+              calls.atprotoMain += 1;
+              return verifyAtprotoScryptPassword(...args);
+            },
+            atprotoAppPassword(...args) {
+              calls.atprotoApp += 1;
+              return matchAtprotoAppPassword(...args);
+            },
           },
-          atprotoPassword(...args) {
-            calls.atprotoMain += 1;
-            return verifyAtprotoScryptPassword(...args);
+        });
+        const label = `${account.label} with ${input.label}${mainPasswordOnly ? " (main password only)" : ""}`;
+        await assert.rejects(
+          legacy.authenticate(account.identifier, input.password, {
+            mainPasswordOnly,
+          }),
+          { status: 401, error: "AuthenticationRequired" },
+          label,
+        );
+        assert.deepEqual(
+          calls,
+          {
+            betterAuth: 1,
+            atprotoMain: 1,
+            atprotoApp: mainPasswordOnly ? 0 : input.app,
           },
-          atprotoAppPassword(...args) {
-            calls.atprotoApp += 1;
-            return matchAtprotoAppPassword(...args);
-          },
-        },
-      });
-      await assert.rejects(
-        legacy.authenticate(account.identifier, input.password),
-        { status: 401, error: "AuthenticationRequired" },
-        `${account.label} with ${input.label}`,
-      );
-      assert.deepEqual(
-        calls,
-        { betterAuth: 1, atprotoMain: 1, atprotoApp: input.app },
-        `${account.label} with ${input.label}`,
-      );
+          label,
+        );
+      }
     }
   }
+});
+
+test("main-password-only authentication answers an app password like a wrong password", async (t) => {
+  const f = await fixture(t);
+  await f.legacy.setPassword(f.bob.did, PASSWORD);
+  const native = await f.legacy.createAppPassword(f.bob.did, {
+    name: "native",
+  });
+  const importedPassword = "abcd-ef23-gh45-jk67";
+  await f.db.set("legacy:apps", `atproto-app:${f.alice.did}:imported`, {
+    id: "imported-main-only",
+    did: f.alice.did,
+    name: "imported",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    privileged: false,
+    format: ATPROTO_APP_SCRYPT_FORMAT,
+    hash: await makeAtprotoScryptHash(
+      importedPassword,
+      expectedAtprotoAppSalt(f.alice.did),
+    ),
+  });
+  const refusal = async (did, password) =>
+    f.legacy.authenticate(did, password, { mainPasswordOnly: true }).then(
+      () => assert.fail("accepted"),
+      ({ status, error, message }) => ({ status, error, message }),
+    );
+  const wrong = await refusal(f.bob.did, "definitely-not-the-password");
+  for (const [did, password] of [
+    [f.bob.did, native.password],
+    [f.alice.did, importedPassword],
+  ]) {
+    assert.equal(
+      (await f.legacy.authenticate(did, password)).appPasswordName !==
+        undefined,
+      true,
+    );
+    assert.deepEqual(await refusal(did, password), wrong);
+  }
+  assert.equal(
+    (
+      await f.legacy.authenticate(f.bob.did, PASSWORD, {
+        mainPasswordOnly: true,
+      })
+    ).passwordRevision !== undefined,
+    true,
+  );
 });
 
 test("app-password listings read imported rows by exact DID prefix and merge them with native rows", async (t) => {

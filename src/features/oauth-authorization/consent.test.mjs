@@ -1,6 +1,88 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
+
+const render = (flow) =>
+  createConsent({ flows: {} }).consentForm(
+    { id: "flow", parameters: { scope: "atproto" }, ...flow },
+    { csrf: "token" },
+    { did: "did:plc:example", handle: "owner.example" },
+  );
+
+test("consent hides an untrusted client's declared name and prints its address", () => {
+  const clientId = "https://evil.example/c.json?a=1&b=2";
+  for (const extra of [
+    { client: { trusted: false, name: "Bluesky" } },
+    { clientName: "Bluesky" },
+  ]) {
+    const html = render({ clientId, ...extra });
+    assert.match(consentClientText(html), /An application requests access\./);
+    assert.match(
+      consentClientText(html),
+      /Application address: https:\/\/evil\.example\/c\.json\?a=1&b=2/,
+    );
+    assert.doesNotMatch(html, /Bluesky/);
+  }
+});
+
+test("consent shows a trusted client's name with its address", () => {
+  const clientId = "https://partner.example/c.json";
+  const named = consentClientText(
+    render({ clientId, client: { trusted: true, name: "Partner App" } }),
+  );
+  assert.match(named, /Partner App requests access\./);
+  assert.match(
+    named,
+    /Application address: https:\/\/partner\.example\/c\.json/,
+  );
+  assert.match(
+    consentClientText(
+      render({ clientId, client: { trusted: true, name: "  " } }),
+    ),
+    /An application requests access\./,
+  );
+});
+
+test("consent describes a loopback client as an application on the device", () => {
+  const text = consentClientText(
+    render({
+      clientId:
+        "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%2F&scope=atproto",
+      client: { trusted: false, name: "Mine" },
+    }),
+  );
+  assert.match(text, /An application on your device requests access\./);
+  assert.match(
+    text,
+    /http:\/\/localhost\/\?redirect_uri=http%3A%2F%2F127\.0\.0\.1%2F&scope=atproto/,
+  );
+});
+
+test("consent prints the parsed address and emphasizes the real host", () => {
+  const homograph = render({ clientId: "https://b\u0455ky.app/c.json" });
+  assert.match(
+    consentClientText(homograph),
+    /https:\/\/xn--bky-fhd\.app\/c\.json/,
+  );
+  const bidi = render({ clientId: "https://client.example/c.json?x=\u202E" });
+  assert.match(consentClientText(bidi), /%E2%80%AE/);
+  assert.ok(!bidi.includes("\u202E"));
+  const subdomain = render({
+    clientId: "https://bsky.app.evil.example/https://bsky.app/c.json",
+  });
+  assert.match(subdomain, /<strong>bsky\.app\.evil\.example<\/strong>/);
+  assert.doesNotMatch(subdomain, /<code>\s|\s<\/code>/);
+});
+
+test("consent prints a very long client ID in full", () => {
+  const path = `/${"a".repeat(3000)}`;
+  assert.ok(
+    consentClientText(
+      render({ clientId: `https://client.example${path}` }),
+    ).includes(`client.example${path}`),
+  );
+});
 
 function consentFor(status, extra = {}) {
   const pages = [];
@@ -136,7 +218,8 @@ test("consent describes parsed permissions and retains exact unknown scopes", ()
   const html = consentForm(
     {
       id: "flow",
-      clientName: "<client>",
+      clientId: "https://client.example/c.json",
+      client: { trusted: true, name: "<client>" },
       authUserId: "user",
       parameters: {
         scope:
@@ -169,14 +252,17 @@ test("consent identifies a nameless client and explains broad transitional acces
   const html = consentForm(
     {
       id: "flow",
-      clientName: "",
+      client: { trusted: true, name: "" },
       clientId: "https://client.example/metadata?x=1&y=2",
       parameters: { scope: "atproto transition:generic" },
     },
     { csrf: "token" },
     { did: "did:plc:example", handle: "owner.example" },
   );
-  assert.match(html, /https:\/\/client\.example\/metadata\?x=1&amp;y=2/);
+  assert.match(
+    consentClientText(html),
+    /Application address: https:\/\/client\.example\/metadata\?x=1&y=2/,
+  );
   assert.match(html, /transition:generic/);
   assert.match(html, /Create, update, and delete any repository records/);
   assert.match(html, /upload media, read and change preferences/);

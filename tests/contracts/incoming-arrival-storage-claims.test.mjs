@@ -10,12 +10,14 @@ import {
 } from "../support/database-fixture.mjs";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
+import { requestDigest } from "../../dist/src/accounts/operation-ownership.js";
 import {
   claimSnapshot,
   day,
   did,
   endpoint,
   fixture,
+  hash,
   head,
   hotKey,
   ordinaryAccount,
@@ -854,6 +856,237 @@ test("a claimed arrival with a signed handoff and no allocation still refuses ca
       { code: "OperationRecoveryRequired" },
     );
     assert.deepEqual(await claimSnapshot(db), before);
+  } finally {
+    await db.close();
+  }
+});
+
+const handoffMethod = "com.atproto.identity.submitPlcOperation";
+
+test("releasing an unpublished handoff cancels the arrival, closes its receipt and frees the claims", async () => {
+  const { db, accounts, ownership, arrivals, claim, prepare, recordSigned } =
+    await fixture();
+  try {
+    const prepared = await prepare();
+    const handoff = { kind: "handoff", ...(await signed()) };
+    const recorded = await recordSigned(prepared.version, handoff);
+    const intentDigest = requestDigest({ did, cid: handoff.cid });
+    const receipt = await ownership.beginExternal(claim, {
+      step: "incoming-handoff",
+      target: endpoint,
+      method: handoffMethod,
+      intentDigest,
+    });
+    await accounts.insertAccount(ordinaryAccount);
+    await assert.rejects(
+      accounts.reserveHandle("dest.entryway.test", otherDid),
+      { code: "HandleNotAvailable" },
+    );
+    const outcome = await arrivals.releaseUnpublishedHandoff(
+      claim,
+      recorded.version,
+      { operationId: "op-1", did, cid: handoff.cid, target: endpoint },
+    );
+    assert.deepEqual(outcome, {
+      kind: "applied",
+      version: recorded.version + 1,
+    });
+    const [arrival] = await query(db, "SELECT * FROM arrivals");
+    assert.equal(arrival.active, 0);
+    assert.equal(arrival.did_root, null);
+    assert.notEqual(arrival.cancelled_at, null);
+    assert.deepEqual(await query(db, "SELECT * FROM active_did_transfers"), []);
+    const [closed] = await query(
+      db,
+      "SELECT * FROM external_operation_attempts WHERE id = ?",
+      [receipt.id],
+    );
+    assert.equal(closed.state, "acknowledged");
+    assert.deepEqual(JSON.parse(closed.result), {
+      recovery: "superseded",
+      intentDigest,
+    });
+    // The handle and email are free for another DID.
+    await accounts.reserveHandle("dest.entryway.test", otherDid);
+  } finally {
+    await db.close();
+  }
+});
+
+const openHandoffReceipt = (f, handoff, overrides = {}) =>
+  f.ownership.beginExternal(f.claim, {
+    step: "incoming-handoff",
+    target: endpoint,
+    method: handoffMethod,
+    intentDigest: requestDigest({ did, cid: handoff.cid }),
+    ...overrides,
+  });
+
+for (const [label, arrange] of [
+  [
+    "another CID",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff);
+      return { cid: (await signed("b")).cid };
+    },
+  ],
+  [
+    "a recorded canonical handoff",
+    async (f, handoff, version) => {
+      await openHandoffReceipt(f, handoff);
+      const settled = await f.arrivals.recordCanonicalHandoff(
+        f.claim,
+        version,
+        { operationId: "op-1", did, cid: handoff.cid },
+      );
+      return { version: settled.version };
+    },
+  ],
+  [
+    "a recorded key allocation",
+    async (f, _handoff, version) => ({ version: await f.allocate(version) }),
+  ],
+  [
+    "a receipt of another step",
+    async (f) => {
+      await f.ownership.beginExternal(f.claim, {
+        step: "incoming-creation",
+        target: endpoint,
+        method: "com.atproto.server.createAccount",
+        intentDigest: hash("f"),
+      });
+      return {};
+    },
+  ],
+  [
+    "a settled receipt",
+    async (f, handoff) => {
+      const receipt = await openHandoffReceipt(f, handoff);
+      await query(
+        f.db,
+        "UPDATE external_operation_attempts SET state = 'acknowledged' WHERE id = ?",
+        [receipt.id],
+        "run",
+      );
+      return {};
+    },
+  ],
+  [
+    "a receipt for another directory",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, {
+        target: "https://other-plc.example.test",
+      });
+      return {};
+    },
+  ],
+  [
+    "a receipt for another intent",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, { intentDigest: hash("f") });
+      return {};
+    },
+  ],
+  [
+    "a receipt of another method",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, {
+        method: "com.atproto.server.createAccount",
+      });
+      return {};
+    },
+  ],
+])
+  test(`releasing an unpublished handoff is refused and changes nothing with ${label}`, async () => {
+    const f = await fixture();
+    try {
+      const prepared = await f.prepare();
+      const handoff = { kind: "handoff", ...(await signed()) };
+      let version = (await f.recordSigned(prepared.version, handoff)).version;
+      const changed = await arrange(f, handoff, version);
+      version = changed.version ?? version;
+      const snapshot = async () => ({
+        ...(await claimSnapshot(f.db)),
+        receipts: await query(
+          f.db,
+          "SELECT * FROM external_operation_attempts",
+        ),
+      });
+      const before = await snapshot();
+      await assert.rejects(
+        f.arrivals.releaseUnpublishedHandoff(f.claim, version, {
+          operationId: "op-1",
+          did,
+          cid: changed.cid ?? handoff.cid,
+          target: endpoint,
+        }),
+        { code: "OperationRecoveryRequired" },
+      );
+      assert.deepEqual(await snapshot(), before);
+    } finally {
+      await f.db.close();
+    }
+  });
+
+test("the release, the reservation and the checkpoint commit together or not at all", async () => {
+  const f = await fixture();
+  const { db, arrivals, claim, ownership } = f;
+  try {
+    const prepared = await f.prepare();
+    const handoff = { kind: "handoff", ...(await signed()) };
+    const recorded = await f.recordSigned(prepared.version, handoff);
+    await f.registryFixture.placement.reserve(
+      claim,
+      "incoming-arrival",
+      claim.requestDigest,
+      ["incoming-reservation"],
+      "pds1",
+    );
+    await ownership.beginExternal(claim, {
+      step: "incoming-handoff",
+      target: "https://plc.example.test",
+      method: handoffMethod,
+      intentDigest: requestDigest({ did, cid: handoff.cid }),
+    });
+    const release = (afterwards) =>
+      db.transact(async () => {
+        await arrivals.releaseUnpublishedHandoff(claim, recorded.version, {
+          operationId: "op-1",
+          did,
+          cid: handoff.cid,
+          target: "https://plc.example.test",
+        });
+        const reservation = await f.registryFixture.placement.read(claim);
+        await f.registryFixture.placement.releaseUnused(claim, reservation.id);
+        await ownership.checkpoint(claim, {
+          phase: "handoff-superseded",
+          expected: null,
+          pending: false,
+        });
+        await afterwards();
+      });
+    const snapshot = async () => ({
+      ...(await claimSnapshot(db)),
+      receipts: await query(db, "SELECT * FROM external_operation_attempts"),
+      reservations: await query(db, "SELECT * FROM pds_placement_reservations"),
+      operations: await query(db, "SELECT * FROM authority_operations"),
+    });
+    const before = await snapshot();
+    await assert.rejects(
+      release(async () => {
+        throw new Error("late failure");
+      }),
+      hasFailure("late failure"),
+    );
+    assert.deepEqual(await snapshot(), before);
+    await release(async () => {});
+    const after = await snapshot();
+    assert.deepEqual(
+      after.reservations.map((item) => item.state),
+      ["released"],
+    );
+    assert.equal(after.arrivals[0].active, 0);
+    assert.ok(!after.operations[0].pending);
   } finally {
     await db.close();
   }

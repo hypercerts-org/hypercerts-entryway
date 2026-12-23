@@ -288,6 +288,17 @@ integration(
         status: 403,
       },
     );
+    // The PDS itself refuses an app password for these three, so a forwarded
+    // call is refused at its source too.
+    for (const name of [
+      "server.requestAccountDelete",
+      "server.activateAccount",
+      "identity.requestPlcOperationSignature",
+    ])
+      await call(name, {}, bearer(bot), {
+        origin: main.pds.url,
+        status: 400,
+      });
     await call("server.revokeAppPassword", { name: item.name }, mainAuth, {
       origin: main.pds.url,
     });
@@ -725,9 +736,20 @@ integration(
       password,
     });
     assert.equal(deactivated.active, false);
+    const activated = async () =>
+      (
+        await call(
+          "server.checkAccountStatus",
+          undefined,
+          bearer(deactivated),
+          { origin: a.pds.url },
+        )
+      ).activated;
+    assert.equal(await activated(), false);
     await call("server.activateAccount", {}, bearer(deactivated), {
       origin: a.pds.url,
     });
+    assert.equal(await activated(), true);
     const since = Date.now();
     await call("server.requestAccountDelete", {}, bearer(deactivated), {
       origin: a.pds.url,

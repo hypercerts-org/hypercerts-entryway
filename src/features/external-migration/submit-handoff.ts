@@ -27,6 +27,7 @@ import {
   validateStagedMove,
 } from "../../plc/policy.js";
 import {
+  isHandoffSuperseded,
   observeIncomingHandoff,
   readIncomingObservation,
 } from "../../plc/incoming-observation.js";
@@ -87,6 +88,13 @@ function replayObservation(observed: HandoffObservation) {
   };
 }
 
+const sourceIdentityChanged = () =>
+  new DomainError(
+    "IdentityConflict",
+    409,
+    "The source identity changed after this arrival was prepared, so this handoff was not published. Prepare the arrival again.",
+  );
+
 export const arrivalDestinationChangedMessage =
   "The destination's configuration changed after this arrival was prepared. Prepare the arrival again.";
 
@@ -137,6 +145,10 @@ export function createAuthenticatedArrival({
       | undefined
     >;
     read(owner: OperationClaim): Promise<{ id: string } | undefined>;
+    releaseUnused(
+      owner: OperationClaim,
+      reservationId: string,
+    ): Promise<unknown>;
     beginSourceHandoff(
       owner: OperationClaim,
       reservationId: string,
@@ -275,6 +287,19 @@ export function createAuthenticatedArrival({
       },
     );
   };
+  /** The handoff receipt, read with the exact descriptor of this directory:
+   * a receipt for another target or intent is `OperationRecoveryRequired`. */
+  const readHandoffReceipt = (
+    owner: OperationClaim,
+    saved: ArrivalRecord,
+    handoff: SignedOperation,
+  ) =>
+    receipts.readExternal(owner, {
+      step: "incoming-handoff",
+      target: client.url,
+      method: incomingHandoffMethod,
+      intentDigest: requestDigest({ did: saved.did, cid: handoff.cid }),
+    });
   const adoptCanonicalBeforeDispatch = async (
     owner: OperationClaim,
     saved: ArrivalRecord,
@@ -282,13 +307,7 @@ export function createAuthenticatedArrival({
     before: HandoffObservation,
   ) => {
     if (saved.staged || !before.canonical) return undefined;
-    const existing = await receipts.readExternal(owner, {
-      step: "incoming-handoff",
-      target: client.url,
-      method: incomingHandoffMethod,
-      intentDigest: requestDigest({ did: saved.did, cid: handoff.cid }),
-    });
-    if (existing) return undefined;
+    if (await readHandoffReceipt(owner, saved, handoff)) return undefined;
     const current = await read(saved.operationId, saved.userId);
     await arrivals.recordCanonicalHandoff(owner, current.arrival.version, {
       operationId: saved.operationId,
@@ -309,6 +328,35 @@ export function createAuthenticatedArrival({
         "The prepared source identity has changed",
       );
     await checkStagedReadiness(saved);
+  };
+  /** Ends a claim whose handoff the directory can never accept, then throws
+   * `IdentityConflict`. Otherwise the claim stays pending: the handoff is in the
+   * audit log, a key of higher priority than the replacement signed it, or its
+   * receipt is settled. Returns the open receipt, or null when no open receipt
+   * exists (nothing sent, or already settled). */
+  const releaseSuperseded = async (
+    owner: OperationClaim,
+    saved: ArrivalRecord,
+    handoff: SignedOperation,
+  ) => {
+    const receipt = await readHandoffReceipt(owner, saved, handoff);
+    if (receipt && !["dispatched", "recovery-approved"].includes(receipt.state))
+      return null;
+    if (!(await isHandoffSuperseded(client, saved.did, handoff)))
+      return receipt;
+    await transact(async () => {
+      const current = await read(saved.operationId, saved.userId);
+      await arrivals.releaseUnpublishedHandoff(owner, current.arrival.version, {
+        operationId: saved.operationId,
+        did: saved.did,
+        cid: handoff.cid,
+        target: client.url,
+      });
+      const reservation = await placement.read(owner);
+      if (reservation) await placement.releaseUnused(owner, reservation.id);
+      await ownership.checkpoint("handoff-superseded", null, false);
+    });
+    throw sourceIdentityChanged();
   };
   const sendHandoff = async (
     saved: ArrivalRecord,
@@ -410,6 +458,20 @@ export function createAuthenticatedArrival({
       before,
     );
     if (adopted) return adopted;
+    if (
+      !saved.staged &&
+      before.diverged &&
+      aggregate.progress.canonicalHandoffCid === null
+    ) {
+      // Nothing was sent and none of it can be released: do not write a
+      // dispatch receipt for a request that will not be sent.
+      if (!(await releaseSuperseded(owner, saved, handoff)))
+        throw new DomainError(
+          "OperationRecoveryRequired",
+          409,
+          "Canonical identity changed before handoff dispatch",
+        );
+    }
     await assertStagedSourceReady(saved, before);
     await dispatchHandoff(owner, saved, handoff, before, observe);
     const observed = await observe();
@@ -463,23 +525,15 @@ export function createAuthenticatedArrival({
       aggregate.progress.canonicalHandoffCid === null &&
       !move
     ) {
-      const directory = await readIncomingObservation(
-        client,
-        aggregate.arrival.did,
-      );
-      const handoff = aggregate.signedOperations.find(
-        (item) => item.kind === "handoff",
-      );
-      if (
-        handoff &&
-        [aggregate.arrival.sourcePlcHead, handoff.cid].includes(
-          directory.sourcePlcHead,
-        )
-      ) {
-        const result = await api.continueHandoff(input);
-        if (result.state !== "published")
-          return { state: "pending" as const, operationId: input.operationId };
-      }
+      const result = await api.continueHandoff(input);
+      if (result.state === "diverged")
+        throw new DomainError(
+          "OperationRecoveryRequired",
+          409,
+          "Canonical identity changed before handoff dispatch",
+        );
+      if (result.state === "uncertain")
+        return { state: "pending" as const, operationId: input.operationId };
     }
     return api.continueCreation(input);
   };
@@ -695,6 +749,16 @@ export function createAuthenticatedArrival({
         approvedRotationKeys: saved.approvedRotationKeys,
         source: saved.source,
       });
+      const cid = String(await cidForCbor(signed));
+      // Read before the claim and outside any transaction: a superseded handoff
+      // holds nothing, so the user can prepare again.
+      const observed = await observeIncomingHandoff(
+        client,
+        saved.did,
+        cid,
+        saved.sourcePlcHead,
+      );
+      if (observed.diverged) throw sourceIdentityChanged();
       return ownership.run(
         `arrival:${saved.did}`,
         arrivalClaimInput(saved),
@@ -730,7 +794,7 @@ export function createAuthenticatedArrival({
               operationId: saved.operationId,
               did: saved.did,
               operation: signed as unknown as Record<string, unknown>,
-              cid: String(await cidForCbor(signed)),
+              cid,
             });
             await ownership.checkpoint("arrival-claimed", {
               operationId: saved.operationId,

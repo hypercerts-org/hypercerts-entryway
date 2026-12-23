@@ -400,6 +400,48 @@ integration(
   },
 );
 integration(
+  "Entryway refuses an app's OAuth token as the pinned PDS does",
+  async () => {
+    const token = await access({ scope: "atproto" });
+    const forbidden = { status: 403, error: "Forbidden" };
+    const scopeMissing = { status: 403, error: "ScopeMissingError" };
+    for (const [nsid, options, expected] of [
+      [
+        "com.atproto.server.updateEmail",
+        { method: "POST", body: { email: "unused@example.com" } },
+        forbidden,
+      ],
+      [
+        "com.atproto.server.requestAccountDelete",
+        { method: "POST" },
+        forbidden,
+      ],
+      ["com.atproto.server.activateAccount", { method: "POST" }, forbidden],
+      ["com.atproto.temp.checkSignupQueue", { method: "GET" }, forbidden],
+      [
+        "com.atproto.server.requestEmailConfirmation",
+        { method: "POST" },
+        scopeMissing,
+      ],
+      [
+        "com.atproto.identity.requestPlcOperationSignature",
+        { method: "POST" },
+        scopeMissing,
+      ],
+    ]) {
+      const answers = {};
+      for (const [where, origin] of [
+        ["pds", pds.url],
+        ["entryway", config.issuer],
+      ]) {
+        const r = await request(endpoint(origin, nsid), token, options);
+        answers[where] = { status: r.status, error: (await r.json()).error };
+      }
+      assert.deepEqual(answers, { pds: expected, entryway: expected }, nsid);
+    }
+  },
+);
+integration(
   "unauthenticated direct creation cannot bypass verified onboarding",
   async () => {
     for (const p of config.pds) {

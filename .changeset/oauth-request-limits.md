@@ -1,0 +1,7 @@
+---
+"hypercerts-entryway": minor
+---
+
+Starting a sign-in is now limited, and expired OAuth rows are removed. `POST /oauth/par` answers `429 rate_limit_exceeded` with `Retry-After` past these limits, per 5 minutes: 3000 for an authenticated (confidential) client, 50 for a public client from one address, and 3000 from one address over all clients, confidential clients included (backends behind one outgoing address share those 3000; an IPv6 address counts by its /56). Each node counts in memory, so several nodes allow up to that many times the limit and a restart resets it. Token and revoke requests stay unlimited. A public app that calls PAR from its own server shares the 50 among all its users and should become a confidential client. Set `TRUSTED_PROXIES` correctly: otherwise every user appears at the proxy's address and shares one budget.
+
+Every node now removes, once a minute, a pushed request 10 minutes after it expired if no browser opened it, and 24 hours after if one did; replay records 10 minutes after they lapse; and sign-in flows 24 hours after they started. A sign-in a browser opened can still return its user to the app for 24 hours after it expired (stock PDS: 10 minutes); after that the browser sees an error page. The first passes after the upgrade remove the backlog in batches, and a SQLite file does not shrink by itself. A code exchange now reads one request instead of all of them. There is no schema change, and nodes can be upgraded one at a time.

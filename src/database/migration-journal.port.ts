@@ -121,6 +121,15 @@ export interface ArrivalTransactor {
     expectedVersion: number,
     input: { operationId: string; did: string; cid: string },
   ): Promise<ArrivalOutcome>;
+  /** Cancels a claimed, non-staged arrival whose only work is its signed handoff
+   * and releases its DID, handle and email, closing any open handoff receipt as
+   * superseded. The caller has established that the directory can never accept
+   * the handoff; storage refuses any other state. */
+  releaseUnpublishedHandoff(
+    owner: OperationClaim,
+    expectedVersion: number,
+    input: { operationId: string; did: string; cid: string; target: string },
+  ): Promise<ArrivalOutcome>;
   /** Records an unclaimed preparation and deletes the user's earlier one. */
   createArrival(
     input: ArrivalPreparationAuthority & {

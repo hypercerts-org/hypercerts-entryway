@@ -1004,21 +1004,22 @@ export function createArrivalStorage(
         const attempts = await db.read("arrival_attempts", {
           where: eq(db.tables.arrival_attempts.operation_id, operationId),
         });
-        const cutoverReceipts = saved.claim_operation_id
+        const receipts = saved.claim_operation_id
           ? await db.read("external_operation_attempts", {
-              where: and(
-                eq(
-                  db.tables.external_operation_attempts.operation_id,
-                  saved.claim_operation_id,
-                ),
-                eq(
-                  db.tables.external_operation_attempts.step,
-                  "incoming-cutover",
-                ),
+              where: eq(
+                db.tables.external_operation_attempts.operation_id,
+                saved.claim_operation_id,
               ),
             })
           : [];
+        const cutoverReceipts = receipts.filter(
+          (item) => item.step === "incoming-cutover",
+        );
         return {
+          hasOpenDispatch: receipts.some(
+            (item) =>
+              item.state !== "acknowledged" && item.state !== "rejected",
+          ),
           hasCutoverReceipt:
             cutoversPermitReapproval(
               cutoverReceipts,
@@ -1096,6 +1097,88 @@ export function createArrivalStorage(
           return {
             kind: "applied" as const,
             version: await advance(saved, { canonical_handoff_cid: input.cid }),
+          };
+        }),
+      );
+    },
+    async releaseUnpublishedHandoff(owner, expectedVersion, input) {
+      assertClaim(owner);
+      return db.transact(async () =>
+        db.withOperationFence(owner, async () => {
+          await db.assertOperationFence(owner);
+          const saved = await current(input.operationId, expectedVersion);
+          await assertArrivalOwnership(owner, saved);
+          if (saved.did !== input.did || saved.active === 0)
+            throw notActionable();
+          const [signed, attempts, receipts] = await Promise.all([
+            db.read("arrival_signed_operations", {
+              where: eq(signedTable.operation_id, saved.operation_id),
+            }),
+            db.read("arrival_attempts", {
+              where: eq(
+                db.tables.arrival_attempts.operation_id,
+                saved.operation_id,
+              ),
+            }),
+            db.read("external_operation_attempts", {
+              where: eq(
+                db.tables.external_operation_attempts.operation_id,
+                owner.operationId,
+              ),
+            }),
+          ]);
+          const expectedIntent = requestDigest({
+            did: saved.did,
+            cid: input.cid,
+          });
+          if (
+            readCustody(saved.approved_rotation_keys).staged ||
+            saved.canonical_handoff_cid !== null ||
+            saved.provisioned_at !== null ||
+            (await reservation(saved.operation_id)) ||
+            attempts.length ||
+            signed.length !== 1 ||
+            signed[0]!.kind !== "handoff" ||
+            signed[0]!.cid !== input.cid ||
+            receipts.some(
+              (item) =>
+                item.step !== "incoming-handoff" ||
+                item.method !== "com.atproto.identity.submitPlcOperation" ||
+                item.target !== input.target ||
+                item.intent_digest !== expectedIntent ||
+                !["dispatched", "recovery-approved"].includes(item.state),
+            )
+          )
+            throw recoveryRequired();
+          const now = await db.databaseTime();
+          for (const receipt of receipts)
+            await db.update(
+              "external_operation_attempts",
+              {
+                state: "acknowledged",
+                result: JSON.stringify({
+                  recovery: "superseded",
+                  intentDigest: receipt.intent_digest,
+                }),
+                updated_at: now,
+              },
+              eq(db.tables.external_operation_attempts.id, receipt.id),
+            );
+          if (
+            !(await transfers.release({
+              did: saved.did,
+              operationId: saved.operation_id,
+              transferKind: "incoming",
+            }))
+          )
+            throw versionConflict();
+          return {
+            kind: "applied" as const,
+            version: await advance(saved, {
+              active: 0,
+              did_root: null,
+              cancelled_at: now,
+            }),
           };
         }),
       );

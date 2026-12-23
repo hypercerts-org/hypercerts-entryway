@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { forkOrigin } from "./outgoing-moover-gate.mjs";
+import { clientMetadata, forkOrigin } from "./outgoing-moover-gate.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import { waitForMailpitCode } from "./helpers/mailpit.mjs";
 import { markStageFailure } from "./outgoing-moover-preflight.mjs";
@@ -136,8 +136,8 @@ export async function signInThroughFork(page, { access, identity, step }) {
     await consent.locator(ui.issuer.consentDid.selector).inputValue(),
     identity.did,
   );
-  step("await-consent-client-name-visible");
-  await locate(page, ui.issuer.clientName).first().waitFor();
+  step("await-consent-client-address-visible");
+  await page.getByText(clientMetadata, { exact: true }).first().waitFor();
   step("await-allow-access-clicked");
   await locate(consent, ui.issuer.allowAccess).click();
   step("await-callback-returned-to-fork");
