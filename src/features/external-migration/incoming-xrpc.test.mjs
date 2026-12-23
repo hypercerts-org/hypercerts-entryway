@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { after, test } from "node:test";
+import express from "express";
 import * as plc from "@did-plc/lib";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
@@ -19,6 +20,68 @@ import {
   parseArrivalRequest,
 } from "../../../dist/src/features/external-migration/arrival-request.js";
 import { createInvites } from "../../../dist/src/features/account-registration/invites.mjs";
+import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
+
+const accountRule =
+  "an account-rule refusal under Entryway's own name; the lexicon declares no such error";
+const arrivalAdmission =
+  "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error";
+const operationOwnership =
+  "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error";
+const unexpectedFailure = "an unexpected failure is reported without its cause";
+
+// The four methods are answered by the real incoming adapters here, so every
+// answer must conform to the reference lexicons. The refusals listed are the
+// ones this file reaches that no other file does.
+const conformance = await installProtocolConformance(
+  express,
+  [
+    "com.atproto.identity.submitPlcOperation",
+    "com.atproto.server.createAccount",
+    "com.atproto.server.refreshSession",
+    "com.atproto.server.activateAccount",
+  ],
+  {
+    ignoreStatuses: [418],
+    differences: {
+      "com.atproto.identity.submitPlcOperation": {
+        "AccountMismatch 403": accountRule,
+        "ArrivalDestinationChanged 409": arrivalAdmission,
+        "ArrivalExpired 409": arrivalAdmission,
+        "EmailNotAvailable 409": accountRule,
+        "HandleNotAvailable 409": accountRule,
+        "IdentityConflict 409": accountRule,
+        "InvalidPlcOperation 400":
+          "the handoff operation is refused under Entryway's own name; the lexicon declares no such error",
+        "OperationConflict 409": operationOwnership,
+        "OperationRecoveryRequired 409": operationOwnership,
+        "PdsLifecycleIneligible 409":
+          "the destination PDS's lifecycle state refuses new arrivals; the lexicon declares no such error",
+        "RequestFailed 500": unexpectedFailure,
+      },
+      "com.atproto.server.activateAccount": {
+        "ExpiredToken 400":
+          "an arrival credential that expired or was revoked; the lexicon declares no error",
+      },
+      "com.atproto.server.createAccount": {
+        "AccountMismatch 403": accountRule,
+        "AccountUnavailable 502":
+          "the destination PDS could not take the account; the lexicon declares no such error",
+        "ArrivalExpired 409": arrivalAdmission,
+        "InvalidAccount 400": accountRule,
+        "OperationConflict 409": operationOwnership,
+        "OperationLeaseLost 409": operationOwnership,
+        "OperationRecoveryRequired 409": operationOwnership,
+        "RequestFailed 500": unexpectedFailure,
+      },
+    },
+  },
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+  assert.deepEqual(conformance.unused(), []);
+});
 
 const submitPath = "/xrpc/com.atproto.identity.submitPlcOperation";
 const createPath = "/xrpc/com.atproto.server.createAccount";

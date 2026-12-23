@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import express from "express";
 import { query } from "../../../tests/support/database-fixture.mjs";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
@@ -9,6 +9,18 @@ import { createTakedownClient } from "../../../dist/src/pds/account-takedown.js"
 import { assertNoPdsHostReferences } from "../../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { DomainError } from "../../../dist/src/accounts/errors.js";
 import { HttpError } from "../../../dist/src/http/http-error.mjs";
+import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
+
+// The two administrator methods are answered by the real route handlers here,
+// so every answer must conform to the reference lexicons.
+const conformance = await installProtocolConformance(express, [
+  "com.atproto.admin.updateSubjectStatus",
+  "com.atproto.admin.getSubjectStatus",
+]);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+});
 
 // The fixture replaces fetch for the PDS; the routes are called with the real one.
 const realFetch = globalThis.fetch;
