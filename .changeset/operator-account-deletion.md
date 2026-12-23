@@ -1,9 +1,0 @@
----
-"hypercerts-entryway": minor
----
-
-An operator can now delete an account at Entryway, and the PDS follows. Call `com.atproto.admin.deleteAccount` **at Entryway** with the administrator Basic credentials (`admin:<ADMIN_PASSWORD>`). A PDS admin password, a service token or a user session is refused with `401 AuthRequired`. Never call the method on the PDS: it does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
-
-Deletion is permanent and asks for no confirmation; there is no button in the admin console. A taken-down account can be deleted, and a repeat answers 200. An account already deleted directly on the PDS normally answers 200 too, which repairs the difference; a PDS with S3 blob storage answers an error for it, so the answer is `503 PdsDeletionPending` and recovery with `observe` finishes the deletion. An unknown or departed DID is `404 AccountNotFound`, an unfinished move or arrival is `409 MigrationPending`, and an account with an unresolved departure hold is `409 DepartureHeld`. When the PDS does not confirm, the answer is `503 PdsDeletionPending`, and sessions are ended unless the deletion had already started; a repeat is `409 OperationRecoveryRequired` until an operator approves recovery, as for a user's own deletion. The PLC record, the reserved handle and primary email, and the DID stay, as when users delete their own account. Each deletion the operator starts adds a `security:events` audit record of type `admin-delete`; joining a deletion that has already started, whether the owner confirmed it or its schedule fell due, adds none.
-
-Stored records are readable by the previous release, so nodes can be rolled one at a time; use the method after every node is updated. See [Account deletion by an operator](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/data-custody.md#account-deletion-by-an-operator).
