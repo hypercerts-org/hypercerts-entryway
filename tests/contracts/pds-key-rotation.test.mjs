@@ -583,19 +583,23 @@ test("a 412 directory rejection backs off that account without pausing the rest 
     (a, b) => Number(a > b) - Number(a < b),
   );
   await f.importAccounts([first, second]);
+  let rejectedSends = 0;
   const { rotations, rotate } = f.rotatorFor("worker-1", {
     async send(did, op) {
-      if (did === rejected)
+      if (did === rejected) {
+        rejectedSends++;
         throw new plc.PlcClientError(
           412,
           { message: "DID not registered" },
           "Request failed with status code 412",
         );
+      }
       await f.directory.send(did, op);
     },
   });
   await setKey(rotations, pds);
   await rotate();
+  assert.equal(rejectedSends, 1);
   const items = await f.items();
   assert.equal(items[rejected].state, "pending");
   assert.equal(items[rejected].last_error, "PlcRejected");
