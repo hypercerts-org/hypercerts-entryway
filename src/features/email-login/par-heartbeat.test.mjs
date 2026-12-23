@@ -122,8 +122,8 @@ test("an authorization code page carries what the heartbeat script looks for", a
 
   assert.match(html, /data-par-heartbeat/);
   assert.match(html, /data-ping-url="\/auth\/ping\?flow=flow%2Bid"/);
-  // The code-sending forms and the cooldown note are hidden together.
-  assert.equal(html.match(/data-par-live/g).length, 3);
+  // The two code-sending forms are hidden together.
+  assert.equal(html.match(/data-par-live/g).length, 2);
   // The alert is empty until the script writes the message into it.
   assert.match(html, /<p id="par-expired-message" role="alert"><\/p>/);
   assert.match(

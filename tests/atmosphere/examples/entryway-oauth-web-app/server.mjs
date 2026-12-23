@@ -13,7 +13,11 @@ const metadata = {
   grant_types: ["authorization_code", "refresh_token"],
   response_types: ["code"],
   redirect_uris: [`${appUrl}/callback`],
-  scope: "atproto repo:app.bsky.feed.post?action=create",
+  // The most the page may ask for. It asks for the first scope unless its
+  // "Requested scope" field names another; the others let a browser test reach
+  // consent screens that no default request would (email, identity control).
+  scope:
+    "atproto repo:app.bsky.feed.post?action=create account:email identity:*",
   token_endpoint_auth_method: "none",
   dpop_bound_access_tokens: true,
 };

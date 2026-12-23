@@ -88,7 +88,7 @@ async function expectExplicitRefused(prefix, hostId, { skip = [] } = {}) {
 async function openSignupForm(page, label) {
   const email = `${label}@example.com`;
   const shown = await signInByEmail(page, config, email);
-  await expect(shown.heading).toHaveText("Create your account");
+  await expect(shown.heading).toHaveText("Choose your handle");
   return { email };
 }
 
@@ -96,7 +96,7 @@ async function openSignupForm(page, label) {
 async function submitSignupForm(page, label) {
   const handle = `${label}${config.handleDomains[0]}`;
   await page.getByLabel("Handle", { exact: true }).fill(handle);
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();
   expect(did).toMatch(/^did:plc:/);

@@ -10,25 +10,25 @@ import {
   config,
   databasePath,
   requestVisibleCode,
+  verifyVisibleCode,
 } from "./oauth-client.mjs";
 
 /**
- * Sign up `account` through an OAuth client and stop after "Create account",
- * so callers can assert what follows: a consent page, or straight back to the
+ * Sign up `account` through an OAuth client and stop after "Create", so
+ * callers can assert what follows: a consent page, or straight back to the
  * client when a trusted client skips consent on signup. The form places the
  * account on the registry default host, the first configured one.
  */
 export async function startSignup(page, account, { client = "primary" } = {}) {
   await beginAuthorization(page, { client, prompt: "create" });
-  await expect(page.getByLabel("Email address")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
   const message = await requestVisibleCode(page, account.email);
-  await page.getByLabel("Sign-in code").fill(message.code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await verifyVisibleCode(page, message.code);
   await expect(
-    page.getByRole("heading", { name: "Create your account" }),
+    page.getByRole("heading", { name: "Choose your handle" }),
   ).toBeVisible();
   await page.getByLabel("Handle", { exact: true }).fill(account.handle);
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Create", exact: true }).click();
 }
 
 /**
@@ -45,17 +45,16 @@ export async function signUpOnPage(page, account) {
       pdsId: account.pdsId,
     }));
     await beginAuthorization(page, { client: "primary" });
-    await expect(page.getByLabel("Email address")).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
     const message = await requestVisibleCode(page, account.email);
-    await page.getByLabel("Sign-in code").fill(message.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await verifyVisibleCode(page, message.code);
   }
   const consent = page.locator('form[action="/auth/consent"]');
   await expect(consent).toBeVisible();
   const consented = await consent.locator('input[name="did"]').inputValue();
   if (account.did) expect(consented).toBe(account.did);
   account.did = consented;
-  await consent.getByRole("button", { name: "Allow access" }).click();
+  await consent.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(account.did);
   return account;
 }

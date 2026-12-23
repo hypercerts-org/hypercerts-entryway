@@ -40,6 +40,11 @@ export class GrantNoLongerApprovedError extends Error {
  * A caller that skipped consent because of a prior grant passes `stillApproved`
  * to rerun that decision on the current grant. If it no longer holds, this
  * throws GrantNoLongerApprovedError and leaves the flow and grant unchanged.
+ *
+ * `scopeOverride` is a subset of the requested scopes: the consent form's one
+ * control can only drop the email permission. The provider intersects it with
+ * the stored request again, and the grant records what was actually
+ * authorized, never the caller's wider copy.
  */
 export async function completeAuthorization({
   db,
@@ -55,6 +60,7 @@ export async function completeAuthorization({
   deviceAccount,
   stillApproved,
   version,
+  scopeOverride,
 }) {
   const code = await db.transact(async () => {
     const current = await refreshFlow(flow, browser);
@@ -79,14 +85,6 @@ export async function completeAuthorization({
     );
     if (!membership) throw new InvalidRequestError("OAuth device not found");
     await db.delete("auth-flows", flow.id);
-    const granted = new Set(grant?.authorizedScopes ?? []);
-    for (const scope of request.parameters.scope?.split(" ") ?? [])
-      granted.add(scope);
-    await provider.accountManager.setAuthorizedClient(
-      deviceAccount.account,
-      client,
-      { authorizedScopes: [...granted] },
-    );
     const authorized = await runRequest(current, () =>
       provider.requestManager.setAuthorized(
         flow.requestUri,
@@ -94,7 +92,19 @@ export async function completeAuthorization({
         deviceAccount.account,
         browser.deviceId,
         browser.deviceMetadata,
+        scopeOverride,
       ),
+    );
+    // The new grant extends the current one with what this consent actually
+    // authorized (the narrowed scope the provider stored), never the caller's
+    // copy of the request, so a revoke is not written back.
+    const granted = new Set(grant?.authorizedScopes ?? []);
+    for (const scope of authorized.parameters.scope?.split(" ") ?? [])
+      granted.add(scope);
+    await provider.accountManager.setAuthorizedClient(
+      deviceAccount.account,
+      client,
+      { authorizedScopes: [...granted] },
     );
     return authorized.code;
   });

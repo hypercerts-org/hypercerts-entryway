@@ -8,6 +8,7 @@ import { nodeRouting } from "../support/helpers/incoming-nodes.mjs";
 import {
   assertOAuthSubjectAndWrite,
   beginAuthorization,
+  chooserRow,
   consentForm,
   finishConsent,
   requestVisibleCode,
@@ -96,6 +97,8 @@ test("sign-in, authorization and refresh survive a staggered restart of both nod
       identifier: config.issuer,
       prompt: "consent",
     });
+    // This browser remembers the account, so the picker comes before consent.
+    await chooserRow(page, identity.did).click();
     await finishConsent(page, identity.did);
     const session = await db.get("client:secondary:sessions", identity.did);
 
@@ -105,6 +108,7 @@ test("sign-in, authorization and refresh survive a staggered restart of both nod
       identifier: config.issuer,
       prompt: "consent",
     });
+    await chooserRow(page, identity.did).click();
     await expect(consentForm(page, identity.did)).toBeVisible();
     const opened = Date.now();
 
@@ -188,7 +192,7 @@ test("sign-in, authorization and refresh survive a staggered restart of both nod
       identity.did,
       async () => {
         await consentForm(page, identity.did)
-          .getByRole("button", { name: "Allow access" })
+          .getByRole("button", { name: "Authorize", exact: true })
           .click();
       },
       { page },

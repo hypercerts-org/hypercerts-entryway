@@ -53,6 +53,23 @@ function ageFlow(flowId) {
   });
 }
 
+function savedFlow(flowId) {
+  const row = fixtureDb
+    .prepare(
+      "SELECT value FROM key_value_state WHERE namespace='auth-flows' AND key=?",
+    )
+    .get(flowId);
+  if (!row) throw new Error("The browser flow was not saved");
+  return JSON.parse(row.value);
+}
+
+// The last code was just sent, so the next request is inside the cooldown.
+function touchCooldown(flowId) {
+  updateFlow(flowId, (flow) => {
+    flow.lastOtpSentAt = Date.now();
+  });
+}
+
 function ageCooldown(flowId) {
   updateFlow(flowId, (flow) => {
     flow.lastOtpSentAt = Date.now() - 6_000;
@@ -65,18 +82,29 @@ async function openOauthLogin(page, client = "primary") {
   login.searchParams.set("client", client);
   const response = await page.goto(login.href);
   await expect(
-    page.getByRole("heading", { name: "Sign in to authorize" }),
+    page.getByRole("heading", { name: "Sign in", exact: true }),
   ).toBeVisible();
   return response;
 }
 
-async function assertBrandAndCsp(page, response, background, focus) {
+async function assertBrandAndCsp(page, response, brand) {
+  const { background, color, focus, id, name } = brand;
   const policy = response.headers()["content-security-policy"];
   expect(policy).toContain("default-src 'none'");
   expect(policy).toContain("form-action 'self'");
-  const button = page.getByRole("button", { name: "Send sign-in code" });
+  // The sign-in shell names the brand in its data and title, not on screen:
+  // end users see "Certified" or the trusted client's own name.
+  await expect(page.locator("html")).toHaveAttribute("data-brand", id);
+  await expect(page).toHaveTitle(new RegExp(`· ${name}$`));
+  // The card is the sign-in shell's own: a 20px radius and a pill button.
+  await expect(page.locator("main.container")).toHaveCSS(
+    "border-radius",
+    "20px",
+  );
+  const button = page.getByRole("button", { name: "Continue", exact: true });
+  await expect(button).toHaveCSS("border-radius", "9999px");
   await expect(button).toHaveCSS("background-color", background);
-  await expect(button).toHaveCSS("color", "rgb(255, 255, 255)");
+  await expect(button).toHaveCSS("color", color);
   for (
     let tab = 0;
     tab < 20 &&
@@ -116,7 +144,16 @@ test("issuer landing page offers only user destinations", async ({ page }) => {
   const destinations = await page
     .locator("a[href]")
     .evaluateAll((links) => links.map((link) => link.href));
-  expect(destinations.sort()).toEqual([accountUrl, loginUrl]);
+  // Beside the two user destinations the page carries only the footer's
+  // outbound "Powered by Certified" link, which opens safely in a new tab.
+  expect(destinations.sort()).toEqual([
+    "https://certified.app/",
+    accountUrl,
+    loginUrl,
+  ]);
+  const poweredBy = page.getByRole("link", { name: "Powered by Certified" });
+  await expect(poweredBy).toHaveAttribute("target", "_blank");
+  await expect(poweredBy).toHaveAttribute("rel", /noopener/);
   await expect(page.locator("body")).not.toContainText(
     /test account|test application|test mailbox/i,
   );
@@ -124,123 +161,158 @@ test("issuer landing page offers only user destinations", async ({ page }) => {
   await signIn.click();
   await expect(page).toHaveURL(loginUrl);
   await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
-  await expect(page.getByLabel("Email address")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
 });
 
-test("trusted client branding falls back to Entryway for standalone sign-in", async ({
+test("trusted client branding falls back to the neutral Certified look for standalone sign-in", async ({
   browser,
 }) => {
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   const page = await context.newPage();
+  const accent = () =>
+    page
+      .locator(":root")
+      .evaluate((element) =>
+        getComputedStyle(element).getPropertyValue("--accent").trim(),
+      );
+  const continueTo = (name) =>
+    expect(page.locator(".sign-in-subtitle")).toHaveText(`Continue to ${name}`);
   try {
     let response = await openOauthLogin(page, "primary");
-    await assertBrandAndCsp(
-      page,
-      response,
-      "rgb(55, 87, 200)",
-      "rgb(40, 68, 172)",
-    );
+    await assertBrandAndCsp(page, response, {
+      id: "hypercerts",
+      name: "Hypercerts",
+      background: "rgb(55, 87, 200)",
+      color: "rgb(255, 255, 255)",
+      focus: "rgb(40, 68, 172)",
+    });
     await captureGallery(page, {
       name: "branding-primary",
       description: "Primary trusted client authorization branding",
-      heading: "Sign in to authorize",
+      heading: "Sign in",
     });
-    await expect(page.locator("main > small")).toHaveText(
-      "Hypercerts · Entryway",
-    );
-    expect(
-      await page
-        .locator(":root")
-        .evaluate((element) =>
-          getComputedStyle(element).getPropertyValue("--accent").trim(),
-        ),
-    ).toBe("#3757c8");
+    // A trusted client is named by what it declared.
+    await continueTo("Hypercerts test client");
+    expect(await accent()).toBe("#3757c8");
 
     response = await openOauthLogin(page, "secondary");
-    await assertBrandAndCsp(
-      page,
-      response,
-      "rgb(8, 126, 126)",
-      "rgb(0, 103, 103)",
-    );
+    await assertBrandAndCsp(page, response, {
+      id: "hypercerts-secondary",
+      name: "Hypercerts test client",
+      background: "rgb(8, 126, 126)",
+      color: "rgb(255, 255, 255)",
+      focus: "rgb(0, 103, 103)",
+    });
     await captureGallery(page, {
       name: "branding-secondary",
       description: "Secondary trusted client authorization branding",
-      heading: "Sign in to authorize",
+      heading: "Sign in",
     });
-    await expect(page.locator("main > small")).toHaveText(
-      "Hypercerts test client · Entryway",
-    );
-    expect(
-      await page
-        .locator(":root")
-        .evaluate((element) =>
-          getComputedStyle(element).getPropertyValue("--accent").trim(),
-        ),
-    ).toBe("#087e7e");
+    await continueTo("Hypercerts second test client");
+    expect(await accent()).toBe("#087e7e");
 
     response = await openOauthLogin(page, "untrusted");
-    await assertBrandAndCsp(
-      page,
-      response,
-      "rgb(26, 19, 15)",
-      "rgb(26, 19, 15)",
-    );
+    await assertBrandAndCsp(page, response, {
+      id: "entryway",
+      name: "Certified",
+      background: "rgb(26, 19, 15)",
+      color: "rgb(248, 248, 248)",
+      focus: "rgb(26, 19, 15)",
+    });
     await captureGallery(page, {
       name: "branding-untrusted",
       description: "Untrusted client neutral authorization branding",
-      heading: "Sign in to authorize",
+      heading: "Sign in",
     });
-    response = await page.goto(new URL("/login", config.issuer).href);
-    await assertBrandAndCsp(
-      page,
-      response,
-      "rgb(26, 19, 15)",
-      "rgb(26, 19, 15)",
+    // An untrusted client's own name is never shown: the address of its
+    // client ID names it instead.
+    await continueTo(new URL(config.clientUrl).host);
+    await expect(page.locator("body")).not.toContainText(
+      "Hypercerts untrusted test client",
     );
+    response = await page.goto(new URL("/login", config.issuer).href);
+    await assertBrandAndCsp(page, response, {
+      id: "entryway",
+      name: "Certified",
+      background: "rgb(26, 19, 15)",
+      color: "rgb(248, 248, 248)",
+      focus: "rgb(26, 19, 15)",
+    });
     await captureGallery(page, {
       name: "branding-neutral",
       description: "Standalone neutral sign in branding",
       heading: "Sign in",
     });
-    await expect(page.locator("main > small")).toHaveText(
-      "Entryway account service",
-    );
-    expect(
-      await page
-        .locator(":root")
-        .evaluate((element) =>
-          getComputedStyle(element).getPropertyValue("--accent").trim(),
-        ),
-    ).toBe("#1a130f");
+    // A standalone sign-in has no application to continue to, and end users
+    // never see the operator's name.
+    await expect(page.locator(".sign-in-subtitle")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText("Entryway");
+    await expect(
+      page.getByRole("link", { name: "Powered by Certified" }),
+    ).toBeVisible();
+    expect(await accent()).toBe("#1a130f");
   } finally {
     await context.close();
   }
 });
 
-test("resend invalidates the previous OTP and email correction binds the same flow to the new address", async ({
+test("resend invalidates the previous code, and a different email starts a fresh sign-in", async ({
   browser,
 }) => {
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   const page = await context.newPage();
   const originalEmail = `experience-old-${runId}@example.test`;
   const replacementEmail = `experience-new-${runId}@example.test`;
+  const flowOf = async () =>
+    page
+      .locator('form[action="/auth/verify"], form[action="/auth/email"]')
+      .first()
+      .locator('input[name="flow"]')
+      .inputValue();
+  const verifyAlert = page.locator(
+    'form[action="/auth/verify"] [role="alert"]',
+  );
   try {
     await page.goto(new URL("/login", config.issuer).href);
-    await page.getByLabel("Email address").fill(originalEmail);
+    await page.getByLabel("Email", { exact: true }).fill(originalEmail);
     const firstRequestedAt = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
-    const flowId = await page
-      .locator('form[action="/auth/verify"] input[name="flow"]')
-      .inputValue();
+    // The code page names the address masked: two leading characters stay.
+    await expect(page.locator("#otp-help")).toHaveText(
+      "We sent an 8-digit code to ex***@example.test",
+    );
+    expect(await page.content()).not.toContain(originalEmail);
+    const flowId = await flowOf();
     const firstMessage = await waitForMailpitCode({
       recipient: originalEmail,
       since: firstRequestedAt,
     });
     const firstCapture = firstMessage.code;
+
+    // A resend inside the cooldown is refused on the same code page, with the
+    // time left, and sends nothing.
+    touchCooldown(flowId);
+    const refusedSince = Date.now();
+    await page
+      .getByRole("button", { name: "Send a new code", exact: true })
+      .click();
+    // The code form stays as it was, and the code that was sent stays usable.
+    await expect(
+      page.getByRole("heading", { name: "Enter your code", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Sign-in code")).toBeVisible();
+    await expect(verifyAlert).toContainText(
+      /^Wait \d+ seconds? before requesting another code\.$/,
+    );
+    expect(
+      await countMailpitMessages({
+        recipient: originalEmail,
+        since: refusedSince,
+      }),
+    ).toBe(0);
 
     ageCooldown(flowId);
     const secondRequestedAt = Date.now();
@@ -248,7 +320,10 @@ test("resend invalidates the previous OTP and email correction binds the same fl
       .getByRole("button", { name: "Send a new code", exact: true })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Sent! Make sure to use the new code"),
     ).toBeVisible();
     const secondMessage = await waitForMailpitCode({
       recipient: originalEmail,
@@ -264,23 +339,40 @@ test("resend invalidates the previous OTP and email correction binds the same fl
       }),
     ).toBe(2);
 
+    // The first code no longer works: the new one replaced it.
     await page.getByLabel("Sign-in code").fill(firstCapture);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.locator("#otp-error")).toContainText(
-      "Invalid or expired code",
+    await expect(verifyAlert).toHaveText(
+      "Invalid or expired code. Please try again.",
     );
 
-    ageCooldown(flowId);
-    await page
-      .getByLabel("Use a different email address")
-      .fill(replacementEmail);
-    const replacementRequestedAt = Date.now();
-    await page
-      .getByRole("button", { name: "Change email and send a new code" })
-      .click();
+    // "Use a different email" discards a standalone sign-in and returns to a
+    // fresh email form with no address and no old flow.
+    await page.getByRole("button", { name: "Use a different email" }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Sign in", exact: true }),
     ).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toHaveValue("");
+    expect(await page.content()).not.toContain(originalEmail);
+    const replacementFlowId = await flowOf();
+    expect(replacementFlowId).not.toBe(flowId);
+    expect(savedFlow(replacementFlowId).email).toBeUndefined();
+    expect(
+      fixtureDb
+        .prepare(
+          "SELECT 1 FROM key_value_state WHERE namespace='auth-flows' AND key=?",
+        )
+        .get(flowId),
+    ).toBeUndefined();
+
+    const replacementRequestedAt = Date.now();
+    await page.getByLabel("Email", { exact: true }).fill(replacementEmail);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    await expect(page.locator("#otp-help")).toHaveText(
+      "We sent an 8-digit code to ex***@example.test",
+    );
     const replacementMessage = await waitForMailpitCode({
       recipient: replacementEmail,
       since: replacementRequestedAt,
@@ -298,39 +390,34 @@ test("resend invalidates the previous OTP and email correction binds the same fl
         since: firstRequestedAt,
       }),
     ).toBe(2);
-    const savedFlow = JSON.parse(
-      fixtureDb
-        .prepare(
-          "SELECT value FROM key_value_state WHERE namespace='auth-flows' AND key=?",
-        )
-        .get(flowId).value,
-    );
-    expect(savedFlow.email).toBe(replacementEmail);
-    expect(
-      await page
-        .locator('form[action="/auth/verify"] input[name="flow"]')
-        .inputValue(),
-    ).toBe(flowId);
+    const bound = savedFlow(await flowOf());
+    expect(bound.email).toBe(replacementEmail);
+    expect(bound.otpRequestCount).toBe(1);
 
+    // The original address's code is not accepted for the new one.
     await page.getByLabel("Sign-in code").fill(secondCapture);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.locator("#otp-error")).toContainText(
-      "Invalid or expired code",
+    await expect(verifyAlert).toHaveText(
+      "Invalid or expired code. Please try again.",
     );
     await page.getByLabel("Sign-in code").fill(replacementCapture);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle" }),
     ).toBeVisible();
 
-    const handle = `exp-${runId}.entryway.atmosbox.test`;
+    const handle = `exp-${runId}`;
     await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page.getByRole("button", { name: "Create account" }).click();
+    // The hosted domain follows the field, so only the name is typed.
+    await expect(page.locator("#handle-suffix")).toHaveText(
+      ".entryway.atmosbox.test",
+    );
+    await page.getByRole("button", { name: "Create", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
     await expect(page.getByTestId("primary-email")).toContainText(
       replacementEmail,
     );
-    await expect(page.getByTestId("account-handle")).toHaveText(handle);
+    await expect(page.getByTestId("account-handle")).toHaveText(
+      `${handle}.entryway.atmosbox.test`,
+    );
 
     mkdirSync("artifacts", { recursive: true });
     await page.screenshot({
@@ -384,6 +471,87 @@ test("resend invalidates the previous OTP and email correction binds the same fl
   }
 });
 
+test("an authorization flow keeps its code counters when the person switches to a different email", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const originalEmail = `experience-switch-old-${runId}@example.test`;
+  const replacementEmail = `experience-switch-new-${runId}@example.test`;
+  const flowOf = async () =>
+    page
+      .locator('form[action="/auth/verify"], form[action="/auth/email"]')
+      .first()
+      .locator('input[name="flow"]')
+      .inputValue();
+  try {
+    await openOauthLogin(page);
+    await page.getByLabel("Email", { exact: true }).fill(originalEmail);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    const flowId = await flowOf();
+
+    // The flow is replaced without the old address, but its code counters
+    // travel with it, so neither the cooldown nor the per-flow limit resets.
+    const before = savedFlow(flowId);
+    expect(before.otpRequestCount).toBe(1);
+    await page.getByRole("button", { name: "Use a different email" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Sign in", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toHaveValue("");
+    expect(await page.content()).not.toContain(originalEmail);
+    const replacementFlowId = await flowOf();
+    expect(replacementFlowId).not.toBe(flowId);
+    const replaced = savedFlow(replacementFlowId);
+    expect(replaced.email).toBeUndefined();
+    expect(replaced.otpRequestCount).toBe(before.otpRequestCount);
+    expect(replaced.lastOtpSentAt).toBe(before.lastOtpSentAt);
+    expect(
+      fixtureDb
+        .prepare(
+          "SELECT 1 FROM key_value_state WHERE namespace='auth-flows' AND key=?",
+        )
+        .get(flowId),
+    ).toBeUndefined();
+
+    // A different address typed inside the cooldown gets the email form back,
+    // prefilled, with the wait explained; nothing is sent.
+    touchCooldown(replacementFlowId);
+    const throttledSince = Date.now();
+    await page.getByLabel("Email", { exact: true }).fill(replacementEmail);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Sign in", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Email", { exact: true })).toHaveValue(
+      replacementEmail,
+    );
+    await expect(page.getByRole("alert")).toContainText(
+      /^Wait \d+ seconds? before requesting another code\.$/,
+    );
+    expect(
+      await countMailpitMessages({
+        recipient: replacementEmail,
+        since: throttledSince,
+      }),
+    ).toBe(0);
+
+    ageCooldown(await flowOf());
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    const bound = savedFlow(await flowOf());
+    expect(bound.email).toBe(replacementEmail);
+    expect(bound.otpRequestCount).toBe(before.otpRequestCount + 1);
+  } finally {
+    await context.close();
+  }
+});
+
 test("an expired sign-in code is rejected and resend issues one usable replacement", async ({
   browser,
 }) => {
@@ -392,9 +560,9 @@ test("an expired sign-in code is rejected and resend issues one usable replaceme
   const email = `experience-expired-code-${runId}@example.test`;
   try {
     await page.goto(new URL("/login", config.issuer).href);
-    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Email", { exact: true }).fill(email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const first = await waitForMailpitCode({ recipient: email, since });
     const flowId = await page
       .locator('form[action="/auth/verify"] input[name="flow"]')
@@ -404,14 +572,13 @@ test("an expired sign-in code is rejected and resend issues one usable replaceme
       .run(Date.now() - 1_000, `sign-in-otp-${email}`);
     expect(expired.changes).toBe(1);
     await page.getByLabel("Sign-in code").fill(first.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.locator("#otp-error")).toContainText(
-      "Invalid or expired code",
-    );
+    await expect(
+      page.locator('form[action="/auth/verify"] [role="alert"]'),
+    ).toContainText("Invalid or expired code");
     await captureGallery(page, {
       name: "standalone-expired-code",
       description: "Separate fixture expired code retry",
-      heading: "Check your email",
+      heading: "Enter your code",
     });
     expect(await countMailpitMessages({ recipient: email, since })).toBe(1);
 
@@ -426,9 +593,8 @@ test("an expired sign-in code is rejected and resend issues one usable replaceme
     });
     expect(await countMailpitMessages({ recipient: email, since })).toBe(2);
     await page.getByLabel("Sign-in code").fill(second.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
   } finally {
     await context.close();
@@ -443,11 +609,11 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
   const email = `experience-expired-${runId}@example.test`;
   try {
     await openOauthLogin(page, "primary");
-    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Email", { exact: true }).fill(email);
     const requestedAt = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     const initialMessage = await waitForMailpitCode({
       recipient: email,
@@ -490,15 +656,20 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
     ).toBeVisible();
     await page.getByRole("button", { name: "Restart sign-in" }).click();
     await expect(
-      page.getByRole("heading", { name: "Sign in to authorize" }),
+      page.getByRole("heading", { name: "Sign in", exact: true }),
     ).toBeVisible();
-    await expect(page.locator("main > small")).toHaveText(
-      "Hypercerts · Entryway",
+    // The restart keeps the trusted client's look and its name.
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-brand",
+      "hypercerts",
+    );
+    await expect(page.locator(".sign-in-subtitle")).toHaveText(
+      "Continue to Hypercerts test client",
     );
     await captureGallery(page, {
       name: "oauth-restarted-flow",
       description: "Separate fixture resumed original OAuth request",
-      heading: "Sign in to authorize",
+      heading: "Sign in",
     });
     const restartedId = await page
       .locator('form[action="/auth/email"] input[name="flow"]')
@@ -518,8 +689,8 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
       before.parameters.redirect_uri,
     );
     expect(restarted.parameters.scope).toBe(before.parameters.scope);
-    await page.getByLabel("Email address").fill(email);
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByLabel("Email", { exact: true }).fill(email);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const replacement = await waitForMailpitCode({
       recipient: email,
       since: requestedAt,
@@ -529,9 +700,8 @@ test("expired OAuth flow restarts from the stored PAR and preserves trusted requ
       await countMailpitMessages({ recipient: email, since: requestedAt }),
     ).toBe(2);
     await page.getByLabel("Sign-in code").fill(replacement.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
   } finally {
     await context.close();
@@ -570,11 +740,13 @@ test("reserved external migration email remains usable by its verified owner", a
     const ownerContext = await browser.newContext({ ignoreHTTPSErrors: false });
     const ownerPage = await ownerContext.newPage();
     await ownerPage.goto(new URL("/login", config.issuer).href);
-    await ownerPage.getByLabel("Email address").fill(email);
+    await ownerPage.getByLabel("Email", { exact: true }).fill(email);
     const initialRequestedAt = Date.now();
-    await ownerPage.getByRole("button", { name: "Send sign-in code" }).click();
+    await ownerPage
+      .getByRole("button", { name: "Continue", exact: true })
+      .click();
     await expect(
-      ownerPage.getByRole("heading", { name: "Check your email" }),
+      ownerPage.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     const initialMessage = await waitForMailpitCode({
       recipient: email,
@@ -582,9 +754,11 @@ test("reserved external migration email remains usable by its verified owner", a
     });
     const initialCode = initialMessage.code;
     await ownerPage.getByLabel("Sign-in code").fill(initialCode);
-    await ownerPage.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      ownerPage.getByRole("heading", { name: "Create your account" }),
+      ownerPage.getByRole("heading", {
+        name: "Choose your handle",
+        exact: true,
+      }),
     ).toBeVisible();
 
     const user = fixtureDb
@@ -656,10 +830,10 @@ test("reserved external migration email remains usable by its verified owner", a
     });
     const returningPage = await returningContext.newPage();
     await returningPage.goto(new URL("/login", config.issuer).href);
-    await returningPage.getByLabel("Email address").fill(email);
+    await returningPage.getByLabel("Email", { exact: true }).fill(email);
     const returningRequestedAt = Date.now();
     await returningPage
-      .getByRole("button", { name: "Send sign-in code" })
+      .getByRole("button", { name: "Continue", exact: true })
       .click();
     const returningCode = (
       await waitForMailpitCode({
@@ -669,9 +843,11 @@ test("reserved external migration email remains usable by its verified owner", a
       })
     ).code;
     await returningPage.getByLabel("Sign-in code").fill(returningCode);
-    await returningPage.getByRole("button", { name: "Verify code" }).click();
     await expect(
-      returningPage.getByRole("heading", { name: "Create your account" }),
+      returningPage.getByRole("heading", {
+        name: "Choose your handle",
+        exact: true,
+      }),
     ).toBeVisible();
     await expect(returningPage.getByRole("alert")).toHaveCount(0);
     expect(
@@ -693,7 +869,7 @@ test("reserved external migration email remains usable by its verified owner", a
 
 async function openStandaloneLogin(page) {
   await page.goto(new URL("/login", config.issuer).href);
-  await expect(page.getByLabel("Email address")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
 }
 
 const typoOpeners = {
@@ -710,8 +886,8 @@ for (const [journey, open] of Object.entries(typoOpeners)) {
     const local = `typo-accept-${journey}-${runId}`;
     try {
       await open(page);
-      const email = page.getByLabel("Email address");
-      const send = page.getByRole("button", { name: "Send sign-in code" });
+      const email = page.getByLabel("Email", { exact: true });
+      const send = page.getByRole("button", { name: "Continue", exact: true });
       const banner = page.locator(".email-typo");
       await email.fill(`${local}@gmial.com`);
       await expect(banner).toContainText(`${local}@gmail.com`);
@@ -729,7 +905,7 @@ for (const [journey, open] of Object.entries(typoOpeners)) {
       await expect(banner).toBeHidden();
       await send.click();
       await expect(
-        page.getByRole("heading", { name: "Check your email" }),
+        page.getByRole("heading", { name: "Enter your code" }),
       ).toBeVisible();
       await waitForMailpitCode({
         recipient: `${local}@gmail.com`,
@@ -754,8 +930,8 @@ for (const [journey, open] of Object.entries(typoOpeners)) {
     const typed = `typo-dismiss-${journey}-${runId}@gnail.com`;
     try {
       await open(page);
-      const email = page.getByLabel("Email address");
-      const send = page.getByRole("button", { name: "Send sign-in code" });
+      const email = page.getByLabel("Email", { exact: true });
+      const send = page.getByRole("button", { name: "Continue", exact: true });
       await email.fill(typed);
       await send.click();
       await expect(page.locator(".email-typo")).toBeVisible();
@@ -765,7 +941,7 @@ for (const [journey, open] of Object.entries(typoOpeners)) {
       await expect(email).toHaveValue(typed);
       await send.click();
       await expect(
-        page.getByRole("heading", { name: "Check your email" }),
+        page.getByRole("heading", { name: "Enter your code" }),
       ).toBeVisible();
       await waitForMailpitCode({ recipient: typed, since: requestedAt });
     } finally {
@@ -781,22 +957,25 @@ test("a domain that is not a close match for a common provider is never flagged"
   const page = await context.newPage();
   try {
     await openStandaloneLogin(page);
-    await page.getByLabel("Email address").fill("someone@example.test");
+    await page
+      .getByLabel("Email", { exact: true })
+      .fill("someone@example.test");
     await expect(page.locator(".email-typo")).toBeHidden();
     await expect(
-      page.getByRole("button", { name: "Send sign-in code" }),
+      page.getByRole("button", { name: "Continue", exact: true }),
     ).toBeEnabled();
   } finally {
     await context.close();
   }
 });
 
-// These tests change the live sign-in code policy for the whole stack, so they
-// need a single Playwright worker (the default, `workers: 1` in
-// tests/playwright.config.mjs); parallel specs would see the changed codes. The
-// returned function puts back exactly the rows that were stored before.
-function setSignInCodePolicy(policy) {
-  const keys = ["otpLength", "otpCharset"];
+// These tests change live Admin settings (the sign-in code policy, the terms
+// links) for the whole stack, so they need a single Playwright worker (the
+// default, `workers: 1` in tests/playwright.config.mjs); parallel specs would
+// see the changed settings. The returned function puts back exactly the rows
+// that were stored before.
+function setRuntimeSettings(settings) {
+  const keys = Object.keys(settings);
   const prior = fixtureDb
     .prepare(
       `SELECT key, value_json, updated_by_did, updated_at FROM runtime_settings WHERE key IN (${keys.map(() => "?").join(",")})`,
@@ -807,7 +986,7 @@ function setSignInCodePolicy(policy) {
      VALUES (?, ?, NULL, ?)
      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
   );
-  for (const [key, value] of Object.entries(policy))
+  for (const [key, value] of Object.entries(settings))
     write.run(key, JSON.stringify(value), Date.now());
   return () => {
     fixtureDb
@@ -823,8 +1002,10 @@ function setSignInCodePolicy(policy) {
   };
 }
 
+// Pastes `text` into the field as the browser would and returns the value the
+// page's script left in it.
 async function pasteInto(locator, text) {
-  await locator.evaluate((element, pasted) => {
+  return locator.evaluate((element, pasted) => {
     const data = new DataTransfer();
     data.setData("text/plain", pasted);
     element.focus();
@@ -835,8 +1016,16 @@ async function pasteInto(locator, text) {
         cancelable: true,
       }),
     );
+    return element.value;
   }, text);
 }
+
+const verifyPosted = (page) =>
+  page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === "/auth/verify",
+  );
 
 test("the default sign-in code input drops disallowed characters and spreads a pasted code", async ({
   browser,
@@ -846,11 +1035,11 @@ test("the default sign-in code input drops disallowed characters and spreads a p
   const email = `otp-filter-${runId}@example.test`;
   try {
     await page.goto(new URL("/login", config.issuer).href);
-    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Email", { exact: true }).fill(email);
     const requestedAt = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     const { code } = await waitForMailpitCode({
       recipient: email,
@@ -864,12 +1053,15 @@ test("the default sign-in code input drops disallowed characters and spreads a p
     await expect(otp).toHaveValue("1");
 
     await otp.fill("");
-    await pasteInto(otp, ` ${code.slice(0, 4)}-${code.slice(4)}\n`);
-    await expect(otp).toHaveValue(code);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.locator("#otp-error")).toHaveCount(0);
+    // A pasted complete code, with a space in it, spreads over the boxes and
+    // submits the page by itself: nobody presses Verify.
+    const verified = verifyPosted(page);
+    expect(
+      await pasteInto(otp, ` ${code.slice(0, 4)} ${code.slice(4)}\n`),
+    ).toBe(code);
+    expect((await verified).status()).toBe(200);
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
   } finally {
     await context.close();
@@ -882,22 +1074,23 @@ test("an Admin-configured alphanumeric six-character policy shapes the OAuth cod
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   const page = await context.newPage();
   const email = `otp-policy-${runId}@example.test`;
-  const restoreSignInCodePolicy = setSignInCodePolicy({
+  const restoreSignInCodePolicy = setRuntimeSettings({
     otpLength: 6,
     otpCharset: "alphanumeric",
   });
   try {
     await openOauthLogin(page, "primary");
-    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Email", { exact: true }).fill(email);
     const requestedAt = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(
-      page.getByRole("heading", { name: "Check your email" }),
+      page.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     const { code } = await waitForMailpitCode({
       recipient: email,
       since: requestedAt,
-      codePattern: /Use ([A-Z0-9]+) to/,
+      // The code stands alone on its own line.
+      codePattern: /^([A-Z0-9]+)$/m,
     });
     expect(code).toMatch(/^[A-Z0-9]{6}$/);
 
@@ -911,15 +1104,178 @@ test("an Admin-configured alphanumeric six-character policy shapes the OAuth cod
     await expect(otp).toHaveValue("B");
 
     await otp.fill("");
-    await otp.pressSequentially(code.toLowerCase());
-    await expect(otp).toHaveValue(code);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await expect(page.locator("#otp-error")).toHaveCount(0);
+    // Typed lower case becomes the upper-case code; the last character
+    // completes it, and the page submits by itself.
+    await otp.pressSequentially(code.slice(0, -1).toLowerCase());
+    await expect(otp).toHaveValue(code.slice(0, -1));
+    const verified = verifyPosted(page);
+    await otp.pressSequentially(code.slice(-1).toLowerCase());
+    expect((await verified).status()).toBe(200);
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
   } finally {
     restoreSignInCodePolicy();
+    await context.close();
+  }
+});
+
+test("the terms sentence sits under the email form only, and the short links belong to the choosers and consent", async ({
+  browser,
+}) => {
+  const terms = "https://terms.example.test/terms";
+  const privacy = "https://terms.example.test/privacy";
+  const restoreTerms = setRuntimeSettings({
+    termsOfServiceUrl: terms,
+    privacyPolicyUrl: privacy,
+  });
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const email = `terms-${runId}@example.test`;
+  const handle = `terms-${runId}`;
+  const sentence = page.locator(".terms:not(.card-links)");
+  const shortLinks = page.locator(".terms.card-links");
+  try {
+    // The email form carries the sentence, with both links opening elsewhere.
+    await page.goto(new URL("/login", config.issuer).href);
+    await expect(sentence).toHaveText(
+      "By signing in, you agree to Certified's Terms of Use and Privacy Policy.",
+    );
+    await expect(
+      sentence.getByRole("link", { name: "Terms of Use" }),
+    ).toHaveAttribute("href", terms);
+    await expect(
+      sentence.getByRole("link", { name: "Privacy Policy" }),
+    ).toHaveAttribute("href", privacy);
+    await expect(shortLinks).toHaveCount(0);
+
+    // The code and handle pages carry no terms at all.
+    await page.getByLabel("Email", { exact: true }).fill(email);
+    const since = Date.now();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    await expect(page.locator(".terms")).toHaveCount(0);
+    await page
+      .getByLabel("Sign-in code")
+      .fill((await waitForMailpitCode({ recipient: email, since })).code);
+    await expect(
+      page.getByRole("heading", { name: "Choose your handle" }),
+    ).toBeVisible();
+    await expect(page.locator(".terms")).toHaveCount(0);
+    await page.getByLabel("Handle", { exact: true }).fill(handle);
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+
+    // This browser now remembers the account, so an authorization opens on the
+    // chooser and then consent, each with the short links in its card.
+    const login = new URL("/client/login", config.clientUrl);
+    login.searchParams.set("identifier", config.issuer);
+    login.searchParams.set("client", "untrusted");
+    await page.goto(login.href);
+    await expect(
+      page.getByRole("heading", { name: "Continue with an existing account" }),
+    ).toBeVisible();
+    await expect(sentence).toHaveCount(0);
+    await expect(
+      shortLinks.getByRole("link", { name: "Terms" }),
+    ).toHaveAttribute("href", terms);
+    await expect(
+      shortLinks.getByRole("link", { name: "Privacy" }),
+    ).toHaveAttribute("href", privacy);
+    await page
+      .locator('form[action="/auth/remembered-login"] button[name="did"]')
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "Authorize", exact: true }),
+    ).toBeVisible();
+    await expect(sentence).toHaveCount(0);
+    await expect(
+      shortLinks.getByRole("link", { name: "Terms" }),
+    ).toHaveAttribute("href", terms);
+    await expect(
+      shortLinks.getByRole("link", { name: "Privacy" }),
+    ).toHaveAttribute("href", privacy);
+    await page.getByRole("button", { name: "Deny access" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Application request failed" }),
+    ).toBeVisible();
+
+    // Both settings or neither: a single link leaves no terms on the form.
+    restoreTerms();
+    const half = setRuntimeSettings({ termsOfServiceUrl: terms });
+    try {
+      await page.goto(new URL("/login", config.issuer).href);
+      await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+      await expect(page.locator(".terms")).toHaveCount(0);
+    } finally {
+      half();
+    }
+  } finally {
+    restoreTerms();
+    await context.close();
+  }
+});
+
+test("a complete code submits when its last character is typed, a refused page does not resubmit, and Verify takes a code set without an input event", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const page = await context.newPage();
+  const email = `otp-auto-${runId}@example.test`;
+  const posts = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      new URL(request.url()).pathname === "/auth/verify"
+    )
+      posts.push(request.url());
+  });
+  try {
+    await page.goto(new URL("/login", config.issuer).href);
+    await page.getByLabel("Email", { exact: true }).fill(email);
+    const requestedAt = Date.now();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Enter your code" }),
+    ).toBeVisible();
+    const { code } = await waitForMailpitCode({
+      recipient: email,
+      since: requestedAt,
+    });
+    const wrong = code === "00000000" ? "11111111" : "00000000";
+    const otp = page.getByLabel("Sign-in code");
+
+    // Seven of eight digits submit nothing; the eighth does.
+    await otp.pressSequentially(wrong.slice(0, -1));
+    await page.waitForTimeout(500);
+    expect(posts).toHaveLength(0);
+    await otp.pressSequentially(wrong.slice(-1));
+    await expect
+      .poll(() => posts.length, { message: "the complete code submitted" })
+      .toBe(1);
+    // The refused page comes back with an empty field and does not submit
+    // again by itself.
+    const alert = page.locator('form[action="/auth/verify"] [role="alert"]');
+    await expect(alert).toHaveText(
+      "Invalid or expired code. Please try again.",
+    );
+    await expect(otp).toHaveValue("");
+    await page.waitForTimeout(500);
+    expect(posts).toHaveLength(1);
+
+    // Verify submits a complete code too, for anyone whose browser filled the
+    // field without an input event.
+    await otp.evaluate((input, value) => {
+      input.value = value;
+    }, code);
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Choose your handle" }),
+    ).toBeVisible();
+    expect(posts).toHaveLength(2);
+  } finally {
     await context.close();
   }
 });
@@ -929,7 +1285,7 @@ test("the recovery code input keeps its eight-digit shape whatever the sign-in p
 }) => {
   const context = await browser.newContext({ ignoreHTTPSErrors: false });
   const page = await context.newPage();
-  const restoreSignInCodePolicy = setSignInCodePolicy({
+  const restoreSignInCodePolicy = setRuntimeSettings({
     otpLength: 6,
     otpCharset: "alphanumeric",
   });

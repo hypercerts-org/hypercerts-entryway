@@ -15,10 +15,13 @@ import {
 import {
   assertOAuthSubjectAndWrite,
   beginAuthorization,
+  chooserRow,
   consentForm,
   finishConsent,
   requestVisibleCode,
   selectionForm,
+  selectionRow,
+  selectionRows,
   verifyVisibleCode,
 } from "./support/oauth-client.mjs";
 // Process configuration (database selection) plus the fixture sandbox hosts.
@@ -69,39 +72,40 @@ async function signin(page, identity, create = false) {
   await page.context().setExtraHTTPHeaders(select(nodes[0]));
   const opened = await page.goto(`${config.issuer}/login`);
   await record(opened, nodes[0]);
-  await page.getByLabel("Email address").fill(identity.email);
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
   const since = Date.now();
   const requested = page.waitForResponse(
     (r) =>
       r.url() === `${config.issuer}/auth/email` &&
       r.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await record(await requested, nodes[0]);
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await page.context().setExtraHTTPHeaders(select(other));
-  await page.getByLabel("Sign-in code").fill(code);
+  // Set without an input event, so only Verify submits the page.
+  await page.getByLabel("Sign-in code").evaluate((input, value) => {
+    input.value = value;
+  }, code);
   const verified = page.waitForResponse(
     (r) =>
       r.url() === `${config.issuer}/auth/verify` &&
       r.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
   await record(await verified, other);
   if (create) {
     await expect(
-      page.getByRole("heading", { name: "Create your account" }),
+      page.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
   }
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const did = await page.getByTestId("account-did").textContent();
@@ -116,11 +120,13 @@ async function authorize(page, identity) {
   login.searchParams.set("identifier", config.issuer);
   login.searchParams.set("prompt", "consent");
   await page.goto(String(login));
+  // This browser remembers the account, so the picker comes before consent.
+  await chooserRow(page, identity.did).click();
   const form = page.locator('form[action="/auth/consent"]').filter({
     has: page.locator(`input[name="did"][value="${identity.did}"]`),
   });
   await expect(form).toBeVisible();
-  await form.getByRole("button", { name: "Allow access" }).click();
+  await form.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(identity.did);
 }
 async function clientSession(page) {
@@ -168,12 +174,13 @@ async function captureCode(page, db, identity) {
     login.searchParams.set("identifier", config.issuer);
     login.searchParams.set("prompt", "consent");
     await page.goto(String(login));
+    await chooserRow(page, identity.did).click();
     await page
       .locator('form[action="/auth/consent"]')
       .filter({
         has: page.locator(`input[name="did"][value="${identity.did}"]`),
       })
-      .getByRole("button", { name: "Allow access" })
+      .getByRole("button", { name: "Authorize", exact: true })
       .click();
     await expect.poll(() => Boolean(callback)).toBe(true);
   } finally {
@@ -448,10 +455,10 @@ test(`fresh deployment profile ${stage}`, async ({ browser }) => {
       await context.setExtraHTTPHeaders(select(nodes[0]));
       await page.goto(`${config.issuer}/login`);
       const draft = `draft-${randomUUID()}@example.test`;
-      await page.getByLabel("Email address").fill(draft);
+      await page.getByLabel("Email", { exact: true }).fill(draft);
       await marker("database-fault-browser-ready.json");
       await waitMarker("database-fault-active.json");
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(
         page.getByRole("heading", { name: "Service temporarily unavailable" }),
       ).toBeVisible();
@@ -510,17 +517,18 @@ test(`fresh deployment profile ${stage}`, async ({ browser }) => {
       await marker("database-fault-refusal.json");
       await waitMarker("database-fault-recovered.json");
       await page.keyboard.press("Enter");
-      await expect(page.getByLabel("Email address")).toHaveValue(draft);
+      await expect(page.getByLabel("Email", { exact: true })).toHaveValue(
+        draft,
+      );
       const since = Date.now();
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(
-        page.getByRole("heading", { name: "Check your email" }),
+        page.getByRole("heading", { name: "Enter your code" }),
       ).toBeVisible();
       const { code } = await waitForMailpitCode({ recipient: draft, since });
       await page.getByLabel("Sign-in code").fill(code);
-      await page.getByRole("button", { name: "Verify code" }).click();
       await expect(
-        page.getByRole("heading", { name: "Create your account" }),
+        page.getByRole("heading", { name: "Choose your handle", exact: true }),
       ).toBeVisible();
     }
     const mainWorkerClaims =
@@ -657,7 +665,7 @@ test(`cross-node OAuth sign-in ${stage}`, async ({ browser }) => {
     let message;
     await onNode(page, ids, nodeA, "authorize and request code", async () => {
       await beginAuthorization(page, { prompt: "consent" });
-      await expect(page.getByLabel("Email address")).toBeVisible();
+      await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
       message = await requestVisibleCode(page, shared.email);
     });
     await onNode(page, ids, nodeB, "verify code", async () => {
@@ -666,15 +674,15 @@ test(`cross-node OAuth sign-in ${stage}`, async ({ browser }) => {
         page.getByRole("heading", { name: "Choose an account" }),
       ).toBeVisible();
     });
-    await expect(page.locator('form[action="/auth/select"]')).toHaveCount(2);
+    await expect(selectionRows(page)).toHaveCount(2);
     for (const account of [shared.first, shared.second])
-      await expect(selectionForm(page, account.did)).toHaveCount(1);
-    await expect(selectionForm(page, outsider.did)).toHaveCount(0);
+      await expect(selectionRow(page, account.did)).toHaveCount(1);
+    await expect(selectionRow(page, outsider.did)).toHaveCount(0);
 
     // A DID bound to another email is refused on both nodes, with the real
     // hidden fields of this chooser, and does not spoil the pending choice.
-    const form = selectionForm(page, chosen.did);
-    const submitted = await form.evaluate((element) =>
+    const row = selectionRow(page, chosen.did);
+    const submitted = await selectionForm(page).evaluate((element) =>
       Object.fromEntries(new FormData(element).entries()),
     );
     for (const node of nodes) {
@@ -691,7 +699,7 @@ test(`cross-node OAuth sign-in ${stage}`, async ({ browser }) => {
     }
 
     await onNode(page, ids, nodeA, "choose account", async () => {
-      await form.getByRole("button").click();
+      await row.click();
       await expect(consentForm(page, chosen.did)).toBeVisible();
       await expect(consentForm(page, shared.first.did)).toHaveCount(0);
     });

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { matchDepartureAttempts } from "./helpers/outgoing-moover.mjs";
-import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
+import {
+  hasDpopError,
+  matchDepartureAttempts,
+} from "./helpers/outgoing-moover.mjs";
 import { isStepToken } from "./outgoing-moover-preflight.mjs";
 import {
   evaluateSpacesAdmission,
+  isHeaderNonceChallenge,
+  isNonceChallenge,
   spaceKinds,
 } from "./outgoing-moover-traffic.mjs";
 
@@ -168,7 +172,9 @@ export function callbackLeg(records) {
 
 // Code exchange: a 200 authorization_code grant with a DPoP proof and a token
 // body naming the fixture DID. A nonce challenge or another rejection may
-// precede it; the count is how many such grants were observed.
+// precede it; the count is how many such grants were observed. The token must
+// carry the Space permission the user approved: the managed PDS answers the
+// fork's Spaces reads, which would be a leak without it.
 export function codeExchangeLeg(records, runtime) {
   const grants = records.filter(
     (record) =>
@@ -183,6 +189,11 @@ export function codeExchangeLeg(records, runtime) {
     assert.ok(
       grants.length > 0,
       "no successful DPoP code exchange for the fixture DID",
+    );
+    reach("await-code-exchange-spaces-scope");
+    assert.ok(
+      grants.every(({ facts }) => facts.spacesGranted === true),
+      "every sign-in was granted the Space permission its reads rely on",
     );
   });
 }
@@ -264,7 +275,7 @@ export function sessionsLeg(records, identity) {
 // Zero move, one step token per bucket, in the order of the old accounting.
 // Every bucket count is computed before any rule runs.
 //
-// The three Spaces kinds belong to no bucket here: a run whose closing stage
+// The Spaces kinds belong to no bucket here: a run whose closing stage
 // judges them with `spacesLeg` on the same snapshot says so with
 // `spacesJudgedByRun`. Without it any Spaces request is refused, so a caller
 // no rule admits them for (the departure, the control) fails closed.
@@ -334,7 +345,7 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
 
 const tokenWrite = issuerWrite("/oauth/token");
 const isNonceHeaderChallenge = (record) =>
-  /\buse_dpop_nonce\b/i.test(record.facts?.rejection?.wwwAuthenticate ?? "");
+  hasDpopError(record.facts?.rejection?.wwwAuthenticate, "use_dpop_nonce");
 const isNonceRejection = (record) =>
   record.facts?.rejection?.error === "use_dpop_nonce";
 
@@ -420,6 +431,8 @@ export function refreshLeg(records, runtime, resumeSeq) {
     assert.ok(grant.record.facts.proof === true);
     reach("await-refresh-subject");
     assert.equal(grant.record.facts.tokenSub, runtime.did);
+    reach("await-refresh-spaces-scope");
+    assert.equal(grant.record.facts.spacesGranted, true);
     reach("await-refresh-no-code-grant");
     assert.ok(
       !tokens.some(
@@ -433,7 +446,8 @@ export function refreshLeg(records, runtime, resumeSeq) {
 }
 
 // Resource nonce challenges: every answered managed-origin 401 was classified
-// on arrival (its body read finished), so none hides behind an unread body. A
+// on arrival (its body was read, or its header alone names a nonce challenge),
+// so no other refusal hides behind an unread body. A
 // use_dpop_nonce challenge (by its JSON error or its WWW-Authenticate
 // challenge, as the departure matcher reads it) carried the DPoP-Nonce
 // header, and the challenges are at most one per document load that holds a
@@ -467,7 +481,11 @@ export function resourceNonceLeg(records) {
         .filter(
           (record) => record.role === "managed" && record.facts?.status === 401,
         )
-        .every(({ facts }) => facts.rejection.bodyRead === true),
+        .every(
+          (record) =>
+            record.facts.rejection.bodyRead === true ||
+            isHeaderNonceChallenge(record),
+        ),
       "every managed 401 was classified when it arrived",
     );
     reach("await-resource-nonce-header");
@@ -487,35 +505,26 @@ export function resourceNonceLeg(records) {
 // every document load with a session sent exactly one logical managed read
 // (the admission lets a read follow only its own load's answered post, so one
 // read per load also means one post per load), and the destination probe was
-// sent once (or, under D-CR-2 outward departure with
-// `allowTransferDestinationProbe` / `transferStartSeq`, once before transfer
-// plus at most one refused unauthenticated destination probe inside transfer).
+// sent once (or, under D-CR-2 outward departure with `transferStartSeq`, once
+// before transfer plus at most one refused destination probe inside transfer,
+// with the new account's session).
 // A failed admission names its rule as the step. The counts are taken from the
 // records, with a nonce challenge that precedes a read folded into that read.
 export function spacesLeg(
   records,
   destinationMarks,
-  {
-    allowTransferDestinationProbe = false,
-    transferStartSeq = null,
-    transferEndSeq = null,
-  } = {},
+  { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
-  const { mayBePrecededBy } = forkSurface.spaces.perLoadWithSession.managedRead;
-  const challenge = ({ facts }) =>
-    facts?.status === mayBePrecededBy.status &&
-    facts.rejection?.error === mayBePrecededBy.error;
   const counts = {
     "spaces-managed-posts": ofKind("space-managed-post").length,
     "spaces-managed-reads": ofKind("space-managed-read").filter(
-      (record) => !challenge(record),
+      (record) => !isNonceChallenge(record),
     ).length,
     "spaces-target-posts": ofKind("space-target-post").length,
   };
   return runLeg(counts, (reach) => {
     const admission = evaluateSpacesAdmission(records, destinationMarks, {
-      allowTransferDestinationProbe,
       transferStartSeq,
       transferEndSeq,
     });
@@ -534,10 +543,6 @@ export function spacesLeg(
       assert.ok(
         admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
       );
-    } else if (allowTransferDestinationProbe) {
-      assert.ok(
-        admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
-      );
     } else {
       assert.equal(admission.counts.targetPosts, 1);
     }
@@ -546,11 +551,11 @@ export function spacesLeg(
 
 // D-CR-2 operation filter for outward departure (`onlyOperations`): verifies
 // that every recorded Spaces request satisfies `evaluateSpacesAdmission`
-// (A0' rules plus at most one refused unauthenticated destination probe inside
-// transfer), and then strips ONLY the recorder-verified `space-managed-post`
-// and `space-target-post` attempts from `attempts` so `matchDepartureAttempts`
-// still accounts for every remaining operation write. Refuses any extra,
-// credentialed, wrong-body, wrong-status, or unexpected Spaces call.
+// (A0' rules plus what the surface lists under `perTransfer`), and then strips
+// ONLY the recorder-verified `space-managed-post` and `space-target-post`
+// attempts from `attempts` so `matchDepartureAttempts` still accounts for
+// every remaining operation write. Refuses any extra, wrong-session,
+// wrong-body, wrong-status, or unexpected Spaces call.
 const admittedSpacesPostKinds = new Set([
   "space-managed-post",
   "space-target-post",
@@ -578,7 +583,6 @@ export function admitDepartureSpacesOperations(
   { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   const admission = evaluateSpacesAdmission(records, destinationMarks, {
-    allowTransferDestinationProbe: transferStartSeq !== null,
     transferStartSeq,
     transferEndSeq,
   });

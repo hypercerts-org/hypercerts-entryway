@@ -7,6 +7,7 @@ export function mountAccountSettingsXrpc({
   route,
   authenticatedRoute,
   admin,
+  config,
 }) {
   authenticatedRoute(
     "post",
@@ -31,26 +32,16 @@ export function mountAccountSettingsXrpc({
     ["deactivateAccount", "deactivated"],
   ])
     authenticatedRoute("post", `server.${name}`, async (req, a) => {
-      // A PDS never schedules erasure of the copy Entryway keeps; only the
-      // account's password session or OAuth token used at Entryway does.
-      if (req.auth?.service && req.body?.deleteAfter !== undefined)
+      // A token never schedules a deletion. The user chooses the date in
+      // account settings and confirms it with a code sent by email.
+      if (status === "deactivated" && req.body?.deleteAfter !== undefined)
         throw new HttpError(
           400,
           "InvalidRequest",
-          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
-        );
-      if (
-        req.body?.deleteAfter &&
-        !Number.isFinite(Date.parse(req.body.deleteAfter))
-      )
-        throw new HttpError(
-          400,
-          "InvalidRequest",
-          "Invalid deletion timestamp",
+          `Deletion is scheduled in account settings, with a code sent by email. Sign in at ${new URL("/account", config.issuer).href} and open Account, then "Account status and deletion". To deactivate only, leave out deleteAfter`,
         );
       const retainedKey = req.auth?.retainedSource;
       await accounts.setStatus(a.did, status, {
-        deleteAfter: req.body?.deleteAfter,
         // Authentication accepted the former key; the DID may have moved
         // again, e.g. back to a managed host, before the write. As at
         // authentication, a failed lookup refuses the token.

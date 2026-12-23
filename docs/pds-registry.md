@@ -18,6 +18,7 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including removing the seed DID; removing the last admin is refused atomically.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`). `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
+- **Deleting an account.** Call `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials, never on the PDS; see [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -389,13 +390,93 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 
 ### Documented limits
 
+- **Delete accounts only after the import completes.** A batch that is sent again is checked against the PDS, and a deleted account makes the whole batch fail with `PdsAccountNotFound`.
 - **Pre-existing PLC `rotationKeys` are preserved, and Entryway's keys are added.** Rotation never removes or reorders an existing key, so the old PDS key stays listed and outranks Entryway's keys; whoever holds the PDS configuration can still change those identities. Until an account is rotated (it is blocked or excluded), Entryway-signed PLC operations (`updateHandle`, `signPlcOperation`) fail closed for that DID. `updateHandle` refuses with `409 AuthorityNotDelegated` and leaves the PLC log unchanged.
 - **HTTP export is all or nothing.** `--pds-url` fails and writes nothing when a listing page has no `repos` array, a repository has no DID, or the PDS repeats a cursor.
-- **Takedowns are carried; scheduled deletions stay on the PDS.** The export marks a taken-down account with `takenDown: true` (the `summary` counts them), and the import keeps it taken down at Entryway without telling the PDS, which already has it. A pending-deletion account is imported as active or deactivated, following `deactivatedAt`, and its scheduled deletion stays on the PDS. Entryway does not accept a new scheduled deletion from a PDS: a forwarded `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest`, so applications that schedule deletion through the PDS get an error and must call Entryway directly. Live verification reads every account's takedown from the PDS, and a difference in either direction is `PdsTakedownMismatch`, which refuses the whole batch. An export without marks, such as an old one, expects every account not taken down. Export after sign-ins and takedown changes are frozen, and check the export before you attest. `--dry-run` needs the host attested and associated and an open import session, so it can run only after the digest is pinned by association; it writes no account and lists the mismatches. Association pins the export digest (an attested host that is not yet associated can be attested again with a new export) and a partial import cannot be cancelled, so once the host is associated a new export is not an option. If an account mismatches, set that account's takedown on the PDS to match the export, rerun the import with the same file (batches already imported are recognised and checked again), then set the wanted state through Entryway. After the import apply and reverse takedowns through Entryway ([Account takedown](data-custody.md#account-takedown)), not on the PDS: a takedown made directly on the PDS stops writes but is not seen by Entryway, so the user can still sign in here.
+- **Takedowns are carried; scheduled deletions stay on the PDS.** The export marks a taken-down account with `takenDown: true` (the `summary` counts them), and the import keeps it taken down at Entryway without telling the PDS, which already has it. A pending-deletion account is imported as active or deactivated, following `deactivatedAt`, and its scheduled deletion stays on the PDS. `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest`; users schedule a deletion in account settings. Live verification reads every account's takedown from the PDS, and a difference in either direction is `PdsTakedownMismatch`, which refuses the whole batch. An export without marks, such as an old one, expects every account not taken down. Export after sign-ins and takedown changes are frozen, and check the export before you attest. `--dry-run` needs the host attested and associated and an open import session, so it can run only after the digest is pinned by association; it writes no account and lists the mismatches. Association pins the export digest (an attested host that is not yet associated can be attested again with a new export) and a partial import cannot be cancelled, so once the host is associated a new export is not an option. If an account mismatches, set that account's takedown on the PDS to match the export, rerun the import with the same file (batches already imported are recognised and checked again), then set the wanted state through Entryway. After the import apply and reverse takedowns through Entryway ([Account takedown](data-custody.md#account-takedown)), not on the PDS: a takedown made directly on the PDS stops writes but is not seen by Entryway, so the user can still sign in here.
 - **Rate limits on the PDS.** The import now makes one extra admin request per account to read its takedown. If the PDS enables rate limits, add Entryway's address to `PDS_RATE_LIMIT_BYPASS_IPS` for the import.
 - **Pre-existing PDS refresh sessions expire.** Existing PDS JWT refresh sessions are not exported and stop refreshing at cutover; users sign in again via Email OTP or imported passwords.
 - **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.
 - **Existing ePDS conversion is separate.** Converting an existing ePDS deployment (its existing user database and custom settings) remains tracked separately (TECH-697).
+
+## Run a PDS behind Entryway
+
+These rules apply to every PDS associated with Entryway, whether it was empty or imported. Users and apps call the PDS, and the PDS forwards account methods to Entryway.
+
+The stock PDS (`@atproto/pds` 0.7.1) does not tell Entryway about changes made to its own copy of an account. Make account changes at Entryway.
+
+### Sign-in limits
+
+Entryway counts these limits per client address, over 10 minutes:
+
+- **`createSession`:** 60 requests.
+- **`requestPasswordReset`:** 30 requests.
+
+A PDS forwards the user's address in `X-Forwarded-For`. The shipped ingress replaces that header with the caller's address unless the caller is a trusted proxy.
+
+A PDS that is not trusted therefore counts as one client for all its users, and they can get `429 RateLimitExceeded` together. To avoid this, add the PDS's outbound address to `TRUSTED_PROXIES` on the ingress (see [Deploy on Railway](deployment.md#deploy-on-railway)).
+
+> **Caution:** `TRUSTED_PROXIES` also lets the PDS choose the address Entryway sees. List only your own PDSs.
+
+- **Railway:** the setting does not work where `CLIENT_IP_HEADERS=X-Real-IP`, as on Railway, because the PDS sends only `X-Forwarded-For`.
+- **OAuth apps:** these are unaffected, because users sign in at Entryway in their browser and not through the PDS.
+- **Evidence:** this behavior follows from the two configurations and was not observed on a running system.
+
+### Password reset on an imported PDS
+
+Tell users of an imported PDS to request password resets at Entryway. A PDS that still stores a user's email answers `requestPasswordReset` itself, with its own code. Entryway does not know that code and refuses it (`400 InvalidToken`).
+
+Accounts created behind Entryway store no email on the PDS and are not affected.
+
+### Account takedowns
+
+Take accounts down at Entryway, with Entryway's admin credentials, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
+
+A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
+
+### Account email and password changes
+
+Call both methods on Entryway, with Entryway's admin password:
+
+- **`com.atproto.admin.updateAccountEmail`** sets an unconfirmed address. It removes the password, app passwords, sessions and browser sign-in link.
+- **`com.atproto.admin.updateAccountPassword`** sets the password, ends all sessions and deletes app passwords.
+
+Through the PDS, both always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
+
+While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
+
+- **Backup email:** the user recovers through an existing backup email at `/recover`.
+- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
+
+### Invite codes
+
+Create invite codes at Entryway with `com.atproto.server.createInviteCode` and Entryway's admin password. Accounts can list their own codes with `com.atproto.server.getAccountInviteCodes`.
+
+Operators cannot list or disable codes. A leaked code can be stopped only in Entryway's database.
+
+Neither Entryway nor the PDS serves these methods; the PDS refuses them as managed by Entryway:
+
+- `createInviteCodes`
+- `admin.getInviteCodes`
+- `admin.disableInviteCodes`
+- `admin.disableAccountInvites`
+- `admin.enableAccountInvites`
+
+### Service authentication setting
+
+Keep `PDS_ENTRYWAY_REQUIRE_SERVICE_AUTH` off on the PDS. It is off by default, and the check of a new PDS does not detect it.
+
+When it is on, takedown, handle sync, deletion and sign-up fail because the PDS refuses these calls from Entryway:
+
+- **Calls with admin Basic credentials:** `updateSubjectStatus`, `getSubjectStatus`, `updateAccountHandle` and `deleteAccount`.
+- **Unauthenticated calls:** `reserveSigningKey` and `createAccount`.
+
+### Account deletion and handle changes
+
+Do not delete accounts or change handles on the PDS directly:
+
+- **`com.atproto.admin.deleteAccount`** on the PDS removes the account there and leaves it active at Entryway.
+- **`com.atproto.admin.updateAccountHandle`** on the PDS only records a change that the DID document already shows. It cannot start one; users change handles at Entryway.
 
 ## Activate a fresh registry authority
 

@@ -18,6 +18,9 @@ function pageWithHandoff() {
     ...extra,
   });
   let click;
+  // The toggle is ePDS's one social button: a label span and a mode class.
+  const label = { textContent: "Sign in with Atmosphere" };
+  const classes = new Set();
   const byId = {
     [ATMOSPHERE_IDS.emailForm]: element(),
     [ATMOSPHERE_IDS.emailInput]: element(),
@@ -26,7 +29,11 @@ function pageWithHandoff() {
     [ATMOSPHERE_IDS.divider]: element(),
     [ATMOSPHERE_IDS.toggle]: element({
       hidden: true,
-      textContent: "Sign in with Atmosphere",
+      querySelector: (selector) =>
+        selector === ".btn-atproto-label" ? label : null,
+      classList: {
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
       addEventListener: (_type, listener) => (click = listener),
     }),
   };
@@ -42,6 +49,8 @@ function pageWithHandoff() {
     handle: byId[ATMOSPHERE_IDS.handleInput],
     divider: byId[ATMOSPHERE_IDS.divider],
     toggle: byId[ATMOSPHERE_IDS.toggle],
+    label,
+    classes,
     focused,
     click: () => click(),
   };
@@ -59,13 +68,16 @@ test("the page script hides the handle form behind the toggle and switches modes
   assert.equal(page.form.hidden, true);
   assert.equal(page.handleForm.hidden, false);
   assert.equal(page.divider.hidden, true);
-  assert.equal(page.toggle.textContent, "Sign in with email");
+  assert.equal(page.label.textContent, "Sign in with email");
+  // The class lets the stylesheet swap the icon for the envelope.
+  assert.deepEqual([...page.classes], ["handle-mode"]);
   assert.equal(page.focused.at(-1), page.handle);
 
   page.click();
   assert.equal(page.form.hidden, false);
   assert.equal(page.handleForm.hidden, true);
   assert.equal(page.divider.hidden, false);
-  assert.equal(page.toggle.textContent, "Sign in with Atmosphere");
+  assert.equal(page.label.textContent, "Sign in with Atmosphere");
+  assert.deepEqual([...page.classes], []);
   assert.equal(page.focused.at(-1), page.email);
 });

@@ -29,7 +29,7 @@ export const password = "correct horse battery staple";
 export const asSession = (session) => ({
   authorization: bearer(session.accessJwt),
 });
-export const otpIn = (text) => text.match(/Use (\d{8}) to/)[1];
+export const otpIn = (text) => text.match(/\b\d{8}\b/)[0];
 export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
 
 /**
@@ -316,7 +316,8 @@ function createStockPds(directory, domains) {
   const accounts = new Map();
   const keys = new Map();
   const violations = [];
-  const unavailable = new Set();
+  const unavailable = new Map();
+  const lostReply = new Set();
   const verify = (what, nsid, check) => {
     try {
       check();
@@ -403,6 +404,21 @@ function createStockPds(directory, domains) {
       case "com.atproto.admin.deleteAccount":
         accounts.delete(body.did);
         return {};
+      case "com.atproto.admin.getAccountInfo": {
+        const row = account(query.get("did"));
+        if (!row)
+          return {
+            status: 400,
+            body: { error: "NotFound", message: "Account not found" },
+          };
+        return {
+          body: {
+            did: row.did,
+            handle: row.handle,
+            indexedAt: "2026-01-01T00:00:00.000Z",
+          },
+        };
+      }
       case "com.atproto.server.checkAccountStatus":
         return {
           body: {
@@ -432,7 +448,13 @@ function createStockPds(directory, domains) {
     accounts,
     violations,
     hiddenDomains,
-    failNext: (method) => unavailable.add(method),
+    failNext: (method, answer) =>
+      unavailable.set(
+        method,
+        answer ?? { status: 503, body: { error: "UpstreamFailure" } },
+      ),
+    /** The next call takes effect, but the caller gets a 503. */
+    loseReply: (method) => lostReply.add(method),
     async answer(request) {
       const { method, query, body } = request;
       verify("request", method, () =>
@@ -441,9 +463,14 @@ function createStockPds(directory, domains) {
           : protocol.assertValidXrpcInput(method, body),
       );
       // A method made unavailable answers once as a PDS that is down would.
-      if (unavailable.delete(method))
-        return { status: 503, body: { error: "UpstreamFailure" } };
+      if (unavailable.has(method)) {
+        const refusal = unavailable.get(method);
+        unavailable.delete(method);
+        return refusal;
+      }
       const answer = await reply(request);
+      if (lostReply.delete(method))
+        return { status: 503, body: { error: "UpstreamFailure" } };
       if ((answer.status ?? 200) < 400)
         verify("answer", method, () =>
           protocol.assertValidXrpcOutput(method, answer.body ?? {}),

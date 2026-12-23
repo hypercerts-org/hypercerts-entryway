@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, ErrorMessage, Input } from "@hypercerts-org/ui-svelte";
+  import { ErrorMessage } from "@hypercerts-org/ui-svelte";
+  import LearnMore from "../../ui/LearnMore.svelte";
   import type { HandleMode } from "../../accounts/handle-mode.js";
 
   interface Props {
@@ -9,6 +10,8 @@
     pendingArrival?: string;
     intro?: string;
     button?: string;
+    /** The button's text while the account is being created. */
+    busyLabel?: string;
     disabled?: boolean;
     handle?: {
       value: string;
@@ -25,6 +28,8 @@
     /** Enables the live availability check; set only when the page carries the
      * nonce-gated script that uses it. */
     checkHandleUrl?: string;
+    /** The "Learn more" text about handles, one paragraph per item. */
+    learnMore?: string[];
     serversUnavailable?: boolean;
     invite?: { required: boolean; value: string; readonly: boolean } | null;
   }
@@ -34,24 +39,29 @@
     error = "",
     pendingArrival = "",
     intro = "",
-    button = "Create account",
+    button = "Create",
+    busyLabel = "Creating…",
     disabled = false,
     handle,
     handleMode = "picker",
     checkHandleUrl,
+    learnMore = [],
     serversUnavailable = false,
     invite = null,
   }: Props = $props();
+  const describedBy = $derived(
+    [handle?.hint ? "handle-help" : "", checkHandleUrl ? "handle-status" : ""]
+      .filter(Boolean)
+      .join(" "),
+  );
 </script>
 
 {#if error}<ErrorMessage>{error}</ErrorMessage>{/if}
 {#if pendingArrival}
   <p role="status">{pendingArrival}</p>
-  <Button href="/incoming" class="primary-action">
-    Review your incoming migration
-  </Button>
+  <a href="/incoming" class="btn-primary">Review your incoming migration</a>
 {:else if handle}
-  <p class="signup-intro">{intro}</p>
+  <p class="subtitle">{intro}</p>
   <p>
     Have an account here? <a href="/recover/email">Set your account email</a>
   </p>
@@ -60,17 +70,16 @@
     <input type="hidden" name="csrf" value={csrf} />
     {#if !handle.unassigned}
       <label for="handle">Handle</label>
-      <div class="handle-field">
-        <Input
+      <div class="handle-row">
+        <input
           id="handle"
           name="handle"
+          type="text"
           placeholder={handle.placeholder}
           value={handle.value}
           readonly={handle.readonly}
           list={handle.suggestions ? "public-handles" : undefined}
-          aria-describedby={checkHandleUrl
-            ? "handle-help handle-status"
-            : "handle-help"}
+          aria-describedby={describedBy || undefined}
           data-check-url={checkHandleUrl}
           autocomplete="off"
           autocapitalize="none"
@@ -78,7 +87,7 @@
           required
         />
         {#if handle.suffix}
-          <span id="handle-suffix">{handle.suffix}</span>
+          <span id="handle-suffix" class="handle-suffix">{handle.suffix}</span>
           <!-- The domain this page displays: the server accepts it only while
              it is still hosted, so a stale page cannot create another handle. -->
           <input
@@ -88,21 +97,16 @@
           />
         {/if}
       </div>
-      {#if handleMode === "picker-with-random" && !handle.readonly}
-        <!-- Owned by the form below so that Enter in the handle field still
-           creates the account instead of generating a handle. -->
-        <Button
-          type="submit"
-          variant="secondary"
-          id="random-handle"
-          form="generate-handle-form"
-          {disabled}
-        >
-          Generate random handle
-        </Button>
-      {/if}
       {#if checkHandleUrl}
-        <p id="handle-status" role="status" aria-live="polite"></p>
+        <p
+          id="handle-status"
+          class="status"
+          role="status"
+          aria-live="polite"
+        ></p>
+      {/if}
+      {#if handle.hint}
+        <small id="handle-help" class="handle-hint">{handle.hint}</small>
       {/if}
       {#if handle.suggestions}
         <datalist id="public-handles">
@@ -111,7 +115,20 @@
           {/each}
         </datalist>
       {/if}
-      <small id="handle-help">{handle.hint}</small>
+      {#if handleMode === "picker-with-random" && !handle.readonly}
+        <!-- Owned by the form below so that Enter in the handle field still
+           creates the account instead of generating a handle. -->
+        <button
+          type="submit"
+          class="btn-secondary"
+          id="random-handle"
+          form="generate-handle-form"
+          data-busy-label="Generating…"
+          {disabled}
+        >
+          Generate random handle
+        </button>
+      {/if}
     {/if}
     {#if serversUnavailable}
       <p role="status">
@@ -122,21 +139,24 @@
       <label for="inviteCode">
         Invite code{invite.required ? "" : " (optional)"}
       </label>
-      <Input
+      <input
         id="inviteCode"
         name="inviteCode"
+        type="text"
         value={invite.value}
         required={invite.required}
         readonly={invite.readonly}
       />
     {/if}
-    <Button
+    <button
       type="submit"
-      class="primary-action"
+      id="signup-submit"
+      class="btn-primary"
+      data-busy-label={busyLabel}
       disabled={disabled || serversUnavailable}
     >
       {button}
-    </Button>
+    </button>
   </form>
   {#if handleMode === "picker-with-random" && !handle.readonly}
     <form
@@ -147,5 +167,12 @@
       <input type="hidden" name="flow" value={flow} />
       <input type="hidden" name="csrf" value={csrf} />
     </form>
+  {/if}
+  {#if learnMore.length}
+    <LearnMore
+      id="learn-handles"
+      title="About handles"
+      paragraphs={learnMore}
+    />
   {/if}
 {/if}

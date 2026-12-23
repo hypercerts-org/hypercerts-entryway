@@ -11,19 +11,18 @@ test("external account verifies its destination email, then uses OAuth on the cl
   page,
 }) => {
   await page.goto(`${config.issuer}/login`);
-  await page.getByLabel("Email address", { exact: true }).fill(identity.email);
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await page.getByLabel("Sign-in code").fill(code);
-  await page.getByRole("button", { name: "Verify code" }).click();
   if (process.env.EXTERNAL_PHASE === "prepare") {
     if (!["account-bound", "complete"].includes(report.phase))
       await expect(
-        page.getByRole("heading", { name: "Create your account", exact: true }),
+        page.getByRole("heading", { name: "Choose your handle", exact: true }),
       ).toBeVisible();
     else
       await expect(
@@ -44,7 +43,9 @@ test("external account verifies its destination email, then uses OAuth on the cl
   });
   await expect(consent.or(page.getByTestId("signed-in-did"))).toBeVisible();
   if (await consent.isVisible())
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(identity.did);
   const sessionResponse = await page.request.get(
     `${config.clientUrl}/client/session?client=primary`,

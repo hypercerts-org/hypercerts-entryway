@@ -96,6 +96,15 @@ export function assertSandboxRegistry(base, installed) {
   ]);
 }
 
+// What tests/atmosphere/install.py makes of the `compose/pds.yaml` a fresh
+// `aiab init` writes: its one PDS image line names the recorded image and
+// nothing else changes.
+export function recordedPdsCompose(written, image) {
+  const imageLine = /^( {4}image: )ghcr\.io\/bluesky-social\/pds:\S+$/gm;
+  assert.equal(written.match(imageLine)?.length, 1);
+  return written.replace(imageLine, (_line, key) => `${key}${image}`);
+}
+
 export function departureAccess(access, project) {
   assertDepartureProject(project);
   const projected = projectIncomingAccess(access, project, routes);

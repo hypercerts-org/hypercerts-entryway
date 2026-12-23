@@ -296,7 +296,7 @@ test("signup consent skip falls back to consent when client trust is removed bef
   const response = await f.complete({ newAccount: true });
 
   assert.equal(response.statusCode, 200);
-  assert.match(response.body, /Authorize application/);
+  assert.match(response.body, /<h1>Authorize<\/h1>/);
   assert.deepEqual(f.authorized, []);
   assert.deepEqual(f.grants, []);
   assert.ok(await f.pendingFlow());

@@ -2,6 +2,7 @@ import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
 import {
   ChangedFlowIntentError,
+  FLOW_LIFETIME,
   StaleDeviceSessionError,
 } from "../../http/browser-flow.mjs";
 import { isSafeHandleLoginUrl } from "../../oauth/client-metadata.js";
@@ -17,24 +18,30 @@ const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
 const LIMIT_WINDOW = 600_000;
-const REFUSALS = {
-  "flow-limit": [
-    "Code request limit reached",
-    "Too many code requests for this sign-in. Start again later.",
-  ],
-  cooldown: [
-    "Wait before requesting another code",
-    "Wait five seconds before requesting another code.",
-  ],
-  "email-limit": [
-    "Try again later",
-    "Too many codes were requested for this email. Wait ten minutes.",
-  ],
-  "auto-limit": [
-    "Try again later",
-    "Too many codes were sent to this account recently. Enter your email address below to get another.",
-  ],
+// How long a refusal asks the person to wait, in words. The time left is
+// computed when the send is refused, so nobody waits longer than needed.
+const minutesLeft = (remaining) => {
+  const minutes = Math.max(1, Math.ceil(remaining / 60_000));
+  return minutes === 1 ? "a minute" : `${minutes} minutes`;
 };
+const secondsLeft = (remaining) => Math.max(1, Math.ceil(remaining / 1000));
+const REFUSALS = {
+  // The per-flow count lasts as long as the flow; starting again after it
+  // expires gives a fresh count.
+  "flow-limit": (left) =>
+    `Too many code requests for this sign-in. Start again in ${minutesLeft(left)}.`,
+  cooldown: (left) =>
+    `Wait ${secondsLeft(left)} second${secondsLeft(left) === 1 ? "" : "s"} before requesting another code.`,
+  "email-limit": (left) =>
+    `Too many codes were requested for this email. Try again in ${minutesLeft(left)}.`,
+  "auto-limit": (left) =>
+    `Too many codes were sent to this account recently. Try again in ${minutesLeft(left)}.`,
+};
+const UNDELIVERED =
+  "The email service could not deliver your code. Wait five seconds and try again.";
+// The time until the fixed ten-minute window that holds `now` ends.
+const windowLeft = (now) =>
+  (Math.floor(now / LIMIT_WINDOW) + 1) * LIMIT_WINDOW - now;
 // A resend stays on the budget its flow's code was first sent under.
 const codeBudget = (flow, emailValue, options, email, now) => {
   const automaticDid =
@@ -106,42 +113,51 @@ export function mountEmailLogin({
     form,
   } = flows;
   const { loginPage, otpForm } = forms;
-  // A code page with its input script (and heartbeat for OAuth flows): one
-  // nonce, drawn here, covers both.
+  // The authorization entry, rebuilt from a flow's own request data: a GET
+  // resumes the active attempt, so reloading the page never re-posts a retired
+  // flow id. The provider request reference stays opaque to the browser.
+  const authorizationEntry = (flow) =>
+    `/oauth/authorize?client_id=${encodeURIComponent(flow.clientId)}&request_uri=${encodeURIComponent(flow.requestUri)}`;
+  // A code page with its input scripts (and heartbeat for OAuth flows): one
+  // nonce, drawn here, covers them all. `error` is the last refusal, `sent`
+  // the confirmation after a resend; the heading stays the same for each.
   const codePage = async (
     res,
-    title,
     flow,
     browser,
     status = 200,
-    error = "",
-    changeEmail = undefined,
+    { error = "", sent = false } = {},
   ) => {
     const scriptNonce = newScriptNonce();
-    const formHtml = await otpForm(
-      flow,
-      browser,
-      error,
-      changeEmail,
-      scriptNonce,
-    );
+    const formHtml = await otpForm(flow, browser, { error, sent }, scriptNonce);
     const body = flow.requestUri
       ? formHtml + parHeartbeatScript(scriptNonce)
       : formHtml;
-    return pageForFlow(res, title, body, flow, status, {
+    return pageForFlow(res, "Enter your code", body, flow, status, {
       scriptNonce,
       ...(flow.requestUri ? { connectSelf: true } : {}),
     });
   };
-  const refusalPage = async (res, flow, browser, reason, email) => {
-    const [title, message] = REFUSALS[reason];
-    // Nothing was sent yet without flow.email, so there is no code to resend.
-    return flow.email
-      ? codePage(res, title, flow, browser, 429, message, email)
-      : loginPage(res, title, flow, browser, {
-          before: `<p role="alert">${escapeHtml(message)}</p>`,
-          status: 429,
-        });
+  // The page for a refused send. A resend, or a typed address equal to the one
+  // the flow holds, keeps the code form: that code is still valid and the
+  // refusal belongs next to it. Nothing was sent yet without flow.email, so
+  // there is no code to resend: the email form returns, prefilled with the
+  // address when the browser typed it (never one that was masked). A refused
+  // send for a newly typed address shows that form with the typed address,
+  // never the code form for the old one. A flow whose code went to a hinted
+  // account's address never confirms a guess of it, so the form returns there.
+  const refusalPage = async (res, flow, browser, message, typedEmail) => {
+    const sameAddress =
+      typedEmail !== undefined &&
+      typedEmail === flow.email &&
+      !flow.automaticDid;
+    if ((typedEmail === undefined || sameAddress) && flow.email)
+      return codePage(res, flow, browser, 429, { error: message });
+    return loginPage(res, "Sign in", flow, browser, {
+      before: `<p role="alert">${escapeHtml(message)}</p>`,
+      status: 429,
+      ...(typedEmail ? { email: typedEmail } : {}),
+    });
   };
   // Sends a sign-in code and renders the code page. A send the user did not
   // type the address for spends the account's own small budget, never the
@@ -150,10 +166,89 @@ export function mountEmailLogin({
   // send (a login_hint's), and a resend of its code stays on that budget. When
   // the budget is spent an automatic send renders nothing and returns
   // "auto-limit" for the caller to handle; a resend renders its own refusal.
+  // A failure before the reservation commits leaves the stored flow as it
+  // was: a resend then shows that flow's code form, and a typed address the
+  // email form, both with 503. A failure after the commit keeps the code
+  // page, since the code exists but was not delivered.
+  const reserveSignInCode = async (
+    flow,
+    browser,
+    emailValue,
+    options,
+    resolveBranding,
+    onPreparing,
+  ) =>
+    db.transact(async () => {
+      // getFlow authenticated this flow before yielding. Refresh its mutable
+      // request counters and intent under the same lock as the shared budget.
+      const current = await refreshFlow(flow, browser);
+      if (emailValue === undefined && !current.email)
+        throw new InvalidRequestError("Request a sign-in code first");
+      const input = accountEmailSchema.safeParse(
+        emailValue === undefined ? current.email : emailValue,
+      );
+      if (!input.success)
+        throw new InvalidRequestError("Enter a valid email address");
+      const email = input.data;
+      const now = Date.now();
+      const refuse = (reason, left) => ({
+        flow: current,
+        reason,
+        message: REFUSALS[reason](left),
+      });
+      if (current.otpRequestCount >= 5)
+        return refuse(
+          "flow-limit",
+          FLOW_LIFETIME - (now - new Date(current.createdAt).getTime()),
+        );
+      if (
+        current.lastOtpSentAt &&
+        now - current.lastOtpSentAt < RESEND_COOLDOWN
+      )
+        return refuse(
+          "cooldown",
+          RESEND_COOLDOWN - (now - current.lastOtpSentAt),
+        );
+      const budget = codeBudget(current, emailValue, options, email, now);
+      const count = (await db.get("otp-limits", budget.key)) ?? 0;
+      if (count >= budget.limit) return refuse(budget.reason, windowLeft(now));
+      if (current.email && current.email !== email)
+        await mail.supersedeOtp({ email: current.email, type: "sign-in" });
+      await db.set("otp-limits", budget.key, count + 1);
+      current.email = email;
+      // The code page of this release always masks the address. The previous
+      // release, which shares the flow table during a cutover, masks only
+      // when this is set, and would otherwise show the address in full.
+      current.maskEmail = true;
+      if (budget.automaticDid) current.automaticDid = budget.automaticDid;
+      else delete current.automaticDid;
+      current.otpRequestCount = (current.otpRequestCount ?? 0) + 1;
+      current.lastOtpSentAt = now;
+      delete current.authDid;
+      delete current.authEmail;
+      delete current.authUserId;
+      await save(current);
+      // Verification and outbox queue belong to this reservation. The returned
+      // dispatcher performs SMTP only after the outer transaction commits.
+      onPreparing();
+      const dispatch = await authentication.queueSignInCode(
+        email,
+        resolveBranding,
+      );
+      return { flow: current, dispatch };
+    });
+
   const sendCode = async (res, flow, browser, emailValue, options = {}) => {
-    let email;
     let reserved;
+    // True only while the code is being queued: a failure then is a delivery
+    // problem, not a refused request.
     let preparingMail = false;
+    // Only an address this browser typed may be shown back on a refusal.
+    const typedEmail =
+      emailValue !== undefined && options.maskEmail !== true
+        ? accountEmailSchema.safeParse(emailValue)
+        : undefined;
+    const prefillEmail = typedEmail?.success ? typedEmail.data : undefined;
     try {
       const candidateEmail = accountEmailSchema.safeParse(
         emailValue === undefined ? flow.email : emailValue,
@@ -165,80 +260,44 @@ export function mountEmailLogin({
               email: candidateEmail.data,
             })
           : undefined;
-      reserved = await db.transact(async () => {
-        // getFlow authenticated this flow before yielding. Refresh its mutable
-        // request counters and intent under the same lock as the shared budget.
-        flow = await refreshFlow(flow, browser);
-        if (emailValue === undefined && !flow.email)
-          throw new InvalidRequestError("Request a sign-in code first");
-        const input = accountEmailSchema.safeParse(
-          emailValue === undefined ? flow.email : emailValue,
-        );
-        if (!input.success)
-          throw new InvalidRequestError("Enter a valid email address");
-        email = input.data;
-        // A new address takes the caller's masking choice; a resend keeps the
-        // flow's. The choice applies only once the request is accepted: a
-        // refused request still holds the earlier address, so it stays masked
-        // if either that address or the requested one was masked.
-        const requestedMask =
-          emailValue === undefined
-            ? flow.maskEmail
-            : options.maskEmail === true;
-        const refuse = (reason) => {
-          flow.maskEmail = Boolean(flow.maskEmail || requestedMask);
-          return { reason };
-        };
-        const now = Date.now();
-        if (flow.otpRequestCount >= 5) return refuse("flow-limit");
-        if (flow.lastOtpSentAt && now - flow.lastOtpSentAt < RESEND_COOLDOWN)
-          return refuse("cooldown");
-        const budget = codeBudget(flow, emailValue, options, email, now);
-        const { automaticDid } = budget;
-        const count = (await db.get("otp-limits", budget.key)) ?? 0;
-        if (count >= budget.limit) return refuse(budget.reason);
-        if (flow.email && flow.email !== email)
-          await mail.supersedeOtp({ email: flow.email, type: "sign-in" });
-        await db.set("otp-limits", budget.key, count + 1);
-        flow.email = email;
-        if (automaticDid) flow.automaticDid = automaticDid;
-        else delete flow.automaticDid;
-        flow.maskEmail = Boolean(requestedMask);
-        flow.otpRequestCount = (flow.otpRequestCount ?? 0) + 1;
-        flow.lastOtpSentAt = now;
-        delete flow.authDid;
-        delete flow.authEmail;
-        delete flow.authUserId;
-        delete flow.authBindings;
-        await save(flow);
-        // Verification and outbox queue belong to this reservation. The returned
-        // dispatcher performs SMTP only after the outer transaction commits.
-        preparingMail = true;
-        const dispatch = await authentication.queueSignInCode(
-          email,
-          resolveBranding,
-        );
-        preparingMail = false;
-        return { dispatch };
-      });
+      reserved = await reserveSignInCode(
+        flow,
+        browser,
+        emailValue,
+        options,
+        resolveBranding,
+        () => {
+          preparingMail = true;
+        },
+      );
+      flow = reserved.flow;
       if (reserved.reason === "auto-limit" && options.automatic)
         return "auto-limit";
       if (reserved.reason)
-        return refusalPage(res, flow, browser, reserved.reason, email);
+        return refusalPage(res, flow, browser, reserved.message, prefillEmail);
       await reserved.dispatch.deliver();
     } catch (error) {
-      if (!reserved && !preparingMail) throw error;
-      return codePage(
-        res,
-        "Code not delivered",
-        flow,
-        browser,
-        503,
-        "The email service could not deliver your code. Wait five seconds and try again.",
-        email,
-      );
+      if (reserved)
+        return codePage(res, flow, browser, 503, { error: UNDELIVERED });
+      // A failure before the queue is a refused request with its own error.
+      if (!preparingMail) throw error;
+      // Nothing was committed, so the in-memory flow shows a send that never
+      // happened. The stored flow is the one to continue from.
+      const stored = await db.get("auth-flows", flow.id);
+      if (stored?.email && emailValue === undefined)
+        return codePage(res, stored, browser, 503, { error: UNDELIVERED });
+      return loginPage(res, "Sign in", stored ?? flow, browser, {
+        before:
+          '<p role="alert">We could not send your code right now. Check the address and try again.</p>',
+        status: 503,
+        ...(prefillEmail ? { email: prefillEmail } : {}),
+      });
     }
-    return codePage(res, "Check your email", flow, browser, 200);
+    // A resend (`options.resent`) invalidates every earlier code, which the
+    // page then says.
+    return codePage(res, flow, browser, 200, {
+      sent: options.resent === true,
+    });
   };
   app.get(
     "/login",
@@ -255,7 +314,7 @@ export function mountEmailLogin({
       const flow = await newFlow(browser, {
         ...(requestedDid ? { accountHint: requestedDid } : {}),
       });
-      loginPage(res, "Sign in", flow, browser);
+      return loginPage(res, "Sign in", flow, browser);
     }),
   );
   // Logs only an event name, a stable code and the operation ID.
@@ -298,9 +357,11 @@ export function mountEmailLogin({
       .type("json")
       .send(JSON.stringify(result));
   });
-  // The way out of a sign-in the user cannot finish. Like the other flow forms
-  // it needs the browser's CSRF token, but it works for an expired flow and a
-  // dead request too, which is when it is offered.
+  // The way out of a sign-in the user cannot finish, and the chooser's Cancel.
+  // Like the other flow forms it needs the browser's CSRF token, but it works
+  // for an expired flow and a dead request too, which is when it is offered.
+  // A cancellation tells the client it was declined and returns a standalone
+  // sign-in to its email form; anything else is reported as an expired session.
   app.post(
     "/auth/abort",
     form,
@@ -320,7 +381,10 @@ export function mountEmailLogin({
             { status: 500 },
           );
         }
-      return cleanExit(res, flow);
+      const reason = [req.body?.reason, req.query?.reason].includes("cancelled")
+        ? "cancelled"
+        : "expired";
+      return cleanExit(res, flow, reason);
     }),
   );
   app.post(
@@ -370,7 +434,7 @@ export function mountEmailLogin({
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
-      await sendCode(res, flow, browser);
+      await sendCode(res, flow, browser, undefined, { resent: true });
     }),
   );
   app.post(
@@ -386,14 +450,9 @@ export function mountEmailLogin({
           otp: String(req.body.otp ?? "").trim(),
         });
         if (!response.ok)
-          return codePage(
-            res,
-            "Check your email",
-            flow,
-            browser,
-            400,
-            "Invalid or expired code. Please try again.",
-          );
+          return codePage(res, flow, browser, 400, {
+            error: "Invalid or expired code. Please try again.",
+          });
         const identity = response.principal;
         if (
           !identity?.emailVerified ||
@@ -420,10 +479,6 @@ export function mountEmailLogin({
             }
             current.authEmail = identity.email.toLowerCase();
             current.authUserId = identity.userId;
-            // Count every binding of the verified identity, not the hint-
-            // filtered offer: a hint narrows the chooser, not the choice set
-            // the consent page may offer.
-            current.authBindings = linkedAccounts(resolution).length;
             await save(current);
             verifiedFlow = current;
           } else if (
@@ -505,6 +560,8 @@ export function mountEmailLogin({
               selectionAccounts,
             ),
             verifiedFlow,
+            200,
+            { screen: "authorize", terms: true },
           );
         }
         await authenticated(req, res, flow, rotated, resolution.account, {
@@ -513,14 +570,9 @@ export function mountEmailLogin({
         });
       } catch (error) {
         if (!(error instanceof ChangedFlowIntentError)) throw error;
-        return codePage(
-          res,
-          "Use your latest email code",
-          error.flow,
-          error.browser,
-          400,
-          error.message,
-        );
+        return codePage(res, error.flow, error.browser, 400, {
+          error: error.message,
+        });
       }
     }),
   );
@@ -560,59 +612,83 @@ export function mountEmailLogin({
       flow,
       409,
     );
+  // The one way back to the email form, from the chooser, the code page or
+  // consent. It only discards state, so it needs the flow's CSRF token and
+  // browser but no verified identity. In one transaction it supersedes the
+  // queued code. An authorization flow is then replaced without its email,
+  // verified identity, selected or automatic account and account hint; the
+  // PAR login_hint and the code counters travel with the replacement, so going
+  // back never resets the resend cooldown or the per-flow limit. A standalone
+  // sign-in's flow is deleted, since /login starts a fresh one anyway.
   app.post(
     "/auth/another-account",
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
-      const identity = await requireChooserIdentity(req, flow);
       const replacement = await db.transact(async () => {
-        const current = await readCurrentIntent(flow, browser);
-        if (
-          current.authUserId !== identity.userId ||
-          current.authEmail !== identity.email
-        )
-          throw new InvalidRequestError("Verified sign-in session expired");
-        return flows.replaceFlow(current, browser);
+        const current = await refreshFlow(flow, browser);
+        if (current.email)
+          await mail.supersedeOtp({ email: current.email, type: "sign-in" });
+        if (!current.requestUri) {
+          await db.delete("auth-flows", current.id);
+          return null;
+        }
+        return flows.replaceFlow(current, browser, {
+          accountHint: undefined,
+        });
       });
-      // Answer with a GET that resumes the replacement, so reloading the page
-      // cannot re-post this retired flow id. For OAuth the authorization entry
-      // is rebuilt from the flow's own request data; admitAuthorization
-      // resolves the active attempt to the replacement and keeps the original
-      // client request. Standalone sign-in starts a fresh /login, keeping any
+      if (replacement)
+        return res.redirect(303, authorizationEntry(replacement));
+      // Standalone sign-in starts a fresh /login, keeping any
       // remembered-account hint.
-      if (replacement.requestUri)
-        return res.redirect(
-          303,
-          `/oauth/authorize?client_id=${encodeURIComponent(replacement.clientId)}&request_uri=${encodeURIComponent(replacement.requestUri)}`,
-        );
-      const hint = replacement.accountHint
-        ? `?did=${encodeURIComponent(replacement.accountHint)}`
+      const hint = flow.accountHint
+        ? `?did=${encodeURIComponent(flow.accountHint)}`
         : "";
       return res.redirect(303, `/login${hint}`);
     }),
   );
+  // The consent page's Back. A verified email that names several linked
+  // accounts gets the chooser of them; anything else restarts at the
+  // authorization entry, which shows the remembered accounts or the email
+  // form. That restart replaces the flow and answers with a redirect, so a
+  // reload cannot re-post this retired flow id.
   app.post(
     "/auth/choose",
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
-      const identity = await requireChooserIdentity(req, flow);
-      const resolution = await getAccountSecurity()?.assertLoginEmail(identity);
-      if (resolution?.kind !== "selection-required")
-        throw new InvalidRequestError("No other linked account is available");
-      return pageForFlow(
-        res,
-        "Choose an account",
-        forms.accountSelectionForm(
-          flow,
-          browser,
-          resolution.accounts.filter((account) =>
-            matchesLoginHint(flow, account),
-          ),
-        ),
-        flow,
-      );
+      if (!flow.requestUri)
+        throw new InvalidRequestError("No pending authorization");
+      if (flow.authUserId && flow.authEmail) {
+        const identity = await requireChooserIdentity(req, flow);
+        const resolution =
+          await getAccountSecurity()?.assertLoginEmail(identity);
+        const offered =
+          resolution?.kind === "selection-required"
+            ? resolution.accounts.filter((account) =>
+                matchesLoginHint(flow, account),
+              )
+            : [];
+        if (offered.length > 1)
+          return pageForFlow(
+            res,
+            "Choose an account",
+            forms.accountSelectionForm(flow, browser, offered),
+            flow,
+            200,
+            { screen: "authorize", terms: true },
+          );
+      }
+      const replacement = await db.transact(async () => {
+        const current = await refreshFlow(flow, browser);
+        if (current.email && !current.authEmail)
+          await mail.supersedeOtp({ email: current.email, type: "sign-in" });
+        return flows.replaceFlow(current, browser, {
+          initialEntry: true,
+          accountHint: undefined,
+        });
+      });
+      return res.redirect(303, authorizationEntry(replacement));
     }),
   );
   app.post(
@@ -624,7 +700,6 @@ export function mountEmailLogin({
       const selectedDid = String(req.body.did ?? "");
       let current;
       let selected;
-      let bindings;
       await db.transact(async () => {
         current = await readCurrentIntent(flow, browser);
         if (
@@ -636,10 +711,7 @@ export function mountEmailLogin({
           );
         const resolution =
           await getAccountSecurity()?.assertLoginEmail(identity);
-        // The consent page counts every binding of the verified identity, not
-        // the hint-filtered offer the chooser displayed.
-        bindings = linkedAccounts(resolution);
-        const offered = bindings.filter((account) =>
+        const offered = linkedAccounts(resolution).filter((account) =>
           matchesLoginHint(current, account),
         );
         selected = offered.find((account) => account.did === selectedDid);
@@ -651,7 +723,6 @@ export function mountEmailLogin({
       await authenticated(req, res, current, browser, selected, {
         identity,
         fromChooser: true,
-        bindingCount: bindings.length,
       });
     }),
   );
@@ -685,11 +756,14 @@ export function mountEmailLogin({
           !(await getFreshDeviceAccount(browser.deviceId, account.did))
         )
           throw new InvalidRequestError("Sign in to this account first");
+        const consent = await consentForm(flow, browser, account);
         return pageForFlow(
           res,
-          "Authorize application",
-          consentForm(flow, browser, account),
+          consent.title,
+          consent.body,
           flow,
+          200,
+          consent.policy,
         );
       }
       if (!accounts.length)
@@ -699,6 +773,8 @@ export function mountEmailLogin({
         "Choose an account",
         forms.accountSelectionForm(flow, browser, accounts),
         flow,
+        200,
+        { screen: "authorize", terms: true },
       );
     }
     if (flow.authEmail) {
@@ -737,12 +813,9 @@ export function mountEmailLogin({
             hintMismatch = true;
             return;
           }
-          // Persist the verified identity and the verified identity's binding
-          // count (not the hint-filtered offer), so the rendered chooser can
-          // complete and its consent page keeps the account choice:
-          // /auth/select requires the stored user id.
+          // Persist the verified identity, so the rendered chooser can
+          // complete: /auth/select requires the stored user id.
           current.authUserId = identity.userId;
-          current.authBindings = linkedAccounts(resolution).length;
           await save(current);
           verifiedFlow = current;
         });
@@ -752,6 +825,8 @@ export function mountEmailLogin({
           "Choose an account",
           forms.accountSelectionForm(verifiedFlow, browser, selectionAccounts),
           verifiedFlow,
+          200,
+          { screen: "authorize", terms: true },
         );
       }
       if (
@@ -786,15 +861,17 @@ export function mountEmailLogin({
       );
       if (!account || account.deactivated || !matchesLoginHint(flow, account))
         throw new InvalidRequestError("Sign in to this account first");
+      const consent = await consentForm(flow, browser, account);
       return pageForFlow(
         res,
-        "Authorize application",
-        consentForm(flow, browser, account),
+        consent.title,
+        consent.body,
         flow,
+        200,
+        consent.policy,
       );
     }
-    if (flow.email)
-      return codePage(res, "Check your email", flow, browser, 200);
+    if (flow.email) return codePage(res, flow, browser);
     return loginPage(res, "Sign in", flow, browser);
   };
   return { startEmailCode: sendCode, resumeFlow };

@@ -245,6 +245,11 @@ test("operator methods", async () => {
     query: { did: judy.did },
   });
   assert.equal(status.takedown.applied, true);
+  const leaver = await signUp("leaver");
+  await succeeds("com.atproto.admin.deleteAccount", {
+    ...asAdmin(),
+    body: { did: leaver.did },
+  });
 });
 
 test("temporary methods", async () => {
@@ -355,6 +360,8 @@ test("refusals, declared by the lexicons or listed as differences", async () => 
   };
   // The PDS is down for the one call that carries the takedown to it.
   world.stock.failNext("com.atproto.admin.updateSubjectStatus");
+  const olga = await signUp("olga");
+  world.stock.failNext("com.atproto.admin.deleteAccount");
   const refusals = [
     [
       "server.createAccount",
@@ -460,6 +467,19 @@ test("refusals, declared by the lexicons or listed as differences", async () => 
       { ...asAdmin(), body: takedown },
       503,
       "PdsTakedownPending",
+    ],
+    ["admin.deleteAccount", { body: { did: olga.did } }, 401, "AuthRequired"],
+    [
+      "admin.deleteAccount",
+      { ...asAdmin(), body: { did: "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz" } },
+      404,
+      "AccountNotFound",
+    ],
+    [
+      "admin.deleteAccount",
+      { ...asAdmin(), body: { did: olga.did } },
+      503,
+      "PdsDeletionPending",
     ],
   ];
   for (const [name, options, status, error] of refusals)

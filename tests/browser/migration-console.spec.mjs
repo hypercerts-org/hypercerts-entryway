@@ -38,20 +38,17 @@ const dispatchTarget = new URL(target.url).href;
 
 async function signIn(page, create = false, pendingMigration = false) {
   await page.goto(`${config.issuer}/login`);
-  await page.getByLabel("Email address", { exact: true }).fill(identity.email);
+  await page.getByLabel("Email", { exact: true }).fill(identity.email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await page.getByLabel("Sign-in code").fill(code);
-  await page.getByRole("button", { name: "Verify code" }).click();
   if (create) {
     await page.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await page
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
   }
   if (pendingMigration) {
     await expect(

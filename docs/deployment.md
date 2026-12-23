@@ -98,7 +98,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `MAIL_SMTP_PORT` | yes | no | `465` | Implicit TLS only (`secure: true` for `tls`); port 587 STARTTLS fails handshake. |
 | `MAIL_SMTP_USER` | yes | no | `resend` | |
 | `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
-| `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. |
+| `MAIL_FROM` | yes | no | `Certified <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. A bare address is sent as `Certified`; a display name you set is kept. |
 | `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. Only trusted clients show their own name on the consent page; others show only their address. |
 | `PRIVATE_NETWORK_CLIENT_METADATA_URL` | no | no | leave unset | One client metadata document that may resolve to a private address. Unset for public clients. Must be `https` with path `/oauth-client-metadata.json`. Does not make the client trusted. |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | `1000`–`600000`; `2 × interval + timeout < 45000`. |
@@ -300,7 +300,7 @@ railway link --project <project> --environment <environment>
    railway variable set MAIL_SMTP_PORT=465 --service entryway --skip-deploys
    railway variable set MAIL_SMTP_USER=resend --service entryway --skip-deploys
    printf '%s' "$RESEND_API_KEY" | railway variable set MAIL_SMTP_PASSWORD --stdin --service entryway --skip-deploys
-   railway variable set MAIL_FROM='Entryway <login@example.org>' --service entryway --skip-deploys
+   railway variable set MAIL_FROM='Certified <login@example.org>' --service entryway --skip-deploys
    printf '%s' '{"fleet":"ops@example.org","hosts":{}}' | railway variable set PDS_HEALTH_CONTACTS --stdin --service entryway --skip-deploys
    railway redeploy --service entryway --yes
    ```
@@ -334,6 +334,8 @@ railway link --project <project> --environment <environment>
    | `CLIENT_IP_HEADERS` | no | `X-Real-IP` | Default `X-Forwarded-For`. Header Caddy reads from a trusted proxy for `{client_ip}`, space-separated. |
 
    The ingress probes `/_readyz` on every upstream and sends traffic only to upstreams whose last probe returned HTTP 200; one failed probe withdraws an upstream and one success restores it. A request is sent to another upstream when its connection failed or, for `GET`, after a failed round trip. When no upstream is ready, the ingress itself answers HTTP 503 with `Retry-After: 2`, `Cache-Control: no-store` and a body pointing to https://certified.instatus.com. It sends that 503 only after waiting up to 5 seconds for a node to become ready, and that wait applies to every request for as long as no node is ready; it is not configurable. A failed upstream round trip keeps Caddy's 502 or 504 with the same body and no `Retry-After`. A browser (a request whose `Accept` header contains `text/html`) gets a branded page that says the service is unavailable and links to the status page; an API client gets a JSON body. The page is `ingress/unavailable.html`, generated from the application's page renderer: after a change to the shared page styling, run `npm run build` and `npm run ingress:page` and commit the result, otherwise CI fails. After `Activate authority`, every node that started in bootstrap is withdrawn, so the ingress refuses requests until at least one node restarts: activation and restart are one maintenance step (see [Activate a fresh registry authority](pds-registry.md#activate-a-fresh-registry-authority)). A node that is asked to stop fails its probe as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. A graceful stop of one node behind this ingress therefore fails no request while another node is ready.
+
+   A PDS behind Entryway shares one sign-in budget unless the ingress trusts its address; see [Run a PDS behind Entryway](pds-registry.md#run-a-pds-behind-entryway).
 
    On Railway, requests reach `ingress` through two rotating hops: an inner CGNAT proxy (`100.64.0.0/10`, outside Caddy's `private_ranges`) behind undocumented edge PoP addresses. Because Railway sets `X-Real-IP` to the client's remote address, setting `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` recovers client addresses across PoPs without guessing public edge CIDRs. Verify this with the forged-header probes in step 8 of [Verify a new deployment](#verify-a-new-deployment). Keep all other services in the project under your control and assign a public domain only to `ingress`.
 
@@ -526,6 +528,16 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 - **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
 - **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`. That return works for 24 hours after the request expired.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
+
+## Sign-in settings after upgrading
+
+Three settings decide what people see when they sign in. None is an environment variable; set them on **Clients & Settings** (`/admin/clients`) or through `updateRuntimeSettings`, and each applies to the next request without a restart.
+
+- **Terms of service and privacy policy.** Under **Terms & Privacy Policy**, enter both `https` addresses (`termsOfServiceUrl` and `privacyPolicyUrl`; no user name, password, spaces or control characters; at most 2048 characters each). The email form then ends with "By signing in, you agree to Certified's Terms of Use and Privacy Policy", and both account choosers and the consent page offer both as short links. The code page, the handle page and notices carry none. With one address alone the setting is saved and the page says the line is hidden; nothing is shown until both are set. Leave a field blank to remove that link.
+- **Code length.** ePDS sends six-digit codes; Entryway's default is eight. To match ePDS, set **Code length** to 6 under **Sign-in Code Policy**. Codes already sent stay valid under the length they were issued with. The rules are in [Sign-in code policy](architecture.md#sign-in-code-policy).
+- **Sender name.** Sign-in mail is titled "Your Certified sign-in code" and shows the code alone near the top. A bare `MAIL_FROM` address is sent as `Certified <address>`; to use another name, set a display name in `MAIL_FROM`. An application's name becomes the sender only for a trusted client that supplies its own HTML email template. The Resend webhook compares the `MAIL_FROM` mailbox whatever the display name is.
+
+The sign-in screens of this release post to `/auth/remembered-login`, `/auth/another-account` and `/auth/choose` in ways the previous release refuses, so nodes of the two releases cannot serve side by side: see [Cut over for another reason](#cut-over-for-another-reason).
 
 ## Upgrade several nodes
 

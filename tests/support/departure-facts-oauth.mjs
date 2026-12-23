@@ -111,6 +111,7 @@ export async function authorizeGrant({
     allowHttp: false,
   });
   let timer;
+  let onRequest;
   const callback = new Promise((resolve, reject) => {
     timer = setTimeout(
       () => reject(new GrantNotHarvestedError()),
@@ -121,6 +122,15 @@ export async function authorizeGrant({
       resolve(new URL(route.request().url()));
       await route.abort();
     });
+    // Consent answers with a 303 to the redirect URI, and routes never see a
+    // redirect hop, so read it from the request event. Nothing listens on the
+    // loopback port, so the navigation fails without reaching any service.
+    onRequest = (request) => {
+      if (!request.url().startsWith(redirectUri)) return;
+      clearTimeout(timer);
+      resolve(new URL(request.url()));
+    };
+    page.on?.("request", onRequest);
   });
   // The sign-in step is awaited before the callback is, and the timer can fire
   // in between: observe the rejection from the start so it is never unhandled.
@@ -139,5 +149,6 @@ export async function authorizeGrant({
     });
   } finally {
     clearTimeout(timer);
+    page.off?.("request", onRequest);
   }
 }

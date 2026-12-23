@@ -163,7 +163,7 @@ test("§2 Spaces admission is exact data", () => {
   assert.equal(managedRead.pathname, "/xrpc/com.atproto.space.listSpaces");
   assert.equal(managedRead.query, "limit=1");
   assert.equal(managedRead.after, "managedPost");
-  assert.deepEqual(managedRead.answer, { status: 403 });
+  assert.deepEqual(managedRead.answer, { status: 200 });
   const { provenance: nonceProvenance, ...nonceChallenge } =
     managedRead.mayBePrecededBy;
   assert.deepEqual(nonceChallenge, {
@@ -173,6 +173,16 @@ test("§2 Spaces admission is exact data", () => {
   });
   assertProvenance(nonceProvenance, "mayBePrecededBy");
   assert.equal(managedRead.maxLogicalReadsPerLoad, 1);
+
+  const { managedList, targetPost: transferProbe } =
+    forkSurface.spaces.perTransfer;
+  assert.equal(managedList.origin, "managed");
+  assert.equal(managedList.pathname, managedRead.pathname);
+  assert.equal(managedList.query, "limit=100");
+  assert.deepEqual(managedList.answer, { status: 200 });
+  assert.equal(managedList.maxPerTransfer, 1);
+  assert.equal(transferProbe.credentials, "destination-session");
+  assert.equal(transferProbe.maxPerTransfer, 1);
 
   // Decision 2026-12-05 (supervisors): status and error name, never the
   // message; unauthenticated; once per destination URL.
@@ -190,15 +200,15 @@ test("§2 Spaces admission is exact data", () => {
   assert.equal(targetPost.maxPerDestinationUrl, 1);
   assert.equal(targetPost.expectedTotal, 1);
 
-  for (const rule of [managedPost, managedRead, targetPost])
+  for (const rule of [managedPost, managedRead, managedList, targetPost])
     assert.ok(
       Number.isInteger(rule.answer.status),
       "one exact status per rule, not a set",
     );
   assert.deepEqual(forkSurface.spaces.neverAdmitted, [
     "listSpaces with any other query (limit=0 included)",
-    "a 2xx answer on any of the three",
-    "any other status on any of the three",
+    "a 2xx answer on either authorizeSpaceSync probe",
+    "any other status than the one a rule names",
     "a second request of a kind in one load",
     "any Space method on another origin",
     "any other com.atproto.space.* or memberspace.* method",
@@ -206,19 +216,23 @@ test("§2 Spaces admission is exact data", () => {
   ]);
 });
 
-test("the answers' sources are the managed 0.6.0 tag, and the 403 source chain is complete", () => {
-  assert.equal(forkSurface.managedPds.version, "0.6.0");
+test("the Spaces answers belong to the recorded PDS release, and their permission check is cited", () => {
+  const recorded = JSON.parse(
+    readFileSync(
+      new URL("../atmosphere/pds-release.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.equal(forkSurface.managedPds.version, recorded.atprotoPdsVersion);
   const read = forkSurface.spaces.perLoadWithSession.managedRead;
   const files = read.answerProvenance.map((entry) => entry.file);
   for (const needed of [
     "packages/pds/src/api/com/atproto/space/listSpaces.ts",
     "packages/pds/src/auth-verifier.ts",
     "packages/oauth/oauth-scopes/src/scope-permissions.ts",
-    "packages/oauth/oauth-scopes/src/scope-missing-error.ts",
-    "packages/oauth/oauth-scopes/src/scope-permissions-transition.ts",
   ])
-    assert.ok(files.includes(needed), `${needed} is cited for the 403`);
-  assert.equal(forkSurface.managedPds.issuerDropsSpaceScope, true);
+    assert.ok(files.includes(needed), `${needed} is cited for the answer`);
+  assert.equal(forkSurface.managedPds.issuerDropsSpaceScope, false);
   for (const rule of [
     forkSurface.spaces.perLoadWithSession.managedPost,
     forkSurface.spaces.perLoadPerDestinationUrl.targetPost,
@@ -381,26 +395,7 @@ test("the UI contract names the two controls that are never pressed, and no driv
       issuer.allowAccess.name,
       wizard.reviewHeading.name,
     ],
-    ["Send sign-in code", "Verify code", "Allow access", "Sign the papers"],
-  );
-});
-
-test("the review-step Spaces warning gates nothing the preflight presses", () => {
-  const warning = forkSurface.ui.reviewStepSpacesWarning;
-  assert.equal(warning.rendered, true);
-  assert.equal(warning.gatesPressedControl, false);
-  assertProvenance(warning.provenance, "reviewStepSpacesWarning");
-  // The drivers neither wait for the warning nor tick its checkbox: those
-  // two selectors exist only to be recognised.
-  const neverPressed = forkSurface.ui.neverPress.map((entry) => entry.selector);
-  assert.ok(
-    !neverPressed.includes(
-      forkSurface.ui.wizard.acceptSpacesLeftBehind.selector,
-    ),
-  );
-  assert.equal(
-    forkSurface.ui.wizard.spacesLeftBehind.selector,
-    "#spaces-left-behind",
+    ["Continue", "Verify", "Authorize", "Sign the papers"],
   );
 });
 

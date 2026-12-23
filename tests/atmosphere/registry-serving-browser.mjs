@@ -23,20 +23,22 @@ try {
   const email = `registry-${randomUUID()}@example.test`;
   const handle = `reg-${randomUUID().replaceAll("-", "").slice(0, 12)}.entryway.atmosbox.test`;
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address").fill(email);
+  await page.getByLabel("Email", { exact: true }).fill(email);
   const since = Date.now();
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
-  await page.getByRole("heading", { name: "Check your email" }).waitFor();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("heading", { name: "Enter your code" }).waitFor();
   const { code } = await waitForMailpitCode({ recipient: email, since });
   await page.getByLabel("Sign-in code").evaluate((input, value) => {
     input.value = value;
   }, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
-  await page.getByRole("heading", { name: "Create your account" }).waitFor();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
+  await page
+    .getByRole("heading", { name: "Choose your handle", exact: true })
+    .waitFor();
   await page.getByLabel("Handle", { exact: true }).fill(handle);
   // The form has no host choice; pds-serving is the only enrolled host.
   assert.equal(await page.getByLabel("Personal data server").count(), 0);
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Create", exact: true }).click();
   await page
     .getByRole("heading", { name: "Home", exact: true })
     .waitFor({ timeout: 30000 });
@@ -164,7 +166,7 @@ try {
   const consent = page.locator('form[action="/auth/consent"]').filter({
     has: page.locator(`input[name="did"][value="${did}"]`),
   });
-  await consent.getByRole("button", { name: "Allow access" }).click();
+  await consent.getByRole("button", { name: "Authorize", exact: true }).click();
   await page
     .locator("#verified-did")
     .getByText(did)

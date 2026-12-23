@@ -646,28 +646,30 @@ export async function acquireLoopbackOAuthSession({
       redirect_uri: loopbackRedirectUri,
     });
     await page.goto(authUrl.href);
-    await page.getByLabel("Email address").evaluate((input, value) => {
+    await page.getByLabel("Email", { exact: true }).evaluate((input, value) => {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }, identity.email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const mail = await waitForMailpitCode({
       recipient: identity.email,
       since,
       excludeIds: excludeMailIds,
       baseUrl: mailpitUrl,
     });
+    // Set without an input event, so only Verify submits the page.
     await page.getByLabel("Sign-in code").evaluate((input, value) => {
       input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
     }, mail.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     const consent = page.locator('form[action="/auth/consent"]').filter({
       has: page.locator(`input[name="did"][value="${identity.did}"]`),
     });
     await consent.waitFor({ timeout: 30_000 });
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     const redirected = await callback;
     const { session } = await client.callback(redirected.searchParams);
     assert.equal(session.sub, identity.did);
@@ -696,7 +698,7 @@ export async function acquireLoopbackOAuthSession({
   }
 }
 
-function hasDpopError(wwwAuthenticate, errorCode) {
+export function hasDpopError(wwwAuthenticate, errorCode) {
   if (typeof wwwAuthenticate !== "string" || /[\r\n]/.test(wwwAuthenticate))
     return false;
   const trimmed = wwwAuthenticate.trimEnd();
@@ -741,19 +743,7 @@ export function matchDepartureAttempts(attempts, expected) {
       attempt = take();
       assert.ok(!nonceSignal(attempt.result));
     }
-    const { status, error, nonce, wwwAuthenticate } = attempt.result;
-    if (outcome === "auth-refusal") {
-      const deactivationScopeRefusal =
-        method === "POST" &&
-        pathname === "/xrpc/com.atproto.server.deactivateAccount" &&
-        status === 403 &&
-        error === "ScopeMissingError";
-      assert.ok(deactivationScopeRefusal || isAuthRefusal(status, error));
-      // A bare nonce and a generic 401 cannot distinguish a terminal refusal
-      // from a challenge whose WWW-Authenticate header was not observed.
-      if (status === 401 && error === "InvalidToken" && nonce)
-        assert.ok(hasDpopError(wwwAuthenticate, "invalid_token"));
-    } else assert.equal(status, outcome);
+    assert.equal(attempt.result.status, outcome);
     return attempt;
   });
   assert.equal(index, attempts.length);

@@ -28,6 +28,7 @@ import {
   departureAccess,
   fingerprintRuntime,
   forkRevision,
+  recordedPdsCompose,
   sandboxRevision,
   routes as expectedRoutes,
   sha256,
@@ -118,8 +119,9 @@ function privateReview(path) {
 // AiaB v1 generates the sandbox from a release binary; the runtime tree is not
 // a checkout. Prove the binary the snapshot downloaded is the pinned release,
 // then require every file a fresh `aiab init` writes to be byte-identical,
-// except the component registry the consumer installer extends. Returns the
-// verified binary for later `aiab` calls.
+// except the two the consumer installer changes: the component registry it
+// extends, and the PDS service, where it may only set the recorded image.
+// Returns the verified binary for later `aiab` calls.
 function assertUnpatchedSandbox(sandbox) {
   const release = JSON.parse(
     readFileSync(join(root, "tests/atmosphere/aiab-release.json"), "utf8"),
@@ -135,6 +137,7 @@ function assertUnpatchedSandbox(sandbox) {
   assert.equal(sha256(readFileSync(binary)), aiabBinarySha256[build]);
   assert.ok(!existsSync(join(sandbox, ".git")));
   const registry = "stacks/components.json";
+  const pdsCompose = "compose/pds.yaml";
   assertSandboxRegistry(
     aiabBaseComponents,
     JSON.parse(readFileSync(join(sandbox, registry), "utf8")),
@@ -154,7 +157,13 @@ function assertUnpatchedSandbox(sandbox) {
         .filter((entry) => !entry.isDirectory())
         .map((entry) => relative(base, join(entry.parentPath, entry.name)));
     const files = listFiles(workspace).filter((file) => file !== registry);
-    assert.ok(files.length > 0);
+    assert.ok(files.includes(pdsCompose));
+    const expectedBytes = (file) => {
+      const written = readFileSync(join(workspace, file));
+      return file === pdsCompose
+        ? recordedPdsCompose(written.toString("utf8"), pdsRelease.image)
+        : written;
+    };
     // Compose loads overlays from these trees; only the consumer installer's
     // four application stacks may be added to what `init` writes.
     const baseCount = aiabBaseComponents.length;
@@ -182,7 +191,7 @@ function assertUnpatchedSandbox(sandbox) {
           // Preparation's `chmod a+rX` widens existing execute bits only.
           (actual.mode & 0o111 ? 1 : 0) === (expected.mode & 0o111 ? 1 : 0) &&
           sha256(readFileSync(join(sandbox, file))) ===
-            sha256(readFileSync(join(workspace, file))),
+            sha256(expectedBytes(file)),
         `sandbox ${file} differs from the pinned aiab init`,
       );
     }

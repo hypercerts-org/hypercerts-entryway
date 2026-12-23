@@ -276,7 +276,7 @@ async function fixture(
         deliver: async (message) => {
           f.sends++;
           if (f.failMail) throw new MailTransportError("permanent");
-          const otp = /Use (\d{8}) to/.exec(message.text)?.[1];
+          const otp = /^(\d{8})$/m.exec(message.text)?.[1];
           const token = /confirmation token is ([A-Za-z0-9_-]+\.\d{8})/.exec(
             message.text,
           )?.[1];
@@ -3043,8 +3043,9 @@ test("the confirmation email names its purpose and keeps the code format", () =>
     "12345678",
     "reconfirm",
   );
-  assert.match(message.text, /^Use 12345678 to confirm it's you\. /);
-  assert.match(message.html, /Use this code to confirm it's you\./);
+  assert.equal(message.text.split("\n")[2], "12345678");
+  assert.match(message.text, /Use this code to confirm it's you\./);
+  assert.match(message.html, /Use this code to confirm it&#39;s you\./);
 });
 
 test("reset and recovery remain neutral during transport outage and only eligible requests queue", async (t) => {
@@ -4053,6 +4054,7 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
     accounts: f.accounts,
     security: f.security,
     protocolOperations: { checkAccountStatus: async () => ({}) },
+    config: f.config,
     ...routing,
   });
   // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
@@ -4211,7 +4213,7 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
 
-  // 5. A PDS-forwarded deactivation never carries a scheduled deletion.
+  // 5. No credential schedules a deletion through deactivation.
   const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
   const confirmedServiceToken = await createServiceJwt({
     iss: confirmedDid,
@@ -4219,19 +4221,18 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
     lxm: "com.atproto.server.deactivateAccount",
     keypair: keypairs.get(confirmedDid),
   });
-  assert.deepEqual(
-    await postXrpc("server.deactivateAccount", confirmedServiceToken, {
-      deleteAfter,
-    }),
-    {
-      status: 400,
-      json: {
-        error: "InvalidRequest",
-        message:
-          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
-      },
+  const refused = {
+    status: 400,
+    json: {
+      error: "InvalidRequest",
+      message: `Deletion is scheduled in account settings, with a code sent by email. Sign in at ${new URL("/account", f.config.issuer).href} and open Account, then "Account status and deletion". To deactivate only, leave out deleteAfter`,
     },
-  );
+  };
+  for (const token of [confirmedServiceToken, confirmedSession.accessJwt])
+    assert.deepEqual(
+      await postXrpc("server.deactivateAccount", token, { deleteAfter }),
+      refused,
+    );
   assert.equal((await f.accounts.get(confirmedDid)).status, "active");
 });
 

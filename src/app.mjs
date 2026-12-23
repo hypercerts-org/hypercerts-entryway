@@ -12,7 +12,7 @@ import { createOAuth } from "./features/oauth-authorization/provider.mjs";
 import { mountXrpc } from "./compose-protocol.mjs";
 import { mountAccountUi } from "./compose-account-ui.mjs";
 import { page } from "./ui/html.mjs";
-import { renderNotice } from "#entryway-ssr/ui";
+import { renderAccountChooser, renderNotice } from "#entryway-ssr/ui";
 import { createLegacy } from "./oauth/legacy-credentials.mjs";
 import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
@@ -45,7 +45,7 @@ import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
-import { renderConsent } from "#entryway-ssr/oauth-authorization";
+import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -492,7 +492,8 @@ export async function createApp({
       codeForm: renderCodeForm,
       signup: renderSignup,
       recovery: renderRecovery,
-      consent: renderConsent,
+      chooser: renderAccountChooser,
+      consent: renderConsentPage,
     },
   });
   app.get("/", (_req, res) =>
@@ -500,7 +501,7 @@ export async function createApp({
       res,
       "Your identity, your data",
       renderNotice({
-        details: ["Sign in or create an account with this Entryway."],
+        details: ["Sign in or create an account with Certified."],
         action: { href: "/login", label: "Sign in" },
         links: [{ href: "/account", label: "Account settings" }],
       }).body,

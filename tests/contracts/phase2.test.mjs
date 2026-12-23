@@ -728,6 +728,25 @@ integration(
   "standard deactivation, reactivation and challenge-confirmed deletion call stock PDS admin lifecycle",
   async () => {
     const a = await signup("lifecycle");
+    // Neither Entryway nor a PDS in front of it schedules a deletion for a
+    // token; the account stays active and no date is saved.
+    const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    for (const origin of [config.issuer, a.pds.url]) {
+      const refused = await call(
+        "server.deactivateAccount",
+        { deleteAfter },
+        bearer(a),
+        { origin, status: 400 },
+      );
+      assert.equal(refused.error, "InvalidRequest");
+      if (origin === config.issuer)
+        assert.ok(refused.message.includes(new URL("/account", origin).href));
+    }
+    const stored = JSON.parse(
+      db.prepare("SELECT data FROM accounts WHERE did=?").get(a.did).data,
+    );
+    assert.equal(stored.status, "active");
+    assert.equal(stored.deleteAfter, undefined);
     await call("server.deactivateAccount", {}, bearer(a), {
       origin: a.pds.url,
     });
@@ -783,6 +802,44 @@ integration(
         status: 403,
       },
     );
+  },
+);
+
+integration(
+  "an operator deletes an account at Entryway and the stock PDS follows",
+  async () => {
+    const a = await signup("operator-delete");
+    const plcClient = new plc.Client(config.plcUrl);
+    const before = await plcClient.getLastOp(a.did);
+    // Only Entryway's own administrator credential may delete.
+    await call("admin.deleteAccount", { did: a.did }, admin(a.pds), {
+      status: 401,
+    });
+    await call("admin.deleteAccount", { did: a.did }, admin());
+    await call("admin.deleteAccount", { did: a.did }, admin());
+    const info = await request(
+      a.pds.url,
+      `/xrpc/com.atproto.admin.getAccountInfo?did=${encodeURIComponent(a.did)}`,
+      { auth: admin(a.pds), status: 400 },
+    );
+    assert.equal(info.error, "NotFound");
+    await request(
+      a.pds.url,
+      `/xrpc/com.atproto.sync.getRepoStatus?did=${encodeURIComponent(a.did)}`,
+      { status: 400 },
+    );
+    await call(
+      "server.createSession",
+      { identifier: a.email, password },
+      undefined,
+      { status: 403 },
+    );
+    await request(
+      config.issuer,
+      `/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(a.handle)}`,
+      { status: 400 },
+    );
+    assert.deepEqual(await plcClient.getLastOp(a.did), before);
   },
 );
 
