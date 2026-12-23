@@ -350,15 +350,15 @@ for (const fault of [
   });
 }
 
-test("retained return refuses a successor claim even with an earlier uncertain attempt", async (t) => {
+async function setupRetainedReturnPublish(t, sendError) {
   const f = await fixture(t);
   const transfers = createActiveDidTransferStore(f.db);
   const { saved } = await signRetainedReturn(f);
-  let sends = 0,
-    reads = 0;
+  let sends = 0;
+  let reads = 0;
   f.accounts.plcClient.sendOperation = async () => {
     sends++;
-    throw new Error("uncertain");
+    throw sendError;
   };
   const getLastOp = f.accounts.plcClient.getLastOp.bind(f.accounts.plcClient);
   f.accounts.plcClient.getLastOp = async (...args) => {
@@ -374,7 +374,7 @@ test("retained return refuses a successor claim even with an earlier uncertain a
       plcUrl: "https://plc.example",
       operation: saved,
     });
-  await assert.rejects(
+  const claimAndPublish = () =>
     f.accounts.ownership.run(
       f.row.did,
       { kind: "managed-migration", request: {} },
@@ -390,9 +390,21 @@ test("retained return refuses a successor claim even with an earlier uncertain a
         await f.db.set("migration:operations", `migrate:${saved.did}`, saved);
         await publish();
       },
-    ),
-    /uncertain/,
-  );
+    );
+  return {
+    f,
+    saved,
+    publish,
+    claimAndPublish,
+    sends: () => sends,
+    reads: () => reads,
+  };
+}
+
+test("retained return refuses a successor claim even with an earlier uncertain attempt", async (t) => {
+  const { f, saved, publish, claimAndPublish, sends, reads } =
+    await setupRetainedReturnPublish(t, new Error("uncertain"));
+  await assert.rejects(claimAndPublish(), /uncertain/);
   const attempts = await f.db.read("external_operation_attempts");
   assert.equal(attempts.length, 1);
   assert.equal(attempts[0].state, "dispatched");
@@ -402,7 +414,7 @@ test("retained return refuses a successor claim even with an earlier uncertain a
     "operation_admissions",
     eq(f.db.tables.operation_admissions.resource, f.row.did),
   );
-  const readsBefore = reads;
+  const readsBefore = reads();
   await f.accounts.ownership.run(
     f.row.did,
     { kind: "managed-migration", request: { successor: true } },
@@ -414,9 +426,29 @@ test("retained return refuses a successor claim even with an earlier uncertain a
       await assert.rejects(publish(), { error: "OperationRecoveryRequired" });
     },
   );
-  assert.equal(sends, 1);
-  assert.equal(reads, readsBefore);
+  assert.equal(sends(), 1);
+  assert.equal(reads(), readsBefore);
   assert.deepEqual(await f.db.read("external_operation_attempts"), attempts);
+});
+
+test("retained return leaves the dispatched attempt pending on a 412 directory rejection", async (t) => {
+  const { f, claimAndPublish, sends } = await setupRetainedReturnPublish(
+    t,
+    new plc.PlcClientError(
+      412,
+      { message: "DID not registered" },
+      "Request failed with status code 412",
+    ),
+  );
+  await assert.rejects(claimAndPublish(), (error) => {
+    assert.ok(error instanceof plc.PlcClientError);
+    assert.equal(error.status, 412);
+    return true;
+  });
+  const attempts = await f.db.read("external_operation_attempts");
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].state, "dispatched");
+  assert.equal(sends(), 1);
 });
 
 for (const method of ["signManagedMove", "signManagedRepair"])

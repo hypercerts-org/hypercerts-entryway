@@ -570,6 +570,41 @@ test("an outage leaves the account pending with a code, and a restart finishes i
   assert.equal(f.directory.length(did), 2);
 });
 
+test("a 412 directory rejection backs off that account without pausing the rest of the batch", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const first = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  const second = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  const [rejected, accepted] = [first, second].sort(
+    (a, b) => Number(a > b) - Number(a < b),
+  );
+  await f.importAccounts([first, second]);
+  const { rotations, rotate } = f.rotatorFor("worker-1", {
+    async send(did, op) {
+      if (did === rejected)
+        throw new plc.PlcClientError(
+          412,
+          { message: "DID not registered" },
+          "Request failed with status code 412",
+        );
+      await f.directory.send(did, op);
+    },
+  });
+  await setKey(rotations, pds);
+  await rotate();
+  const items = await f.items();
+  assert.equal(items[rejected].state, "pending");
+  assert.equal(items[rejected].last_error, "PlcRejected");
+  assert.ok(items[rejected].next_attempt_at > f.now);
+  assert.equal(f.directory.length(rejected), 1);
+  assert.equal(items[accepted].state, "verified");
+  assert.equal(f.directory.length(accepted), 2);
+});
+
 test("two workers at once add exactly one operation to each account", async (t) => {
   const f = await openFixture(t);
   const pds = await newKey();

@@ -329,6 +329,31 @@ for (const mode of ["normal", "lost-applied", "lost-unapplied"]) {
   });
 }
 
+test("authenticated handoff 412 precondition failure stays pending until recovery", async (t) => {
+  const f = await fixture(t);
+  const prepared = await f.prepare();
+  const operation = await plc.signOperation(prepared.handoff, f.source);
+  f.setPublicationMode("precondition-failed");
+  const input = {
+    operationId: prepared.operationId,
+    method: incomingHandoffMethod,
+    body: { operation },
+    presentation: await f.credential(),
+    arrivalCode: prepared.arrivalCode,
+  };
+  await assert.rejects(f.composed.admitIncoming(f.request, input), (error) => {
+    assert.ok(error instanceof plc.PlcClientError);
+    assert.equal(error.status, 412);
+    return true;
+  });
+  await assert.rejects(
+    f.composed.continueHandoff(f.request, prepared.operationId),
+    { code: "OperationRecoveryRequired" },
+  );
+  assert.ok(await f.ownership.pendingExternal(`arrival:${f.did}`));
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
 test("unresolved accepted handoff stays pending after a signed destination key cutover before canonical settlement", async (t) => {
   const f = await fixture(t);
   const prepared = await f.prepare();

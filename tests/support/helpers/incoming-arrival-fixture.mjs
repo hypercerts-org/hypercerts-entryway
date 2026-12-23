@@ -511,6 +511,12 @@ export async function fixture(
         publicationAttempts.push(structuredClone(operation));
         if (publicationMode === "lost-unapplied")
           throw new Error("response lost");
+        if (publicationMode === "precondition-failed")
+          throw new plc.PlcClientError(
+            412,
+            { message: "DID not registered" },
+            "Request failed with status code 412",
+          );
         audit.push({
           did,
           cid: String(await cidForCbor(operation)),

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cidForCbor } from "@atproto/common";
+import * as plc from "@did-plc/lib";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
 
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
@@ -242,6 +243,33 @@ for (const outcome of ["unapplied", "applied", "diverged"]) {
     }
   });
 }
+
+test("directory 412 rejection leaves handle change pending until recovery", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  let publications = 0;
+  f.accounts.plcClient.sendOperation = async () => {
+    publications++;
+    throw new plc.PlcClientError(
+      412,
+      { message: "DID not registered" },
+      "Request failed with status code 412",
+    );
+  };
+  await assert.rejects(f.accounts.updateHandle(row.did, handle), {
+    status: 412,
+  });
+  const saved = await operation(f, row.did);
+  assert.equal(saved.phase, "plc-pending");
+  assert.equal((await f.accounts.get(row.did)).handle, alice.handle);
+  assert.equal(await f.accounts.storage.getHandleClaim(alice.handle), row.did);
+  assert.equal(await f.accounts.storage.getHandleClaim(handle), row.did);
+  assert.ok(await f.accounts.ownership.pendingExternal(row.did));
+  await assert.rejects(f.accounts.updateHandle(row.did, handle), {
+    code: "OperationRecoveryRequired",
+  });
+  assert.equal(publications, 1);
+});
 
 for (const callbackFails of [false, true]) {
   test(`acknowledged publication defers unavailable custody evidence with callback failure ${callbackFails}`, async (t) => {
