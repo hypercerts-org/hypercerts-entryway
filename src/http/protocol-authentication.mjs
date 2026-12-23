@@ -370,7 +370,6 @@ export async function createProtocolRouting({
           "The DID document does not name a PDS of this Entryway",
         );
       }
-      req.auth.outsideFleet = true;
     }
     // Covers service tokens, which is how the PDS forwards these methods. The
     // stock PDS also delivers operator mail to a taken-down recipient; only the
