@@ -37,7 +37,7 @@ Replicas share one canonical issuer and authority database. A full Entryway or a
 
 Accounts can share a primary email after migration or import, and one verified Better Auth user can bind multiple DIDs. Access always requires an explicit per-account binding; matching an email never grants access. Ordinary email changes, backup recovery, and administrator repairs reject any email already claimed by another DID, while moving an account to an unused email leaves sibling accounts unchanged.
 
-After OTP verification, a user bound to several accounts selects an account through a chooser that re-reads live bindings before continuing. Importing account-to-login bindings from a joining PDS is not yet implemented. Email-level session revocation remains conservative for a shared user, while OAuth grants and account data stay DID-scoped. For full rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+After OTP verification, a user bound to several accounts selects an account through a chooser that re-reads live bindings before continuing. Importing a PDS binds its accounts' confirmed emails to browser login (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)). Email-level session revocation remains conservative for a shared user, while OAuth grants and account data stay DID-scoped. For full rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 ### Moderation interoperability
 
@@ -54,7 +54,7 @@ Managed account moves record repeatable transfer history in `migration:history`,
 Remaining migration and custody limits:
 
 - **Public migration qualification.** Independent third-party public migration tool qualification remains incomplete, and the external import helper still relies on private synthetic fixture APIs and assumed keys. Selecting a specific tool or version is not a gate; standard PLC authorization permits individual migration across different source and destination emails, while destination email proof establishes only login binding.
-- **Whole-PDS joining.** Joining an existing PDS with its accounts and existing rotation keys is not yet implemented.
+- **Whole-PDS joining.** Joining an existing stock PDS with its accounts and existing rotation keys is implemented; see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds) for its limits.
 - **Key operations.** Operational provisioning, protection, backup, rotation, and recovery procedures for the approved hot, offline, and optional user PLC key roles remain unfinished. An operator offline key alone cannot guarantee exit from a refusing operator, and PLC control does not restore unavailable repository data. For custody rules, see [Custody boundaries](data-custody.md#custody-boundaries).
 - **Schema initialization.** Fresh schema initialization provides no upgrade path from older database layouts and does not replace account migration or deployment conversion.
 
