@@ -644,7 +644,7 @@ test("a revoked OAuth token cannot call Entryway account methods before it expir
   await f.stores.deleteToken("revoked-token");
   await assert.rejects(f.deactivate(), {
     status: 401,
-    error: "InvalidToken",
+    error: "invalid_token",
   });
   assert.deepEqual(f.statusChanges, []);
 });
@@ -848,6 +848,6 @@ test("an OAuth token of a taken-down account is refused", async (t) => {
   const f = await oauthFixture(t);
   await f.token("live-until-takedown");
   f.alice.takedownRef = "case-1";
-  await assert.rejects(f.deactivate(), { status: 401, error: "InvalidToken" });
+  await assert.rejects(f.deactivate(), { status: 401, error: "invalid_token" });
   assert.deepEqual(f.statusChanges, []);
 });

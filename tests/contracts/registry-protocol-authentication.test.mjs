@@ -60,7 +60,7 @@ test("registry OAuth authentication binds token audience to the subject's associ
   });
   await assert.rejects(
     routing.authenticate(request(), "com.atproto.identity.updateHandle"),
-    { error: "InvalidToken" },
+    { error: "invalid_token" },
   );
   assert.deepEqual(acceptedAudiences, [hostA.did, hostB.did]);
   audience = hostA.did;
@@ -78,7 +78,7 @@ test("registry OAuth authentication binds token audience to the subject's associ
   associated = [hostB];
   await assert.rejects(
     routing.authenticate(request(), "com.atproto.identity.updateHandle"),
-    { error: "InvalidToken" },
+    { error: "invalid_token" },
   );
   assert.deepEqual(acceptedAudiences, [hostB.did]);
 });

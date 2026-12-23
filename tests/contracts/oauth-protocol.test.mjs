@@ -178,24 +178,38 @@ test("a DPoP proof works once, for its own request, at Entryway's own methods", 
     "the proof is not recorded",
   );
 
+  // What the stock PDS answers for each refusal: the OAuth error's name.
   const refusals = [
-    ["the same proof again", { dpop: proof }],
-    ["another method", { claims: { htm: "POST" } }],
+    ["the same proof again", { dpop: proof }, "invalid_dpop_proof"],
+    ["another method", { claims: { htm: "POST" } }, "invalid_dpop_proof"],
     [
       "the PDS's address",
       { claims: { htu: `${world.hosts[0].url}xrpc/${getSession}` } },
+      "invalid_dpop_proof",
     ],
-    ["another access token", { claims: { ath: "wrong" } }],
-    ["no token hash", { claims: { ath: undefined } }],
-    ["another key", { key: await newKey() }],
-    ["no proof", { dpop: null }],
+    [
+      "another access token",
+      { claims: { ath: "wrong" } },
+      "invalid_dpop_proof",
+    ],
+    ["no token hash", { claims: { ath: undefined } }, "invalid_dpop_proof"],
+    ["another key", { key: await newKey() }, "invalid_token"],
+    ["no proof", { dpop: null }, "invalid_dpop_proof"],
+    ["a wrong nonce", { nonce: "wrong" }, "use_dpop_nonce"],
   ];
-  for (const [what, options] of refusals) {
+  for (const [what, options, name] of refusals) {
     const refused = await client.resource(getSession, token, options);
     assert.equal(refused.status, 401, what);
+    assert.equal(refused.body?.error, name, what);
     assert.equal(refused.body?.did, undefined, `${what} returned account data`);
     assert.match(refused.headers["www-authenticate"] ?? "", /^DPoP/, what);
   }
+  // An authorization header the OAuth library cannot parse is a bad request.
+  const unparsable = await world.request(`/xrpc/${getSession}`, {
+    headers: { authorization: "DPoP two tokens" },
+  });
+  assert.equal(unparsable.status, 400);
+  assert.equal(JSON.parse(unparsable.text).error, "invalid_request");
   // A DPoP-bound token is no bearer token.
   const bearer = await client.resource(getSession, token, {
     scheme: "Bearer",
@@ -203,6 +217,54 @@ test("a DPoP proof works once, for its own request, at Entryway's own methods", 
   });
   assert.equal(bearer.status, 401);
   assert.equal(bearer.body?.did, undefined);
+  assert.equal((await client.resource(getSession, token)).status, 200);
+});
+
+test("a revoked or malformed token is refused as the stock PDS refuses it", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+
+  // Tokens are stateless, so a revoked one still verifies; the stored token
+  // is what Entryway checks.
+  await world.db.delete("oauth:tokens", decodeJwt(token).jti);
+  const revoked = await client.resource(getSession, token);
+  assert.equal(revoked.status, 401);
+  assert.equal(revoked.body?.error, "invalid_token");
+  assert.match(
+    revoked.headers["www-authenticate"] ?? "",
+    /^DPoP .*error="invalid_token"/,
+  );
+
+  const malformed = await client.resource(getSession, "not-a-token");
+  assert.equal(malformed.status, 401);
+  assert.equal(malformed.body?.error, "invalid_token");
+  assert.match(malformed.headers["www-authenticate"] ?? "", /^DPoP/);
+});
+
+test("a storage failure while authenticating a DPoP token is a server error", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+  // One failure while the library verifies the token (reading the hosts it
+  // may be issued for) and one after, when the stored token is read.
+  const failures = [
+    ["transact", () => true],
+    ["get", (namespace) => namespace === "oauth:tokens"],
+  ];
+  for (const [method, applies] of failures) {
+    const original = world.db[method].bind(world.db);
+    const failing = mock.method(world.db, method, async (...args) => {
+      if (applies(...args)) throw new Error("storage unavailable");
+      return original(...args);
+    });
+    try {
+      const answer = await client.resource(getSession, token);
+      assert.equal(answer.status, 500, method);
+      assert.notEqual(answer.body?.error, "invalid_token", method);
+      assert.equal(answer.headers["www-authenticate"], undefined, method);
+    } finally {
+      failing.mock.restore();
+    }
+  }
   assert.equal((await client.resource(getSession, token)).status, 200);
 });
 

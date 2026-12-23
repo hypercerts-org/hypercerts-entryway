@@ -3,6 +3,7 @@ import { verifyJwt } from "@atproto/xrpc-server";
 import { getPdsEndpoint, getVerificationMaterial } from "@atproto/common";
 import { getDidKeyFromMultibase } from "@atproto/identity";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
+import { InvalidTokenError, OAuthError } from "@atproto/oauth-provider/errors";
 import { HttpError } from "./http-error.mjs";
 import { matchesManagedPlcEndpoint } from "../plc/departure-key-policy.js";
 import { isDirectoryOutage } from "../plc/observations.js";
@@ -17,6 +18,13 @@ const directoryUnavailable = () =>
     "UpstreamUnavailable",
     "The identity directory is unavailable",
   );
+
+/** The answer a stock PDS gives for an OAuth failure: the error's headers,
+ * status, name and description, and nothing else. */
+const oauthRefusal = (res, error) => {
+  for (const [name, value] of error.getResponseHeaders()) res.set(name, value);
+  return new HttpError(error.status, error.error, error.error_description);
+};
 
 export const phaseOneUnsupported = [
   "com.atproto.server.createSession",
@@ -183,16 +191,20 @@ export async function createProtocolRouting({
           },
         );
       } catch (error) {
-        if (error.wwwAuthenticateHeader)
-          req.res.set("WWW-Authenticate", error.wwwAuthenticateHeader);
-        throw new HttpError(401, "InvalidToken", error.message);
+        // Anything that is not an OAuth refusal, such as a storage failure,
+        // is not the caller's fault and stays a server error.
+        if (!(error instanceof OAuthError)) throw error;
+        throw oauthRefusal(req.res, error);
       }
       // Tokens are stateless so each PDS can verify them alone, which leaves a
       // revoked token usable until expiry. Calls Entryway serves itself make
       // the same stored-token check as a stock PDS, so revocation is immediate.
       const stored = await oauth.stores.readToken(payload.jti);
       if (!stored || stored.data?.did !== payload.sub)
-        throw new HttpError(401, "InvalidToken", "Token has been revoked");
+        throw oauthRefusal(
+          req.res,
+          new InvalidTokenError("DPoP", "Token has been revoked"),
+        );
       const account = await accounts.get(payload.sub);
       if (
         !account ||
@@ -206,10 +218,12 @@ export async function createProtocolRouting({
           ? payload.aud.includes(resource.did)
           : payload.aud === resource.did)
       )
-        throw new HttpError(
-          401,
-          "InvalidToken",
-          "Token audience does not match the account PDS",
+        throw oauthRefusal(
+          req.res,
+          new InvalidTokenError(
+            "DPoP",
+            "Token audience does not match the account PDS",
+          ),
         );
       if (req.body?.did && req.body.did !== account.did)
         throw new HttpError(
