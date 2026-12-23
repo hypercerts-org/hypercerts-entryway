@@ -20,6 +20,7 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
     },
     security: { revokeAccount: async (did) => revoked.push(did) },
     protocolOperations: {},
+    config: { issuer: "https://entryway.example" },
     route() {},
     authenticatedRoute(_verb, name, fn) {
       handlers.set(name, fn);
@@ -36,25 +37,35 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
 const account = { did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" };
 const past = "2000-01-01T00:00:00.000Z";
 
-test("a deactivation through a PDS never schedules deletion", async () => {
+test("no credential schedules a deletion through deactivateAccount", async () => {
+  const future = "2999-01-01T00:00:00.000Z";
   for (const auth of [
     { service: true, retainedSource: "did:key:former" },
     { service: true },
-  ]) {
-    const { deactivate, statusCalls, revoked } = mounted();
-    await assert.rejects(
-      deactivate({ auth, body: { deleteAfter: past } }, account),
-      { status: 400, error: "InvalidRequest" },
-    );
-    assert.deepEqual(statusCalls, []);
-    assert.deepEqual(revoked, []);
+    // A main-password session and an OAuth token carry no marker.
+    {},
+    { scope: "account:status" },
+  ])
+    for (const deleteAfter of [past, future]) {
+      const { deactivate, statusCalls, revoked } = mounted();
+      const expectedMessage =
+        'Deletion is scheduled in account settings, with a code sent by email. Sign in at https://entryway.example/account and open Account, then "Account status and deletion". To deactivate only, leave out deleteAfter';
+      await assert.rejects(
+        deactivate({ auth, body: { deleteAfter } }, account),
+        (error) =>
+          error.status === 400 &&
+          error.error === "InvalidRequest" &&
+          error.message === expectedMessage,
+      );
+      assert.deepEqual(statusCalls, []);
+      assert.deepEqual(revoked, []);
 
-    await deactivate({ auth, body: {} }, account);
-    assert.deepEqual(statusCalls, [
-      { did: account.did, status: "deactivated", deleteAfter: undefined },
-    ]);
-    assert.deepEqual(revoked, [account.did]);
-  }
+      await deactivate({ auth, body: {} }, account);
+      assert.deepEqual(statusCalls, [
+        { did: account.did, status: "deactivated", deleteAfter: undefined },
+      ]);
+      assert.deepEqual(revoked, [account.did]);
+    }
 });
 
 test("a retained-source deactivation is refused when the former key stopped applying before the write", async () => {
@@ -76,12 +87,4 @@ test("a retained-source deactivation is refused when the former key stopped appl
     assert.deepEqual(statusCalls, []);
     assert.deepEqual(revoked, []);
   }
-});
-
-test("an account's own credential may still schedule deletion on deactivation", async () => {
-  const { deactivate, statusCalls } = mounted();
-  await deactivate({ auth: {}, body: { deleteAfter: past } }, account);
-  assert.deepEqual(statusCalls, [
-    { did: account.did, status: "deactivated", deleteAfter: past },
-  ]);
 });

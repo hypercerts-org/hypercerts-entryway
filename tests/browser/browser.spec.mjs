@@ -670,6 +670,55 @@ test("handle update, deactivate, reactivate, revoke and delete use a disposable 
   expect(revoked.ok()).toBe(false);
   await openAccountView(page, "Account");
   await openAccountSection(page, "Account status and deletion");
+  // Deleting later asks for a mailed code before it deactivates anything.
+  const scheduleSince = Date.now();
+  await page.getByLabel("Delete the account in").selectOption("30");
+  await page
+    .getByLabel("Type your handle to schedule the deletion")
+    .fill(updated);
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Confirm scheduled deletion" }),
+  ).toBeVisible();
+  const scheduleMail = await waitForMailpitCode({
+    recipient: disposable.email,
+    since: scheduleSince,
+  });
+  await page
+    .getByLabel("Deletion code")
+    .fill(scheduleMail.code === "00000000" ? "11111111" : "00000000");
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(page.locator("#deletion-error")).toBeVisible();
+  await page.getByLabel("Deletion code").fill(scheduleMail.code);
+  await page
+    .getByRole("button", { name: "Schedule deletion", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Deletion scheduled" }),
+  ).toBeVisible();
+  const scheduledFor = await page
+    .locator("p", { hasText: "will be deleted after" })
+    .locator("strong")
+    .innerText();
+  await page.getByRole("link", { name: "Open account settings" }).click();
+  await openAccountSection(page, "Account status and deletion");
+  await expect(page.locator("main")).toContainText("Status: deactivated");
+  await expect(page.locator("#lifecycle")).toContainText(
+    `This account will be deleted after ${scheduledFor}`,
+  );
+  await page
+    .getByRole("link", { name: "Reactivate account", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Reactivate account", exact: true })
+    .click();
+  await expect(page.locator("main")).toContainText("Status: active");
+  await expect(page.locator("main")).not.toContainText("will be deleted after");
+  await openAccountSection(page, "Account status and deletion");
   await page
     .getByLabel("Type your handle to delete this test account")
     .fill(updated);
@@ -687,6 +736,7 @@ test("handle update, deactivate, reactivate, revoke and delete use a disposable 
   const { code } = await waitForMailpitCode({
     recipient: disposable.email,
     since: deletionSince,
+    excludeIds: [scheduleMail.messageId],
   });
   expect(await page.content()).not.toContain(`${challengeId}.${code}`);
   await page.getByLabel("Deletion code").fill(code);

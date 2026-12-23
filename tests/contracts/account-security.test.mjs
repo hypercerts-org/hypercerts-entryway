@@ -4054,6 +4054,7 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
     accounts: f.accounts,
     security: f.security,
     protocolOperations: { checkAccountStatus: async () => ({}) },
+    config: f.config,
     ...routing,
   });
   // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
@@ -4212,7 +4213,7 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
   assert.equal(missingTokenRes.status, 400);
   assert.equal(missingTokenRes.json.error, "TokenRequired");
 
-  // 5. A PDS-forwarded deactivation never carries a scheduled deletion.
+  // 5. No credential schedules a deletion through deactivation.
   const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
   const confirmedServiceToken = await createServiceJwt({
     iss: confirmedDid,
@@ -4220,19 +4221,18 @@ test("HTTP createProtocolRouting + mountAccountSettingsXrpc sends an unconfirmed
     lxm: "com.atproto.server.deactivateAccount",
     keypair: keypairs.get(confirmedDid),
   });
-  assert.deepEqual(
-    await postXrpc("server.deactivateAccount", confirmedServiceToken, {
-      deleteAfter,
-    }),
-    {
-      status: 400,
-      json: {
-        error: "InvalidRequest",
-        message:
-          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
-      },
+  const refused = {
+    status: 400,
+    json: {
+      error: "InvalidRequest",
+      message: `Deletion is scheduled in account settings, with a code sent by email. Sign in at ${new URL("/account", f.config.issuer).href} and open Account, then "Account status and deletion". To deactivate only, leave out deleteAfter`,
     },
-  );
+  };
+  for (const token of [confirmedServiceToken, confirmedSession.accessJwt])
+    assert.deepEqual(
+      await postXrpc("server.deactivateAccount", token, { deleteAfter }),
+      refused,
+    );
   assert.equal((await f.accounts.get(confirmedDid)).status, "active");
 });
 

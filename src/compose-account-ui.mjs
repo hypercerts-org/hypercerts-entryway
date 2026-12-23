@@ -22,6 +22,7 @@ import {
   renderAppPasswordForm,
 } from "#entryway-ssr/connected-apps";
 import { createDeletionActions } from "./features/account-deletion/actions.mjs";
+import { DELETION_DELAYS } from "./features/account-deletion/schedule-deletion.mjs";
 import { renderLifecyclePanel } from "#entryway-ssr/account-deletion";
 import { createMigrationActions } from "./features/pds-migration/actions.mjs";
 import { renderMigrationPanel } from "#entryway-ssr/pds-migration";
@@ -67,8 +68,13 @@ export function mountAccountUi(context) {
       renderHandleForm({ csrf, did: accountContext.did, handle: a.handle })
         .body,
     renderLifecycle: ({ csrf, a, accountContext }) =>
-      renderLifecyclePanel({ csrf, did: accountContext.did, status: a.status })
-        .body,
+      renderLifecyclePanel({
+        csrf,
+        did: accountContext.did,
+        status: a.status,
+        deleteAfter: a.deleteAfter,
+        delays: DELETION_DELAYS,
+      }).body,
     renderMigration: ({
       csrf,
       accountContext,
@@ -113,6 +119,8 @@ export function mountAccountUi(context) {
   console.mountActions(createDeletionActions(dependencies), {
     delete: "&view=account#lifecycle",
     "delete-confirm": "&view=account#lifecycle",
+    "delete-later": "&view=account#lifecycle",
+    "delete-later-confirm": "&view=account#lifecycle",
   });
   console.mountActions(createMigrationActions(dependencies), {
     "migration-confirm": "&view=account#migration",

@@ -46,6 +46,7 @@ const purposeLabels: Record<string, string> = {
   "recovery-new-email": "confirm your recovered email",
   "recovery-set-email": "set your account email",
   "account-delete": "confirm account deletion",
+  "account-delete-later": "schedule the deletion of your account",
   reconfirm: "confirm it's you",
 };
 
