@@ -570,6 +570,72 @@ test("an outage leaves the account pending with a code, and a restart finishes i
   assert.equal(f.directory.length(did), 2);
 });
 
+test("a 412 directory rejection backs off that account without pausing the rest of the batch", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const first = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  const second = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  const [rejected, accepted] = [first, second].sort(
+    (a, b) => Number(a > b) - Number(a < b),
+  );
+  await f.importAccounts([first, second]);
+  let rejectedSends = 0;
+  const { rotations, rotate } = f.rotatorFor("worker-1", {
+    async send(did, op) {
+      if (did === rejected) {
+        rejectedSends++;
+        throw new plc.PlcClientError(
+          412,
+          { message: "DID not registered" },
+          "Request failed with status code 412",
+        );
+      }
+      await f.directory.send(did, op);
+    },
+  });
+  await setKey(rotations, pds);
+  await rotate();
+  assert.equal(rejectedSends, 1);
+  const items = await f.items();
+  assert.equal(items[rejected].state, "pending");
+  assert.equal(items[rejected].last_error, "PlcRejected");
+  assert.ok(items[rejected].next_attempt_at > f.now);
+  assert.equal(f.directory.length(rejected), 1);
+  assert.equal(items[accepted].state, "verified");
+  assert.equal(f.directory.length(accepted), 2);
+});
+
+test("a 412 stale-predecessor rejection still verifies when the rotation already landed", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const did = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  await f.importAccounts([did]);
+  let sends = 0;
+  const { rotations, rotate } = f.rotatorFor("worker-1", {
+    async send(account, operation) {
+      sends++;
+      await f.directory.send(account, operation);
+      throw new plc.PlcClientError(
+        412,
+        { message: "If-Match does not match the most recent operation" },
+        "Request failed with status code 412",
+      );
+    },
+  });
+  await setKey(rotations, pds);
+  await rotate();
+  assert.equal(sends, 1);
+  assert.equal((await f.items())[did].state, "verified");
+  assert.equal(f.directory.length(did), 2);
+  assert.equal((await rotations.status(HOST)).state, "complete");
+});
+
 test("two workers at once add exactly one operation to each account", async (t) => {
   const f = await openFixture(t);
   const pds = await newKey();

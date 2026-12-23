@@ -329,6 +329,65 @@ for (const mode of ["normal", "lost-applied", "lost-unapplied"]) {
   });
 }
 
+async function admitHandoffWith412(t, publicationMode) {
+  const f = await fixture(t);
+  const prepared = await f.prepare();
+  const operation = await plc.signOperation(prepared.handoff, f.source);
+  f.setPublicationMode(publicationMode);
+  const input = {
+    operationId: prepared.operationId,
+    method: incomingHandoffMethod,
+    body: { operation },
+    presentation: await f.credential(),
+    arrivalCode: prepared.arrivalCode,
+  };
+  await assert.rejects(f.composed.admitIncoming(f.request, input), (error) => {
+    assert.ok(error instanceof plc.PlcClientError);
+    assert.equal(error.status, 412);
+    return true;
+  });
+  return { f, prepared };
+}
+
+test("authenticated handoff 412 precondition failure stays pending until recovery", async (t) => {
+  const { f, prepared } = await admitHandoffWith412(t, "precondition-failed");
+  await assert.rejects(
+    f.composed.continueHandoff(f.request, prepared.operationId),
+    { code: "OperationRecoveryRequired" },
+  );
+  assert.ok(await f.ownership.pendingExternal(`arrival:${f.did}`));
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+test("authenticated handoff stale-head 412 followed by an overtaking source change releases on resume", async (t) => {
+  const { f, prepared } = await admitHandoffWith412(t, "stale-predecessor");
+  const overtaking = await plc.signOperation(
+    {
+      ...prepared.handoff,
+      rotationKeys: f.predecessor.rotationKeys,
+      alsoKnownAs: ["at://overtaken.example.test"],
+    },
+    f.source,
+  );
+  f.audit.push({
+    did: f.did,
+    operation: overtaking,
+    cid: String(await cidForCbor(overtaking)),
+    nullified: false,
+    createdAt: new Date().toISOString(),
+  });
+  await assert.rejects(
+    f.composed.continueHandoff(f.request, prepared.operationId),
+    { code: "IdentityConflict" },
+  );
+  assert.equal(
+    await f.arrivals.readArrival(prepared.operationId, f.principal.userId),
+    null,
+  );
+  assert.equal(await f.ownership.pendingExternal(`arrival:${f.did}`), null);
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
 test("unresolved accepted handoff stays pending after a signed destination key cutover before canonical settlement", async (t) => {
   const f = await fixture(t);
   const prepared = await f.prepare();

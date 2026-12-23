@@ -7,12 +7,13 @@ const AUDIT_TIMEOUT_MS = 15_000;
 /** The stock PDS's default deadline for the same read. */
 const DOCUMENT_TIMEOUT_MS = 3_000;
 
-/** The library sets no deadline, so a silent directory would hold its caller. */
-async function readDirectory(url: string, timeoutMs: number): Promise<unknown> {
+/** One directory exchange in the pinned client's error shape: a failure with
+ * no response is status 500 with no data, as its Axios mapping reports. */
+async function exchange(url: string, init: RequestInit): Promise<unknown> {
   let response: Response;
   let data: unknown;
   try {
-    response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetch(url, init);
     const body = await response.text();
     try {
       data = JSON.parse(body);
@@ -35,6 +36,17 @@ async function readDirectory(url: string, timeoutMs: number): Promise<unknown> {
   return data;
 }
 
+/** The library sets no deadline, so a silent directory would hold its caller. */
+const readDirectory = (url: string, timeoutMs: number): Promise<unknown> =>
+  exchange(url, { signal: AbortSignal.timeout(timeoutMs) });
+
+/** The operation decides: only one that names a predecessor updates an
+ * existing identifier. A creation must never carry the precondition. */
+const predecessorCid = (operation: { prev?: unknown }): string | undefined =>
+  typeof operation.prev === "string" && operation.prev !== ""
+    ? operation.prev
+    : undefined;
+
 export class CustodyPlcClient extends plc.Client {
   override async getDocument(did: string): Promise<plc.DidDocument> {
     const data = await readDirectory(
@@ -55,6 +67,24 @@ export class CustodyPlcClient extends plc.Client {
       `${this.url}/${encodeURIComponent(did)}/log/audit`,
       AUDIT_TIMEOUT_MS,
     )) as plc.ExportedOp[];
+  }
+
+  /** Matches `@did-plc/lib` 1.0.0 / `@atproto/pds` 0.7.1: `If-Match: "<prev>"`
+   * marks the request as an update, as the reference PDS does, and rejects
+   * with HTTP 412 when the DID is missing or its head moved. */
+  override async sendOperation(
+    did: string,
+    operation: plc.OpOrTombstone,
+  ): Promise<void> {
+    const prev = predecessorCid(operation);
+    await exchange(this.postOpUrl(did), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(prev !== undefined ? { "if-match": `"${prev}"` } : {}),
+      },
+      body: JSON.stringify(operation),
+    });
   }
 }
 

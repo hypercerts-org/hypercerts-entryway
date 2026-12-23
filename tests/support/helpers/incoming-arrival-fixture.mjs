@@ -511,6 +511,18 @@ export async function fixture(
         publicationAttempts.push(structuredClone(operation));
         if (publicationMode === "lost-unapplied")
           throw new Error("response lost");
+        if (publicationMode === "precondition-failed")
+          throw new plc.PlcClientError(
+            412,
+            { message: "DID not registered" },
+            "Request failed with status code 412",
+          );
+        if (publicationMode === "stale-predecessor")
+          throw new plc.PlcClientError(
+            412,
+            { message: "If-Match does not match the most recent operation" },
+            "Request failed with status code 412",
+          );
         audit.push({
           did,
           cid: String(await cidForCbor(operation)),
