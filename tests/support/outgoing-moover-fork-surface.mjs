@@ -179,7 +179,7 @@ export const forkSurface = deepFreeze({
       pathname: "/oauth/par",
       provenance: [
         at("oauth-client", "dist/oauth-client.js", "106-108"),
-        at("oauth-provider", "dist/request/request-manager.js", "102-108"),
+        at("oauth-provider", "dist/request/request-manager.js", "105-109"),
       ],
     },
     {
@@ -438,9 +438,8 @@ export const forkSurface = deepFreeze({
         answerProvenance: listSpacesAnswer,
       },
       // The same request as `targetPost` below, with other credentials: the
-      // destination session the fork opened with the new account's password.
-      // The source session is DPoP-bound, so a request without a proof cannot
-      // be using it.
+      // destination session the fork opened with the new account's password,
+      // a bearer token the managed PDS was never sent.
       targetPost: {
         origin: "target",
         method: "POST",

@@ -406,16 +406,6 @@ test("the UI contract names the two controls that are never pressed, and no driv
   );
 });
 
-test("the review step has no Spaces warning for an account without Spaces", () => {
-  const warning = forkSurface.ui.reviewStepSpacesWarning;
-  assert.equal(warning.rendered, false);
-  assertProvenance(warning.provenance, "reviewStepSpacesWarning");
-  assert.equal(
-    forkSurface.ui.wizard.spacesLeftBehind.selector,
-    "#spaces-left-behind",
-  );
-});
-
 test("a2Risks name the plan's A2 hazards", () => {
   assert.deepEqual(
     forkSurface.a2Risks.map((risk) => risk.id),

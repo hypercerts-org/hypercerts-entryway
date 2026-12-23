@@ -272,7 +272,7 @@ export function sessionsLeg(records, identity) {
 // Zero move, one step token per bucket, in the order of the old accounting.
 // Every bucket count is computed before any rule runs.
 //
-// The three Spaces kinds belong to no bucket here: a run whose closing stage
+// The Spaces kinds belong to no bucket here: a run whose closing stage
 // judges them with `spacesLeg` on the same snapshot says so with
 // `spacesJudgedByRun`. Without it any Spaces request is refused, so a caller
 // no rule admits them for (the departure, the control) fails closed.
@@ -428,6 +428,8 @@ export function refreshLeg(records, runtime, resumeSeq) {
     assert.ok(grant.record.facts.proof === true);
     reach("await-refresh-subject");
     assert.equal(grant.record.facts.tokenSub, runtime.did);
+    reach("await-refresh-spaces-scope");
+    assert.equal(grant.record.facts.spacesGranted, true);
     reach("await-refresh-no-code-grant");
     assert.ok(
       !tokens.some(
@@ -500,19 +502,15 @@ export function resourceNonceLeg(records) {
 // every document load with a session sent exactly one logical managed read
 // (the admission lets a read follow only its own load's answered post, so one
 // read per load also means one post per load), and the destination probe was
-// sent once (or, under D-CR-2 outward departure with
-// `allowTransferDestinationProbe` / `transferStartSeq`, once before transfer
-// plus at most one refused unauthenticated destination probe inside transfer).
+// sent once (or, under D-CR-2 outward departure with `transferStartSeq`, once
+// before transfer plus at most one refused destination probe inside transfer,
+// with the new account's session).
 // A failed admission names its rule as the step. The counts are taken from the
 // records, with a nonce challenge that precedes a read folded into that read.
 export function spacesLeg(
   records,
   destinationMarks,
-  {
-    allowTransferDestinationProbe = false,
-    transferStartSeq = null,
-    transferEndSeq = null,
-  } = {},
+  { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
   const counts = {
@@ -524,7 +522,6 @@ export function spacesLeg(
   };
   return runLeg(counts, (reach) => {
     const admission = evaluateSpacesAdmission(records, destinationMarks, {
-      allowTransferDestinationProbe,
       transferStartSeq,
       transferEndSeq,
     });
@@ -543,10 +540,6 @@ export function spacesLeg(
       assert.ok(
         admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
       );
-    } else if (allowTransferDestinationProbe) {
-      assert.ok(
-        admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
-      );
     } else {
       assert.equal(admission.counts.targetPosts, 1);
     }
@@ -555,11 +548,11 @@ export function spacesLeg(
 
 // D-CR-2 operation filter for outward departure (`onlyOperations`): verifies
 // that every recorded Spaces request satisfies `evaluateSpacesAdmission`
-// (A0' rules plus at most one refused unauthenticated destination probe inside
-// transfer), and then strips ONLY the recorder-verified `space-managed-post`
-// and `space-target-post` attempts from `attempts` so `matchDepartureAttempts`
-// still accounts for every remaining operation write. Refuses any extra,
-// credentialed, wrong-body, wrong-status, or unexpected Spaces call.
+// (A0' rules plus what the surface lists under `perTransfer`), and then strips
+// ONLY the recorder-verified `space-managed-post` and `space-target-post`
+// attempts from `attempts` so `matchDepartureAttempts` still accounts for
+// every remaining operation write. Refuses any extra, wrong-session,
+// wrong-body, wrong-status, or unexpected Spaces call.
 const admittedSpacesPostKinds = new Set([
   "space-managed-post",
   "space-target-post",
@@ -587,7 +580,6 @@ export function admitDepartureSpacesOperations(
   { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   const admission = evaluateSpacesAdmission(records, destinationMarks, {
-    allowTransferDestinationProbe: transferStartSeq !== null,
     transferStartSeq,
     transferEndSeq,
   });

@@ -1633,6 +1633,19 @@ rowC4b(
   refreshCounts(0, 0),
 );
 rowC4b(
+  "refresh-without-the-space-permission",
+  "new: a refresh grant that lost the Space permission fails",
+  "refresh",
+  refreshRun((ex) =>
+    emitCodeExchange(ex, {
+      grant: "refresh_token",
+      body: JSON.stringify({ sub: did, scope: "atproto" }),
+    }),
+  ),
+  fail("await-refresh-spaces-scope"),
+  refreshCounts(1, 0),
+);
+rowC4b(
   "refresh-for-another-subject",
   "new: a 200 refresh grant for another sub fails",
   "refresh",
@@ -1895,6 +1908,14 @@ const listForMove = (ex, answer = {}) =>
     body: noSpaces,
     ...answer,
   });
+spaceRule("space-managed-read-credentials", (ex, recorder) =>
+  sessionLoad(ex, recorder, { read: { headers: {} } }),
+);
+spaceRule("space-managed-list-credentials", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  markTransfer(recorder);
+  listForMove(ex, { headers: {} });
+});
 spaceRule("space-managed-list-outside-transfer", (ex, recorder) => {
   sessionLoad(ex, recorder, { target: {} });
   listForMove(ex);
@@ -2316,6 +2337,7 @@ test("the C4b rows cover every step token a new leg can fail at", () => {
     "await-refresh-dpop-header",
     "await-refresh-leg",
     "await-refresh-no-code-grant",
+    "await-refresh-spaces-scope",
     "await-refresh-subject",
     "await-resource-nonce-count",
     "await-resource-nonce-header",
@@ -2738,7 +2760,7 @@ async function recordDepartureTransfer({
     body: '{"error":"InvalidRequest"}',
   });
   get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=1`, {
-    headers: proof,
+    headers: authorized,
     status: 200,
     body: noSpaces,
   });

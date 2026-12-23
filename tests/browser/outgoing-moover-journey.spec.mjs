@@ -294,8 +294,8 @@ async function fillWizard(page, traffic, destination, destIdentity) {
   });
   const review = page.locator(wizard.reviewForm.selector);
   await review.locator(wizard.confirmation.selector).check();
-  // The managed PDS says the fixture has no Spaces, so the page must not warn
-  // about leaving any behind.
+  // With no Spaces on the account (the admission rules check the answer), the
+  // page must not ask to leave any behind.
   assert.equal(await page.locator(wizard.spacesLeftBehind.selector).count(), 0);
   return review.getByRole(wizard.moveSubmit.role, {
     name: `${wizard.moveSubmit.namePrefix}${new URL(destination).hostname}`,
@@ -1022,7 +1022,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     await setField(signing.locator("#plc-token"), proof);
     traffic.beginSigning();
     // The fork shows its "turn off your old account" form until this request
-    // is answered, so only the answer says whether the form is needed.
+    // is answered, so the answer is awaited rather than the page's text.
     const deactivation = page.waitForResponse(
       (response) =>
         response.request().method() === "POST" &&
@@ -1067,36 +1067,19 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       [source, "identity.signPlcOperation"],
       [destination, "identity.submitPlcOperation"],
       [destination, "server.activateAccount"],
+      [source, "server.deactivateAccount"],
     ];
-    const outcome = page.locator("#deactivate-old");
-    await outcome.waitFor({ timeout: 30_000 });
-    const fallback = outcome.locator("#turn-off-form");
-    const usedPasswordFallback = !(await deactivation).ok();
-    if (usedPasswordFallback) {
-      cutoverOperations.push([
-        source,
-        "server.deactivateAccount",
-        "auth-refusal",
-      ]);
-      assert.equal(await repoStatus(source, did), "active");
-      assert.equal(await repoStatus(destination, did), "active");
-      await verifyMove();
-      assert.equal(
-        await fallback.locator("#turn-off-handle").inputValue(),
-        did,
-      );
-      await setField(fallback.locator("#turn-off-password"), sourcePassword);
-      await traffic.onlyOperations(cutoverOperations);
-      await fallback
-        .getByRole("button", { name: "Turn off my old account", exact: true })
-        .click();
-    }
-    cutoverOperations.push([source, "server.deactivateAccount"]);
-    await outcome.getByText("is now deactivated", { exact: false }).waitFor();
+    // The user approved this permission, so the old account must be turned off
+    // without asking for its password.
+    assert.equal((await deactivation).status(), 200);
+    await page
+      .locator("#deactivate-old")
+      .getByText("is now deactivated", { exact: false })
+      .waitFor({ timeout: 30_000 });
     await traffic.onlyOperations(cutoverOperations);
     assert.equal(await repoStatus(source, did), "deactivated");
     note(
-      `stage=single-fork-plc-submit-and-cutover status=passed source-deactivation=${usedPasswordFallback ? "ui-password" : "ui-oauth"}`,
+      "stage=single-fork-plc-submit-and-cutover status=passed source-deactivation=ui-oauth",
     );
 
     stage = "destination-access-and-source-observation";

@@ -662,6 +662,7 @@ test("bodies and headers are read only inside the arrival handler, and nothing e
 // as one fork document load after another.
 const listSpaces = "/xrpc/com.atproto.space.listSpaces";
 const noSpaces = '{"spaces":[]}';
+const sourceSession = { ...proof, authorization: "DPoP source-token" };
 const sessionBody = JSON.stringify(identity);
 
 async function replay(build) {
@@ -706,13 +707,15 @@ async function replay(build) {
       status = 200,
       nonce = false,
       discarded = false,
+      headers = sourceSession,
+      body = noSpaces,
     } = {}) {
       exchanges.emitResponse(
         exchanges.emitRequest(
           `${runtime.managed}${listSpaces}${query}`,
           "GET",
           "",
-          proof,
+          headers,
         ),
         nonce
           ? {
@@ -726,7 +729,7 @@ async function replay(build) {
                 }),
               },
             }
-          : { status, body: noSpaces },
+          : { status, body },
       );
     },
     // Two reads in flight at once: the 200 is not the retry of the 401.
@@ -736,7 +739,7 @@ async function replay(build) {
           `${runtime.managed}${listSpaces}?limit=1`,
           "GET",
           "",
-          proof,
+          sourceSession,
         );
       const first = read();
       const second = read();
@@ -878,6 +881,30 @@ const failing = [
       api.session();
       api.managedPost();
       api.managedRead({ status: 403 });
+    },
+  ],
+  ...[
+    ["no credentials", {}],
+    ["no DPoP proof", { authorization: "DPoP source-token" }],
+    ["no Authorization header", proof],
+  ].map(([label, headers]) => [
+    `an answered read with ${label}`,
+    "space-managed-read-credentials",
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead({ headers });
+    },
+  ]),
+  [
+    "a read that lists a Space",
+    "space-managed-read-answer",
+    (api) => {
+      api.load();
+      api.session();
+      api.managedPost();
+      api.managedRead({ body: '{"spaces":[{"space":"at:space/x"}]}' });
     },
   ],
   [
@@ -1147,7 +1174,7 @@ test("D-CR-2 admits one refused destination probe inside transfer and rejects ex
             `${runtime.managed}${listSpaces}?limit=1`,
             "GET",
             "",
-            proof,
+            sourceSession,
           ),
           { status: 200, body: noSpaces },
         ),
@@ -1219,22 +1246,6 @@ test("D-CR-2 admits one refused destination probe inside transfer and rejects ex
       targetPosts: 2,
     },
   });
-
-  // Admitted via allowTransferDestinationProbe without transferStartSeq as well.
-  const admittedFlag = await runScenario(
-    (api) => {
-      api.load();
-      api.session();
-      api.managedPost();
-      api.managedRead();
-      api.chooseDestination();
-      api.targetPost();
-      api.targetPost();
-    },
-    { allowTransferDestinationProbe: true },
-  );
-  assert.equal(admittedFlag.ok, true);
-  assert.equal(admittedFlag.counts.targetPosts, 2);
 
   // Admitted: 0 in-transfer probes (only the pre-transfer wizard probe).
   const zeroTransferProbe = await runScenario(
@@ -1337,8 +1348,19 @@ test("D-CR-2 admits one refused destination probe inside transfer and rejects ex
     [
       "with the source session",
       "space-target-post-credentials",
+      (api) => api.targetPost({ headers: sourceSession }),
+    ],
+    [
+      "with the source token and no proof",
+      "space-target-post-credentials",
       (api) =>
-        api.targetPost({ headers: { authorization: "DPoP t", dpop: "p" } }),
+        api.targetPost({ headers: { authorization: "DPoP source-token" } }),
+    ],
+    [
+      "with the source token as a bearer token",
+      "space-target-post-credentials",
+      (api) =>
+        api.targetPost({ headers: { authorization: "Bearer source-token" } }),
     ],
     [
       "non-empty body",

@@ -177,6 +177,10 @@ function begin(start) {
 }
 
 const present = (read) => (read.ok ? Boolean(read.value) : null);
+const credentials = (read) => {
+  const [scheme = "", token = ""] = (read.value ?? "").split(" ");
+  return { scheme: scheme.toLowerCase(), token };
+};
 
 function parsed(read) {
   if (!read.ok || typeof read.value !== "string") return null;
@@ -201,7 +205,10 @@ function deepFreeze(value) {
 // unload the document that received the response. Resolves to the facts of
 // the response and never rejects; a read that does not finish within the
 // budget leaves its facts unread, which fails the leg that needs them.
-function captureArrival(response, record, budgetMs) {
+//
+// `sourceTokens` collects the tokens the managed PDS was sent, in memory only,
+// so that a request to the move target can be told not to carry one of them.
+function captureArrival(response, record, budgetMs, sourceTokens) {
   const request = response.request();
   const status = response.status();
   const rejected = rejectionStatuses.includes(status);
@@ -215,6 +222,11 @@ function captureArrival(response, record, budgetMs) {
     record.role === "managed" &&
     record.pathname === `${xrpcPrefix}com.atproto.server.getSession` &&
     status === 200;
+  const spacesListed =
+    (record.kind === "space-managed-read" ||
+      record.kind === "space-managed-list") &&
+    status === 200;
+  const destinationProbe = record.kind === "space-target-post";
   const reads = {
     proof: begin(() => request.headerValue("dpop")),
     authorization: begin(() => request.headerValue("authorization")),
@@ -223,7 +235,7 @@ function captureArrival(response, record, budgetMs) {
       ? begin(() => response.headerValue("www-authenticate"))
       : null,
     body:
-      rejected || tokenGrant || sessionRead
+      rejected || tokenGrant || sessionRead || spacesListed
         ? begin(() => response.text())
         : null,
   };
@@ -242,6 +254,8 @@ function captureArrival(response, record, budgetMs) {
     }),
     ...(tokenGrant && { tokenSub: null, spacesGranted: false }),
     ...(sessionRead && { session: null }),
+    ...(spacesListed && { noSpaces: false }),
+    ...(destinationProbe && { destinationSession: false }),
   };
   const names = Object.keys(reads);
   const classified = Promise.all(names.map((name) => reads[name])).then(
@@ -274,6 +288,14 @@ function captureArrival(response, record, budgetMs) {
           typeof body?.did === "string" && typeof body?.handle === "string"
             ? { did: body.did, handle: body.handle }
             : null;
+      if (spacesListed)
+        facts.noSpaces =
+          Array.isArray(body?.spaces) && body.spaces.length === 0;
+      const { scheme, token } = credentials(read.authorization);
+      if (record.role === "managed" && token) sourceTokens.add(token);
+      if (destinationProbe)
+        facts.destinationSession =
+          scheme === "bearer" && token !== "" && !sourceTokens.has(token);
       return facts;
     },
   );
@@ -308,6 +330,7 @@ export function createTrafficRecorder(
   const byRequest = new Map();
   const arrivals = [];
   const destinationMarks = [];
+  const sourceTokens = new Set();
   let seq = 0;
 
   const onRequest = (request) => {
@@ -361,7 +384,12 @@ export function createTrafficRecorder(
       return;
     }
     arrivals.push(
-      captureArrival(response, record, rejectionReadBudgetMs).then((facts) => {
+      captureArrival(
+        response,
+        record,
+        rejectionReadBudgetMs,
+        sourceTokens,
+      ).then((facts) => {
         record.facts = facts;
       }),
     );
@@ -427,9 +455,11 @@ export const spacesAdmissionRules = Object.freeze([
   "space-managed-post-repeated",
   "space-managed-read-query",
   "space-managed-read-before-post",
+  "space-managed-read-credentials",
   "space-managed-read-answer",
   "space-managed-read-repeated",
   "space-managed-list-outside-transfer",
+  "space-managed-list-credentials",
   "space-managed-list-answer",
   "space-managed-list-repeated",
   "space-target-post-body",
@@ -461,7 +491,7 @@ export const isNonceChallenge = (entry) =>
 
 // Folds each nonce challenge into the retry it belongs to: a read sent after
 // the challenge was answered. Returns the logical reads, or the first request
-// that is a lone challenge or got another answer.
+// that is a lone challenge or was not answered with an empty list.
 function logicalReads(reads, status) {
   const logical = [];
   for (let at = 0; at < reads.length; at += 1) {
@@ -477,18 +507,23 @@ function logicalReads(reads, status) {
         return { logical, offender: read };
       at += 1;
     }
-    if (final.facts?.status !== status) return { logical, offender: final };
+    if (final.facts?.status !== status || final.facts.noSpaces !== true)
+      return { logical, offender: final };
     logical.push(final);
   }
   return { logical, offender: null };
 }
+
+// The managed PDS answers these reads, so each must prove who is asking.
+const sourceSession = ({ facts }) =>
+  facts === null || (facts.proof === true && facts.authorization === true);
 
 // Evaluates D-CR-2 target-probe count limits for one load, updating the
 // cross-load transfer-probe counter. Returns the first offending target entry
 // when a limit is exceeded, or null when the load conforms.
 function checkLoadTargetCounts(
   targets,
-  { allowTransferProbe, transferStartSeq, transferEndSeq, transferTargetPosts },
+  { transferStartSeq, transferEndSeq, transferTargetPosts },
 ) {
   if (transferStartSeq !== null) {
     const preTransfer = targets.filter(
@@ -508,9 +543,10 @@ function checkLoadTargetCounts(
         offender: preTransfer[targetPost.maxPerDestinationUrl],
         transferTargetPosts,
       };
-    if (transferTargetPosts + inTransfer.length > 1)
+    const { maxPerTransfer } = transferTargetPost;
+    if (transferTargetPosts + inTransfer.length > maxPerTransfer)
       return {
-        offender: inTransfer[Math.max(0, 1 - transferTargetPosts)],
+        offender: inTransfer[Math.max(0, maxPerTransfer - transferTargetPosts)],
         transferTargetPosts,
       };
     if (postTransfer.length > 0)
@@ -523,27 +559,6 @@ function checkLoadTargetCounts(
       transferTargetPosts: transferTargetPosts + inTransfer.length,
     };
   }
-  if (allowTransferProbe) {
-    const maxPerLoad = targetPost.maxPerDestinationUrl + 1;
-    if (targets.length > maxPerLoad)
-      return { offender: targets[maxPerLoad], transferTargetPosts };
-    if (targets.length > targetPost.maxPerDestinationUrl) {
-      const extra = targets.length - targetPost.maxPerDestinationUrl;
-      if (transferTargetPosts + extra > 1)
-        return {
-          offender:
-            targets[
-              targetPost.maxPerDestinationUrl + (1 - transferTargetPosts)
-            ],
-          transferTargetPosts,
-        };
-      return {
-        offender: null,
-        transferTargetPosts: transferTargetPosts + extra,
-      };
-    }
-    return { offender: null, transferTargetPosts };
-  }
   if (targets.length > targetPost.maxPerDestinationUrl)
     return {
       offender: targets[targetPost.maxPerDestinationUrl],
@@ -555,11 +570,7 @@ function checkLoadTargetCounts(
 export function evaluateSpacesAdmission(
   records,
   destinationMarks = [],
-  {
-    allowTransferDestinationProbe = false,
-    transferStartSeq = null,
-    transferEndSeq = null,
-  } = {},
+  { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   if (transferStartSeq !== null)
     assert.ok(
@@ -576,8 +587,6 @@ export function evaluateSpacesAdmission(
       "transferEndSeq requires transferStartSeq and must not precede it",
     );
   }
-  const allowTransferProbe =
-    allowTransferDestinationProbe || transferStartSeq !== null;
   const inTransfer = ({ seq }) =>
     transferStartSeq !== null &&
     seq >= transferStartSeq &&
@@ -663,6 +672,8 @@ export function evaluateSpacesAdmission(
         read.seq < answeredPost.answeredSeq
       )
         return fail("space-managed-read-before-post", read);
+      if (!sourceSession(read))
+        return fail("space-managed-read-credentials", read);
     }
     const { logical, offender } = logicalReads(
       reads,
@@ -678,6 +689,8 @@ export function evaluateSpacesAdmission(
 
     const outside = lists.find((list) => !inTransfer(list));
     if (outside) return fail("space-managed-list-outside-transfer", outside);
+    const unproven = lists.find((list) => !sourceSession(list));
+    if (unproven) return fail("space-managed-list-credentials", unproven);
     const listed = logicalReads(lists, managedList.answer.status);
     if (listed.offender !== null)
       return fail("space-managed-list-answer", listed.offender);
@@ -692,15 +705,12 @@ export function evaluateSpacesAdmission(
       // A response-less probe has no facts: it is not an admitted answer.
       if (target.facts === null)
         return fail("space-target-post-answer", target);
-      // No probe carries a DPoP proof, so none uses the source session. Only
-      // the one inside the transfer is signed in, to the new account.
-      const signedIn =
-        inTransfer(target) &&
-        transferTargetPost.credentials === "destination-session";
-      if (
-        target.facts.proof !== false ||
-        target.facts.authorization !== signedIn
-      )
+      // The one inside the transfer is signed in to the new account; any
+      // other carries no credentials. None may hand over the source session.
+      const allowed = inTransfer(target)
+        ? target.facts.destinationSession
+        : target.facts.authorization === false;
+      if (target.facts.proof !== false || !allowed)
         return fail("space-target-post-credentials", target);
       if (
         target.facts.status !== targetPost.answer.status ||
@@ -709,7 +719,6 @@ export function evaluateSpacesAdmission(
         return fail("space-target-post-answer", target);
     }
     const targetCheck = checkLoadTargetCounts(targets, {
-      allowTransferProbe,
       transferStartSeq,
       transferEndSeq,
       transferTargetPosts,
