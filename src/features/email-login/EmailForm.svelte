@@ -73,3 +73,4 @@
     Sign in with Atmosphere
   </Button>
 {/if}
+<a href="/recover" class="recovery-link">Can't sign in?</a>

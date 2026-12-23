@@ -1318,6 +1318,19 @@ async function verifyCarol({ browser, config, hostsMeta, seed }) {
 
 async function verifyDave({ browser, config, hostsMeta, seed }) {
   const { dave, runTag } = seed;
+  const sessionRes = await xrpcCall(
+    config.issuer,
+    "com.atproto.server.createSession",
+    {
+      method: "POST",
+      body: { identifier: dave.handle, password: dave.password },
+    },
+  );
+  assert.equal(sessionRes.status, 200);
+  assert.equal(sessionRes.body.did, dave.did);
+  assert.equal(sessionRes.body.emailConfirmed, false);
+
+  const verifiedEmail = "dave-verified@example.test";
   const repairContext = await browser.newContext({ ignoreHTTPSErrors: false });
   try {
     const page = await repairContext.newPage();
@@ -1338,60 +1351,61 @@ async function verifyDave({ browser, config, hostsMeta, seed }) {
     await page
       .getByRole("heading", { name: "Account requires repair" })
       .waitFor();
+    assert.equal(countAccountBindings(dave.did), 0);
+
+    // A main-password session token, which apps give to their PDS, cannot
+    // change an unconfirmed email; the refusal names the page that can.
+    const formUrl = new URL("/recover/email", config.issuer).href;
+    for (const { method, body } of [
+      { method: "requestEmailUpdate", body: undefined },
+      { method: "updateEmail", body: { email: verifiedEmail } },
+    ]) {
+      const refused = await xrpcCall(
+        config.issuer,
+        `com.atproto.server.${method}`,
+        { method: "POST", token: sessionRes.body.accessJwt, body },
+      );
+      assert.equal(refused.status, 400, `${method}: ${refused.status}`);
+      assert.equal(refused.body.error, "InvalidRequest");
+      assert.ok(
+        refused.body.message.includes(formUrl),
+        `${method} message: ${refused.body.message}`,
+      );
+    }
+    const unchanged = await xrpcCall(
+      config.issuer,
+      "com.atproto.server.getSession",
+      { token: sessionRes.body.accessJwt },
+    );
+    assert.equal(unchanged.body.email, dave.email);
+
+    // The repair page leads to the form that does accept the main password.
+    await page.getByRole("link", { name: "Set your account email" }).click();
+    await page.getByLabel("Handle or DID").fill(dave.handle);
+    await page.getByLabel("Main password").fill(`${dave.password}-wrong`);
+    await page.getByLabel("Email address to use").fill(verifiedEmail);
+    await page.getByRole("button", { name: "Send code" }).click();
+    await page.getByRole("alert").waitFor();
+    assert.equal(
+      await page.getByLabel("Handle or DID").inputValue(),
+      dave.handle,
+    );
+
+    const codeSince = Date.now();
+    await page.getByLabel("Main password").fill(dave.password);
+    await page.getByRole("button", { name: "Send code" }).click();
+    await page.getByRole("heading", { name: "Check your email" }).waitFor();
+    const { code } = await waitForMailpitCode({
+      recipient: verifiedEmail,
+      since: codeSince,
+    });
+    assert.ok(code, "Expected the set-email code in Mailpit");
+    await page.getByLabel("Verification code").fill(code);
+    await page.getByRole("button", { name: "Set email" }).click();
+    await page.getByRole("heading", { name: "Account email set" }).waitFor();
   } finally {
     await repairContext.close();
   }
-  assert.equal(countAccountBindings(dave.did), 0);
-
-  const sessionRes = await xrpcCall(
-    config.issuer,
-    "com.atproto.server.createSession",
-    {
-      method: "POST",
-      body: { identifier: dave.handle, password: dave.password },
-    },
-  );
-  assert.equal(sessionRes.status, 200);
-  assert.equal(sessionRes.body.did, dave.did);
-  assert.equal(sessionRes.body.emailConfirmed, false);
-
-  const verifiedEmail = "dave-verified@example.test";
-  const updateSince = Date.now();
-  const updateRes = await xrpcCall(
-    config.issuer,
-    "com.atproto.server.updateEmail",
-    {
-      method: "POST",
-      token: sessionRes.body.accessJwt,
-      body: { email: verifiedEmail },
-    },
-  );
-  assert.equal(
-    updateRes.status,
-    200,
-    `dave updateEmail failed: ${updateRes.status}`,
-  );
-
-  const { token } = await waitForMailpitCode({
-    recipient: verifiedEmail,
-    since: updateSince,
-  });
-  assert.ok(token, "Expected email-new confirmation token in Mailpit");
-
-  const confirmRes = await xrpcCall(
-    config.issuer,
-    "com.atproto.server.confirmEmail",
-    {
-      method: "POST",
-      token: sessionRes.body.accessJwt,
-      body: { email: verifiedEmail, token },
-    },
-  );
-  assert.equal(
-    confirmRes.status,
-    200,
-    `dave confirmEmail failed: ${confirmRes.status}`,
-  );
 
   // An email authority change revokes DID credentials; sign in again.
   const staleSession = await xrpcCall(
@@ -1436,7 +1450,7 @@ async function verifyDave({ browser, config, hostsMeta, seed }) {
     writeText: `dave-repaired-${runTag}`,
   });
   console.log(
-    "verify: dave 409 repair gate, tokenless updateEmail, confirmEmail & OTP unlock passed",
+    "verify: dave 409 repair gate, refused token email change, main-password email form & OTP unlock passed",
   );
 }
 

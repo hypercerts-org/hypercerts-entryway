@@ -52,6 +52,9 @@
   </Button>
 {:else if handle}
   <p class="signup-intro">{intro}</p>
+  <p>
+    Have an account here? <a href="/recover/email">Set your account email</a>
+  </p>
   <form method="post" action="/auth/account" class="signup-form">
     <input type="hidden" name="flow" value={flow} />
     <input type="hidden" name="csrf" value={csrf} />

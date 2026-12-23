@@ -32,6 +32,10 @@
       />
     </label><button type="submit">Send recovery code</button>
   </form>
+  <p>
+    Was your account moved here with an email that is wrong or was never
+    confirmed? <a href="/recover/email">Set your account email</a>
+  </p>
   <a href="/login">Return to sign in</a>
 {:else if step === "verify"}
   <p>

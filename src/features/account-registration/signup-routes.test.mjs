@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
+import { renderSignup } from "#entryway-ssr/account-registration";
 import { mountSignupRoutes } from "../../../dist/src/features/account-registration/signup-routes.mjs";
 import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
 
@@ -703,4 +704,23 @@ test("a random handle under a removed domain is replaced and shown before anythi
     [400],
   );
   assert.match(f.storedHandle, ASSIGNED);
+});
+
+test("the signup page points people who already have an account to the email form", () => {
+  const { body } = renderSignup({
+    flow: "flow",
+    csrf: "csrf",
+    handle: {
+      value: "",
+      placeholder: "you",
+      readonly: false,
+      suffix: ".example.test",
+      hint: "",
+      suggestions: null,
+    },
+  });
+  assert.match(
+    body,
+    /Have an account here\? <a href="\/recover\/email">Set your account email<\/a>/,
+  );
 });

@@ -1302,6 +1302,12 @@ test("an existing unbound account gets a repair page instead of signup", async (
 
   assert.equal(response.statusCode, 409);
   assert.match(response.body, /Account requires repair/);
+  assert.match(response.body, /needs repair before sign-in can continue/);
+  assert.match(
+    response.body,
+    /If your account's email was never confirmed.*<a href="\/recover\/email">Set your account email<\/a>/,
+  );
+  assert.match(response.body, /contact support for help/);
   assert.doesNotMatch(response.body, /Signup form/);
   assert.equal(f.cookies, 0);
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
@@ -1574,6 +1580,12 @@ test("a resumed signup still refuses a mailbox whose account needs repair", asyn
   const repair = await f.resume();
   assert.equal(repair.statusCode, 409);
   assert.match(repair.body, /Account requires repair/);
+  assert.match(repair.body, /needs repair before sign-in can continue/);
+  assert.match(
+    repair.body,
+    /If your account's email was never confirmed.*<a href="\/recover\/email">Set your account email<\/a>/,
+  );
+  assert.match(repair.body, /contact support for help/);
   assert.doesNotMatch(repair.body, /Signup form/);
   assert.equal(f.sent, 0);
 });
