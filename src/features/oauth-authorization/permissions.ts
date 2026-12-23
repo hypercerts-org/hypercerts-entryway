@@ -632,8 +632,37 @@ function mergeRepoCollectionActions(
   }
 }
 
+function blobAcceptTypes(permissions: ScopePermissionsTransition): string[] {
+  if (permissions.hasTransitionGeneric) return ["*/*"];
+  const accepts = new Set<string>();
+  for (const scope of permissions.scopes) {
+    const parsed = BlobPermission.fromString(scope);
+    if (!parsed) continue;
+    for (const mime of parsed.accept) accepts.add(mime);
+  }
+  if (accepts.has("*/*")) return ["*/*"];
+  return Array.from(accepts).sort((a, b) => a.localeCompare(b));
+}
+
+function blobTable(
+  permissions: ScopePermissionsTransition,
+): PermissionTable | undefined {
+  const accepts = blobAcceptTypes(permissions);
+  if (!accepts.length) return undefined;
+  return {
+    head: [text("Data"), text("Allowed file types")],
+    rows: [
+      [
+        cell(text("Blob storage")),
+        cell(text(`Upload files (${accepts.join(", ")})`)),
+      ],
+    ],
+  };
+}
+
 function repoTable(
   permissions: ScopePermissionsTransition,
+  { includeBlob = true }: { includeBlob?: boolean } = {},
 ): { table: PermissionTable; blob: boolean } | undefined {
   const map = new Map<CollectionParam, SpaceWriteCell>();
 
@@ -642,11 +671,7 @@ function repoTable(
     if (parsed) mergeRepoCollectionActions(map, parsed);
   }
 
-  const blobScopes = permissions.hasTransitionGeneric
-    ? [new BlobPermission(["*/*"])]
-    : Array.from(permissions.scopes, (value) =>
-        BlobPermission.fromString(value),
-      ).filter((value): value is BlobPermission => value != null);
+  const hasBlobs = includeBlob && blobAcceptTypes(permissions).length > 0;
 
   if (!map.size) return undefined;
 
@@ -656,7 +681,7 @@ function repoTable(
   );
 
   return {
-    blob: blobScopes.length > 0,
+    blob: hasBlobs,
     table: {
       head: [text("Data"), text("Create"), text("Update"), text("Delete")],
       rows: [
@@ -666,7 +691,7 @@ function repoTable(
           mark(Boolean(starActions?.update || actions.update)),
           mark(Boolean(starActions?.delete || actions.delete)),
         ]),
-        ...(blobScopes.length > 0
+        ...(hasBlobs
           ? [[cell(text("Blob storage")), cell(text("Upload files"), 3)]]
           : []),
       ],
@@ -1153,6 +1178,22 @@ function includedDescription(
   return {};
 }
 
+/**
+ * Tables shown in a permission-set card's details. Blob permissions are
+ * rendered independently of repository collections so upload access and its
+ * allowed file types are never dropped when a set grants no `repo:` scopes.
+ */
+export function includedRowTables(
+  permissions: ScopePermissionsTransition,
+): PermissionTable[] {
+  const repo = repoTable(permissions, { includeBlob: false });
+  return [
+    rpcMethodsTable(permissions),
+    repo?.table,
+    blobTable(permissions),
+  ].filter(defined);
+}
+
 function includedRows(
   includeScopes: readonly (readonly [IncludeScope, string])[],
   permissionSets: PermissionSets | undefined,
@@ -1164,7 +1205,6 @@ function includedRows(
     const permissions = permissionSet
       ? new ScopePermissionsTransition(includeScope.toScopes(permissionSet))
       : undefined;
-    const repo = permissions ? repoTable(permissions) : undefined;
     const row: PermissionRow = {
       icon: includedIcon(nsid),
       title: text(permissionSet?.title ?? nsid),
@@ -1174,9 +1214,7 @@ function includedRows(
       detail: text(
         "The application requests the permissions necessary to perform the following actions on your behalf:",
       ),
-      tables: permissions
-        ? [rpcMethodsTable(permissions), repo?.table].filter(defined)
-        : [],
+      tables: permissions ? includedRowTables(permissions) : [],
       ...(permissions
         ? {
             spaces: spaceDetails(

@@ -4,6 +4,7 @@ import {
   RpcPermission,
   RepoPermission,
   BlobPermission,
+  ScopePermissionsTransition,
 } from "@atproto/oauth-scopes";
 import {
   SPACE_ACCESS_LEVELS,
@@ -12,6 +13,7 @@ import {
   describePermissions,
   hasDangerousPermissions,
   highestSpaceAccessLevel,
+  includedRowTables,
   withoutAccountEmailScopes,
 } from "../../../dist/src/features/oauth-authorization/permissions.js";
 import {
@@ -296,6 +298,40 @@ test("a scope a shown row does not mention is listed under other permissions, no
   );
   assert.deepEqual(cellText(withBlob.rows.at(-1).tables[0]), [
     ["blob:*/*", "Upload media with types */*."],
+  ]);
+});
+
+test("permission-set tables list blob upload access and allowed file types independently of repo scopes", () => {
+  const blobOnly = includedRowTables(
+    new ScopePermissionsTransition("atproto blob:video/mp4 blob:image/png"),
+  );
+  assert.equal(blobOnly.length, 1);
+  assert.deepEqual(
+    blobOnly[0].head.map((heading) => flat(heading)),
+    ["Data", "Allowed file types"],
+  );
+  assert.deepEqual(cellText(blobOnly[0]), [
+    ["Blob storage", "Upload files (image/png, video/mp4)"],
+  ]);
+
+  const mixed = includedRowTables(
+    new ScopePermissionsTransition(
+      "atproto repo:app.example.post?action=create blob:image/*",
+    ),
+  );
+  assert.equal(mixed.length, 2);
+  assert.deepEqual(cellText(mixed[0]), [
+    ["app.example.post", "check", "blank", "blank"],
+  ]);
+  assert.deepEqual(cellText(mixed[1]), [
+    ["Blob storage", "Upload files (image/*)"],
+  ]);
+
+  const wildcard = includedRowTables(
+    new ScopePermissionsTransition("atproto blob:*/* blob:image/png"),
+  );
+  assert.deepEqual(cellText(wildcard[0]), [
+    ["Blob storage", "Upload files (*/*)"],
   ]);
 });
 
