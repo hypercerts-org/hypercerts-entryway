@@ -253,61 +253,29 @@ test("the pending account's console shows only the pending page and refuses its 
   ).toBe(arrivalStates.pausedPending);
 });
 
-// Documented (docs/incoming-migration.md, "Pending guard"): browser email
-// sign-in still succeeds for a pending arrival, creates a session and shows the
-// pending page. Observed on this tree: /auth/verify answers 404 "Unable to
-// continue" ("Account not found") and commits no session, for `/login` and for
-// the OAuth sign-in alike. Cause: assertLoginEmail
-// (src/features/account-settings/security.mjs) calls
-// syncBoundAccountEmailVerification, whose account() lookup
-// (src/database/drizzle/account-authority.mjs) refuses `provisioning` accounts.
-// Ordinary tests pin what is observed, so any change fails them; the documented
-// behaviour is asserted separately under test.fail, so an unexpected pass fails
-// the run once the defect is fixed.
-const knownDefect =
-  "known defect: pending-account email sign-in answers 404 AccountNotFound (security.mjs assertLoginEmail, syncBoundAccountEmailVerification, account-authority.mjs account() refuses provisioning)";
-const noSession = { status: 303, location: "/login" };
-
-test("observed today: email-code sign-in of a pending account answers 404 Unable to continue and creates no session", async ({
+test("email-code sign-in of a pending account creates a session and shows the pending notice", async ({
   page,
 }) => {
-  // Positive control for the session probe: the owner's verified session.
-  expect(await sessionProbe(owner, config)).toEqual({
-    status: 200,
-    location: null,
+  // Negative control: this browser has no session yet.
+  expect(await sessionProbe(page, config)).toEqual({
+    status: 303,
+    location: "/login",
   });
   const shown = await signInByEmail(page, config, destinationEmail);
-  expect(shown.status).toBe(404);
-  await expect(shown.heading).toHaveText("Unable to continue");
-  await expect(page.getByRole("alert")).toBeVisible();
-  await expect(page.getByRole("alert")).toHaveText("Error: Account not found");
-  await expect(page.getByText(pendingText)).toHaveCount(0);
-  expect(await sessionProbe(page, config)).toEqual(noSession);
-});
-
-test("email-code sign-in of a pending account succeeds and shows the pending notice", async ({
-  page,
-}) => {
-  const shown = await signInByEmail(page, config, destinationEmail);
-  if (shown.status === 404) {
-    await expect(page.getByRole("alert")).toBeVisible();
-    await expect(page.getByRole("alert")).toHaveText(
-      "Error: Account not found",
-    );
-    expect(await sessionProbe(page, config)).toEqual(noSession);
-  } else {
-    expect(shown.status).toBe(200);
-    await expect(page.getByText(pendingText)).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Create account" }),
-    ).toHaveCount(0);
-    // A session exists: the owner's status page opens.
-    expect(
-      (await arrivalSummary(page, config, run.prepared.operationId)).state,
-    ).toBe(arrivalStates.pausedPending);
-  }
-  test.fail(true, knownDefect);
-  expect(shown.status === 200, "pending account sign-in accepted").toBe(true);
+  expect(shown.status).toBe(200);
+  await expect(shown.heading).toHaveText("Migration in progress");
+  await expect(page.getByText(pendingText)).toBeVisible();
+  await expect(page.locator('a[href="/incoming"]')).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Create account" }),
+  ).toHaveCount(0);
+  // The session opens the owner's arrival, and no account settings.
+  expect(
+    (await arrivalSummary(page, config, run.prepared.operationId)).state,
+  ).toBe(arrivalStates.pausedPending);
+  const settings = await page.goto(`${config.issuer}/account`);
+  expect(settings.status()).toBe(409);
+  await expect(page.locator("h1")).toHaveText("Migration in progress");
 });
 
 /** The browser SDK client authorizes by DID through Entryway's email-code
@@ -354,7 +322,7 @@ const noConsent = async (client) => {
   ).toHaveCount(0);
 };
 
-test("observed today: OAuth authorization of the pending account cannot start by handle and by DID answers 404 Unable to continue after the code", async ({
+test("OAuth cannot start by handle while the account is pending, because the handle does not resolve", async ({
   page: client,
 }) => {
   await test.step("the destination handle does not resolve while the account is pending", async () => {
@@ -373,41 +341,18 @@ test("observed today: OAuth authorization of the pending account cannot start by
     await expect(client.locator("#login-form-error")).not.toBeEmpty();
     expect(new URL(client.url()).origin).toBe(sdk.browserUrl);
   });
-  await test.step("by DID, the code gets 404 Unable to continue, no consent and no session", async () => {
-    // The consent guard (src/features/oauth-authorization/consent.mjs) is not
-    // reached: sign-in fails first.
-    expect(await authorizeByDid(client)).toBe(404);
-    await expect(client.locator("h1")).toHaveText("Unable to continue");
-    await expect(client.getByRole("alert")).toBeVisible();
-    await expect(client.getByRole("alert")).toHaveText(
-      "Error: Account not found",
-    );
-    await noConsent(client);
-    expect(await sessionProbe(client, config)).toEqual(noSession);
-  });
 });
 
-test("OAuth sign-in of the pending account succeeds and is refused consent with the pending notice", async ({
+test("OAuth sign-in of the pending account by DID succeeds and offers no consent or authorization code", async ({
   page: client,
 }) => {
-  // Accepted sign-in: the signup page's pending notice (200) or the consent
-  // guard's page (409). Today this first assertion fails, with 404.
-  const status = await authorizeByDid(client);
-  if (status === 404) {
-    await expect(client.getByRole("alert")).toBeVisible();
-    await expect(client.getByRole("alert")).toHaveText(
-      "Error: Account not found",
-    );
-    await noConsent(client);
-    expect(await sessionProbe(client, config)).toEqual(noSession);
-  } else {
-    expect([200, 409], "sign-in accepted").toContain(status);
-    await expect(client.getByText(pendingText)).toBeVisible();
-    await noConsent(client);
-    expect((await sessionProbe(client, config)).status).toBe(200);
-  }
-  test.fail(true, knownDefect);
-  expect(status !== 404, "pending account sign-in accepted").toBe(true);
+  // authorizeByDid also asserts that the browser is still at the issuer.
+  expect(await authorizeByDid(client)).toBe(200);
+  await expect(client.locator("h1")).toHaveText("Migration in progress");
+  await expect(client.getByText(pendingText)).toBeVisible();
+  await expect(client.locator('a[href="/incoming"]')).toBeVisible();
+  await noConsent(client);
+  expect((await sessionProbe(client, config)).status).toBe(200);
 });
 
 test("recovery with a fresh code replaces the lost credentials and revokes the earlier family", async () => {

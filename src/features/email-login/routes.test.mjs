@@ -440,6 +440,7 @@ async function verificationFixture(
   stage,
   {
     inactivePrimary = false,
+    primaryStatus = inactivePrimary ? "deactivated" : "active",
     inactiveSecond = false,
     standalone = false,
     loginHint,
@@ -458,7 +459,7 @@ async function verificationFixture(
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "old@example.test",
     handle: "owner.example.test",
-    status: inactivePrimary ? "deactivated" : "active",
+    status: primaryStatus,
   };
   const secondRow = {
     did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
@@ -1476,6 +1477,25 @@ test("refresh after unbound verification resumes at the signup form without a ne
   assert.equal(f.sent, 0);
   // The resume re-ran the eligibility resolution once.
   assert.equal(f.loginEmailResolutions, 2);
+});
+
+test("a pending account's verified email gets a session and the signup notice, never consent or a remembered device", async (t) => {
+  const f = await verificationFixture(t, "single", {
+    primaryStatus: "provisioning",
+    loginHint: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  });
+  const verified = await f.request("/auth/verify", { otp: "controlled-proof" });
+  const resumed = await f.resume();
+  for (const shown of [verified, resumed]) {
+    assert.equal(shown.statusCode, 200);
+    assert.match(shown.body, /Signup form/);
+    assert.doesNotMatch(shown.body, /action="\/auth\/(?:consent|select)"/);
+  }
+  assert.equal(f.cookies, 1);
+  const flow = await f.db.get("auth-flows", f.flow.id);
+  assert.equal(flow.authEmail, "old@example.test");
+  assert.equal(flow.authDid, undefined);
+  assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
 });
 
 test("a resumed signup resumes as chooser or consent once the mailbox gained a binding", async (t) => {
