@@ -37,7 +37,9 @@ Replicas share one canonical issuer and authority database. A full Entryway or a
 
 Accounts can share a primary email after migration or import, and one verified Better Auth user can bind multiple DIDs. Access always requires an explicit per-account binding; matching an email never grants access. Ordinary email changes, backup recovery, and administrator repairs reject any email already claimed by another DID, while moving an account to an unused email leaves sibling accounts unchanged.
 
-After OTP verification, a user bound to several accounts selects an account through a chooser that re-reads live bindings before continuing. Importing a PDS binds its accounts' confirmed emails to browser login (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)). Email-level session revocation remains conservative for a shared user, while OAuth grants and account data stay DID-scoped. For full rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+After OTP verification, a user bound to several accounts selects an account through a chooser that re-reads live bindings before continuing. Importing a PDS binds its accounts' confirmed emails to browser login (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)).
+
+Email-level session revocation remains conservative for a shared user, while OAuth grants and account data stay DID-scoped. For full rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 ### Moderation interoperability
 
