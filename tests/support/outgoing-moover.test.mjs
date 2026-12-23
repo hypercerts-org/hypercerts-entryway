@@ -1491,12 +1491,8 @@ test("the departure wires D-CR-2 Spaces admission, cooperative rotation-key remo
   assert.match(journey, /spacesLeg\(/);
   assert.match(journey, /traffic\.markDestinationChosen\(\)/);
   assert.match(journey, /traffic\.beginTransfer\(\)/);
-  // M2: the warning is waited for and ticked through the surface entries.
-  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
-  assert.match(
-    journey,
-    /wizard\.acceptSpacesLeftBehind\.selector\)\.check\(\)/,
-  );
+  // M2: the warning is looked for through its surface entry, never accepted.
+  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.count\(\)/);
   assert.doesNotMatch(
     journey,
     /#accept-spaces-left-behind|#spaces-left-behind/,

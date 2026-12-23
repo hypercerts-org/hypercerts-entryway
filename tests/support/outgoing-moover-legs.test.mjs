@@ -108,7 +108,13 @@ function emitPar(
   });
 }
 
-const fixtureToken = JSON.stringify({ sub: did, token_type: "DPoP" });
+const fixtureToken = JSON.stringify({
+  sub: did,
+  token_type: "DPoP",
+  scope: "atproto space:*?authority=*&action=read_self identity:*",
+});
+// What the managed PDS answers for an account without Spaces.
+const noSpaces = '{"spaces":[]}';
 function emitCodeExchange(
   ex,
   {
@@ -781,6 +787,23 @@ for (const [id, label, emit] of [
     { skip: ["token"] },
   );
 
+for (const [label, scope] of [
+  ["none", "atproto identity:*"],
+  ["narrower", "atproto space:com.example.room?authority=*&action=read_self"],
+  ["unnamed", undefined],
+])
+  oauth(
+    `code-space-scope-${label}`,
+    "a sign-in that was not granted the Space permission fails, because the managed PDS answers the Spaces reads",
+    "oauth",
+    (ex) =>
+      emitCodeExchange(ex, {
+        body: JSON.stringify({ sub: did, token_type: "DPoP", scope }),
+      }),
+    fail("await-code-exchange-spaces-scope"),
+    { skip: ["token"] },
+  );
+
 const par = (id, from, emit, expect, extra = {}) =>
   oauthRows.push({
     id,
@@ -1294,6 +1317,7 @@ test("the rows cover every step token a leg can fail at", () => {
   assert.deepEqual([...steps].sort(), [
     "await-callback-leg",
     "await-code-exchange-leg",
+    "await-code-exchange-spaces-scope",
     "await-par-challenge-nonce",
     "await-par-challenge-read",
     "await-par-challenge-shape",
@@ -1383,8 +1407,8 @@ function sessionLoad(
     } = read;
     exchange(ex, url, "GET", {
       headers: authorized,
-      status: 403,
-      body: rejection("ScopeMissingError"),
+      status: 200,
+      body: noSpaces,
       ...answer,
     });
   }
@@ -1425,8 +1449,8 @@ function mainRun(ex, recorder, { refresh = {}, last = {} } = {}) {
   });
   exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
     headers: authorized,
-    status: 403,
-    body: rejection("ScopeMissingError"),
+    status: 200,
+    body: noSpaces,
   });
   recorder.markDestinationChosen();
   exchange(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), "POST", {
@@ -1449,8 +1473,8 @@ function mainRun(ex, recorder, { refresh = {}, last = {} } = {}) {
   });
   exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
     headers: authorized,
-    status: 403,
-    body: rejection("ScopeMissingError"),
+    status: 200,
+    body: noSpaces,
   });
   last.emit?.(ex, recorder);
 }
@@ -1470,6 +1494,10 @@ const baselineHead = {
 const resumePositions = new WeakMap();
 const markResume = (recorder) =>
   resumePositions.set(recorder, recorder.position());
+// Where a scenario starts the move, for the rules that apply only inside it.
+const transferStarts = new WeakMap();
+const markTransfer = (recorder) =>
+  transferStarts.set(recorder, recorder.position());
 const refreshOf = (records, recorder) =>
   refreshLeg(records, runtime, resumePositions.get(recorder));
 
@@ -1477,7 +1505,9 @@ const legsC4b = {
   refresh: (records, recorder) => refreshOf(records, recorder),
   nonce: (records) => resourceNonceLeg(records),
   spaces: (records, recorder) =>
-    spacesLeg(records, recorder.destinationMarks()),
+    spacesLeg(records, recorder.destinationMarks(), {
+      transferStartSeq: transferStarts.get(recorder) ?? null,
+    }),
   resolver: (records) => controlResolverLeg(records, production, runtime),
   directory: (records) => controlDirectoryLeg(records, production, runtime),
 };
@@ -1762,7 +1792,7 @@ rowC4b(
 );
 rowC4b(
   "spaces-lone-read-challenge",
-  "new: a nonce challenge with no 403 after it is no answered read",
+  "new: a nonce challenge with no answer after it is no answered read",
   "spaces",
   (ex, recorder) =>
     sessionLoad(ex, recorder, {
@@ -1777,7 +1807,7 @@ rowC4b(
 );
 rowC4b(
   "spaces-read-after-nonce-challenge-is-one-read",
-  "new: a nonce challenge before the 403 is the same logical read",
+  "new: a nonce challenge before the answer is the same logical read",
   "spaces",
   (ex, recorder) => {
     sessionLoad(ex, recorder, { read: null });
@@ -1790,8 +1820,8 @@ rowC4b(
     });
     get(ex, listUrl, {
       headers: authorized,
-      status: 403,
-      body: rejection("ScopeMissingError"),
+      status: 200,
+      body: noSpaces,
     });
     recorder.markDestinationChosen();
     post(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), {
@@ -1855,14 +1885,38 @@ spaceRule("space-managed-read-before-post", (ex, recorder) =>
   sessionLoad(ex, recorder, { post: null }),
 );
 spaceRule("space-managed-read-answer", (ex, recorder) =>
-  sessionLoad(ex, recorder, { read: { status: 200, body: "{}" } }),
+  sessionLoad(ex, recorder, {
+    read: { status: 403, body: rejection("ScopeMissingError") },
+  }),
 );
+const listForMove = (ex, answer = {}) =>
+  get(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=100"), {
+    headers: authorized,
+    body: noSpaces,
+    ...answer,
+  });
+spaceRule("space-managed-list-outside-transfer", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  listForMove(ex);
+  markTransfer(recorder);
+});
+spaceRule("space-managed-list-answer", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  markTransfer(recorder);
+  listForMove(ex, { status: 403, body: rejection("ScopeMissingError") });
+});
+spaceRule("space-managed-list-repeated", (ex, recorder) => {
+  sessionLoad(ex, recorder, { target: {} });
+  markTransfer(recorder);
+  listForMove(ex);
+  listForMove(ex);
+});
 spaceRule("space-managed-read-repeated", (ex, recorder) => {
   sessionLoad(ex, recorder, { target: {} });
   exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
     headers: authorized,
-    status: 403,
-    body: rejection("ScopeMissingError"),
+    status: 200,
+    body: noSpaces,
   });
 });
 spaceRule("space-target-post-body", (ex, recorder) =>
@@ -1882,8 +1936,8 @@ spaceRule("space-target-post-before-destination", (ex) => {
   });
   exchange(ex, spaceUrl(runtime.managed, "listSpaces", "?limit=1"), "GET", {
     headers: authorized,
-    status: 403,
-    body: rejection("ScopeMissingError"),
+    status: 200,
+    body: noSpaces,
   });
   exchange(ex, spaceUrl(runtime.target, "authorizeSpaceSync"), "POST", {
     requestBody: "{}",
@@ -1910,6 +1964,23 @@ for (const [rule, { scenario }] of spaceRules)
     scenario,
     spacesAdmission(rule),
   );
+rowC4b(
+  "spaces-one-list-inside-the-move",
+  "new: the move lists the account's Spaces once, after at most one nonce challenge",
+  "spaces",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder, { target: {} });
+    markTransfer(recorder);
+    listForMove(ex, {
+      status: 401,
+      unreadable: true,
+      responseHeaders: sessionChallenge.headers,
+    });
+    listForMove(ex);
+  },
+  pass,
+  spacesCounts(1, 1, 1),
+);
 rowC4b(
   "spaces-load-without-post",
   "new: a load with a session that sent no managed post fails the per-load count",
@@ -2645,6 +2716,10 @@ test("the wrong origin's answered read is a zero-move foreign response unless th
 
 // ---- D-CR-2 outward departure Spaces admission ----
 
+// The fork signs in to the new account with its password: a bearer token and
+// no DPoP proof.
+const destinationSession = { authorization: "Bearer new-account" };
+
 async function recordDepartureTransfer({
   preTransferProbes = 1,
   inTransferProbes = [{}],
@@ -2664,8 +2739,8 @@ async function recordDepartureTransfer({
   });
   get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=1`, {
     headers: proof,
-    status: 403,
-    body: '{"error":"ScopeMissingError"}',
+    status: 200,
+    body: noSpaces,
   });
   recorder.markDestinationChosen();
   const emitTargetProbe = ({
@@ -2684,7 +2759,8 @@ async function recordDepartureTransfer({
     });
   for (let i = 0; i < preTransferProbes; i += 1) emitTargetProbe();
   const transferStartSeq = recorder.position();
-  for (const probe of inTransferProbes) emitTargetProbe(probe);
+  for (const probe of inTransferProbes)
+    emitTargetProbe({ headers: destinationSession, ...probe });
   post(ex, `${runtime.target}/xrpc/com.atproto.server.createAccount`, {
     status: 200,
   });
@@ -2732,10 +2808,10 @@ test("D-CR-2 spacesLeg admits one refused destination probe inside transfer and 
   assert.equal(pass.ok, true);
   assert.equal(pass.counts["spaces-target-posts"], 2);
 
-  // Default A0' spacesLeg stays strict (1 destination probe max).
+  // Default A0' spacesLeg stays strict: no signed-in destination probe.
   const strictA0 = spacesLeg(single.records, single.destinationMarks);
   assert.equal(strictA0.ok, false);
-  assert.equal(strictA0.step, "await-space-target-post-repeated");
+  assert.equal(strictA0.step, "await-space-target-post-credentials");
 
   // Zero in-transfer destination probes also passes D-CR-2.
   const noneInTransfer = await recordDepartureTransfer({
@@ -2758,7 +2834,8 @@ test("D-CR-2 spacesLeg admits one refused destination probe inside transfer and 
   assert.equal(repeatedLeg.ok, false);
   assert.equal(repeatedLeg.step, "await-space-target-post-repeated");
 
-  // Non-400 (200) or credentialed in-transfer probe fails closed.
+  // Non-400 (200) in-transfer probe fails closed, and so does one that uses
+  // the source session or none at all.
   const ok200 = await recordDepartureTransfer({
     inTransferProbes: [{ status: 200, body: "{}" }],
   });
@@ -2768,16 +2845,16 @@ test("D-CR-2 spacesLeg admits one refused destination probe inside transfer and 
   assert.equal(ok200Leg.ok, false);
   assert.equal(ok200Leg.step, "await-space-target-post-answer");
 
-  const credentialed = await recordDepartureTransfer({
-    inTransferProbes: [{ headers: { authorization: "DPoP t" } }],
-  });
-  const credLeg = spacesLeg(
-    credentialed.records,
-    credentialed.destinationMarks,
-    { transferStartSeq: credentialed.transferStartSeq },
-  );
-  assert.equal(credLeg.ok, false);
-  assert.equal(credLeg.step, "await-space-target-post-credentials");
+  for (const headers of [authorized, {}]) {
+    const wrongSession = await recordDepartureTransfer({
+      inTransferProbes: [{ headers }],
+    });
+    const leg = spacesLeg(wrongSession.records, wrongSession.destinationMarks, {
+      transferStartSeq: wrongSession.transferStartSeq,
+    });
+    assert.equal(leg.ok, false);
+    assert.equal(leg.step, "await-space-target-post-credentials");
+  }
 
   // Missing pre-transfer destination probe fails await-spaces-target-post.
   const missingPre = await recordDepartureTransfer({

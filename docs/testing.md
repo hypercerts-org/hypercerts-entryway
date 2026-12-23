@@ -522,7 +522,7 @@ The following local-only diagnostics are excluded from `fresh`, `all`, and CI. B
 
 ### Outward no-move preflight
 
-The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed platform (its answers were recorded on `0.6.0` and not re-recorded for the recorded release), inspecting every page request without pressing the signing control.
+The outward preflight drives the pinned PDS MOOver fork UI (commit recorded in [Outward preflight fork pin](reuse-assessment.md#outward-preflight-fork-pin)) from an Entryway sign-in through the move wizard's review screen on the managed platform (its answers were recorded on `0.6.0`; the Spaces answers were re-recorded for the recorded release), inspecting every page request without pressing the signing control.
 
 Run a preflight from a clean committed checkout:
 
@@ -577,7 +577,7 @@ Requests are classified on arrival from `forkSurface` in `tests/support/outgoing
 Because the managed platform, as recorded on `0.6.0`, does not auto-advance Spaces sign-in, the driver clicks `#continue-without-spaces` (never `#spaces-sign-in-again`) and admits only three exact Spaces probes per session-holding document load:
 
 - One `POST com.atproto.space.authorizeSpaceSync` (`{}`) to the managed origin returning 400.
-- One logical `GET com.atproto.space.listSpaces?limit=1` to the managed origin returning 403 (optionally preceded by one 401 `use_dpop_nonce`; a 200 fails the run).
+- One logical `GET com.atproto.space.listSpaces?limit=1` to the managed origin returning 200 (optionally preceded by one 401 `use_dpop_nonce`; a 403 fails the run). The sign-in must have been granted `space:*?authority=*&action=read_self`, or the run fails: the managed PDS must not list Spaces without it.
 - One unauthenticated `POST authorizeSpaceSync` (`{}`) to the destination origin once the destination URL settles, returning 400 `InvalidRequest`.
 
 A passing preflight proves only sign-in, wizard staging, and token refresh on the tested head (a later head invalidates the pass if any bound file in `outgoing-moover-preflight.mjs`, `run-outgoing-moover.mjs`, `src/`, manifests, Dockerfiles, stack templates, `tests/local.sh`, or pins changed). It does not run any move step, Spaces departure, `outgoing-moover-journey.spec.mjs`, or production defaults (`a2Risks` in the surface table). Offline unit coverage for the preflight harness lives in `npm run test:transfer-helpers` (`outward-sandbox.test.mjs`, `outgoing-moover*.test.mjs`, `prepare-outgoing-moover.test.mjs`, `run-outgoing-moover-preflight.test.mjs`).

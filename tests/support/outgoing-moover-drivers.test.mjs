@@ -579,7 +579,6 @@ test("no selector, role, name or text literal is spelled outside the surface", (
       `${entry.selector} is spelled in the drivers`,
     );
   assert.ok(!driversSource.includes("neverPress"));
-  assert.ok(!driversSource.includes("acceptSpacesLeftBehind"));
 });
 
 test("the literal check rejects a selector that is not in the allowlist", () => {

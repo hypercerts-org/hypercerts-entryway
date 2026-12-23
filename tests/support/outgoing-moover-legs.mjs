@@ -169,7 +169,9 @@ export function callbackLeg(records) {
 
 // Code exchange: a 200 authorization_code grant with a DPoP proof and a token
 // body naming the fixture DID. A nonce challenge or another rejection may
-// precede it; the count is how many such grants were observed.
+// precede it; the count is how many such grants were observed. The token must
+// carry the Space permission the user approved: the managed PDS answers the
+// fork's Spaces reads, which would be a leak without it.
 export function codeExchangeLeg(records, runtime) {
   const grants = records.filter(
     (record) =>
@@ -184,6 +186,11 @@ export function codeExchangeLeg(records, runtime) {
     assert.ok(
       grants.length > 0,
       "no successful DPoP code exchange for the fixture DID",
+    );
+    reach("await-code-exchange-spaces-scope");
+    assert.ok(
+      grants.every(({ facts }) => facts.spacesGranted === true),
+      "every sign-in was granted the Space permission its reads rely on",
     );
   });
 }

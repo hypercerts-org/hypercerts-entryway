@@ -294,11 +294,9 @@ async function fillWizard(page, traffic, destination, destIdentity) {
   });
   const review = page.locator(wizard.reviewForm.selector);
   await review.locator(wizard.confirmation.selector).check();
-  // The platform renders the Spaces warning at this step and the move submit
-  // does nothing until its box is ticked. A missing warning is drift: wait,
-  // do not branch.
-  await page.locator(wizard.spacesLeftBehind.selector).waitFor();
-  await page.locator(wizard.acceptSpacesLeftBehind.selector).check();
+  // The managed PDS says the fixture has no Spaces, so the page must not warn
+  // about leaving any behind.
+  assert.equal(await page.locator(wizard.spacesLeftBehind.selector).count(), 0);
   return review.getByRole(wizard.moveSubmit.role, {
     name: `${wizard.moveSubmit.namePrefix}${new URL(destination).hostname}`,
     exact: true,
@@ -881,6 +879,14 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       [source, "identity.requestPlcOperationSignature"],
     ];
     await traffic.onlyOperations(transferOperations);
+    assert.equal(
+      (await traffic.snapshot()).filter(
+        ({ kind, facts }) =>
+          kind === "space-managed-list" && facts?.status === 200,
+      ).length,
+      1,
+      "the move looked for Spaces to take along",
+    );
     const created = await (
       await traffic.one(destination, xrpc("server.createAccount"), "POST")
     ).json();
@@ -1015,6 +1021,17 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     stage = "single-fork-plc-submit-and-cutover";
     await setField(signing.locator("#plc-token"), proof);
     traffic.beginSigning();
+    // The fork shows its "turn off your old account" form until this request
+    // is answered, so only the answer says whether the form is needed.
+    const deactivation = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url() === `${source}${xrpc("server.deactivateAccount")}` &&
+        !/\buse_dpop_nonce\b/.test(response.headers()["www-authenticate"]),
+      { timeout: 90_000 },
+    );
+    // Awaited below; an earlier failure must not leave it unhandled.
+    deactivation.catch(() => {});
     await signing
       .getByRole("button", { name: "Sign the papers", exact: true })
       .click();
@@ -1054,7 +1071,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const outcome = page.locator("#deactivate-old");
     await outcome.waitFor({ timeout: 30_000 });
     const fallback = outcome.locator("#turn-off-form");
-    const usedPasswordFallback = await fallback.isVisible();
+    const usedPasswordFallback = !(await deactivation).ok();
     if (usedPasswordFallback) {
       cutoverOperations.push([
         source,

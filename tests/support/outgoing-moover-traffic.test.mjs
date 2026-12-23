@@ -93,6 +93,18 @@ test("every request kind is reachable and classified once from the surface and r
       "managed",
       "space-managed-read",
     ],
+    [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=100`,
+      "managed",
+      "space-managed-list",
+    ],
+    [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=100&cursor=x`,
+      "managed",
+      "space-managed-read",
+    ],
     ["POST", `${runtime.target}${spaceMethod}`, "target", "space-target-post"],
     [
       "POST",
@@ -318,7 +330,11 @@ test("grant type and subject, and the session identity, are complete although th
     proof,
   );
   exchanges.emitResponse(code, {
-    body: JSON.stringify({ sub: did, access_token: "secret" }),
+    body: JSON.stringify({
+      sub: did,
+      access_token: "secret",
+      scope: "atproto space:*?authority=*&action=read_self",
+    }),
   });
   const refresh = exchanges.emitRequest(
     token,
@@ -348,13 +364,14 @@ test("grant type and subject, and the session identity, are complete although th
       grantType,
       facts.tokenSub,
       facts.proof,
+      facts.spacesGranted,
     ]),
     [
-      ["authorization_code", did, true],
-      ["refresh_token", "did:plc:other", true],
-      ["refresh_token", null, false],
-      [undefined, undefined, true],
-      [undefined, undefined, true],
+      ["authorization_code", did, true, true],
+      ["refresh_token", "did:plc:other", true, false],
+      ["refresh_token", null, false, false],
+      [undefined, undefined, true, undefined],
+      [undefined, undefined, true, undefined],
     ],
   );
   assert.deepEqual(records[3].facts.session, identity);
@@ -644,6 +661,7 @@ test("bodies and headers are read only inside the arrival handler, and nothing e
 // Spaces admission. A scenario is a list of steps replayed through a recorder
 // as one fork document load after another.
 const listSpaces = "/xrpc/com.atproto.space.listSpaces";
+const noSpaces = '{"spaces":[]}';
 const sessionBody = JSON.stringify(identity);
 
 async function replay(build) {
@@ -685,7 +703,7 @@ async function replay(build) {
     },
     managedRead({
       query = "?limit=1",
-      status = 403,
+      status = 200,
       nonce = false,
       discarded = false,
     } = {}) {
@@ -708,10 +726,10 @@ async function replay(build) {
                 }),
               },
             }
-          : { status, body: '{"error":"ScopeMissingError"}' },
+          : { status, body: noSpaces },
       );
     },
-    // Two reads in flight at once: the 403 is not the retry of the 401.
+    // Two reads in flight at once: the 200 is not the retry of the 401.
     overlappingReads() {
       const read = () =>
         exchanges.emitRequest(
@@ -727,10 +745,7 @@ async function replay(build) {
         body: '{"error":"use_dpop_nonce"}',
         headers: { "dpop-nonce": "n" },
       });
-      exchanges.emitResponse(second, {
-        status: 403,
-        body: '{"error":"ScopeMissingError"}',
-      });
+      exchanges.emitResponse(second, { status: 200, body: noSpaces });
     },
     chooseDestination: () => recorder.markDestinationChosen(),
     targetPost({
@@ -856,13 +871,13 @@ const failing = [
     },
   ],
   [
-    "a 200 read",
+    "a read refused for its missing permission",
     "space-managed-read-answer",
     (api) => {
       api.load();
       api.session();
       api.managedPost();
-      api.managedRead({ status: 200 });
+      api.managedRead({ status: 403 });
     },
   ],
   [
@@ -1091,7 +1106,7 @@ test("a response-less Space probe is not admitted", async () => {
   );
 });
 
-test("D-CR-2 admits one refused unauthenticated destination probe inside transfer and rejects extras or non-400 answers", async () => {
+test("D-CR-2 admits one refused destination probe inside transfer and rejects extras or non-400 answers", async () => {
   const runScenario = async (build, options = {}) => {
     const exchanges = fakeExchanges();
     const recorder = record(exchanges);
@@ -1134,7 +1149,7 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
             "",
             proof,
           ),
-          { status: 403, body: '{"error":"ScopeMissingError"}' },
+          { status: 200, body: noSpaces },
         ),
       chooseDestination: () => recorder.markDestinationChosen(),
       startTransfer: () => {
@@ -1143,8 +1158,11 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
       endTransfer: () => {
         transferEndSeq = recorder.position();
       },
+      // Inside the move the fork asks with the new account's session.
       targetPost: ({
-        headers = {},
+        headers = transferStartSeq !== null && transferEndSeq === null
+          ? { authorization: "Bearer new-account" }
+          : {},
         status = 400,
         error = "InvalidRequest",
         body = "{}",
@@ -1177,7 +1195,8 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     });
   };
 
-  // Admitted: 1 pre-transfer probe + 1 refused unauthenticated in-transfer probe.
+  // Admitted: 1 pre-transfer probe + 1 refused in-transfer probe that uses the
+  // new account's session.
   const admitted = await runScenario(
     (api) => {
       api.load();
@@ -1241,7 +1260,6 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     api.managedRead();
     api.chooseDestination();
     api.targetPost();
-    api.startTransfer();
     api.targetPost();
   });
   assert.deepEqual(
@@ -1288,8 +1306,8 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
     [false, "space-target-post-repeated"],
   );
 
-  // Refused: non-400 (200, 401, 500), wrong 400 error, credentialed, wrong body,
-  // unanswered, or extra Space method inside transfer.
+  // Refused: non-400 (200, 401, 500), wrong 400 error, no session or the source
+  // session, wrong body, unanswered, or extra Space method inside transfer.
   for (const [label, expectedRule, emit] of [
     [
       "200 status",
@@ -1312,14 +1330,15 @@ test("D-CR-2 admits one refused unauthenticated destination probe inside transfe
       (api) => api.targetPost({ answered: false }),
     ],
     [
-      "with authorization",
+      "without a session",
       "space-target-post-credentials",
-      (api) => api.targetPost({ headers: { authorization: "Bearer t" } }),
+      (api) => api.targetPost({ headers: {} }),
     ],
     [
-      "with dpop",
+      "with the source session",
       "space-target-post-credentials",
-      (api) => api.targetPost({ headers: { dpop: "p" } }),
+      (api) =>
+        api.targetPost({ headers: { authorization: "DPoP t", dpop: "p" } }),
     ],
     [
       "non-empty body",

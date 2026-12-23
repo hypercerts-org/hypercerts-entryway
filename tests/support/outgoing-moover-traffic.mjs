@@ -40,6 +40,7 @@ export const requestKinds = Object.freeze([
   // legs from the facts below.
   "space-managed-post",
   "space-managed-read",
+  "space-managed-list",
   "space-target-post",
   // Other XRPC.
   "xrpc-read",
@@ -60,6 +61,9 @@ const resolveHandlePath = `${xrpcPrefix}com.atproto.identity.resolveHandle`;
 
 const { managedPost, managedRead } = forkSurface.spaces.perLoadWithSession;
 const { targetPost } = forkSurface.spaces.perLoadPerDestinationUrl;
+const { managedList, targetPost: transferTargetPost } =
+  forkSurface.spaces.perTransfer;
+const spacesScope = forkSurface.spaces.grantedScope.value;
 
 function originRoles(runtime) {
   const roles = new Map([
@@ -108,7 +112,7 @@ const sameShape = (entry, role, method, pathname) =>
 // Pure classification of one request. Returns `{ role, kind }` where `role` is
 // an origin role or "foreign". `url` is the absolute request URL.
 export function classifyRequest({ method, url }, runtime) {
-  const { origin, pathname } = new URL(url);
+  const { origin, pathname, search } = new URL(url);
   const role = originRoles(runtime).get(origin);
   if (role === undefined)
     return {
@@ -126,7 +130,13 @@ export function classifyRequest({ method, url }, runtime) {
   if (sameShape(managedPost, role, method, pathname))
     return { role, kind: "space-managed-post" };
   if (sameShape(managedRead, role, method, pathname))
-    return { role, kind: "space-managed-read" };
+    return {
+      role,
+      kind:
+        search === `?${managedList.query}`
+          ? "space-managed-list"
+          : "space-managed-read",
+    };
   if (sameShape(targetPost, role, method, pathname))
     return { role, kind: "space-target-post" };
   if (!readMethods.includes(method)) {
@@ -230,7 +240,7 @@ function captureArrival(response, record, budgetMs) {
         bodyRead: false,
       },
     }),
-    ...(tokenGrant && { tokenSub: null }),
+    ...(tokenGrant && { tokenSub: null, spacesGranted: false }),
     ...(sessionRead && { session: null }),
   };
   const names = Object.keys(reads);
@@ -253,8 +263,12 @@ function captureArrival(response, record, budgetMs) {
           error: typeof body?.error === "string" ? body.error : undefined,
           bodyRead: read.body.ok && typeof read.body.value === "string",
         };
-      if (tokenGrant)
+      if (tokenGrant) {
         facts.tokenSub = typeof body?.sub === "string" ? body.sub : null;
+        facts.spacesGranted =
+          typeof body?.scope === "string" &&
+          body.scope.split(" ").includes(spacesScope);
+      }
       if (sessionRead)
         facts.session =
           typeof body?.did === "string" && typeof body?.handle === "string"
@@ -415,6 +429,9 @@ export const spacesAdmissionRules = Object.freeze([
   "space-managed-read-before-post",
   "space-managed-read-answer",
   "space-managed-read-repeated",
+  "space-managed-list-outside-transfer",
+  "space-managed-list-answer",
+  "space-managed-list-repeated",
   "space-target-post-body",
   "space-target-post-credentials",
   "space-target-post-before-destination",
@@ -426,6 +443,7 @@ const spaceMethodPath = /^\/xrpc\/(?:[^/]*\.)?(?:space|memberspace)\./;
 export const spaceKinds = Object.freeze([
   "space-managed-post",
   "space-managed-read",
+  "space-managed-list",
   "space-target-post",
 ]);
 const { mayBePrecededBy } = managedRead;
@@ -440,6 +458,30 @@ export const isNonceChallenge = (entry) =>
   isHeaderNonceChallenge(entry) ||
   (entry.facts?.status === mayBePrecededBy.status &&
     entry.facts.rejection?.error === mayBePrecededBy.error);
+
+// Folds each nonce challenge into the retry it belongs to: a read sent after
+// the challenge was answered. Returns the logical reads, or the first request
+// that is a lone challenge or got another answer.
+function logicalReads(reads, status) {
+  const logical = [];
+  for (let at = 0; at < reads.length; at += 1) {
+    const read = reads[at];
+    let final = read;
+    if (isNonceChallenge(read)) {
+      final = reads[at + 1];
+      if (
+        final === undefined ||
+        read.answeredSeq === null ||
+        final.seq < read.answeredSeq
+      )
+        return { logical, offender: read };
+      at += 1;
+    }
+    if (final.facts?.status !== status) return { logical, offender: final };
+    logical.push(final);
+  }
+  return { logical, offender: null };
+}
 
 // Evaluates D-CR-2 target-probe count limits for one load, updating the
 // cross-load transfer-probe counter. Returns the first offending target entry
@@ -536,6 +578,10 @@ export function evaluateSpacesAdmission(
   }
   const allowTransferProbe =
     allowTransferDestinationProbe || transferStartSeq !== null;
+  const inTransfer = ({ seq }) =>
+    transferStartSeq !== null &&
+    seq >= transferStartSeq &&
+    (transferEndSeq === null || seq < transferEndSeq);
   const forkLoad = (entry) => entry.navigation && entry.role === "fork";
   const counts = {
     loadsWithSession: 0,
@@ -572,6 +618,7 @@ export function evaluateSpacesAdmission(
   }
 
   let transferTargetPosts = 0;
+  let transferLists = 0;
   for (const [index, load] of loads.entries()) {
     const end = loads[index + 1]?.start ?? Infinity;
     const marks = destinationMarks.filter(
@@ -579,6 +626,7 @@ export function evaluateSpacesAdmission(
     );
     const posts = load.entries.filter((e) => e.kind === "space-managed-post");
     const reads = load.entries.filter((e) => e.kind === "space-managed-read");
+    const lists = load.entries.filter((e) => e.kind === "space-managed-list");
     const targets = load.entries.filter((e) => e.kind === "space-target-post");
     const hasSession = load.entries.some(
       (e) =>
@@ -591,7 +639,7 @@ export function evaluateSpacesAdmission(
     if (hasSession) counts.loadsWithSession += 1;
     else {
       // Spaces requests belong to a load that holds a session.
-      const stray = [...posts, ...reads, ...targets].sort(
+      const stray = [...posts, ...reads, ...lists, ...targets].sort(
         (a, b) => a.seq - b.seq,
       )[0];
       if (stray !== undefined) return fail("space-without-session", stray);
@@ -606,10 +654,7 @@ export function evaluateSpacesAdmission(
       return fail("space-managed-post-repeated", posts[managedPost.maxPerLoad]);
     counts.managedPosts += posts.length;
 
-    // Logical reads: one nonce challenge may precede the 403 it belongs to.
-    const logical = [];
-    for (let at = 0; at < reads.length; at += 1) {
-      const read = reads[at];
+    for (const read of reads) {
       if (!read.queryMatches) return fail("space-managed-read-query", read);
       const answeredPost = posts[0];
       if (
@@ -618,29 +663,27 @@ export function evaluateSpacesAdmission(
         read.seq < answeredPost.answeredSeq
       )
         return fail("space-managed-read-before-post", read);
-      let final = read;
-      if (isNonceChallenge(read)) {
-        final = reads[at + 1];
-        // The retry is a read sent after the challenge was answered.
-        if (
-          final === undefined ||
-          !final.queryMatches ||
-          read.answeredSeq === null ||
-          final.seq < read.answeredSeq
-        )
-          return fail("space-managed-read-answer", read);
-        at += 1;
-      }
-      if (final.facts?.status !== managedRead.answer.status)
-        return fail("space-managed-read-answer", final);
-      logical.push(final);
     }
+    const { logical, offender } = logicalReads(
+      reads,
+      managedRead.answer.status,
+    );
+    if (offender !== null) return fail("space-managed-read-answer", offender);
     if (logical.length > managedRead.maxLogicalReadsPerLoad)
       return fail(
         "space-managed-read-repeated",
         logical[managedRead.maxLogicalReadsPerLoad],
       );
     counts.managedReads += logical.length;
+
+    const outside = lists.find((list) => !inTransfer(list));
+    if (outside) return fail("space-managed-list-outside-transfer", outside);
+    const listed = logicalReads(lists, managedList.answer.status);
+    if (listed.offender !== null)
+      return fail("space-managed-list-answer", listed.offender);
+    for (const list of listed.logical)
+      if (++transferLists > managedList.maxPerTransfer)
+        return fail("space-managed-list-repeated", list);
 
     for (const target of targets) {
       if (!target.bodyMatches) return fail("space-target-post-body", target);
@@ -649,7 +692,15 @@ export function evaluateSpacesAdmission(
       // A response-less probe has no facts: it is not an admitted answer.
       if (target.facts === null)
         return fail("space-target-post-answer", target);
-      if (target.facts.proof !== false || target.facts.authorization !== false)
+      // No probe carries a DPoP proof, so none uses the source session. Only
+      // the one inside the transfer is signed in, to the new account.
+      const signedIn =
+        inTransfer(target) &&
+        transferTargetPost.credentials === "destination-session";
+      if (
+        target.facts.proof !== false ||
+        target.facts.authorization !== signedIn
+      )
         return fail("space-target-post-credentials", target);
       if (
         target.facts.status !== targetPost.answer.status ||
