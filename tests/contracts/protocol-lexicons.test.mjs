@@ -1,32 +1,22 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import http from "node:http";
-import https from "node:https";
-import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
-import { Secp256k1Keypair } from "@atproto/crypto";
-import * as plc from "@did-plc/lib";
-import { cidForCbor } from "@atproto/common";
 import express from "express";
-import { decodeJwt } from "jose";
-import { CustodyPlcClient } from "../../dist/src/plc/observations.js";
-import {
-  applicationIssuer,
-  assembleApplication,
-} from "../support/application-fixture.mjs";
-import { loadProtocolLexicons } from "../support/lexicons.mjs";
 import {
   differentErrors,
   differentOutput,
   installProtocolConformance,
 } from "../support/protocol-differences.mjs";
+import {
+  asSession,
+  bearer,
+  createProtocolWorld,
+  otpIn,
+  password,
+  protocol,
+  tokenIn,
+} from "../support/protocol-world.mjs";
 
-const protocol = await loadProtocolLexicons();
 const conformance = await installProtocolConformance(express, "com.atproto.");
-
-const issuer = applicationIssuer;
-const adminBasic = (password) =>
-  `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
 
 /** Every route the mounted application serves under `com.atproto.`. */
 function servedMethods(app) {
@@ -43,354 +33,23 @@ function servedMethods(app) {
 }
 
 let world;
+let succeeds;
+let refused;
+let signUp;
+let signIn;
+let mailAfter;
+let expire;
+let asAdmin;
 before(async () => {
-  world = await createWorld();
+  world = await createProtocolWorld({ conformance });
+  ({ succeeds, refused, signUp, signIn, mailAfter, expire, asAdmin } = world);
 });
 after(async () => {
   conformance.restore();
   await world?.close();
 });
 
-/** The real application assembly over a real database. Its PDS hosts answer
- * through a replaced `https.request` underneath the real registry transport,
- * and the PLC directory through the directory client's four reads and its one
- * write; nothing else is stubbed but outbound mail delivery. */
-async function createWorld() {
-  const closers = [];
-  const closeAll = async () => {
-    for (const close of closers.reverse()) await close();
-  };
-  try {
-    return await assembleWorld(closers, closeAll);
-  } catch (error) {
-    await closeAll();
-    throw error;
-  }
-}
-
-async function assembleWorld(closers, closeAll) {
-  // Outbound mail: every message is kept so a test can read its code.
-  const mails = [];
-  const { app, config, hosts, db, mail, listen } = await assembleApplication({
-    cleanup: (close) => closers.push(close),
-    transport: {
-      async deliver(message) {
-        mails.push(message);
-      },
-    },
-  });
-  const server = await listen(app);
-
-  const directory = new Map();
-
-  // The PDS hosts.
-  const originalRequest = https.request;
-  const stock = createStockPds(directory);
-  https.request = (input, options, callback) => {
-    const request = new EventEmitter();
-    const chunks = [];
-    request.write = (chunk) => chunks.push(Buffer.from(chunk));
-    request.destroy = () => {};
-    request.end = () => {
-      const url = new URL(input);
-      stock
-        .answer({
-          host: url.hostname.split(".")[0],
-          method: url.pathname.split("/").at(-1),
-          query: url.searchParams,
-          headers: options.headers,
-          body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined,
-        })
-        .then(
-          ({ status = 200, body = {} }) => {
-            const response = Readable.from([Buffer.from(JSON.stringify(body))]);
-            response.statusCode = status;
-            response.headers = { "content-type": "application/json" };
-            callback(response);
-          },
-          (error) => request.emit("error", error),
-        );
-    };
-    return request;
-  };
-  closers.push(() => {
-    https.request = originalRequest;
-  });
-
-  // The PLC directory.
-  const patched = [
-    "getDocument",
-    "getLastOp",
-    "getAuditableLog",
-    "sendOperation",
-  ];
-  const originals = Object.fromEntries(
-    patched.map((name) => [name, CustodyPlcClient.prototype[name]]),
-  );
-  const last = (did) => directory.get(did).at(-1);
-  Object.assign(CustodyPlcClient.prototype, {
-    async getDocument(did) {
-      return plc.formatDidDoc({
-        did,
-        ...plc.normalizeOp(last(did)),
-      });
-    },
-    async getLastOp(did) {
-      return last(did);
-    },
-    async getAuditableLog(did) {
-      return Promise.all(
-        directory.get(did).map(async (operation) => ({
-          did,
-          operation,
-          cid: String(await cidForCbor(operation)),
-          nullified: false,
-          createdAt: new Date().toISOString(),
-        })),
-      );
-    },
-    async sendOperation(did, operation) {
-      directory.set(did, [...(directory.get(did) ?? []), operation]);
-    },
-  });
-  closers.push(() => Object.assign(CustodyPlcClient.prototype, originals));
-
-  const call = (
-    nsid,
-    { method, query, body, authorization, headers = {} } = {},
-  ) =>
-    new Promise((resolve, reject) => {
-      const search = query ? `?${new URLSearchParams(query)}` : "";
-      const request = http.request(
-        {
-          host: "127.0.0.1",
-          port: server.address().port,
-          path: `/xrpc/${nsid}${search}`,
-          method: method ?? (body === undefined ? "GET" : "POST"),
-          headers: {
-            host: new URL(issuer).host,
-            ...(body === undefined
-              ? {}
-              : { "content-type": "application/json" }),
-            ...(authorization ? { authorization } : {}),
-            ...headers,
-          },
-          signal: AbortSignal.timeout(15_000),
-        },
-        (response) => {
-          const chunks = [];
-          response.on("data", (chunk) => chunks.push(chunk));
-          response.on("end", () => {
-            const text = Buffer.concat(chunks).toString("utf8");
-            resolve({
-              status: response.statusCode,
-              body: text ? JSON.parse(text) : undefined,
-            });
-          });
-        },
-      );
-      request.on("error", reject);
-      request.end(body === undefined ? undefined : JSON.stringify(body));
-    });
-
-  return {
-    app,
-    config,
-    hosts,
-    db,
-    mail,
-    mails,
-    stock,
-    directory,
-    call,
-    close: closeAll,
-  };
-}
-
-/**
- * A PDS that answers as the reference PDS does, from the state its methods
- * leave behind. Every request Entryway sends it and every answer it gives is
- * checked against the reference lexicon, so a relayed body or a request
- * Entryway builds cannot drift unnoticed; `violations` collects the findings.
- */
-function createStockPds(directory) {
-  const accounts = new Map();
-  const violations = [];
-  const unavailable = new Set();
-  const verify = (what, nsid, check) => {
-    try {
-      check();
-    } catch (error) {
-      violations.push(`${what} ${nsid}: ${error.message}`);
-    }
-  };
-  async function reply({ host, method, query, headers, body }) {
-    const account = (did) => accounts.get(did);
-    switch (method) {
-      case "com.atproto.server.reserveSigningKey":
-        return {
-          body: { signingKey: (await Secp256k1Keypair.create()).did() },
-        };
-      case "com.atproto.server.createAccount":
-        directory.set(body.did, [body.plcOp]);
-        accounts.set(body.did, {
-          did: body.did,
-          handle: body.handle,
-          host,
-          active: true,
-        });
-        return {
-          body: {
-            did: body.did,
-            handle: body.handle,
-            accessJwt: "pds-access",
-            refreshJwt: "pds-refresh",
-          },
-        };
-      case "com.atproto.admin.updateSubjectStatus": {
-        const row = account(body.subject.did);
-        if (body.deactivated) row.active = !body.deactivated.applied;
-        if (body.takedown) row.takedown = body.takedown;
-        return { body: { subject: body.subject } };
-      }
-      case "com.atproto.admin.getSubjectStatus": {
-        const row = account(query.get("did"));
-        return {
-          body: {
-            subject: {
-              $type: "com.atproto.admin.defs#repoRef",
-              did: row.did,
-            },
-            takedown: { applied: row.takedown?.applied === true },
-            deactivated: { applied: !row.active },
-          },
-        };
-      }
-      case "com.atproto.admin.updateAccountHandle":
-        account(body.did).handle = body.handle;
-        return {};
-      case "com.atproto.admin.deleteAccount":
-        accounts.delete(body.did);
-        return {};
-      case "com.atproto.server.checkAccountStatus":
-        return {
-          body: {
-            activated: true,
-            validDid: true,
-            repoCommit:
-              "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-            repoRev: "3jzfcijpj2z2a",
-            repoBlocks: 3,
-            indexedRecords: 0,
-            privateStateValues: 0,
-            expectedBlobs: 0,
-            importedBlobs: 0,
-          },
-        };
-      case "com.atproto.identity.submitPlcOperation": {
-        // The PDS itself submits the operation to the directory.
-        const did = decodeJwt(headers.authorization.slice(7)).sub;
-        directory.set(did, [...directory.get(did), body.operation]);
-        return {};
-      }
-      default:
-        return {};
-    }
-  }
-  return {
-    accounts,
-    violations,
-    failNext: (method) => unavailable.add(method),
-    async answer(request) {
-      const { method, query, body } = request;
-      verify("request", method, () =>
-        body === undefined
-          ? protocol.assertValidXrpcParams(method, Object.fromEntries(query))
-          : protocol.assertValidXrpcInput(method, body),
-      );
-      // A method made unavailable answers once as a PDS that is down would.
-      if (unavailable.delete(method))
-        return { status: 503, body: { error: "UpstreamFailure" } };
-      const answer = await reply(request);
-      verify("answer", method, () =>
-        protocol.assertValidXrpcOutput(method, answer.body ?? {}),
-      );
-      return answer;
-    },
-  };
-}
-
-const bearer = (token) => `Bearer ${token}`;
-const password = "correct horse battery staple";
 const accounts = {};
-
-/** The text of the mail to `email` sent after `since` messages had been sent.
- * A request may leave its mail queued, as the mail worker sends it later. */
-async function mailAfter(since, email) {
-  await world.mail.retryPending();
-  const message = world.mails.slice(since).find((m) => m.recipient === email);
-  assert.ok(message, `no mail to ${email}`);
-  return message.text;
-}
-const otpIn = (text) => text.match(/Use (\d{8}) to/)[1];
-const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
-
-/** A success answer: the request is made, must be HTTP 200 and is returned. */
-async function succeeds(nsid, options) {
-  const seen = conformance.violations.length;
-  const response = await world.call(nsid, options);
-  assert.equal(
-    response.status,
-    200,
-    `${nsid}: ${response.body?.error} ${response.body?.message}`,
-  );
-  assert.deepEqual(conformance.violations.slice(seen), []);
-  return response.body;
-}
-
-/** A refusal: the status and error name the client receives. */
-async function refused(nsid, options) {
-  const { status, body } = await world.call(nsid, options);
-  return { status, error: body?.error };
-}
-
-/** Signs up through the emailed code, as a client of the stock API does. */
-async function signUp(label) {
-  const email = `${label}@example.com`;
-  const handle = `${label}.example.test`;
-  const since = world.mails.length;
-  await succeeds("org.hypercerts.entryway.signup.requestCode", {
-    body: { email },
-  });
-  const session = await succeeds("com.atproto.server.createAccount", {
-    body: {
-      email,
-      handle,
-      password,
-      verificationCode: otpIn(await mailAfter(since, email)),
-    },
-  });
-  return { ...session, email, handle };
-}
-
-const signIn = (account, pass = password) =>
-  succeeds("com.atproto.server.createSession", {
-    body: { identifier: account.email, password: pass },
-  });
-
-const asSession = (session) => ({ authorization: bearer(session.accessJwt) });
-const asAdmin = () => ({
-  authorization: adminBasic(world.config.adminPassword),
-});
-
-/** Ends the life of the challenge a mailed token names. */
-async function expire(token) {
-  const id = token.split(".")[0];
-  await world.db.set("security:challenges", id, {
-    ...(await world.db.get("security:challenges", id)),
-    expiresAt: Date.now() - 1,
-  });
-}
 
 test("a new account, its sessions and the server description", async () => {
   const alice = (accounts.alice = await signUp("alice"));

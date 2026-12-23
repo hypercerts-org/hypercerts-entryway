@@ -1,0 +1,417 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import https from "node:https";
+import { Readable } from "node:stream";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import { createServiceJwt } from "@atproto/xrpc-server";
+import * as plc from "@did-plc/lib";
+import { cidForCbor } from "@atproto/common";
+import { decodeJwt } from "jose";
+import { CustodyPlcClient } from "../../dist/src/plc/observations.js";
+import {
+  applicationIssuer,
+  assembleApplication,
+} from "./application-fixture.mjs";
+import { loadProtocolLexicons } from "./lexicons.mjs";
+
+export const protocol = await loadProtocolLexicons();
+
+const issuer = applicationIssuer;
+const adminBasic = (secret) => {
+  const credentials = Buffer.from(`admin:${secret}`).toString("base64");
+  return `Basic ${credentials}`;
+};
+
+export const bearer = (token) => `Bearer ${token}`;
+export const password = "correct horse battery staple";
+export const asSession = (session) => ({
+  authorization: bearer(session.accessJwt),
+});
+export const otpIn = (text) => text.match(/Use (\d{8}) to/)[1];
+export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
+
+/**
+ * The real application assembly over a real database, served on a free port.
+ * Its PDS hosts answer through a replaced `https.request` underneath the real
+ * registry transport, and the PLC directory through the directory client's
+ * four reads and its one write; nothing else is stubbed but outbound mail
+ * delivery. `conformance` (optional) is the lexicon check of the caller;
+ * `configuration` overrides application settings.
+ */
+export async function createProtocolWorld({ conformance, configuration } = {}) {
+  const closers = [];
+  const closeAll = async () => {
+    let firstError;
+    for (const close of closers.splice(0).reverse()) {
+      try {
+        await close();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
+  };
+  try {
+    return await assembleWorld(
+      { conformance, configuration },
+      closers,
+      closeAll,
+    );
+  } catch (error) {
+    await closeAll();
+    throw error;
+  }
+}
+
+async function assembleWorld(
+  { conformance, configuration },
+  closers,
+  closeAll,
+) {
+  // Outbound mail: every message is kept so a test can read its code.
+  const mails = [];
+  const { app, config, hosts, db, mail, listen } = await assembleApplication({
+    cleanup: (close) => closers.push(close),
+    configuration,
+    transport: {
+      async deliver(message) {
+        mails.push(message);
+      },
+    },
+  });
+  const server = await listen(app);
+
+  const directory = new Map();
+
+  // The PDS hosts.
+  const originalRequest = https.request;
+  const stock = createStockPds(directory);
+  https.request = (input, options, callback) => {
+    const request = new EventEmitter();
+    const chunks = [];
+    request.write = (chunk) => chunks.push(Buffer.from(chunk));
+    request.destroy = () => {};
+    request.end = () => {
+      const url = new URL(input);
+      stock
+        .answer({
+          host: url.hostname.split(".")[0],
+          method: url.pathname.split("/").at(-1),
+          query: url.searchParams,
+          headers: options.headers,
+          body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined,
+        })
+        .then(
+          ({ status = 200, body = {} }) => {
+            const response = Readable.from([Buffer.from(JSON.stringify(body))]);
+            response.statusCode = status;
+            response.headers = { "content-type": "application/json" };
+            callback(response);
+          },
+          (error) => request.emit("error", error),
+        );
+    };
+    return request;
+  };
+  closers.push(() => {
+    https.request = originalRequest;
+  });
+
+  // The PLC directory.
+  const patched = [
+    "getDocument",
+    "getLastOp",
+    "getAuditableLog",
+    "sendOperation",
+  ];
+  const originals = Object.fromEntries(
+    patched.map((name) => [name, CustodyPlcClient.prototype[name]]),
+  );
+  const last = (did) => directory.get(did).at(-1);
+  Object.assign(CustodyPlcClient.prototype, {
+    async getDocument(did) {
+      return plc.formatDidDoc({
+        did,
+        ...plc.normalizeOp(last(did)),
+      });
+    },
+    async getLastOp(did) {
+      return last(did);
+    },
+    async getAuditableLog(did) {
+      return Promise.all(
+        directory.get(did).map(async (operation) => ({
+          did,
+          operation,
+          cid: String(await cidForCbor(operation)),
+          nullified: false,
+          createdAt: new Date().toISOString(),
+        })),
+      );
+    },
+    async sendOperation(did, operation) {
+      directory.set(did, [...(directory.get(did) ?? []), operation]);
+    },
+  });
+  closers.push(() => Object.assign(CustodyPlcClient.prototype, originals));
+
+  /** One HTTP request to the application, with a string body. */
+  const request = (path, { method = "GET", headers = {}, body } = {}) =>
+    new Promise((resolve, reject) => {
+      const outgoing = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.address().port,
+          path,
+          method,
+          headers: { host: new URL(issuer).host, ...headers },
+          signal: AbortSignal.timeout(15_000),
+        },
+        (response) => {
+          const chunks = [];
+          response.on("data", (chunk) => chunks.push(chunk));
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode,
+              headers: response.headers,
+              text: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        },
+      );
+      outgoing.on("error", reject);
+      outgoing.end(body);
+    });
+
+  const call = async (
+    nsid,
+    { method, query, body, authorization, headers = {} } = {},
+  ) => {
+    const search = query ? `?${new URLSearchParams(query)}` : "";
+    const { text, ...response } = await request(`/xrpc/${nsid}${search}`, {
+      method: method ?? (body === undefined ? "GET" : "POST"),
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(authorization ? { authorization } : {}),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { ...response, body: text ? JSON.parse(text) : undefined };
+  };
+
+  /** The text of the mail to `email` sent after `since` messages had been
+   * sent. A request may leave its mail queued, as the mail worker sends it
+   * later. */
+  const mailAfter = async (since, email) => {
+    await mail.retryPending();
+    const message = mails.slice(since).find((m) => m.recipient === email);
+    assert.ok(message, `no mail to ${email}`);
+    return message.text;
+  };
+
+  /** A success answer: the request is made, must be HTTP 200 and is returned. */
+  const succeeds = async (nsid, options) => {
+    const seen = conformance?.violations.length;
+    const response = await call(nsid, options);
+    assert.equal(
+      response.status,
+      200,
+      `${nsid}: ${response.body?.error} ${response.body?.message}`,
+    );
+    if (conformance) assert.deepEqual(conformance.violations.slice(seen), []);
+    return response.body;
+  };
+
+  /** A refusal: the status and error name the client receives. */
+  const refused = async (nsid, options) => {
+    const { status, body } = await call(nsid, options);
+    return { status, error: body?.error };
+  };
+
+  /** Signs up through the emailed code, as a client of the stock API does. */
+  const signUp = async (label) => {
+    const email = `${label}@example.com`;
+    const handle = `${label}.example.test`;
+    const since = mails.length;
+    await succeeds("org.hypercerts.entryway.signup.requestCode", {
+      body: { email },
+    });
+    const session = await succeeds("com.atproto.server.createAccount", {
+      body: {
+        email,
+        handle,
+        password,
+        verificationCode: otpIn(await mailAfter(since, email)),
+      },
+    });
+    return { ...session, email, handle };
+  };
+
+  const signIn = (account, pass = password) =>
+    succeeds("com.atproto.server.createSession", {
+      body: { identifier: account.email, password: pass },
+    });
+
+  const asAdmin = () => ({ authorization: adminBasic(config.adminPassword) });
+
+  /** Ends the life of the challenge a mailed token names. */
+  const expire = async (token) => {
+    const id = token.split(".")[0];
+    await db.set("security:challenges", id, {
+      ...(await db.get("security:challenges", id)),
+      expiresAt: Date.now() - 1,
+    });
+  };
+
+  /** The token the stock PDS signs when it forwards `nsid` for this account. */
+  const serviceToken = (did, nsid, overrides = {}) =>
+    createServiceJwt({
+      iss: did,
+      aud: config.serviceDid,
+      lxm: nsid,
+      keypair: stock.accounts.get(did).keypair,
+      ...overrides,
+    });
+
+  return {
+    app,
+    config,
+    hosts,
+    db,
+    mail,
+    mails,
+    stock,
+    directory,
+    request,
+    call,
+    succeeds,
+    refused,
+    signUp,
+    signIn,
+    mailAfter,
+    expire,
+    asAdmin,
+    serviceToken,
+    close: closeAll,
+  };
+}
+
+/**
+ * A PDS that answers as the reference PDS does, from the state its methods
+ * leave behind. Every request Entryway sends it and every answer it gives is
+ * checked against the reference lexicon, so a relayed body or a request
+ * Entryway builds cannot drift unnoticed; `violations` collects the findings.
+ * It keeps the repository key of each account, so a test can sign what the
+ * PDS would sign.
+ */
+function createStockPds(directory) {
+  const accounts = new Map();
+  const keys = new Map();
+  const violations = [];
+  const unavailable = new Set();
+  const verify = (what, nsid, check) => {
+    try {
+      check();
+    } catch (error) {
+      violations.push(`${what} ${nsid}: ${error.message}`);
+    }
+  };
+  async function reply({ host, method, query, headers, body }) {
+    const account = (did) => accounts.get(did);
+    switch (method) {
+      case "com.atproto.server.reserveSigningKey": {
+        const keypair = await Secp256k1Keypair.create();
+        keys.set(keypair.did(), keypair);
+        return { body: { signingKey: keypair.did() } };
+      }
+      case "com.atproto.server.createAccount":
+        directory.set(body.did, [body.plcOp]);
+        accounts.set(body.did, {
+          did: body.did,
+          handle: body.handle,
+          host,
+          active: true,
+          keypair: keys.get(body.plcOp.verificationMethods.atproto),
+        });
+        return {
+          body: {
+            did: body.did,
+            handle: body.handle,
+            accessJwt: "pds-access",
+            refreshJwt: "pds-refresh",
+          },
+        };
+      case "com.atproto.admin.updateSubjectStatus": {
+        const row = account(body.subject.did);
+        if (body.deactivated) row.active = !body.deactivated.applied;
+        if (body.takedown) row.takedown = body.takedown;
+        return { body: { subject: body.subject } };
+      }
+      case "com.atproto.admin.getSubjectStatus": {
+        const row = account(query.get("did"));
+        return {
+          body: {
+            subject: {
+              $type: "com.atproto.admin.defs#repoRef",
+              did: row.did,
+            },
+            takedown: { applied: row.takedown?.applied === true },
+            deactivated: { applied: !row.active },
+          },
+        };
+      }
+      case "com.atproto.admin.updateAccountHandle":
+        account(body.did).handle = body.handle;
+        return {};
+      case "com.atproto.admin.deleteAccount":
+        accounts.delete(body.did);
+        return {};
+      case "com.atproto.server.checkAccountStatus":
+        return {
+          body: {
+            activated: true,
+            validDid: true,
+            repoCommit:
+              "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            repoRev: "3jzfcijpj2z2a",
+            repoBlocks: 3,
+            indexedRecords: 0,
+            privateStateValues: 0,
+            expectedBlobs: 0,
+            importedBlobs: 0,
+          },
+        };
+      case "com.atproto.identity.submitPlcOperation": {
+        // The PDS itself submits the operation to the directory.
+        const did = decodeJwt(headers.authorization.slice(7)).sub;
+        directory.set(did, [...directory.get(did), body.operation]);
+        return {};
+      }
+      default:
+        return {};
+    }
+  }
+  return {
+    accounts,
+    violations,
+    failNext: (method) => unavailable.add(method),
+    async answer(request) {
+      const { method, query, body } = request;
+      verify("request", method, () =>
+        body === undefined
+          ? protocol.assertValidXrpcParams(method, Object.fromEntries(query))
+          : protocol.assertValidXrpcInput(method, body),
+      );
+      // A method made unavailable answers once as a PDS that is down would.
+      if (unavailable.delete(method))
+        return { status: 503, body: { error: "UpstreamFailure" } };
+      const answer = await reply(request);
+      verify("answer", method, () =>
+        protocol.assertValidXrpcOutput(method, answer.body ?? {}),
+      );
+      return answer;
+    },
+  };
+}

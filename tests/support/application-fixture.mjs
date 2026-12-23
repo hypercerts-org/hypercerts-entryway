@@ -22,6 +22,8 @@ export const applicationIssuer = "https://entryway.example.test";
  * `t.after` or a function that records it. `probe(timeout, db)` replaces the
  * lifecycle's readiness probe, which by default asks the database. Returns the pieces
  * a test needs, and `listen(app)` to serve an Express app on a free port.
+ * `configuration` is spread last into the process configuration, so a test can
+ * override any setting.
  */
 export async function assembleApplication({
   cleanup,
@@ -29,6 +31,7 @@ export async function assembleApplication({
   probe,
   seedOptions = {},
   instanceLocator,
+  configuration = {},
 }) {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -63,6 +66,7 @@ export async function assembleApplication({
     mail: { host: "mail.invalid", port: 25 },
     pdsHealth: { intervalMs: 30000, timeoutMs: 3000 },
     database: { backend: "sqlite", mode: "multi-node" },
+    ...configuration,
   };
   const db = await openDatabase(await testDatabaseConfiguration());
   cleanup(() => db.close());
