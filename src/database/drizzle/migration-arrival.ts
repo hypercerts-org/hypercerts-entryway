@@ -1016,7 +1016,10 @@ export function createArrivalStorage(
           (item) => item.step === "incoming-cutover",
         );
         return {
-          hasOpenDispatch: receipts.some((item) => item.state === "dispatched"),
+          hasOpenDispatch: receipts.some(
+            (item) =>
+              item.state !== "acknowledged" && item.state !== "rejected",
+          ),
           hasCutoverReceipt:
             cutoversPermitReapproval(
               cutoverReceipts,

@@ -752,6 +752,7 @@ test("the status page shows the notice while a handoff receipt is open and drops
     upstreamDrainReference: "test-directory-drained",
     action: "retry-if-safe",
   });
+  assert.equal((await page(operationId)).includes(notice), true);
   f.setPublicationMode("normal");
   const resumed = await h.browser("/incoming/resume", {
     operationId,
