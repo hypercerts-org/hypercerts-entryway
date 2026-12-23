@@ -15,15 +15,18 @@ export async function createPdsAccountClient({
   registryTransport = registryPdsFetch,
 }) {
   const jwtKey = await importJWK(config.jwtJwk, "ES256K");
-  const internalAccess = async (row, audience) =>
-    new SignJWT({ scope: "com.atproto.access" })
+  const internalAccess = async (row, audience) => {
+    const aud = audience ?? (await accounts.pdsFor(row)).did;
+    const issuedAt = Math.floor(Date.now() / 1000);
+    return new SignJWT({ scope: "com.atproto.access" })
       .setProtectedHeader({ alg: "ES256K", typ: "at+jwt" })
       .setSubject(row.did)
-      .setAudience(audience ?? (await accounts.pdsFor(row)).did)
-      .setIssuedAt()
-      .setExpirationTime("30s")
+      .setAudience(aud)
+      .setIssuedAt(issuedAt)
+      .setExpirationTime(issuedAt + 30)
       .setJti(randomBytes(16).toString("hex"))
       .sign(jwtKey);
+  };
   const pdsCall = async (row, nsid, body) => {
     const pds = await accounts.pdsFor(row);
     registryPdsTarget(

@@ -251,16 +251,18 @@ export async function createAccountMigration({
       );
     return row;
   };
-  const jwt = (did, pds) =>
-    new SignJWT({ scope: "com.atproto.access" })
+  const jwt = (did, pds) => {
+    const issuedAt = Math.floor(Date.now() / 1000);
+    return new SignJWT({ scope: "com.atproto.access" })
       .setProtectedHeader({ typ: "at+jwt", alg: "ES256K" })
       .setIssuer(config.issuer)
       .setSubject(did)
       .setAudience(pds.did)
-      .setIssuedAt()
-      .setExpirationTime("60s")
+      .setIssuedAt(issuedAt)
+      .setExpirationTime(issuedAt + 60)
       .setJti(randomUUID())
       .sign(signingKey);
+  };
   const fetchPds = async (pds, url, options, limit) => {
     await authorizeRegistryTarget(placement, registryVerifier, pds);
     return registryTransport(url, options, registryVerifier, limit);

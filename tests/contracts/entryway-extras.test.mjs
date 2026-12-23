@@ -13,7 +13,7 @@ import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { cidForLex } from "@atproto/lex-cbor";
-import { decodeJwt, decodeProtectedHeader } from "jose";
+import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
 import { createProtocolOperations } from "../../dist/src/compose-protocol-operations.mjs";
 
@@ -575,6 +575,41 @@ test("account inspection and PLC submission use short target-PDS tokens and prop
     // this controlled seam asserts its verifier and response bound above.
     assert.ok(init.signal instanceof AbortSignal);
   }
+});
+
+test("internal account token lasts exactly 30 seconds even when the clock crosses a second between reads", async (t) => {
+  const { protocolOperations, row, config } = await fixture(t);
+  const original = globalThis.fetch;
+  const RealDate = Date;
+  let now = 1700000000999;
+  const tokens = [];
+  globalThis.fetch = async (url, init) => {
+    tokens.push(init.headers.authorization.slice(7));
+    return Response.json({ activated: true, validDid: true });
+  };
+  globalThis.Date = class extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : [(now += 1000)]));
+    }
+    static now() {
+      return (now += 1000);
+    }
+  };
+  t.after(() => {
+    globalThis.fetch = original;
+    globalThis.Date = RealDate;
+  });
+  await protocolOperations.checkAccountStatus(row);
+  globalThis.Date = RealDate;
+  assert.equal(tokens.length, 1);
+  const { kty, crv, x, y, alg } = config.jwtJwk;
+  const { iat } = decodeJwt(tokens[0]);
+  const { payload } = await jwtVerify(
+    tokens[0],
+    await importJWK({ kty, crv, x, y, alg }, "ES256K"),
+    { currentDate: new Date(iat * 1000) },
+  );
+  assert.equal(payload.exp - payload.iat, 30);
 });
 
 const staleHead = "If-Match does not match the most recent operation";

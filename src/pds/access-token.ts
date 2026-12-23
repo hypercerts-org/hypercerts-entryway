@@ -31,13 +31,14 @@ export async function createTargetAccessTokenSigner(input: {
   return {
     publicInventoryItem,
     sign(did: string) {
+      const issuedAt = Math.floor(Date.now() / 1000);
       return new SignJWT({ scope: "com.atproto.access" })
         .setProtectedHeader({ typ: "at+jwt", alg: "ES256K" })
         .setIssuer(input.issuer)
         .setSubject(did)
         .setAudience(input.audience)
-        .setIssuedAt()
-        .setExpirationTime("60s")
+        .setIssuedAt(issuedAt)
+        .setExpirationTime(issuedAt + 60)
         .setJti(randomUUID())
         .sign(privateKey);
     },
