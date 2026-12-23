@@ -189,12 +189,19 @@ test("concurrent requests for one sign-in flow preserve count, cooldown and late
   );
 });
 
-test("a masked code request stays masked on resend until the user types an address", async (t) => {
-  const f = await fixture(t),
+test("the code page masks the address after an automatic send, a resend and a typed address", async (t) => {
+  const f = await fixture(t, { realForms: true }),
     flow = await f.flow("masked");
-  await f.startEmailCode({}, flow, {}, "owner@example.test", {
+  const masked = (body, shown) => {
+    assert.ok(body.includes(shown));
+    assert.doesNotMatch(body, /(owner|other)@example\.test/);
+  };
+  const res = {};
+  await f.startEmailCode(res, flow, {}, "owner@example.test", {
     maskEmail: true,
   });
+  masked(res.result.body, "ow***@example.test");
+  // The previous release reads this marker to mask its own code page.
   assert.equal((await f.db.get("auth-flows", flow.id)).maskEmail, true);
 
   const age = async () =>
@@ -203,12 +210,14 @@ test("a masked code request stays masked on resend until the user types an addre
       lastOtpSentAt: 0,
     });
   await age();
-  assert.equal((await f.route("/auth/resend", flow)).status, 200);
-  assert.equal((await f.db.get("auth-flows", flow.id)).maskEmail, true);
+  const resent = await f.route("/auth/resend", flow);
+  assert.equal(resent.status, 200);
+  masked(resent.body, "ow***@example.test");
 
   await age();
-  assert.equal((await f.request(flow, "other@example.test")).status, 200);
-  assert.equal((await f.db.get("auth-flows", flow.id)).maskEmail, false);
+  const typed = await f.request(flow, "other@example.test");
+  assert.equal(typed.status, 200);
+  masked(typed.body, "ot***@example.test");
   assert.equal(f.sent, 3);
 });
 
@@ -309,17 +318,184 @@ test("a first masked code request refused by the email limit does not reveal tha
   assert.match(res.result.body, /Too many codes were requested/);
 });
 
+test("refusals state the time left instead of a permanent limit", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const owner = "owner@example.test";
+  // The resend cooldown: five seconds since the last code leaves three.
+  const cooling = await f.flow("cooling", {
+    email: owner,
+    lastOtpSentAt: Date.now() - 2_000,
+  });
+  const cooldown = await f.route("/auth/resend", cooling);
+  assert.equal(cooldown.status, 429);
+  assert.match(
+    cooldown.body,
+    /Wait [23] seconds before requesting another code\./,
+  );
+  assert.doesNotMatch(cooldown.body, /Wait five seconds/);
+  // The email budget: the window's remaining minutes.
+  await f.db.set(
+    "otp-limits",
+    `${owner}/${Math.floor(Date.now() / 600_000)}`,
+    5,
+  );
+  const limited = await f.flow("limited", {
+    email: owner,
+    lastOtpSentAt: 0,
+  });
+  const emailLimit = await f.route("/auth/resend", limited);
+  assert.equal(emailLimit.status, 429);
+  assert.match(
+    emailLimit.body,
+    /Too many codes were requested for this email\. Try again in (a minute|\d+ minutes)\./,
+  );
+  // The per-flow count: the sign-in can start again once the flow expires.
+  const spent = await f.flow("spent", {
+    email: owner,
+    lastOtpSentAt: 0,
+    otpRequestCount: 5,
+  });
+  const flowLimit = await f.route("/auth/resend", spent);
+  assert.equal(flowLimit.status, 429);
+  assert.match(
+    flowLimit.body,
+    /Too many code requests for this sign-in\. Start again in \d+ minutes\./,
+  );
+  assert.equal(f.sent, 0);
+});
+
+test("a refused send for a newly typed address shows the email form with that address, never the code form for the old one", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("change", {
+    email: "old@example.test",
+    lastOtpSentAt: Date.now(),
+  });
+  const refused = await f.request(flow, "new@example.test");
+  assert.equal(refused.status, 429);
+  assert.match(refused.body, /action="\/auth\/email"/);
+  assert.match(refused.body, /value="new@example\.test"/);
+  assert.match(
+    refused.body,
+    /Wait [1-5] seconds before requesting another code\./,
+  );
+  assert.doesNotMatch(
+    refused.body,
+    /action="\/auth\/verify"|action="\/auth\/resend"/,
+  );
+  assert.doesNotMatch(refused.body, /old@example\.test|\*\*\*@/);
+  assert.equal(
+    (await f.db.get("auth-flows", flow.id)).email,
+    "old@example.test",
+  );
+});
+
+test("a refused send for the address the flow holds keeps the code form, unless the address was a hint's", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("same", {
+    email: "owner@example.test",
+    lastOtpSentAt: Date.now(),
+  });
+  // A double click or a reload inside the cooldown: the code is still valid.
+  const again = await f.request(flow, "owner@example.test");
+  assert.equal(again.status, 429);
+  assert.match(again.body, /action="\/auth\/verify"/);
+  assert.match(again.body, /ow\*\*\*@example\.test/);
+  assert.doesNotMatch(again.body, /owner@example\.test|action="\/auth\/email"/);
+
+  // A hinted account's address: the page must not confirm a guess of it.
+  const hinted = await f.flow("hinted", {
+    email: "owner@example.test",
+    automaticDid: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    lastOtpSentAt: Date.now(),
+  });
+  const guess = await f.request(hinted, "owner@example.test");
+  assert.equal(guess.status, 429);
+  assert.match(guess.body, /action="\/auth\/email"/);
+  assert.match(guess.body, /value="owner@example\.test"/);
+  assert.doesNotMatch(guess.body, /action="\/auth\/verify"|\*\*\*@/);
+});
+
+test("a send that fails before anything is committed offers the email form, and a failed resend the unchanged code form", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("undelivered", {
+    email: "old@example.test",
+    otpRequestCount: 1,
+    lastOtpSentAt: 0,
+  });
+  f.authentication.queueSignInCode = async () => {
+    throw new Error("queue unavailable");
+  };
+
+  const typed = await f.request(flow, "new@example.test");
+  assert.equal(typed.status, 503);
+  assert.match(typed.body, /action="\/auth\/email"/);
+  assert.match(typed.body, /value="new@example\.test"/);
+  assert.match(typed.body, /We could not send your code right now/);
+  assert.doesNotMatch(typed.body, /action="\/auth\/verify"|\*\*\*@/);
+  // Nothing changed in storage, so a resend continues the same code.
+  const stored = await f.db.get("auth-flows", flow.id);
+  assert.equal(stored.email, "old@example.test");
+  assert.equal(stored.otpRequestCount, 1);
+  const resend = await f.route("/auth/resend", flow);
+  assert.equal(resend.status, 503);
+  assert.match(resend.body, /action="\/auth\/verify"/);
+  assert.match(resend.body, /o\*\*\*@example\.test/);
+  assert.match(resend.body, /could not deliver your code/);
+  assert.equal((await f.db.get("auth-flows", flow.id)).otpRequestCount, 1);
+
+  // After the commit the code exists, so a failed delivery keeps the code page.
+  f.authentication.queueSignInCode = async () => ({
+    async deliver() {
+      throw new Error("smtp unavailable");
+    },
+  });
+  const committed = await f.route("/auth/resend", flow);
+  assert.equal(committed.status, 503);
+  assert.match(committed.body, /action="\/auth\/verify"/);
+  assert.equal((await f.db.get("auth-flows", flow.id)).otpRequestCount, 2);
+});
+
+test("a resend shows the confirmation and keeps the address masked", async (t) => {
+  const f = await fixture(t, { realForms: true });
+  const flow = await f.flow("masked-code", {
+    email: "first@example.test",
+    maskEmail: true,
+    requestUri: "request",
+    lastOtpSentAt: 0,
+  });
+  const page = await f.route("/auth/resend", flow);
+  assert.equal(page.status, 200);
+  assert.match(page.title, /^Enter your code$/);
+  assert.match(
+    page.body,
+    /Sent! Make sure to use the new code; earlier ones no longer work\. It may\s+be in your spam folder\./,
+  );
+  assert.match(page.body, /fi\*\*\*@example\.test/);
+  assert.doesNotMatch(page.body, /first@example\.test/);
+  // The first code page masks too, typed or not.
+  const first = await f.request(
+    await f.flow("typed-code", { requestUri: "request" }),
+    "second@example.test",
+  );
+  assert.equal(first.status, 200);
+  assert.match(first.body, /se\*\*\*@example\.test/);
+  assert.doesNotMatch(first.body, /second@example\.test/);
+});
+
 test("same-flow concurrent resend preserves the existing five-second cooldown below the flow limit", async (t) => {
-  const f = await fixture(t),
+  const f = await fixture(t, { realForms: true }),
     flow = await f.flow("cooldown", { email: "owner@example.test" });
   const results = await Promise.all([
     f.route("/auth/resend", flow),
     f.route("/auth/resend", flow),
   ]);
   assert.deepEqual(results.map((row) => row.status).sort(), [200, 429]);
-  assert.equal(
-    results.find((row) => row.status === 429).title,
-    "Wait before requesting another code",
+  // The code form stays, heading included; the refusal shows next to the code.
+  const refused = results.find((row) => row.status === 429);
+  assert.equal(refused.title, "Enter your code");
+  assert.match(
+    refused.body,
+    /Wait \d seconds? before requesting another code\./,
   );
   assert.equal((await f.db.get("auth-flows", flow.id)).otpRequestCount, 1);
   assert.equal(f.sent, 1);
@@ -472,6 +648,8 @@ async function verificationFixture(
   let sent = 0;
   let cookies = 0;
   let loginEmailResolutions = 0;
+  // Every queued code the routes superseded.
+  const superseded = [];
   // Overrides the signup-eligibility answer, modelling a mailbox whose
   // bindings change after the code was verified.
   let resolutionOverride = null;
@@ -578,8 +756,11 @@ async function verificationFixture(
     flows,
     authenticated,
     getFreshDeviceAccount,
-    consentForm: (flow, _browser, account) =>
-      `<form action="/auth/consent">${flow.id} ${account.did}</form>`,
+    consentForm: async (flow, _browser, account) => ({
+      title: "Authorize",
+      body: `<form action="/auth/consent">${flow.id} ${account.did}</form>`,
+      policy: { screen: "authorize" },
+    }),
     authentication: {
       async queueSignInCode() {
         return {
@@ -610,7 +791,11 @@ async function verificationFixture(
         return session;
       },
     },
-    mail: { async supersedeOtp() {} },
+    mail: {
+      async supersedeOtp({ email, type }) {
+        superseded.push({ email, type });
+      },
+    },
     forms: createLoginForms(flows),
     async signupForm(_flow, _browser, options) {
       signupCalls.push(options);
@@ -645,6 +830,7 @@ async function verificationFixture(
   return {
     db,
     flow,
+    superseded,
     async resume(id = flow.id) {
       const res = fakeResponse();
       await emailRoutes.resumeFlow({}, res, await db.get("auth-flows", id), {
@@ -712,8 +898,10 @@ for (const stage of ["verification", "continuation", "consent", "signup"]) {
     f.gate.release();
     const rejected = await old;
     assert.equal(rejected.statusCode, 400);
-    assert.match(rejected.body, /Use your latest email code/);
-    assert.match(rejected.body, /current@example.test/);
+    assert.match(rejected.body, /Use the latest code we sent\./);
+    // The page names the address the latest code went to, masked as always.
+    assert.match(rejected.body, /cu\*\*\*@example\.test/);
+    assert.doesNotMatch(rejected.body, /current@example\.test/);
     assert.match(rejected.body, /action="\/auth\/verify"/);
     assert.match(rejected.body, /action="\/auth\/resend"/);
     assert.match(rejected.body, /name="flow" value="[^"]+"/);
@@ -869,6 +1057,70 @@ test("another email starts a new flow while retaining the request and budgets", 
   );
   for (const key of ["email", "authEmail", "authUserId", "authDid"])
     assert.equal(replacement[key], undefined);
+  // Going back supersedes the queued code, so it cannot verify anymore.
+  assert.deepEqual(f.superseded, [
+    { email: "old@example.test", type: "sign-in" },
+  ]);
+});
+
+// The code page's "Use a different email" and the chooser's "Another account"
+// reach this route before any email is verified, so it asks for no identity.
+test("going back to the email form needs no verified identity and discards only the sign-in's state", async (t) => {
+  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+  const f = await verificationFixture(t, "multiple-accounts", {
+    loginHint: "owner.example.test",
+  });
+  await f.db.set("auth-flows", f.flow.id, {
+    ...f.flow,
+    automaticDid: did,
+    accountHint: did,
+    consentDid: did,
+  });
+  const old = await f.db.get("auth-flows", f.flow.id);
+
+  const response = await f.request("/auth/another-account", {});
+
+  assert.equal(response.statusCode, 303);
+  assert.equal(
+    response.redirectUrl,
+    `/oauth/authorize?client_id=${encodeURIComponent(old.clientId)}&request_uri=${encodeURIComponent(old.requestUri)}`,
+  );
+  const replacement = (await f.db.list("auth-flows")).find(
+    ({ value }) => value.id !== old.id,
+  )?.value;
+  assert.ok(replacement);
+  assert.equal(await f.db.get("auth-flows", old.id), null);
+  // The PAR login_hint and the code counters stay: going back resets neither
+  // the resend cooldown nor the per-flow limit, and the hint still binds.
+  assert.equal(replacement.parameters.login_hint, "owner.example.test");
+  assert.equal(replacement.otpRequestCount, old.otpRequestCount);
+  assert.equal(replacement.lastOtpSentAt, old.lastOtpSentAt);
+  for (const key of [
+    "email",
+    "authEmail",
+    "authUserId",
+    "authDid",
+    "consentDid",
+    "automaticDid",
+    // An authorization's selected account is dropped too.
+    "accountHint",
+  ])
+    assert.equal(replacement[key], undefined, key);
+  // The replacement has no verified identity, so no account can be selected
+  // with it; its Back only restarts the authorization at its entry.
+  const select = await f.request("/auth/select", {
+    flow: replacement.id,
+    did,
+  });
+  assert.equal(select.statusCode, 400);
+  assert.match(select.body, /Verified sign-in session expired/);
+  const choose = await f.request("/auth/choose", { flow: replacement.id });
+  assert.equal(choose.statusCode, 303);
+  assert.match(
+    choose.redirectUrl,
+    /^\/oauth\/authorize\?client_id=client-id&request_uri=request$/,
+  );
+  assert.equal(f.sent, 0);
 });
 
 test("another email on a standalone sign-in redirects to a fresh login, keeping any account hint", async (t) => {
@@ -882,6 +1134,8 @@ test("another email on a standalone sign-in redirects to a fresh login, keeping 
   });
   await hinted.request("/auth/verify", { otp: "valid-proof" });
   const hintedResponse = await hinted.request("/auth/another-account", {});
+  // /login starts a fresh flow, so nothing is left behind to accumulate.
+  assert.deepEqual(await hinted.db.list("auth-flows"), []);
   assert.equal(hintedResponse.statusCode, 303);
   assert.equal(
     hintedResponse.redirectUrl,
@@ -893,6 +1147,7 @@ test("another email on a standalone sign-in redirects to a fresh login, keeping 
   });
   await plain.request("/auth/verify", { otp: "valid-proof" });
   const plainResponse = await plain.request("/auth/another-account", {});
+  assert.deepEqual(await plain.db.list("auth-flows"), []);
   assert.equal(plainResponse.statusCode, 303);
   assert.equal(plainResponse.redirectUrl, "/login");
 });
@@ -916,6 +1171,28 @@ test("a verified chooser can change its account before consent is granted", asyn
   const current = await f.db.get("auth-flows", f.flow.id);
   assert.equal(current.authDid, second);
   assert.equal(current.authUserId, "verified-user");
+});
+
+test("Back from consent restarts when an account hint narrows a shared email to one account", async (t) => {
+  const f = await verificationFixture(t, "multiple-accounts");
+  await f.request("/auth/verify", { otp: "valid-proof" });
+  const first = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+  await f.request("/auth/select", { did: first });
+  const current = await f.db.get("auth-flows", f.flow.id);
+  await f.db.set("auth-flows", f.flow.id, { ...current, accountHint: first });
+
+  const back = await f.request("/auth/choose", {});
+  assert.equal(back.statusCode, 303);
+  assert.match(
+    back.redirectUrl,
+    /^\/oauth\/authorize\?client_id=client-id&request_uri=request$/,
+  );
+  const replacement = (await f.db.list("auth-flows")).find(
+    ({ value }) => value.id !== f.flow.id,
+  )?.value;
+  assert.ok(replacement);
+  assert.equal(replacement.initialEntry, true);
+  assert.equal(replacement.accountHint, undefined);
 });
 
 test("changing the chooser account requires the same verified user", async (t) => {
@@ -982,9 +1259,8 @@ test("a DID hint selects the matching shared-email account", async (t) => {
   assert.match(verified.body, new RegExp(did));
   assert.doesNotMatch(verified.body, /did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/);
   assert.doesNotMatch(verified.body, /owner\.example\.test/);
-  // The hint narrows the chooser, not the recorded choice set: the count is
-  // the verified identity's bindings, not the one offered account.
-  assert.equal((await f.db.get("auth-flows", f.flow.id)).authBindings, 2);
+  // The hint narrows the chooser; the flow records only the choice.
+  assert.equal((await f.db.get("auth-flows", f.flow.id)).authDid, undefined);
   const sibling = await f.request("/auth/select", {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
   });
@@ -994,22 +1270,19 @@ test("a DID hint selects the matching shared-email account", async (t) => {
   const selected = await f.request("/auth/select", { did });
   assert.equal(selected.statusCode, 200);
   assert.equal((await f.db.get("auth-flows", f.flow.id)).authDid, did);
-  // Remembered-device and login_hint sign-ins reach consent through this
-  // one-account chooser. The identity still has two bindings, so the consent
-  // page keeps both ways to reconsider the choice.
-  assert.match(selected.body, /action="\/auth\/choose"/);
-  assert.match(selected.body, /action="\/auth\/another-account"/);
+  // A PAR login_hint binds the request to one account, so the consent page
+  // offers no way back to another one.
+  assert.match(selected.body, /method="post" action="\/auth\/consent"/);
+  assert.doesNotMatch(selected.body, /formaction="\/auth\/choose"/);
+  assert.doesNotMatch(selected.body, /another-account/);
   assert.equal(f.sent, 0);
 });
 
-test("a consent page offered after a binding is lost hides the account choice", async (t) => {
+test("a consent page offered after a binding is lost offers Back, which restarts at the entry instead of a one-account chooser", async (t) => {
   const f = await verificationFixture(t, "multiple-accounts");
   await f.request("/auth/verify", { otp: "valid-proof" });
-  assert.equal((await f.db.get("auth-flows", f.flow.id)).authBindings, 2);
 
-  // One binding goes away between the chooser and the selection. The recorded
-  // count follows the identity's live bindings, so the consent page offers no
-  // account choice that would only dead-end.
+  // One binding goes away between the chooser and the selection.
   f.removeBoundAccount("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb");
   const selected = await f.request("/auth/select", {
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1018,21 +1291,34 @@ test("a consent page offered after a binding is lost hides the account choice", 
   // The real consent form, not the fixture's stub, which omits the method.
   assert.match(selected.body, /method="post" action="\/auth\/consent"/);
   assert.match(selected.body, /did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/);
-  assert.doesNotMatch(selected.body, /action="\/auth\/choose"/);
-  assert.doesNotMatch(selected.body, /action="\/auth\/another-account"/);
-  assert.equal((await f.db.get("auth-flows", f.flow.id)).authBindings, 1);
+  // Without a PAR hint the page offers Back.
+  assert.match(selected.body, /formaction="\/auth\/choose"/);
+  // Back finds one linked account, so it restarts at the authorization entry
+  // rather than showing a one-account chooser, and keeps the code counters.
+  const back = await f.request("/auth/choose", {});
+  assert.equal(back.statusCode, 303);
+  assert.match(
+    back.redirectUrl,
+    /^\/oauth\/authorize\?client_id=client-id&request_uri=request$/,
+  );
+  const replacement = (await f.db.list("auth-flows")).find(
+    ({ value }) => value.id !== f.flow.id,
+  )?.value;
+  assert.ok(replacement);
+  assert.equal(replacement.initialEntry, true);
+  assert.equal(replacement.otpRequestCount, f.flow.otpRequestCount);
+  for (const key of ["authEmail", "authUserId", "authDid", "accountHint"])
+    assert.equal(replacement[key], undefined, key);
 
-  // A fresh code request on the same flow clears the recorded count together
-  // with the rest of the verified identity.
+  // A fresh code request on the same flow clears the recorded identity.
   const resent = await verificationFixture(t, "multiple-accounts");
   await resent.request("/auth/verify", { otp: "valid-proof" });
   assert.equal(
-    (await resent.db.get("auth-flows", resent.flow.id)).authBindings,
-    2,
+    (await resent.db.get("auth-flows", resent.flow.id)).authUserId,
+    "verified-user",
   );
   await resent.request("/auth/email", { email: "old@example.test" });
   const reset = await resent.db.get("auth-flows", resent.flow.id);
-  assert.equal(reset.authBindings, undefined);
   assert.equal(reset.authUserId, undefined);
 });
 
@@ -1450,20 +1736,16 @@ test("refresh after single-account verification resumes at consent without a new
   assert.equal(verified.authEmail, "old@example.test");
   assert.equal(verified.authUserId, "verified-user");
   assert.equal(verified.authDid, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa");
-  // The real consent page rendered after verification offers a single
-  // binding neither way to reconsider.
+  // The real consent page rendered after verification. Its Back restarts at
+  // the authorization entry; the sign-in has no other account to choose.
   assert.match(verifiedPage.body, /method="post" action="\/auth\/consent"/);
-  assert.doesNotMatch(verifiedPage.body, /action="\/auth\/choose"/);
-  assert.doesNotMatch(verifiedPage.body, /action="\/auth\/another-account"/);
+  assert.match(verifiedPage.body, /formaction="\/auth\/choose"/);
+  assert.doesNotMatch(verifiedPage.body, /another-account/);
 
   const consent = await f.resume();
   assert.equal(consent.statusCode, 200);
   assert.match(consent.body, /action="\/auth\/consent"/);
   assert.match(consent.body, /did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/);
-  // One binding offers no other choice, so the consent page keeps neither
-  // reconsider button (the pre-change single-binding page).
-  assert.doesNotMatch(consent.body, /action="\/auth\/choose"/);
-  assert.doesNotMatch(consent.body, /action="\/auth\/another-account"/);
   assert.equal(f.sent, 0);
   // The resume re-ran the eligibility resolution once (chooser identity
   // re-check) and queued no code.

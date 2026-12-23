@@ -1,3 +1,4 @@
+import { DomainError } from "../../accounts/errors.js";
 import { HttpError } from "../../http/http-error.mjs";
 
 export function createDeletion({
@@ -14,7 +15,7 @@ export function createDeletion({
   const setDeletionFinalizer = (finalizer) => {
     finalizeDeletion = finalizer;
   };
-  const performDeletion = async (did) => {
+  const performDeletion = async (did, { mapPdsError } = {}) => {
     await assertNoMigration(did);
     const row = await get(did);
     if (!row || row.status === "deleted") return;
@@ -28,7 +29,15 @@ export function createDeletion({
       at: new Date(),
     };
     await journal(op);
-    await admin(row, "com.atproto.admin.deleteAccount", { did });
+    try {
+      await admin(row, "com.atproto.admin.deleteAccount", { did });
+    } catch (error) {
+      // Entryway's own ownership/recovery refusals propagate as DomainError;
+      // callers such as operator deletion may translate PDS failures.
+      if (mapPdsError && !(error instanceof DomainError))
+        throw mapPdsError(error);
+      throw error;
+    }
     row.status = "deleted";
     await db.transact(async () => {
       await save(row);
@@ -38,8 +47,8 @@ export function createDeletion({
     // Preserve the PLC DID, as recovery/migration may still use it. Production
     // deletion requires a separately reviewed retention and tombstone policy.
   };
-  const deleteAccount = (did) =>
-    serialized(did, () => performDeletion(did), {
+  const deleteAccount = (did, options) =>
+    serialized(did, () => performDeletion(did, options), {
       kind: "delete",
       request: {},
     });

@@ -16,7 +16,7 @@ The database adapters, shared operation ownership, and bounded deployment lifecy
 
 ## Remaining integration work
 
-Browser access resolves exclusively through established Better Auth user-ID-to-DID bindings (`account_bindings`), with post-OTP account selection when multiple bindings exist. Startup and login never infer bindings from email matches, and joining-PDS association import remains unimplemented. For full binding, shared-email, and chooser rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+Browser access resolves exclusively through established Better Auth user-ID-to-DID bindings (`account_bindings`), with post-OTP account selection when multiple bindings exist. Startup and login never infer bindings from email matches, and joining-PDS association import binds confirmed emails by default (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)). For full binding, shared-email, and chooser rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 Current gaps across authentication, typing, and migration:
 
@@ -117,6 +117,8 @@ Operational probes enforce consumer-owned guards, locks, and cleanup. Local synt
 ### Certified sign-in assets
 
 Entryway uses the Certified brandmark and monochrome wordmark copied unchanged from ePDS auth-service public assets at revision `e84da4d5e2d0c1950e14a4e362734ee28b2faab7` (`packages/auth-service/public/certified-brandmark.svg` and `packages/auth-service/public/certified-text-monochrome.svg`) into `src/ui/assets`. They are used under the ePDS MIT license, reproduced alongside the assets. Packaging these assets locally does not alter trusted-client branding policy.
+
+The sign-in shell follows the same source: the layout and class names of `packages/auth-service/src/routes/login-page.ts` and `choose-handle.ts`, the address masking rule of `packages/auth-service/src/lib/mask-email.ts`, and the code-mail layout of `packages/auth-service/src/email/templates.ts` (code alone near the top, expiry and "If you didn't request this" after it, a client's name as sender only with its own template). The consent page's permission rows, wording and levels (`permissions.ts`) and its naming of applications (`client-name.ts`), both in `src/features/oauth-authorization`, are ported from `packages/oauth/oauth-provider-ui` of [bluesky-social/atproto](https://github.com/bluesky-social/atproto) at commit `fec4a5d4f60410f4b753ae7cd4692db1239c1056`, licensed MIT or Apache-2.0. Nothing is imported from ePDS at build time; each is re-implemented in `src/ui`, `src/mail` and `src/features/oauth-authorization`.
 
 ### Hypercerts console assets
 

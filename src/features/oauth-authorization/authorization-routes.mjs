@@ -1,6 +1,9 @@
-import { renderRememberedAccount } from "#entryway-ssr/oauth-authorization";
+import { renderAccountChooser } from "#entryway-ssr/ui";
 import { approvalVersion } from "../../database/oauth-approval.mjs";
-import { InvalidRequestError } from "@atproto/oauth-provider/errors";
+import {
+  InvalidRequestError,
+  InvalidScopeError,
+} from "@atproto/oauth-provider/errors";
 import { FLOW_LIFETIME } from "../../http/browser-flow.mjs";
 import { escapeHtml } from "../../ui/html.mjs";
 import { authorizationRedirect } from "./redirect.mjs";
@@ -9,6 +12,8 @@ import {
   flowBindsAnotherAccount,
   GrantNoLongerApprovedError,
 } from "./complete-authorization.mjs";
+import { ACKNOWLEDGE } from "./consent.mjs";
+import { canUnsetEmail, withoutAccountEmailScopes } from "./permissions.js";
 import { matchesAuthorizationHint } from "../../accounts/rules.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
@@ -55,6 +60,66 @@ function codeRecipient(row) {
     : null;
 }
 
+// The client facts the consent page shows, as the provider resolved them at
+// admission: trust, the declared name and logo, and the declared terms. The
+// name and logo are shown only when `trusted` is true.
+const consentClient = (client) => ({
+  trusted: client.isTrusted === true,
+  name:
+    typeof client.metadata?.client_name === "string"
+      ? client.metadata.client_name
+      : undefined,
+  logoUri: client.metadata?.logo_uri,
+  tosUri: client.metadata?.tos_uri,
+  policyUri: client.metadata?.policy_uri,
+});
+
+// The size of the consent context a flow may store. Whoever publishes an NSID
+// controls its document, and the flow is rewritten at every step, so only what
+// the consent rows read is kept, within this cap. A request above it is
+// refused: dropping any of it would let consent describe less than the token
+// then allows.
+const CONSENT_CONTEXT_LIMIT = 64 * 1024;
+
+const consentContextOf = ({
+  permissionSets,
+  spaces,
+  spaceHandles,
+  parameters,
+}) => {
+  const context = {
+    permissionSets: Object.fromEntries(
+      [...(permissionSets ?? [])]
+        .filter(([, set]) => set)
+        .map(([nsid, set]) => [
+          nsid,
+          {
+            title: set.title,
+            detail: set.detail,
+            permissions: set.permissions.map((permission) => ({
+              ...permission,
+            })),
+          },
+        ]),
+    ),
+    spaces: Object.fromEntries(
+      [...(spaces ?? [])]
+        .filter(([, space]) => space)
+        .map(([nsid, space]) => [
+          nsid,
+          { title: space.title, collections: [...space.collections] },
+        ]),
+    ),
+    spaceHandles: Object.fromEntries(spaceHandles ?? []),
+  };
+  if (Buffer.byteLength(JSON.stringify(context)) > CONSENT_CONTEXT_LIMIT)
+    throw new InvalidScopeError(
+      parameters,
+      "The requested permissions are too large to show for approval",
+    );
+  return context;
+};
+
 export function mountAuthorizationRoutes({
   app,
   db,
@@ -65,6 +130,7 @@ export function mountAuthorizationRoutes({
   flows,
   loginPage,
   consentForm,
+  requiresAcknowledgment,
   startEmailCode,
   resumeFlow,
   getAccountByHint,
@@ -83,35 +149,135 @@ export function mountAuthorizationRoutes({
     guarded,
     form,
   } = flows;
-  const rememberedLoginForm = (flow, browser, account) =>
-    renderRememberedAccount({
-      flow: flow.id,
-      csrf: browser.csrf,
-      did: account.did,
-      handle: account.handle ?? account.did,
-    }).body;
   // The remembered accounts this authorization may offer: usable and matching
   // every account constraint (the selected account and the PAR login_hint).
+  // prompt=login needs a fresh sign-in from every account, whatever its
+  // session's age.
   const offeredSessions = (flow, result) =>
     result.parameters.prompt === "create"
       ? []
-      : result.sessions.filter(
-          (session) =>
-            !session.account.deactivated &&
-            matchesAuthorizationHint(
-              session.account,
-              flow.accountHint,
-              result.parameters.login_hint,
-            ),
-        );
+      : result.sessions
+          .filter(
+            (session) =>
+              !session.account.deactivated &&
+              matchesAuthorizationHint(
+                session.account,
+                flow.accountHint,
+                result.parameters.login_hint,
+              ),
+          )
+          .map((session) => ({
+            account: session.account,
+            loginRequired:
+              result.parameters.prompt === "login" || session.loginRequired,
+          }));
+  // The account picker, as the reference shows it: one row per remembered
+  // account, "Another account" and "Cancel". A row shows the address in full
+  // while the session is fresh and masked once a new code is required, since
+  // the browser never typed it. A PAR login_hint binds the request to one
+  // account, so it hides "Another account".
+  const chooserPage = (res, browser, flow, sessions, prompt = "") =>
+    pageForFlow(
+      res,
+      "Continue with\nan existing account",
+      renderAccountChooser({
+        accounts: sessions.map(({ account, loginRequired }) => ({
+          did: account.did,
+          handle: account.handle,
+          email:
+            account.email &&
+            (loginRequired ? maskEmail(account.email) : account.email),
+          note: loginRequired ? "Sign in with an email code" : undefined,
+        })),
+        action: "/auth/remembered-login",
+        fields: [
+          { name: "flow", value: flow.id },
+          { name: "csrf", value: browser.csrf },
+        ],
+        prompt,
+        ...(flow.parameters?.login_hint
+          ? {}
+          : { anotherEmailAction: "/auth/another-account" }),
+        cancelAction: "/auth/abort?reason=cancelled",
+        learnMore: [
+          "These accounts signed in on this browser before. If it has been a while, we will email you a new sign-in code.",
+          "Cancel returns you to the application without signing in.",
+        ],
+      }).body,
+      flow,
+      200,
+      // The chooser is an authorize card: it carries the short terms links.
+      { screen: "authorize", terms: true },
+    );
+  // The first page of an authorization: the picker when this browser
+  // remembers an account it may offer, otherwise the email form alone. A PAR
+  // hint naming one fresh remembered session goes straight to that account's
+  // consent page, as the stock provider does; the provider has already tried
+  // its silent sign-on for it. prompt=select_account keeps the picker.
+  const entryPage = async (res, browser, flow, result) => {
+    const sessions = offeredSessions(flow, result);
+    const hinted = result.parameters.login_hint
+      ? sessions.filter((session) => !session.loginRequired)
+      : [];
+    if (hinted.length === 1 && result.parameters.prompt !== "select_account")
+      return consentForRememberedAccount(
+        res,
+        browser,
+        flow,
+        hinted[0].account,
+        result.parameters,
+      );
+    if (sessions.length) return chooserPage(res, browser, flow, sessions);
+    return loginPage(res, "Sign in", flow, browser);
+  };
   // The account's automatic-code budget is spent, so nothing was sent. The
   // ordinary email form takes over, still bound to the hinted account: only
   // someone who can type the email gets another code, and it spends the
   // email's shared budget. The note names the address masked, never in full.
   const askForEmail = (res, browser, flow, email) =>
-    loginPage(res, "Sign in to authorize", flow, browser, {
+    loginPage(res, "Sign in", flow, browser, {
       before: `<p role="status">We recently sent codes to <strong>${escapeHtml(maskEmail(email))}</strong>. Enter your email to get another.</p>`,
     });
+  // The authorization entry of a flow, which a GET resumes. The provider
+  // request reference stays opaque to the browser.
+  const authorizationEntry = (flow) =>
+    `/oauth/authorize?client_id=${encodeURIComponent(flow.clientId)}&request_uri=${encodeURIComponent(flow.requestUri)}`;
+  // Binds a new flow to the chosen account and shows its consent page. Like
+  // sendCodeForAccount it refuses a choice that has already been used. With
+  // `redirect` it answers 303 to the authorization entry instead, which then
+  // renders consent for the bound flow, so a reload of a POST answer cannot
+  // re-post the retired flow id.
+  const consentForRememberedAccount = async (
+    res,
+    browser,
+    flow,
+    account,
+    parameters,
+    { redirect = false } = {},
+  ) => {
+    const consentFlow = await db.transact(async () => {
+      const current = await flows.refreshFlow(flow, browser);
+      if (current.authEmail || current.authDid || current.authUserId)
+        throw new InvalidRequestError(
+          "This sign-in choice has already been used",
+        );
+      return flows.replaceFlow(current, browser, {
+        parameters,
+        accountHint: account.did,
+        consentDid: account.did,
+      });
+    });
+    if (redirect) return res.redirect(303, authorizationEntry(consentFlow));
+    const consent = await consentForm(consentFlow, browser, account);
+    return pageForFlow(
+      res,
+      consent.title,
+      consent.body,
+      consentFlow,
+      200,
+      consent.policy,
+    );
+  };
   // Binds a new flow to the chosen account and sends its code to the account's
   // email. The page masks the address: this browser never typed it. Without an
   // email there is nothing to send, so the user is asked for one. An automatic
@@ -135,8 +301,7 @@ export function mountAuthorizationRoutes({
         accountHint: did,
       });
     });
-    if (!email)
-      return loginPage(res, "Sign in to authorize", selectedFlow, browser);
+    if (!email) return loginPage(res, "Sign in", selectedFlow, browser);
     const refusal = await startEmailCode(res, selectedFlow, browser, email, {
       maskEmail: true,
       ...(automatic ? { automatic: { did } } : {}),
@@ -223,23 +388,12 @@ export function mountAuthorizationRoutes({
     if (!session) return false;
     if (await signInApprovedAccount(res, browser, flow, session.account.did))
       return true;
-    const consentFlow = await db.transact(async () => {
-      const current = await flows.refreshFlow(flow, browser);
-      if (current.authEmail || current.authDid || current.authUserId)
-        throw new InvalidRequestError(
-          "This sign-in choice has already been used",
-        );
-      return flows.replaceFlow(current, browser, {
-        parameters: result.parameters,
-        accountHint: session.account.did,
-        consentDid: session.account.did,
-      });
-    });
-    pageForFlow(
+    await consentForRememberedAccount(
       res,
-      "Authorize application",
-      consentForm(consentFlow, browser, session.account),
-      consentFlow,
+      browser,
+      flow,
+      session.account,
+      result.parameters,
     );
     return true;
   };
@@ -286,21 +440,6 @@ export function mountAuthorizationRoutes({
     });
     return true;
   };
-  const authorizationPage = (res, browser, flow, result) => {
-    const sessions = offeredSessions(flow, result);
-    const freshChoices = sessions
-      .filter((session) => !session.loginRequired)
-      .map(({ account }) => consentForm(flow, browser, account))
-      .join("");
-    const reauthenticationChoices = sessions
-      .filter((session) => session.loginRequired)
-      .map(({ account }) => rememberedLoginForm(flow, browser, account))
-      .join("");
-    const choices = freshChoices + reauthenticationChoices;
-    return loginPage(res, "Sign in to authorize", flow, browser, {
-      before: `${choices}${choices ? "<p>Or use another account:</p>" : ""}`,
-    });
-  };
   app.get(
     "/oauth/authorize",
     guarded(async (req, res) => {
@@ -338,6 +477,8 @@ export function mountAuthorizationRoutes({
             result.client.id,
           );
           const handleMode = await flowHandleMode(result.client.id, params);
+          // The maps are plain data here; converting them needs no I/O.
+          const consentContext = consentContextOf(result);
           const flow = await db.transact(async () => {
             const created = await newFlow(browser, {
               requestUri: result.requestUri,
@@ -345,10 +486,8 @@ export function mountAuthorizationRoutes({
               requestOwner: owner,
               initialEntry: true,
               clientId: result.client.id,
-              client: {
-                trusted: result.client.isTrusted === true,
-                name: result.client.metadata.client_name,
-              },
+              client: consentClient(result.client),
+              consentContext,
               branding,
               ...(handleLoginUrl ? { handleLoginUrl } : {}),
               handleMode,
@@ -382,7 +521,7 @@ export function mountAuthorizationRoutes({
               flow.parameters.prompt === "login" ||
               provider.checkLoginRequired(session),
           }));
-          return authorizationPage(res, browser, flow, {
+          return entryPage(res, browser, flow, {
             parameters: flow.parameters,
             sessions,
           });
@@ -415,10 +554,10 @@ export function mountAuthorizationRoutes({
           )
         )
           return;
-        return await startEmailCode(res, flow, browser, emailHint);
+        return startEmailCode(res, flow, browser, emailHint);
       }
       if (await sendCodeForHintedAccount(res, browser, flow, result)) return;
-      authorizationPage(res, browser, flow, result);
+      return entryPage(res, browser, flow, result);
     }),
   );
   app.post(
@@ -481,9 +620,14 @@ export function mountAuthorizationRoutes({
           true,
         );
       });
-      return loginPage(res, "Sign in to authorize", flow, browser);
+      return loginPage(res, "Sign in", flow, browser);
     }),
   );
+  // A remembered account chosen in the picker. The server rechecks that the
+  // device session belongs to this browser, is not deactivated and matches
+  // every account hint. A stale session, or prompt=login, needs a code. A
+  // fresh one reuses an earlier approval when the unchanged priorConsentSkip
+  // policy allows, and otherwise continues to consent for that account.
   app.post(
     "/auth/remembered-login",
     form,
@@ -508,19 +652,51 @@ export function mountAuthorizationRoutes({
           session.account,
           flow.accountHint,
           request.parameters.login_hint,
-        ) ||
-        (!provider.checkLoginRequired(session) &&
-          request.parameters.prompt !== "login")
+        )
       )
         throw new InvalidRequestError(
           "Sign in to the account requested by this application",
         );
-      return await sendCodeForAccount(res, browser, flow, request.parameters, {
-        did,
-        email: session.account.email,
-      });
+      if (
+        provider.checkLoginRequired(session) ||
+        request.parameters.prompt === "login"
+      )
+        return await sendCodeForAccount(
+          res,
+          browser,
+          flow,
+          request.parameters,
+          {
+            did,
+            email: session.account.email,
+          },
+        );
+      if (await signInApprovedAccount(res, browser, flow, did)) return;
+      return consentForRememberedAccount(
+        res,
+        browser,
+        flow,
+        session.account,
+        request.parameters,
+        { redirect: true },
+      );
     }),
   );
+  // The consent form's one scope control: a switched-off email permission
+  // removes the account:email scopes, and only on a page that offered the
+  // switch (its hidden marker) for a request that allows it. A post from an
+  // older page, or any other value, keeps every requested scope.
+  const emailScopeOverride = (scope, body) => {
+    const requested = scope ?? "";
+    if (
+      body["scope-email"] !== "offer" ||
+      body.email === "share" ||
+      !canUnsetEmail(requested)
+    )
+      return undefined;
+    const narrowed = withoutAccountEmailScopes(requested);
+    return narrowed === requested ? undefined : narrowed;
+  };
   app.post(
     "/auth/consent",
     form,
@@ -563,6 +739,26 @@ export function mountAuthorizationRoutes({
         flowBindsAnotherAccount(flow, did, request)
       )
         throw new InvalidRequestError("Sign in to this account first");
+      // The page's checkbox is `required`; a request that skips the browser's
+      // validation must still carry the acknowledgment. The consent page then
+      // returns with what is missing, as a page without the checkbox (one
+      // served by the previous release) needs a way back to it.
+      if (
+        requiresAcknowledgment(flow, did) &&
+        req.body[ACKNOWLEDGE.name] !== ACKNOWLEDGE.value
+      ) {
+        const consent = await consentForm(flow, browser, session.account, {
+          error: ACKNOWLEDGE.error,
+        });
+        return pageForFlow(
+          res,
+          consent.title,
+          consent.body,
+          flow,
+          400,
+          consent.policy,
+        );
+      }
       const client = await provider.clientManager.getClient(flow.clientId);
       await completeAuthorization({
         db,
@@ -577,6 +773,10 @@ export function mountAuthorizationRoutes({
         request,
         deviceAccount: session,
         version,
+        scopeOverride: emailScopeOverride(
+          request.parameters.scope,
+          req.body ?? {},
+        ),
       });
     }),
   );

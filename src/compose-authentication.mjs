@@ -9,8 +9,10 @@ import { mountSignupRoutes } from "./features/account-registration/signup-routes
 import { createConsent } from "./features/oauth-authorization/consent.mjs";
 import { mountAuthorizationRoutes } from "./features/oauth-authorization/authorization-routes.mjs";
 import { authorizationRedirect } from "./features/oauth-authorization/redirect.mjs";
+import { signInClient } from "./features/oauth-authorization/client-name.js";
 import { createPendingArrivalGuard } from "./accounts/pending-arrival.js";
 import { readOtpPolicy } from "./accounts/otp-policy.js";
+import { readLegalLinks } from "./accounts/legal-links.js";
 
 export async function createAuthentication({
   app,
@@ -44,6 +46,8 @@ export async function createAuthentication({
     stores,
     clientMetadataResolver,
     isTrustedClient,
+    // Read per page, so an Admin change applies without a restart.
+    readTerms: () => readLegalLinks(runtimeSettingsStore),
     redirectAuthorizationError: (res, error) =>
       authorizationRedirect(
         res,
@@ -54,6 +58,14 @@ export async function createAuthentication({
   });
   const forms = createLoginForms(flows, {
     otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
+    // The sign-in subtitle names the application by its declared name when it
+    // is trusted, otherwise by the host of its client ID.
+    clientName: (flow) =>
+      signInClient({
+        clientId: flow.clientId,
+        name: flow.client?.name,
+        trusted: flow.client?.trusted === true,
+      }),
   });
   const signupForm = createSignupForm({
     db,
@@ -74,6 +86,7 @@ export async function createAuthentication({
     authenticated,
     priorConsentSkip,
     getFreshDeviceAccount,
+    requiresAcknowledgment,
   } = createConsent({
     db,
     config,
@@ -143,6 +156,7 @@ export async function createAuthentication({
     flows,
     loginPage: forms.loginPage,
     consentForm,
+    requiresAcknowledgment,
     startEmailCode,
     resumeFlow,
     getAccountByHint: (hint) => accounts.get(hint),

@@ -389,7 +389,7 @@ test(cutoverCase, async ({ page }) => {
     expect(saved.did).toBe(did);
     expect(saved.state).toBe(arrivalStates.pausedPending);
     await expect(
-      page.getByText("Entryway checks for missing referenced blobs.", {
+      page.getByText("Certified checks for missing referenced blobs.", {
         exact: false,
       }),
     ).toBeVisible();
@@ -434,7 +434,7 @@ test(cutoverCase, async ({ page }) => {
     );
     expect(projection()).toEqual(publishedProjection);
     await expect(
-      page.getByText("Entryway checks for missing referenced blobs.", {
+      page.getByText("Certified checks for missing referenced blobs.", {
         exact: false,
       }),
     ).toBeVisible();

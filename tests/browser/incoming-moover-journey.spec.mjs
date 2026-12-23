@@ -155,6 +155,9 @@ registerArrivalSetup(test, {
 
 test("PDS MOOver migrates the account into Entryway", async ({ page }) => {
   test.setTimeout(420_000);
+  // A step that waits for something the page never shows fails on its own, by
+  // name, instead of using up the whole test's time.
+  page.setDefaultTimeout(60_000);
   await installNetwork(page);
   const failures = [];
   page.on("requestfailed", (request) => {
@@ -201,19 +204,9 @@ test("PDS MOOver migrates the account into Entryway", async ({ page }) => {
     console.log(
       `moover: deactivateAccount calls: ${JSON.stringify(run.deactivation)}`,
     );
-    // The stock PDS refuses OAuth credentials on deactivateAccount, so the UI
-    // documents the outcome and offers its password form for the old account.
-    run.fallback = /turn off your old account/.test(run.sourceNotice);
-    if (run.fallback) {
-      await setSecret(page.locator("#turn-off-password"), sourcePassword);
-      await page.locator("#turn-off-form button[type=submit]").click();
-    } else {
-      expect(run.sourceNotice).toContain("is now deactivated");
-    }
-    await expect(page.locator("#deactivate-old")).toContainText(
-      "is now deactivated",
-      { timeout: 60_000 },
-    );
+    // The recorded PDS lets the approved app turn the old account off, so the
+    // UI must not fall back to asking for its password.
+    expect(run.sourceNotice).toContain("is now deactivated");
     // Nothing the UI kept in the browser holds the arrival code or a token.
     const stored = await page.evaluate(() =>
       JSON.stringify({ ...localStorage, ...sessionStorage }),
@@ -256,6 +249,13 @@ test("PDS MOOver migrates the account into Entryway", async ({ page }) => {
     await password.waitFor({ state: "visible" });
     await setSecret(password, sourcePassword);
     await page.getByRole("button", { name: "Sign in" }).click();
+    // MOOver asks for `identity:*`, so the page needs this before it lets the
+    // user authorize.
+    await page
+      .getByRole("checkbox", {
+        name: "I trust this app with sensitive access to my account",
+      })
+      .check();
     await page.getByRole("button", { name: "Authorize" }).click();
   }
 

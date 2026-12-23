@@ -76,10 +76,11 @@ async function continueWithoutSpaces(page, step) {
 
 // Signs in through the fork's own sign-in form with the fixture's handle,
 // completes the issuer's emailed sign-in code and consent, and advances to
-// the server step. On managed 0.6.0 the callback lands on step 1 with the
+// the server step. The fork advances there by itself when the managed PDS
+// answers the Spaces read. Otherwise the callback lands on step 1 with the
 // Spaces notice, which is acknowledged with "Continue without Spaces" and
-// never with the sign-in-again control. Returns the time the code was
-// requested.
+// never with the sign-in-again control; the Spaces rules then fail the run.
+// Returns the time the code was requested.
 export async function signInThroughFork(page, { access, identity, step }) {
   const issuer = access.entrywayUrl;
   step("await-fork-page-load");
@@ -137,7 +138,13 @@ export async function signInThroughFork(page, { access, identity, step }) {
     identity.did,
   );
   step("await-consent-client-address-visible");
-  await page.getByText(clientMetadata, { exact: true }).first().waitFor();
+  await consent
+    .locator(ui.issuer.clientAddress.selector)
+    .filter({ hasText: clientMetadata })
+    .first()
+    .waitFor();
+  step("await-identity-access-acknowledged");
+  await consent.locator(ui.issuer.acknowledge.selector).check();
   step("await-allow-access-clicked");
   await locate(consent, ui.issuer.allowAccess).click();
   step("await-callback-returned-to-fork");

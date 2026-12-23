@@ -31,15 +31,25 @@ import {
   resolveReservedHandles,
 } from "../../accounts/reserved-handles.js";
 import { resolveOtpPolicy } from "../../accounts/otp-policy.js";
+import {
+  PRIVACY_POLICY_URL,
+  TERMS_OF_SERVICE_URL,
+} from "../../accounts/legal-links.js";
+import { readLegalLinkForm, storedLegalLink } from "./legal-links-form.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { requestFailureEvent } from "../../logging/request-event.js";
+import { DEFAULT_BRAND } from "../../ui/experience.js";
 import { page } from "../../ui/html.mjs";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import type { createAdminAuth } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
 import type { AdminFlashMessage } from "./types.js";
+
+/** Admin screens are the operator's, so they keep the operator's name for the
+ * service in their titles and footers while pages for end users say Certified. */
+const ADMIN_BRAND = { ...DEFAULT_BRAND, name: "Entryway" };
 
 /** Copies the error banner into the browser console. Static: it reads the
  * escaped banner text, so nothing from the request is put into the script. */
@@ -181,11 +191,18 @@ export function mountAdminPages(options: {
     status = 200,
     formOrigin?: string,
   ) =>
-    page(res, title, body, status, {
-      layout: "standalone",
-      theme: "hypercerts",
-      ...(formOrigin ? { formOrigin } : {}),
-    });
+    page(
+      res,
+      title,
+      body,
+      status,
+      {
+        layout: "standalone",
+        theme: "hypercerts",
+        ...(formOrigin ? { formOrigin } : {}),
+      },
+      ADMIN_BRAND,
+    );
 
   const renderShell = async (
     req: Request,
@@ -223,6 +240,7 @@ export function mountAdminPages(options: {
       nonce ? html + scriptTag(nonce, LOG_ERROR_BANNER) : html,
       opts.status ?? 200,
       { layout: "account", ...(nonce ? { scriptNonce: nonce } : {}) },
+      ADMIN_BRAND,
     );
   };
 
@@ -1146,6 +1164,12 @@ export function mountAdminPages(options: {
         reservedHandles: [...resolveReservedHandles(storedReservedHandles)],
         otpLength: otpPolicy.length,
         otpCharset: otpPolicy.charset,
+        termsOfServiceUrl: storedLegalLink(
+          settings.find((entry) => entry.key === TERMS_OF_SERVICE_URL)?.value,
+        ),
+        privacyPolicyUrl: storedLegalLink(
+          settings.find((entry) => entry.key === PRIVACY_POLICY_URL)?.value,
+        ),
       }).body;
       await renderShell(req, res, session, {
         title: "Clients & Settings · Admin",
@@ -1333,6 +1357,23 @@ export function mountAdminPages(options: {
           return "No Resend webhook signing secret is stored; nothing changed.";
         const saved = secret ? "Saved the signing secret. " : "";
         return `${saved}Resend webhook logging is ${result.enabled ? "enabled" : "disabled"}.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/clients/legal-links",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/clients",
+      async (_req, _res, session, body) => {
+        const { settings, notice } = readLegalLinkForm({
+          [TERMS_OF_SERVICE_URL]: stringField(body, TERMS_OF_SERVICE_URL),
+          [PRIVACY_POLICY_URL]: stringField(body, PRIVACY_POLICY_URL),
+        });
+        await operations.updateRuntimeSettings({ settings }, session.did);
+        return notice;
       },
     ),
   );

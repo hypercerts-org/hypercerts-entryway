@@ -1,4 +1,14 @@
-import { DEFAULT_BRAND, renderExperiencePage } from "./experience.js";
+import { newScriptNonce } from "./page-script.js";
+import {
+  DEFAULT_BRAND,
+  renderExperiencePage,
+  submitFeedbackScript,
+} from "./experience.js";
+
+/** A sign-in shell page: one that carries the sign-in styles, not the Hypercerts theme. */
+export const isSignInLayout = (policy) =>
+  (policy.layout === "oauth" || policy.layout === "standalone") &&
+  policy.theme !== "hypercerts";
 
 export const escapeHtml = (s) =>
   String(s ?? "").replace(
@@ -17,7 +27,19 @@ export function page(
   policy = {},
   brand = DEFAULT_BRAND,
 ) {
-  const rendered = renderExperiencePage({ title, body, brand, policy });
+  // Every sign-in shell page carries the submit feedback unless it opts out. A
+  // page that ships its own script passes its nonce; otherwise one is drawn
+  // here. The nonce is not escaped: it is base64.
+  const feedback = isSignInLayout(policy) && policy.submitFeedback !== false;
+  const scriptNonce = feedback
+    ? (policy.scriptNonce ?? newScriptNonce())
+    : undefined;
+  const rendered = renderExperiencePage({
+    title,
+    body: body + (scriptNonce ? submitFeedbackScript(scriptNonce) : ""),
+    brand,
+    policy: scriptNonce ? { ...policy, scriptNonce } : policy,
+  });
   res.set({
     "Cache-Control": "no-store",
     "Referrer-Policy": "same-origin",

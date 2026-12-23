@@ -77,7 +77,7 @@
   </form>
   <a href="/login">Return to sign in</a>
 {:else if step === "code"}
-  <p style="overflow-wrap: anywhere">
+  <p>
     We sent a code to <strong>{email}</strong>. Enter it to set this address. If
     it is a new address, apps are signed out and app passwords are removed.
   </p>
@@ -108,12 +108,12 @@
   <a href="/recover/email">Start again</a>
 {:else}
   {#if changed}
-    <p style="overflow-wrap: anywhere">
+    <p>
       You now sign in with {email}. Apps were signed out and app passwords were
       removed.
     </p>
   {:else}
-    <p style="overflow-wrap: anywhere">
+    <p>
       {email} is confirmed. You can now sign in with it.
     </p>
   {/if}

@@ -47,6 +47,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
   const { createAccount } =
     await import("../support/helpers/browser-oauth.mjs");
   const { config } = await import("./support/oauth-client.mjs");
+  const { openAccountSection, openAccountView } =
+    await import("./support/account-navigation.mjs");
   const { enterSignInCode } =
     await import("../support/helpers/browser-oauth.mjs");
   const { waitForMailpitCode } = await import("../support/helpers/mailpit.mjs");
@@ -63,6 +65,8 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
         );
         // The password never enters a Playwright step title.
         const password = randomBytes(18).toString("base64url");
+        await openAccountView(page, "Account");
+        await openAccountSection(page, "Account password");
         await page.getByRole("link", { name: "Set account password" }).click();
         const form = page.locator('form[action="/account/password-set"]');
         await form
@@ -83,22 +87,28 @@ test("departure facts build: sign-ups, grants, seeding, build cells and the depa
   // Entryway's sign-in for the OAuth flow: the email code, then consent. A fresh
   // browser context per grant, so the sign-in screen always appears.
   const signInAndConsent = async (page, identity) => {
-    await page.getByLabel("Email address").fill(identity.email);
+    await page.getByLabel("Email", { exact: true }).fill(identity.email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const { code } = await waitForMailpitCode({
       recipient: identity.email,
       since,
     });
     await enterSignInCode(page, code);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await page
-      .locator('form[action="/auth/consent"]')
-      .getByRole("button", { name: "Allow access" })
-      .click({ timeout: 30_000 })
-      .catch(() => {
-        // Already past consent: the redirect decides, not this click.
-      });
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
+    const consent = page.locator('form[action="/auth/consent"]');
+    const authorize = consent.getByRole("button", {
+      name: "Authorize",
+      exact: true,
+    });
+    await authorize.waitFor();
+    // Consent asks for this confirmation when the scope gives full control of
+    // the identity.
+    const acknowledge = consent.locator('input[name="acknowledge"]');
+    if (await acknowledge.count()) await acknowledge.check();
+    await authorize.click({ timeout: 30_000 }).catch(() => {
+      // Already past consent: the redirect decides, not this click.
+    });
   };
 
   for (const account of ACCOUNTS)

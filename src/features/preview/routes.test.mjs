@@ -7,7 +7,8 @@ import { createClientEmailRenderer } from "../../../dist/src/mail/client-templat
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
-import { renderConsent } from "#entryway-ssr/oauth-authorization";
+import { renderAccountChooser } from "#entryway-ssr/ui";
+import { renderConsentPage } from "../../../dist/src/features/oauth-authorization/consent.mjs";
 import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 
 const TRUSTED_CLIENT = "https://partner.example.org/client-metadata.json";
@@ -25,6 +26,7 @@ async function startPreviewServer(t) {
         JSON.stringify({
           client_name: "Partner App",
           brand_color: "#2244cc",
+          logo_uri: "https://cdn.partner.example.org/logo.png",
           email_template_uri: "https://partner.example.org/email.html",
           email_subject_template: "{{code}} — {{app_name}}",
           branding: {
@@ -71,7 +73,8 @@ async function startPreviewServer(t) {
       codeForm: renderCodeForm,
       signup: renderSignup,
       recovery: renderRecovery,
-      consent: renderConsent,
+      chooser: renderAccountChooser,
+      consent: renderConsentPage,
     },
   });
 
@@ -156,9 +159,10 @@ test("preview routes return 404 when disabled and render branded light/dark prev
       ).text(),
     );
   const trustedConsent = await consentText(TRUSTED_CLIENT);
-  assert.match(trustedConsent, /Partner App requests access\./);
+  assert.match(trustedConsent, /^Partner App wants to /);
   assert.ok(trustedConsent.includes(`Application address: ${TRUSTED_CLIENT}`));
   const untrustedConsent = await consentText(UNTRUSTED_CLIENT);
+  assert.match(untrustedConsent, /^An application wants to /);
   assert.ok(
     untrustedConsent.includes(`Application address: ${UNTRUSTED_CLIENT}`),
   );
@@ -191,4 +195,75 @@ test("preview routes return 404 when disabled and render branded light/dark prev
   // Disabling returns to 404 immediately.
   setEnabled(false);
   assert.equal((await fetch(`${origin}/preview`)).status, 404);
+});
+
+test("sign-in previews use the sign-in shell with button feedback, and show a logo only for a trusted client", async (t) => {
+  const { origin, setEnabled } = await startPreviewServer(t);
+  setEnabled(true);
+  const get = async (path) => {
+    const res = await fetch(`${origin}${path}`);
+    assert.equal(res.status, 200, path);
+    return res.text();
+  };
+  const hasFeedback = (html) => /installSubmitFeedback/.test(html);
+
+  // ePDS shows the terms line on the email step only.
+  for (const [path, title, terms] of [
+    ["/preview/login", "Sign in", true],
+    ["/preview/login-otp", "Enter your code", false],
+  ]) {
+    const html = await get(path);
+    assert.ok(html.includes(`<title>${title} · Certified</title>`), path);
+    assert.equal(hasFeedback(html), true, `${path}: button feedback`);
+    assert.equal(
+      html.includes("By signing in, you agree to Certified's"),
+      terms,
+      path,
+    );
+    assert.equal(html.includes("partner.example.org/logo.png"), false, path);
+  }
+
+  const handle = await get("/preview/choose-handle");
+  assert.ok(handle.includes("<title>Choose your handle · Certified</title>"));
+  assert.match(handle, /data-screen="handle"/);
+
+  const trusted = await get(
+    `/preview/login?client_id=${encodeURIComponent(TRUSTED_CLIENT)}`,
+  );
+  assert.ok(
+    trusted.includes(
+      'src="https://cdn.partner.example.org/logo.png" alt="Partner App" class="client-logo"',
+    ),
+  );
+  const csp = await fetch(
+    `${origin}/preview/login?client_id=${encodeURIComponent(TRUSTED_CLIENT)}`,
+  );
+  assert.match(
+    csp.headers.get("content-security-policy") ?? "",
+    /img-src 'self' https:\/\/partner\.example\.org https:\/\/cdn\.partner\.example\.org;/,
+  );
+
+  // Consent and the picker preview the screens an authorization shows, with
+  // the application named by its declared name only when it is trusted.
+  const chooser = await get("/preview/chooser");
+  assert.match(chooser, /data-screen="authorize"/);
+  assert.match(chooser, /formaction="\/auth\/another-account"/);
+  for (const [id, shown, hidden] of [
+    [TRUSTED_CLIENT, "Partner App", null],
+    [UNTRUSTED_CLIENT, "untrusted.example.org", "Untrusted App"],
+  ]) {
+    const consent = await get(
+      `/preview/consent?client_id=${encodeURIComponent(id)}`,
+    );
+    assert.ok(consent.includes("<title>Authorize · Certified</title>"));
+    assert.ok(consent.includes("@alice.preview.example"));
+    assert.ok(consent.includes("Change your"));
+    assert.ok(consent.includes(shown));
+    if (hidden) assert.ok(!consent.includes(hidden));
+  }
+
+  // The index keeps only its own script.
+  const index = await get("/preview");
+  assert.equal(hasFeedback(index), false);
+  assert.match(index, /Sign in — code/);
 });

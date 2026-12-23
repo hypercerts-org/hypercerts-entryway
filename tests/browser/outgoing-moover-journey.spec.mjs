@@ -23,6 +23,7 @@ import {
   callWithDpop,
   checkPausedImport,
   formatFailureSummary,
+  hasDpopError,
   isAuthRefusal,
   isDepartedDeletionRefusal,
   isDepartedLegacyAccessRefusal,
@@ -294,11 +295,9 @@ async function fillWizard(page, traffic, destination, destIdentity) {
   });
   const review = page.locator(wizard.reviewForm.selector);
   await review.locator(wizard.confirmation.selector).check();
-  // The platform renders the Spaces warning at this step and the move submit
-  // does nothing until its box is ticked. A missing warning is drift: wait,
-  // do not branch.
-  await page.locator(wizard.spacesLeftBehind.selector).waitFor();
-  await page.locator(wizard.acceptSpacesLeftBehind.selector).check();
+  // With no Spaces on the account (the admission rules check the answer), the
+  // page must not ask to leave any behind.
+  assert.equal(await page.locator(wizard.spacesLeftBehind.selector).count(), 0);
   return review.getByRole(wizard.moveSubmit.role, {
     name: `${wizard.moveSubmit.namePrefix}${new URL(destination).hostname}`,
     exact: true,
@@ -647,8 +646,8 @@ async function waitForDepartureSettlement(
   did,
   sourcePassword,
   // Entryway allows ten password sign-ins per DID in five minutes. The run
-  // spends up to six elsewhere (seed, app password, the password fallback,
-  // two post-settlement probes and the deleteAccount probe), so poll at most
+  // spends up to five elsewhere (seed, app password, two post-settlement
+  // probes and the deleteAccount probe), so poll at most
   // four times; reconciliation settles within one 30 s pass.
   { expectSettled, timeoutMs = 45_000, pollMs = 15_000 } = {},
 ) {
@@ -881,6 +880,14 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       [source, "identity.requestPlcOperationSignature"],
     ];
     await traffic.onlyOperations(transferOperations);
+    assert.equal(
+      (await traffic.snapshot()).filter(
+        ({ kind, facts }) =>
+          kind === "space-managed-list" && facts?.status === 200,
+      ).length,
+      1,
+      "the move looked for Spaces to take along",
+    );
     const created = await (
       await traffic.one(destination, xrpc("server.createAccount"), "POST")
     ).json();
@@ -984,14 +991,17 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const message = await waitForMailpitSubject({
       recipient: email,
       since,
-      subject: "Your Entryway verification code",
+      subject: "Your Certified verification code",
     });
     assert.notEqual(message.ID, oauthMail);
     assert.ok(!preCutoverMailIds.includes(message.ID));
-    const proof = /^Use (\d{8}) to continue with your Entryway account\./.exec(
-      message.Text,
-    )?.[1];
+    const proof = /^(\d{8})$/m.exec(message.Text)?.[1];
     assert.ok(proof);
+    // The mail says what the code is for.
+    assert.match(
+      message.Text,
+      /^Use this code to continue with your Certified account\.$/m,
+    );
     const preCutoverServiceAuth = responseBody(
       await call(source, "com.atproto.server.getServiceAuth", {
         token: sourceSession.accessJwt,
@@ -1015,6 +1025,18 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     stage = "single-fork-plc-submit-and-cutover";
     await setField(signing.locator("#plc-token"), proof);
     traffic.beginSigning();
+    // The fork shows its "turn off your old account" form until this request
+    // is answered, so the answer is awaited rather than the page's text.
+    const deactivation = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url() === `${source}${xrpc("server.deactivateAccount")}` &&
+        !(response.status() === 401 && response.headers()["dpop-nonce"]) &&
+        !hasDpopError(response.headers()["www-authenticate"], "use_dpop_nonce"),
+      { timeout: 90_000 },
+    );
+    // Awaited below; an earlier failure must not leave it unhandled.
+    deactivation.catch(() => {});
     await signing
       .getByRole("button", { name: "Sign the papers", exact: true })
       .click();
@@ -1050,36 +1072,19 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       [source, "identity.signPlcOperation"],
       [destination, "identity.submitPlcOperation"],
       [destination, "server.activateAccount"],
+      [source, "server.deactivateAccount"],
     ];
-    const outcome = page.locator("#deactivate-old");
-    await outcome.waitFor({ timeout: 30_000 });
-    const fallback = outcome.locator("#turn-off-form");
-    const usedPasswordFallback = await fallback.isVisible();
-    if (usedPasswordFallback) {
-      cutoverOperations.push([
-        source,
-        "server.deactivateAccount",
-        "auth-refusal",
-      ]);
-      assert.equal(await repoStatus(source, did), "active");
-      assert.equal(await repoStatus(destination, did), "active");
-      await verifyMove();
-      assert.equal(
-        await fallback.locator("#turn-off-handle").inputValue(),
-        did,
-      );
-      await setField(fallback.locator("#turn-off-password"), sourcePassword);
-      await traffic.onlyOperations(cutoverOperations);
-      await fallback
-        .getByRole("button", { name: "Turn off my old account", exact: true })
-        .click();
-    }
-    cutoverOperations.push([source, "server.deactivateAccount"]);
-    await outcome.getByText("is now deactivated", { exact: false }).waitFor();
+    // The user approved this permission, so the old account must be turned off
+    // without asking for its password.
+    assert.equal((await deactivation).status(), 200);
+    await page
+      .locator("#deactivate-old")
+      .getByText("is now deactivated", { exact: false })
+      .waitFor({ timeout: 30_000 });
     await traffic.onlyOperations(cutoverOperations);
     assert.equal(await repoStatus(source, did), "deactivated");
     note(
-      `stage=single-fork-plc-submit-and-cutover status=passed source-deactivation=${usedPasswordFallback ? "ui-password" : "ui-oauth"}`,
+      "stage=single-fork-plc-submit-and-cutover status=passed source-deactivation=ui-oauth",
     );
 
     stage = "destination-access-and-source-observation";

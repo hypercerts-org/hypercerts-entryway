@@ -53,7 +53,7 @@ async function setup(t, reply) {
   const account = await f.accounts.create(alice);
   await legacy.setPassword(account.did, PASSWORD);
   const actor = { did: account.did, kind: "legacy" };
-  const otp = (message) => /Use (\d{8}) to/.exec(message.text)[1];
+  const otp = (message) => /^(\d{8})$/m.exec(message.text)[1];
   const statusCalls = () =>
     f.calls.filter(({ method }) => method.endsWith("updateSubjectStatus"));
   return {

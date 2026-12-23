@@ -45,4 +45,37 @@ export interface PagePolicy {
   brandColor?: string;
   themeColors?: PageThemeColors;
   colorScheme?: "light" | "dark";
+  /**
+   * False leaves out the script that shows a pressed button as busy. For a
+   * page that submits itself, so it ships only its own script.
+   */
+  submitFeedback?: false;
+  /**
+   * Which sign-in screen the page is: `sign-in` (email form, code form),
+   * `handle` (choose a handle) or `authorize` (the account chooser and
+   * consent). Only the sign-in shell reads it; other layouts ignore it.
+   */
+  screen?: "sign-in" | "handle" | "authorize";
+  /**
+   * A trusted client's logo for the top of the card. The renderer keeps it
+   * only when `url` is https without credentials and its origin is a strict
+   * CSP source, which it then adds to `img-src`; otherwise the Certified
+   * brandmark shows.
+   */
+  logo?: PageLogo;
+  /**
+   * The deployment's terms of service and privacy policy. The line shows
+   * only when both are https URLs.
+   */
+  terms?: PageTerms;
+}
+
+export interface PageLogo {
+  url: string;
+  alt: string;
+}
+
+export interface PageTerms {
+  termsOfServiceUrl: string;
+  privacyPolicyUrl: string;
 }

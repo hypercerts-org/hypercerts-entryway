@@ -150,22 +150,10 @@ const allowed = [
       "a fixture modelling a 0.6.0 PDS host's answer; not a claim about the recorded release",
   },
   {
-    file: "tests/support/outgoing-moover-drivers.mjs",
-    version: "0.6.0",
-    reason:
-      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
-  },
-  {
     file: "tests/support/outgoing-moover-fork-surface.mjs",
     version: "0.6.0",
     reason:
-      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
-  },
-  {
-    file: "tests/support/outgoing-moover-fork-surface.test.mjs",
-    version: "0.6.0",
-    reason:
-      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0 and are not re-recorded for the recorded release",
+      "the outward MOOver preflight's managed-platform answers were recorded against 0.6.0; only the Spaces answers are re-recorded for the recorded release",
   },
   {
     file: "tests/support/outgoing-moover-legs.test.mjs",
@@ -211,12 +199,6 @@ const allowed = [
     version: "0.4.12",
     reason:
       "provenance table: the @atproto-labs/handle-resolver version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
-  },
-  {
-    file: "tests/support/outgoing-moover-fork-surface.mjs",
-    version: "0.5.10",
-    reason:
-      "provenance table: the @atproto/oauth-scopes version the fork's lockfile or this repository resolves, a different package from @atproto/pds",
   },
 ];
 
