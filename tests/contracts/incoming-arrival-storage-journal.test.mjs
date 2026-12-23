@@ -238,6 +238,7 @@ for (const action of [
   "recordReservationResult",
   "recordSignedOperation",
   "recordCanonicalHandoff",
+  "releaseUnpublishedHandoff",
   "retainUncertainAttempt",
   "recordArrivalReplay",
   "bindProvisionedArrival",
@@ -311,6 +312,7 @@ for (const action of [
         if (
           [
             "recordCanonicalHandoff",
+            "releaseUnpublishedHandoff",
             "repeatSignedOperation",
             "repeatCanonicalHandoff",
           ].includes(action)
@@ -385,6 +387,11 @@ for (const action of [
               );
             case "recordCanonicalHandoff":
               return arrivals.recordCanonicalHandoff(owner, version, handoff);
+            case "releaseUnpublishedHandoff":
+              return arrivals.releaseUnpublishedHandoff(owner, version, {
+                ...handoff,
+                target: "https://plc.example.test",
+              });
             case "repeatCanonicalHandoff":
               return arrivals.recordCanonicalHandoff(
                 owner,

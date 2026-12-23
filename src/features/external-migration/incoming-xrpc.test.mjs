@@ -984,7 +984,7 @@ const pushOperation = async (f, operation) => {
     createdAt: new Date().toISOString(),
   });
 };
-const moveHead = async (f) => {
+const moveHead = async (f, signer = f.source) => {
   const { sig: _sig, ...facts } = f.predecessor;
   await pushOperation(
     f,
@@ -994,7 +994,7 @@ const moveHead = async (f) => {
         alsoKnownAs: ["at://renamed.example.test"],
         prev: f.head,
       },
-      f.source,
+      signer,
     ),
   );
 };
@@ -1029,6 +1029,200 @@ test("a superseded handoff is refused and holds nothing, so the user can prepare
   const ok = await submit(next);
   assert.equal(ok.status, 200, ok.text);
   assert.equal(f.publicationAttempts.length, 1);
+});
+
+/** Prepares again for the same DID, handle and email and signs the new handoff. */
+const again = async (s) => {
+  const prepared = await s.f.prepare();
+  return {
+    ...s,
+    prepared,
+    operation: await plc.signOperation(prepared.handoff, s.f.source),
+  };
+};
+
+test("a head that moves after the check releases the claim, so the user can prepare again", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  const run = f.ownership.run;
+  const patch = t.mock.method(f.ownership, "run", async (...args) => {
+    await moveHead(f);
+    return run.apply(f.ownership, args);
+  });
+  const refused = await submit(s);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, "IdentityConflict");
+  patch.mock.restore();
+  assert.equal(f.publicationAttempts.length, 0);
+  const [arrival] = await rows(f, "arrivals");
+  assert.notEqual(arrival.cancelled_at, null);
+  assert.equal(arrival.did_root, null);
+  assert.deepEqual(
+    (await rows(f, "pds_placement_reservations")).map((item) => item.state),
+    ["released"],
+  );
+  for (const table of ["operation_admissions", "active_did_transfers"])
+    assert.deepEqual(await rows(f, table), [], table);
+  const ok = await submit(await again(s));
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+/** A handoff whose dispatch failed with no outcome, then a source change, as
+ * left behind before the check existed. */
+async function stuck(t, { creation = false } = {}) {
+  const s = await begin(t);
+  const { f } = s;
+  f.setPublicationMode("lost-unapplied");
+  assert.notEqual((await submit(s)).status, 200);
+  f.setPublicationMode("normal");
+  const code = creation ? await invite(f) : undefined;
+  if (creation) {
+    const response = await create(s, { handle, inviteCode: code });
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "OperationRecoveryRequired");
+  }
+  await moveHead(f);
+  return { ...s, code };
+}
+const receiptStates = async (f) =>
+  (await rows(f, "external_operation_attempts")).map((item) => ({
+    state: item.state,
+    result: item.result && JSON.parse(item.result).recovery,
+  }));
+const released = async (s) => {
+  const { f } = s;
+  assert.deepEqual(await receiptStates(f), [
+    { state: "acknowledged", result: "superseded" },
+  ]);
+  const [arrival] = await rows(f, "arrivals");
+  assert.notEqual(arrival.cancelled_at, null);
+  assert.equal(arrival.did_root, null);
+  assert.deepEqual(await rows(f, "active_did_transfers"), []);
+  const next = await again(s);
+  const ok = await submit(next);
+  assert.equal(ok.status, 200, ok.text);
+  if (s.code) {
+    const response = await create(next, { handle, inviteCode: s.code });
+    assert.equal(response.status, 200, response.text);
+  }
+};
+
+for (const creation of [false, true])
+  test(`Resume saved steps releases an arrival held by a superseded handoff${creation ? " that also has a creation" : ""}`, async (t) => {
+    const s = await stuck(t, { creation });
+    const response = await s.h.browser("/incoming/resume", {
+      operationId: s.prepared.operationId,
+      otp: undefined,
+    });
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "IdentityConflict");
+    await released(s);
+  });
+
+test("the tool's exact replay releases an arrival held by a superseded handoff", async (t) => {
+  const s = await stuck(t);
+  const response = await submit(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "IdentityConflict");
+  await released(s);
+});
+
+test("a handoff signed by a higher-priority key than the replacement is not released", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  // The recovery key outranks the source key that signs the head move.
+  s.operation = await plc.signOperation(s.prepared.handoff, f.recovery);
+  f.setPublicationMode("lost-unapplied");
+  assert.notEqual((await submit(s)).status, 200);
+  await moveHead(f);
+  const response = await s.h.browser("/incoming/resume", {
+    operationId: s.prepared.operationId,
+    otp: undefined,
+  });
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  assert.deepEqual(
+    (await rows(f, "external_operation_attempts")).map((item) => item.state),
+    ["dispatched"],
+  );
+  const [arrival] = await rows(f, "arrivals");
+  assert.equal(arrival.cancelled_at, null);
+  assert.notEqual(arrival.claim_operation_id, null);
+});
+
+const resume = (s) =>
+  s.h.browser("/incoming/resume", {
+    operationId: s.prepared.operationId,
+    otp: undefined,
+  });
+/** Still claimed, and no release was recorded. */
+const stillHeld = async (f, receipts) => {
+  assert.deepEqual(
+    (await rows(f, "external_operation_attempts")).map((item) => item.state),
+    receipts,
+  );
+  const [arrival] = await rows(f, "arrivals");
+  assert.equal(arrival.cancelled_at, null);
+  assert.notEqual(arrival.claim_operation_id, null);
+};
+
+for (const [label, change] of [
+  [
+    "for another directory",
+    "UPDATE external_operation_attempts SET target = 'https://other-plc.example.test'",
+  ],
+  ["settled", "UPDATE external_operation_attempts SET state = 'acknowledged'"],
+])
+  test(`a superseded handoff whose receipt is ${label} is not released`, async (t) => {
+    const s = await stuck(t);
+    await query(s.f.db, change, [], "run");
+    const response = await resume(s);
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "OperationRecoveryRequired");
+    const states = await rows(s.f, "external_operation_attempts");
+    assert.equal(
+      states.some((item) => item.result?.includes("superseded")),
+      false,
+    );
+    const [arrival] = await rows(s.f, "arrivals");
+    assert.equal(arrival.cancelled_at, null);
+    assert.notEqual(arrival.claim_operation_id, null);
+  });
+
+test("a held handoff that was never sent writes no dispatch receipt", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  s.operation = await plc.signOperation(s.prepared.handoff, f.recovery);
+  const dispatch = t.mock.method(f.ownership, "dispatch", async () => {
+    throw new Error("interrupted before dispatch");
+  });
+  assert.notEqual((await submit(s)).status, 200);
+  dispatch.mock.restore();
+  await moveHead(f);
+  const response = await resume(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  await stillHeld(f, []);
+  assert.deepEqual(
+    (await rows(f, "pds_placement_reservations")).map((item) => item.state),
+    ["reserved"],
+  );
+});
+
+test("a handoff that was published and then nullified stays held", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  f.setPublicationMode("lost-applied");
+  assert.notEqual((await submit(s)).status, 200);
+  f.setPublicationMode("normal");
+  // The recovery key outranks the source key that signed the handoff.
+  f.audit.at(-1).nullified = true;
+  await moveHead(f, f.recovery);
+  const response = await resume(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  await stillHeld(f, ["dispatched"]);
 });
 
 test("a handoff already at the head is admitted without a second publication", async (t) => {

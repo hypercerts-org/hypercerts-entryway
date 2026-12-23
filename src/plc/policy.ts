@@ -176,6 +176,21 @@ export function stagedRotationKeys(
   return keys;
 }
 
+/** PLC recovery can displace a canonical operation only with a strictly
+ * higher-priority key in their common predecessor. */
+export async function canDisplace(
+  rotationKeys: readonly string[],
+  candidate: plc.CompatibleOpOrTombstone,
+  canonical: plc.CompatibleOpOrTombstone,
+): Promise<boolean> {
+  const keys = [...rotationKeys];
+  const signer = await plc.assureValidSig(keys, candidate);
+  return (
+    keys.indexOf(signer) <
+    keys.indexOf(await plc.assureValidSig(keys, canonical))
+  );
+}
+
 /** Accept metadata edits on the same source authority. Every intervening
  * operation must extend its predecessor under the same ordered rotation keys,
  * repository key and hosting service, including when the last head restores an older value. */
@@ -192,12 +207,7 @@ export async function reapprovedSource(
     const stale = plc.def.operation.parse(supersededMove);
     const sibling = plc.def.operation.parse(updates[0]);
     if (stale.prev !== sibling.prev) return invalid();
-    const keys = authority.rotationKeys;
-    const staleSigner = await plc.assureValidSig(keys, stale);
-    const currentSigner = await plc.assureValidSig(keys, sibling);
-    // PLC recovery can displace the first canonical child only with a
-    // strictly higher-priority key in their common predecessor.
-    if (keys.indexOf(staleSigner) < keys.indexOf(currentSigner))
+    if (await canDisplace(authority.rotationKeys, stale, sibling))
       return invalid();
   }
   // Process unbounded history sequentially to bound cryptographic work.

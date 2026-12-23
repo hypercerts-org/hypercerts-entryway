@@ -180,7 +180,7 @@ The following notes capture the exact assertions for each case.
    - The source signs the prepared handoff, then the user changes their handle at the source so the signed handoff's predecessor is no longer the PLC head.
    - A handoff re-signed on the new head returns HTTP 400 `InvalidPlcOperation` because its predecessor differs from the one saved at preparation; nothing is claimed.
    - The superseded handoff's predecessor matches the saved one, so validation passes. Before any claim, Entryway reads the live PLC head and returns HTTP 409 `IdentityConflict` because it moved. Nothing is published or claimed: the version is unchanged, the state stays `"prepared"`, and a new preparation for the DID returns HTTP 200. The exact replay gets the same refusal.
-   - **Remaining limit:** if the source changes the DID in the moment between that check and the submission, the arrival can still be held: the DID, handle and email stay held, and cancel, a new preparation and operator recovery (`observe` or `retry-if-safe`) all refuse it. Arrivals already held are not released. This case does not exercise it.
+   - If the source changes the DID after that check but before the handoff is sent, Entryway releases the claim and answers the same `IdentityConflict` once the directory proves it can never accept the handoff. An arrival already held this way is released when its owner chooses **Resume saved steps** or the tool repeats the exact handoff. Storage and composition tests cover this; this live case does not.
 
 ### Related coverage and contract-only cases
 
