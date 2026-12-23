@@ -216,6 +216,31 @@ test("a domain the DID document already names is carried through without a new o
   await assertHostedHandleReleased(account);
 });
 
+test("a pre-published domain the PDS cannot see yet is refused before local state changes", async () => {
+  const { account, domain } = await withDomain("preseenhidden");
+  await publishByUser(account, domain, { delegated: true });
+  const before = operations(account);
+
+  world.stock.hiddenDomains.add(domain);
+  assert.deepEqual(await changeRefused(account, domain), {
+    status: 400,
+    error: "InvalidRequest",
+  });
+  assert.equal(operations(account), before);
+  assert.equal(pdsHandle(account), account.handle);
+
+  world.stock.hiddenDomains.delete(domain);
+  world.stock.failNext("com.atproto.identity.resolveHandle");
+  assert.equal((await changeRefused(account, domain)).status, 503);
+  assert.equal(operations(account), before);
+  assert.equal(pdsHandle(account), account.handle);
+
+  // Neither refusal stranded the account or reserved the domain; retry succeeds.
+  await changeSucceeds(account, domain);
+  assert.equal(operations(account), before);
+  assert.equal(pdsHandle(account), domain);
+});
+
 test("a domain Entryway cannot sign for is refused before the PDS is asked", async () => {
   const { account, domain } = await withDomain("undelegated");
   await publishByUser(account, domain, { delegated: false });

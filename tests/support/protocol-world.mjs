@@ -368,6 +368,21 @@ function createStockPds(directory, domains) {
           },
         };
       }
+      case "com.atproto.identity.resolveHandle": {
+        const handle = query.get("handle");
+        const did = hiddenDomains.has(handle)
+          ? undefined
+          : domains.records.get(handle);
+        if (!did)
+          return {
+            status: 400,
+            body: {
+              error: "InvalidRequest",
+              message: "Unable to resolve handle",
+            },
+          };
+        return { body: { did } };
+      }
       case "com.atproto.admin.updateAccountHandle": {
         // The reference PDS's own checks and messages, in its order.
         const { did, handle } = body;

@@ -95,6 +95,16 @@ export async function fixture(
     }
     if (method === "com.atproto.admin.updateAccountHandle")
       remote.get(body.did).handle = body.handle;
+    if (method === "com.atproto.identity.resolveHandle") {
+      const handle = new URL(url).searchParams.get("handle");
+      const did = domains.records.get(handle);
+      return did
+        ? Response.json({ did })
+        : Response.json(
+            { error: "InvalidRequest", message: "Unable to resolve handle" },
+            { status: 400 },
+          );
+    }
     if (method === "com.atproto.admin.deleteAccount") remote.delete(body.did);
     if (
       [

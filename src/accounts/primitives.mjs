@@ -292,19 +292,51 @@ export function createAccountPrimitives({
         `The domain does not point to this account. Publish a DNS TXT record _atproto.${handle} with the value did=${did}, or serve ${did} at https://${handle}/.well-known/atproto-did`,
       );
   };
+  const pdsCannotSeeDomain = () =>
+    new HttpError(
+      400,
+      "InvalidRequest",
+      "Your data server cannot see the domain's record yet. Nothing was changed. Try again later.",
+    );
+  const assertPdsResolvesDomain = async (call, row, handle) => {
+    let resolved;
+    try {
+      resolved = await call(
+        `com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
+        undefined,
+      );
+    } catch (error) {
+      if (
+        (error instanceof HttpError && error.status === 409) ||
+        error?.code === "PdsTargetNotAllowed"
+      )
+        throw error;
+      if (error.status === 400) throw pdsCannotSeeDomain();
+      throw new HttpError(
+        503,
+        "UpstreamUnavailable",
+        "The data server did not answer",
+      );
+    }
+    if (resolved?.did !== row.did) throw pdsCannotSeeDomain();
+  };
   /** Everything that must hold before a domain handle is signed: the domain names
    * the account, for Entryway and for its PDS. When `probePds` is true, the PDS
    * makes its own lookup and compares the DID document last. Normally the
    * document cannot name the handle yet, and that one refusal means the PDS will
    * accept it once it is published: the answer is `false`. When the document
    * already names the handle before the probe, callers pass `probePds: false` so
-   * the PDS write runs only after Entryway records durable pending state. */
+   * the PDS is checked read-only via `resolveHandle` before Entryway commits
+   * durable pending state and dispatches the PDS write. */
   const proveOwnDomain = async (row, handle, { probePds = true } = {}) => {
     await rateLimit(`own-domain:${row.did}`, 10, 300_000);
     await assertDomainNames(handle, row.did);
     await ownership.assertActive();
-    if (!probePds) return false;
     const { call } = await pdsAdmin(row);
+    if (!probePds) {
+      await assertPdsResolvesDomain(call, row, handle);
+      return false;
+    }
     try {
       await call("com.atproto.admin.updateAccountHandle", {
         did: row.did,
@@ -325,11 +357,7 @@ export function createAccountPrimitives({
         );
       if (error.message === "Handle does not match DID doc") return false;
       if (error.message === "External handle did not resolve to DID")
-        throw new HttpError(
-          400,
-          "InvalidRequest",
-          "Your data server cannot see the domain's record yet. Nothing was changed. Try again later.",
-        );
+        throw pdsCannotSeeDomain();
       throw error;
     }
   };
