@@ -42,8 +42,10 @@ const readDirectory = (url: string, timeoutMs: number): Promise<unknown> =>
 
 /** The operation decides: only one that names a predecessor updates an
  * existing identifier. A creation must never carry the precondition. */
-const updatesExistingIdentifier = (operation: { prev?: unknown }): boolean =>
-  typeof operation.prev === "string" && operation.prev !== "";
+const predecessorCid = (operation: { prev?: unknown }): string | undefined =>
+  typeof operation.prev === "string" && operation.prev !== ""
+    ? operation.prev
+    : undefined;
 
 export class CustodyPlcClient extends plc.Client {
   override async getDocument(did: string): Promise<plc.DidDocument> {
@@ -67,17 +69,19 @@ export class CustodyPlcClient extends plc.Client {
     )) as plc.ExportedOp[];
   }
 
-  /** `If-Match: *` asks the directory to treat the request as an update, with
-   * its limits for updates, and to answer 412 when it does not hold the DID. */
+  /** Matches `@did-plc/lib` 1.0.0 / `@atproto/pds` 0.7.1: `If-Match: "<prev>"`
+   * marks the request as an update (for directory update rate limits) and
+   * rejects with HTTP 412 when the DID is missing or its head moved. */
   override async sendOperation(
     did: string,
     operation: plc.OpOrTombstone,
   ): Promise<void> {
+    const prev = predecessorCid(operation);
     await exchange(this.postOpUrl(did), {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(updatesExistingIdentifier(operation) ? { "if-match": "*" } : {}),
+        ...(prev !== undefined ? { "if-match": `"${prev}"` } : {}),
       },
       body: JSON.stringify(operation),
     });

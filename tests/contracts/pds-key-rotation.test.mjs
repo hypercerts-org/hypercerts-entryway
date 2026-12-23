@@ -609,6 +609,33 @@ test("a 412 directory rejection backs off that account without pausing the rest 
   assert.equal(f.directory.length(accepted), 2);
 });
 
+test("a 412 stale-predecessor rejection still verifies when the rotation already landed", async (t) => {
+  const f = await openFixture(t);
+  const pds = await newKey();
+  const did = await f.directory.seed([
+    await genesis({ rotationKeys: [pds.did()], signer: pds }),
+  ]);
+  await f.importAccounts([did]);
+  let sends = 0;
+  const { rotations, rotate } = f.rotatorFor("worker-1", {
+    async send(account, operation) {
+      sends++;
+      await f.directory.send(account, operation);
+      throw new plc.PlcClientError(
+        412,
+        { message: "If-Match does not match the most recent operation" },
+        "Request failed with status code 412",
+      );
+    },
+  });
+  await setKey(rotations, pds);
+  await rotate();
+  assert.equal(sends, 1);
+  assert.equal((await f.items())[did].state, "verified");
+  assert.equal(f.directory.length(did), 2);
+  assert.equal((await rotations.status(HOST)).state, "complete");
+});
+
 test("two workers at once add exactly one operation to each account", async (t) => {
   const f = await openFixture(t);
   const pds = await newKey();

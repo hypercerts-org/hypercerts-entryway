@@ -74,28 +74,30 @@ async function recordingDirectory(t) {
   return { client, requests };
 }
 
-test("update carries If-Match: * with exact JSON body", async (t) => {
-  const { did, update } = await createFixtures();
+test("update carries If-Match with quoted predecessor CID and exact JSON body", async (t) => {
+  const { did, genesis, update } = await createFixtures();
   const { client, requests } = await recordingDirectory(t);
+  const expectedPrev = String(await cidForCbor(genesis));
   await client.sendOperation(did, update);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].method, "POST");
   assert.equal(requests[0].url, `/${encodeURIComponent(did)}`);
-  assert.equal(requests[0].headers["if-match"], "*");
+  assert.equal(update.prev, expectedPrev);
+  assert.equal(requests[0].headers["if-match"], `"${update.prev}"`);
   assert.ok(
     requests[0].headers["content-type"]?.startsWith("application/json"),
   );
   assert.deepEqual(JSON.parse(requests[0].body), update);
 });
 
-test("tombstone carries If-Match: * with exact JSON body", async (t) => {
+test("tombstone carries If-Match with quoted predecessor CID and exact JSON body", async (t) => {
   const { did, tombstone } = await createFixtures();
   const { client, requests } = await recordingDirectory(t);
   await client.sendOperation(did, tombstone);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].method, "POST");
   assert.equal(requests[0].url, `/${encodeURIComponent(did)}`);
-  assert.equal(requests[0].headers["if-match"], "*");
+  assert.equal(requests[0].headers["if-match"], `"${tombstone.prev}"`);
   assert.deepEqual(JSON.parse(requests[0].body), tombstone);
 });
 
@@ -142,7 +144,10 @@ test("inherited plc.Client helpers obey the If-Match rule", async (t) => {
 
   assert.equal(posts.length, 2);
   assert.equal("if-match" in posts[0].headers, false);
-  assert.equal(posts[1].headers["if-match"], "*");
+  assert.equal(
+    posts[1].headers["if-match"],
+    `"${String(await cidForCbor(genesis))}"`,
+  );
   assert.equal(posts[1].url, `/${encodeURIComponent(did)}`);
 });
 
@@ -163,20 +168,27 @@ test("unprovable or malformed prev omits If-Match", async (t) => {
 test("412 is one PlcClientError with no retry", async (t) => {
   const { did, update } = await createFixtures();
   let count = 0;
+  let payload;
   const client = await directory(t, async (req, res) => {
     await readBody(req);
     count++;
     res.writeHead(412, { "content-type": "application/json" });
-    res.end(JSON.stringify({ message: "DID not registered" }));
+    res.end(JSON.stringify(payload));
   });
 
-  await assert.rejects(client.sendOperation(did, update), (error) => {
-    assert.ok(error instanceof plc.PlcClientError);
-    assert.equal(error.status, 412);
-    assert.deepEqual(error.data, { message: "DID not registered" });
-    return true;
-  });
-  assert.equal(count, 1);
+  for (payload of [
+    { message: "DID not registered" },
+    { message: "If-Match does not match the most recent operation" },
+  ]) {
+    count = 0;
+    await assert.rejects(client.sendOperation(did, update), (error) => {
+      assert.ok(error instanceof plc.PlcClientError);
+      assert.equal(error.status, 412);
+      assert.deepEqual(error.data, payload);
+      return true;
+    });
+    assert.equal(count, 1);
+  }
 });
 
 test("HTTP error parity matches pinned @did-plc/lib 0.0.4", async (t) => {
