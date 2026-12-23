@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { hasDpopError } from "./helpers/outgoing-moover.mjs";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 
@@ -14,7 +16,9 @@ import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 // read. Every body is therefore read inside `captureArrival`, started
 // synchronously from the response handler, and never again. Only enumerated
 // facts are kept; no body or URL query is retained, and the only header text
-// kept is the WWW-Authenticate challenge of a rejection.
+// in a record is the WWW-Authenticate challenge of a rejection. The recorder
+// also holds the tokens sent to the managed PDS, for comparison only; no
+// record or snapshot carries them.
 //
 // `runtime` names the sandbox origins and the fixture:
 //   issuer   Entryway's origin
@@ -39,6 +43,7 @@ export const requestKinds = Object.freeze([
   // legs from the facts below.
   "space-managed-post",
   "space-managed-read",
+  "space-managed-list",
   "space-target-post",
   // Other XRPC.
   "xrpc-read",
@@ -59,6 +64,9 @@ const resolveHandlePath = `${xrpcPrefix}com.atproto.identity.resolveHandle`;
 
 const { managedPost, managedRead } = forkSurface.spaces.perLoadWithSession;
 const { targetPost } = forkSurface.spaces.perLoadPerDestinationUrl;
+const { managedList, targetPost: transferTargetPost } =
+  forkSurface.spaces.perTransfer;
+const spacesScope = forkSurface.spaces.grantedScope.value;
 
 function originRoles(runtime) {
   const roles = new Map([
@@ -107,7 +115,7 @@ const sameShape = (entry, role, method, pathname) =>
 // Pure classification of one request. Returns `{ role, kind }` where `role` is
 // an origin role or "foreign". `url` is the absolute request URL.
 export function classifyRequest({ method, url }, runtime) {
-  const { origin, pathname } = new URL(url);
+  const { origin, pathname, search } = new URL(url);
   const role = originRoles(runtime).get(origin);
   if (role === undefined)
     return {
@@ -125,7 +133,13 @@ export function classifyRequest({ method, url }, runtime) {
   if (sameShape(managedPost, role, method, pathname))
     return { role, kind: "space-managed-post" };
   if (sameShape(managedRead, role, method, pathname))
-    return { role, kind: "space-managed-read" };
+    return {
+      role,
+      kind:
+        search === `?${managedList.query}`
+          ? "space-managed-list"
+          : "space-managed-read",
+    };
   if (sameShape(targetPost, role, method, pathname))
     return { role, kind: "space-target-post" };
   if (!readMethods.includes(method)) {
@@ -166,6 +180,15 @@ function begin(start) {
 }
 
 const present = (read) => (read.ok ? Boolean(read.value) : null);
+const tokenDigest = (token) =>
+  token ? createHash("sha256").update(token).digest("hex") : "";
+const credentials = (read) => {
+  const match = /^\s*(\S+)\s+(\S+)/.exec(read.value ?? "");
+  return {
+    scheme: match ? match[1].toLowerCase() : "",
+    tokenHash: match ? tokenDigest(match[2]) : "",
+  };
+};
 
 function parsed(read) {
   if (!read.ok || typeof read.value !== "string") return null;
@@ -185,12 +208,95 @@ function deepFreeze(value) {
   return value;
 }
 
+function rejectionFacts(status, read, body) {
+  return {
+    status,
+    nonce: Boolean(read.nonce.value),
+    wwwAuthenticate: read.challenge.value ?? null,
+    error: typeof body?.error === "string" ? body.error : undefined,
+    bodyRead: read.body.ok && typeof read.body.value === "string",
+  };
+}
+
+function tokenGrantFacts(body, did) {
+  const tokenSub = typeof body?.sub === "string" ? body.sub : null;
+  const spacesGranted =
+    typeof body?.scope === "string" &&
+    body.scope.split(" ").includes(spacesScope);
+  const accessToken =
+    typeof body?.access_token === "string" ? body.access_token : "";
+  const issuedSourceHash = tokenDigest(accessToken);
+  const issuedApprovedSourceHash =
+    issuedSourceHash && tokenSub === did && spacesGranted
+      ? issuedSourceHash
+      : "";
+  return {
+    tokenSub,
+    spacesGranted,
+    issuedSourceHash,
+    issuedApprovedSourceHash,
+  };
+}
+
+function sessionFacts(body) {
+  return typeof body?.did === "string" && typeof body?.handle === "string"
+    ? { did: body.did, handle: body.handle }
+    : null;
+}
+
+function classifyArrivalPayload(
+  { status, rejected, tokenGrant, sessionRead, spacesListed, targetAccount },
+  read,
+  did,
+) {
+  const body = parsed(read.body ?? { ok: false });
+  const facts = {
+    status,
+    proof: present(read.proof),
+    authorization: present(read.authorization),
+  };
+  if (rejected) facts.rejection = rejectionFacts(status, read, body);
+  let issuedSourceHash = "";
+  let issuedApprovedSourceHash = "";
+  if (tokenGrant) {
+    const grant = tokenGrantFacts(body, did);
+    facts.tokenSub = grant.tokenSub;
+    facts.spacesGranted = grant.spacesGranted;
+    issuedSourceHash = grant.issuedSourceHash;
+    issuedApprovedSourceHash = grant.issuedApprovedSourceHash;
+  }
+  if (sessionRead) facts.session = sessionFacts(body);
+  if (spacesListed)
+    facts.noSpaces = Array.isArray(body?.spaces) && body.spaces.length === 0;
+  const issuedDestinationHash =
+    targetAccount && typeof body?.accessJwt === "string"
+      ? tokenDigest(body.accessJwt)
+      : "";
+  const { scheme, tokenHash } = credentials(read.authorization);
+  return {
+    facts,
+    meta: {
+      scheme,
+      tokenHash,
+      issuedSourceHash,
+      issuedApprovedSourceHash,
+      issuedDestinationHash,
+    },
+  };
+}
+
+const targetAccountPaths = new Set([
+  `${xrpcPrefix}com.atproto.server.createAccount`,
+  `${xrpcPrefix}com.atproto.server.createSession`,
+]);
+
 // BEGIN arrival: the only place a response body or a header is read.
 // Started synchronously from the response handler, before any navigation can
 // unload the document that received the response. Resolves to the facts of
-// the response and never rejects; a read that does not finish within the
-// budget leaves its facts unread, which fails the leg that needs them.
-function captureArrival(response, record, budgetMs) {
+// the response and private credential digests (never exposed in snapshots) and
+// never rejects; a read that does not finish within the budget leaves its
+// facts unread, which fails the leg that needs them.
+function captureArrival(response, record, budgetMs, did) {
   const request = response.request();
   const status = response.status();
   const rejected = rejectionStatuses.includes(status);
@@ -204,6 +310,16 @@ function captureArrival(response, record, budgetMs) {
     record.role === "managed" &&
     record.pathname === `${xrpcPrefix}com.atproto.server.getSession` &&
     status === 200;
+  const spacesListed =
+    (record.kind === "space-managed-read" ||
+      record.kind === "space-managed-list") &&
+    status === 200;
+  const targetAccount =
+    record.role === "target" &&
+    record.method === "POST" &&
+    targetAccountPaths.has(record.pathname) &&
+    status === 200;
+  const destinationProbe = record.kind === "space-target-post";
   const reads = {
     proof: begin(() => request.headerValue("dpop")),
     authorization: begin(() => request.headerValue("authorization")),
@@ -212,59 +328,50 @@ function captureArrival(response, record, budgetMs) {
       ? begin(() => response.headerValue("www-authenticate"))
       : null,
     body:
-      rejected || tokenGrant || sessionRead
+      rejected || tokenGrant || sessionRead || spacesListed || targetAccount
         ? begin(() => response.text())
         : null,
   };
-  const unreadFacts = {
-    status,
-    proof: null,
-    authorization: null,
-    ...(rejected && {
-      rejection: {
-        status,
-        nonce: false,
-        wwwAuthenticate: null,
-        error: undefined,
-        bodyRead: false,
-      },
-    }),
-    ...(tokenGrant && { tokenSub: null }),
-    ...(sessionRead && { session: null }),
+  const unread = {
+    facts: {
+      status,
+      proof: null,
+      authorization: null,
+      ...(rejected && {
+        rejection: {
+          status,
+          nonce: false,
+          wwwAuthenticate: null,
+          error: undefined,
+          bodyRead: false,
+        },
+      }),
+      ...(tokenGrant && { tokenSub: null, spacesGranted: false }),
+      ...(sessionRead && { session: null }),
+      ...(spacesListed && { noSpaces: false }),
+      ...(destinationProbe && { destinationSession: false }),
+    },
+    meta: null,
   };
   const names = Object.keys(reads);
   const classified = Promise.all(names.map((name) => reads[name])).then(
-    (values) => {
-      const read = Object.fromEntries(
-        names.map((name, index) => [name, values[index]]),
-      );
-      const body = parsed(read.body ?? { ok: false });
-      const facts = {
-        status,
-        proof: present(read.proof),
-        authorization: present(read.authorization),
-      };
-      if (rejected)
-        facts.rejection = {
+    (values) =>
+      classifyArrivalPayload(
+        {
           status,
-          nonce: Boolean(read.nonce.value),
-          wwwAuthenticate: read.challenge.value ?? null,
-          error: typeof body?.error === "string" ? body.error : undefined,
-          bodyRead: read.body.ok && typeof read.body.value === "string",
-        };
-      if (tokenGrant)
-        facts.tokenSub = typeof body?.sub === "string" ? body.sub : null;
-      if (sessionRead)
-        facts.session =
-          typeof body?.did === "string" && typeof body?.handle === "string"
-            ? { did: body.did, handle: body.handle }
-            : null;
-      return facts;
-    },
+          rejected,
+          tokenGrant,
+          sessionRead,
+          spacesListed,
+          targetAccount,
+        },
+        Object.fromEntries(names.map((name, index) => [name, values[index]])),
+        did,
+      ),
   );
   let timer;
   const budget = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(unreadFacts), budgetMs);
+    timer = setTimeout(() => resolve(unread), budgetMs);
   });
   return Promise.race([classified, budget]).finally(() => clearTimeout(timer));
 }
@@ -293,6 +400,7 @@ export function createTrafficRecorder(
   const byRequest = new Map();
   const arrivals = [];
   const destinationMarks = [];
+  const captureMeta = new Map();
   let seq = 0;
 
   const onRequest = (request) => {
@@ -346,9 +454,12 @@ export function createTrafficRecorder(
       return;
     }
     arrivals.push(
-      captureArrival(response, record, rejectionReadBudgetMs).then((facts) => {
-        record.facts = facts;
-      }),
+      captureArrival(response, record, rejectionReadBudgetMs, runtime.did).then(
+        ({ facts, meta }) => {
+          record.facts = facts;
+          if (meta) captureMeta.set(record, meta);
+        },
+      ),
     );
   };
 
@@ -378,10 +489,51 @@ export function createTrafficRecorder(
         await Promise.all(arrivals.slice(awaited, upTo));
         awaited = upTo;
       }
+      // Correlate token digests only after every arrival has finished so
+      // response timing can never hide a forwarded source token or accept a
+      // wrong session token.
+      const sourceTokens = new Set();
+      const approvedSourceTokens = new Set();
+      const destinationTokens = new Set();
+      for (const record of records) {
+        const meta = captureMeta.get(record);
+        if (!meta) continue;
+        if (record.role === "managed" && meta.tokenHash)
+          sourceTokens.add(meta.tokenHash);
+        if (meta.issuedSourceHash) sourceTokens.add(meta.issuedSourceHash);
+        if (meta.issuedApprovedSourceHash)
+          approvedSourceTokens.add(meta.issuedApprovedSourceHash);
+        if (meta.issuedDestinationHash)
+          destinationTokens.add(meta.issuedDestinationHash);
+      }
       return Object.freeze(
-        records.map((record) =>
-          deepFreeze({ ...record, facts: structuredClone(record.facts) }),
-        ),
+        records.map((record) => {
+          const facts = structuredClone(record.facts);
+          const meta = captureMeta.get(record);
+          if (
+            facts &&
+            (record.kind === "space-managed-read" ||
+              record.kind === "space-managed-list")
+          ) {
+            facts.sourceSession =
+              meta !== undefined &&
+              facts.proof === true &&
+              meta.scheme === "dpop" &&
+              meta.tokenHash !== "" &&
+              (approvedSourceTokens.size === 0 ||
+                approvedSourceTokens.has(meta.tokenHash));
+          }
+          if (facts && record.kind === "space-target-post") {
+            facts.destinationSession =
+              meta !== undefined &&
+              meta.scheme === "bearer" &&
+              meta.tokenHash !== "" &&
+              !sourceTokens.has(meta.tokenHash) &&
+              (destinationTokens.size === 0 ||
+                destinationTokens.has(meta.tokenHash));
+          }
+          return deepFreeze({ ...record, facts });
+        }),
       );
     },
   };
@@ -412,8 +564,13 @@ export const spacesAdmissionRules = Object.freeze([
   "space-managed-post-repeated",
   "space-managed-read-query",
   "space-managed-read-before-post",
+  "space-managed-read-credentials",
   "space-managed-read-answer",
   "space-managed-read-repeated",
+  "space-managed-list-outside-transfer",
+  "space-managed-list-credentials",
+  "space-managed-list-answer",
+  "space-managed-list-repeated",
   "space-target-post-body",
   "space-target-post-credentials",
   "space-target-post-before-destination",
@@ -425,20 +582,59 @@ const spaceMethodPath = /^\/xrpc\/(?:[^/]*\.)?(?:space|memberspace)\./;
 export const spaceKinds = Object.freeze([
   "space-managed-post",
   "space-managed-read",
+  "space-managed-list",
   "space-target-post",
 ]);
 const { mayBePrecededBy } = managedRead;
 
-const isNonceChallenge = (entry) =>
-  entry.facts?.status === mayBePrecededBy.status &&
-  entry.facts.rejection?.error === mayBePrecededBy.error;
+// The fork's OAuth client discards the body of a challenge before it retries,
+// so the browser may have no body left to read. The WWW-Authenticate header is
+// what the client itself acts on, and it names the challenge on its own.
+export const isHeaderNonceChallenge = ({ facts }) =>
+  facts?.status === mayBePrecededBy.status &&
+  hasDpopError(facts.rejection?.wwwAuthenticate, mayBePrecededBy.error);
+export const isNonceChallenge = (entry) =>
+  entry.facts?.rejection?.nonce === true &&
+  (isHeaderNonceChallenge(entry) ||
+    (entry.facts?.status === mayBePrecededBy.status &&
+      entry.facts.rejection?.error === mayBePrecededBy.error));
+
+// Folds each nonce challenge into the retry it belongs to: a read sent after
+// the challenge was answered. Returns the logical reads, or the first request
+// that is a lone challenge or was not answered with an empty list.
+function logicalReads(reads, status) {
+  const logical = [];
+  for (let at = 0; at < reads.length; at += 1) {
+    const read = reads[at];
+    let final = read;
+    if (isNonceChallenge(read)) {
+      final = reads[at + 1];
+      if (
+        final === undefined ||
+        read.answeredSeq === null ||
+        final.seq < read.answeredSeq
+      )
+        return { logical, offender: read };
+      at += 1;
+    }
+    if (final.facts?.status !== status || final.facts.noSpaces !== true)
+      return { logical, offender: final };
+    logical.push(final);
+  }
+  return { logical, offender: null };
+}
+
+// The managed PDS answers these reads, so each must prove who is asking with a
+// DPoP-bound source session (matching the approved grant when observed).
+const sourceSession = ({ facts }) =>
+  facts === null || facts.sourceSession === true;
 
 // Evaluates D-CR-2 target-probe count limits for one load, updating the
 // cross-load transfer-probe counter. Returns the first offending target entry
 // when a limit is exceeded, or null when the load conforms.
 function checkLoadTargetCounts(
   targets,
-  { allowTransferProbe, transferStartSeq, transferEndSeq, transferTargetPosts },
+  { transferStartSeq, transferEndSeq, transferTargetPosts },
 ) {
   if (transferStartSeq !== null) {
     const preTransfer = targets.filter(
@@ -458,9 +654,10 @@ function checkLoadTargetCounts(
         offender: preTransfer[targetPost.maxPerDestinationUrl],
         transferTargetPosts,
       };
-    if (transferTargetPosts + inTransfer.length > 1)
+    const { maxPerTransfer } = transferTargetPost;
+    if (transferTargetPosts + inTransfer.length > maxPerTransfer)
       return {
-        offender: inTransfer[Math.max(0, 1 - transferTargetPosts)],
+        offender: inTransfer[Math.max(0, maxPerTransfer - transferTargetPosts)],
         transferTargetPosts,
       };
     if (postTransfer.length > 0)
@@ -473,27 +670,6 @@ function checkLoadTargetCounts(
       transferTargetPosts: transferTargetPosts + inTransfer.length,
     };
   }
-  if (allowTransferProbe) {
-    const maxPerLoad = targetPost.maxPerDestinationUrl + 1;
-    if (targets.length > maxPerLoad)
-      return { offender: targets[maxPerLoad], transferTargetPosts };
-    if (targets.length > targetPost.maxPerDestinationUrl) {
-      const extra = targets.length - targetPost.maxPerDestinationUrl;
-      if (transferTargetPosts + extra > 1)
-        return {
-          offender:
-            targets[
-              targetPost.maxPerDestinationUrl + (1 - transferTargetPosts)
-            ],
-          transferTargetPosts,
-        };
-      return {
-        offender: null,
-        transferTargetPosts: transferTargetPosts + extra,
-      };
-    }
-    return { offender: null, transferTargetPosts };
-  }
   if (targets.length > targetPost.maxPerDestinationUrl)
     return {
       offender: targets[targetPost.maxPerDestinationUrl],
@@ -505,11 +681,7 @@ function checkLoadTargetCounts(
 export function evaluateSpacesAdmission(
   records,
   destinationMarks = [],
-  {
-    allowTransferDestinationProbe = false,
-    transferStartSeq = null,
-    transferEndSeq = null,
-  } = {},
+  { transferStartSeq = null, transferEndSeq = null } = {},
 ) {
   if (transferStartSeq !== null)
     assert.ok(
@@ -526,8 +698,10 @@ export function evaluateSpacesAdmission(
       "transferEndSeq requires transferStartSeq and must not precede it",
     );
   }
-  const allowTransferProbe =
-    allowTransferDestinationProbe || transferStartSeq !== null;
+  const inTransfer = ({ seq }) =>
+    transferStartSeq !== null &&
+    seq >= transferStartSeq &&
+    (transferEndSeq === null || seq < transferEndSeq);
   const forkLoad = (entry) => entry.navigation && entry.role === "fork";
   const counts = {
     loadsWithSession: 0,
@@ -564,6 +738,7 @@ export function evaluateSpacesAdmission(
   }
 
   let transferTargetPosts = 0;
+  let transferLists = 0;
   for (const [index, load] of loads.entries()) {
     const end = loads[index + 1]?.start ?? Infinity;
     const marks = destinationMarks.filter(
@@ -571,6 +746,7 @@ export function evaluateSpacesAdmission(
     );
     const posts = load.entries.filter((e) => e.kind === "space-managed-post");
     const reads = load.entries.filter((e) => e.kind === "space-managed-read");
+    const lists = load.entries.filter((e) => e.kind === "space-managed-list");
     const targets = load.entries.filter((e) => e.kind === "space-target-post");
     const hasSession = load.entries.some(
       (e) =>
@@ -583,7 +759,7 @@ export function evaluateSpacesAdmission(
     if (hasSession) counts.loadsWithSession += 1;
     else {
       // Spaces requests belong to a load that holds a session.
-      const stray = [...posts, ...reads, ...targets].sort(
+      const stray = [...posts, ...reads, ...lists, ...targets].sort(
         (a, b) => a.seq - b.seq,
       )[0];
       if (stray !== undefined) return fail("space-without-session", stray);
@@ -598,10 +774,7 @@ export function evaluateSpacesAdmission(
       return fail("space-managed-post-repeated", posts[managedPost.maxPerLoad]);
     counts.managedPosts += posts.length;
 
-    // Logical reads: one nonce challenge may precede the 403 it belongs to.
-    const logical = [];
-    for (let at = 0; at < reads.length; at += 1) {
-      const read = reads[at];
+    for (const read of reads) {
       if (!read.queryMatches) return fail("space-managed-read-query", read);
       const answeredPost = posts[0];
       if (
@@ -610,29 +783,31 @@ export function evaluateSpacesAdmission(
         read.seq < answeredPost.answeredSeq
       )
         return fail("space-managed-read-before-post", read);
-      let final = read;
-      if (isNonceChallenge(read)) {
-        final = reads[at + 1];
-        // The retry is a read sent after the challenge was answered.
-        if (
-          final === undefined ||
-          !final.queryMatches ||
-          read.answeredSeq === null ||
-          final.seq < read.answeredSeq
-        )
-          return fail("space-managed-read-answer", read);
-        at += 1;
-      }
-      if (final.facts?.status !== managedRead.answer.status)
-        return fail("space-managed-read-answer", final);
-      logical.push(final);
+      if (!sourceSession(read))
+        return fail("space-managed-read-credentials", read);
     }
+    const { logical, offender } = logicalReads(
+      reads,
+      managedRead.answer.status,
+    );
+    if (offender !== null) return fail("space-managed-read-answer", offender);
     if (logical.length > managedRead.maxLogicalReadsPerLoad)
       return fail(
         "space-managed-read-repeated",
         logical[managedRead.maxLogicalReadsPerLoad],
       );
     counts.managedReads += logical.length;
+
+    const outside = lists.find((list) => !inTransfer(list));
+    if (outside) return fail("space-managed-list-outside-transfer", outside);
+    const unproven = lists.find((list) => !sourceSession(list));
+    if (unproven) return fail("space-managed-list-credentials", unproven);
+    const listed = logicalReads(lists, managedList.answer.status);
+    if (listed.offender !== null)
+      return fail("space-managed-list-answer", listed.offender);
+    for (const list of listed.logical)
+      if (++transferLists > managedList.maxPerTransfer)
+        return fail("space-managed-list-repeated", list);
 
     for (const target of targets) {
       if (!target.bodyMatches) return fail("space-target-post-body", target);
@@ -641,7 +816,12 @@ export function evaluateSpacesAdmission(
       // A response-less probe has no facts: it is not an admitted answer.
       if (target.facts === null)
         return fail("space-target-post-answer", target);
-      if (target.facts.proof !== false || target.facts.authorization !== false)
+      // The one inside the transfer is signed in to the new account; any
+      // other carries no credentials. None may hand over the source session.
+      const allowed = inTransfer(target)
+        ? target.facts.destinationSession
+        : target.facts.authorization === false;
+      if (target.facts.proof !== false || !allowed)
         return fail("space-target-post-credentials", target);
       if (
         target.facts.status !== targetPost.answer.status ||
@@ -650,7 +830,6 @@ export function evaluateSpacesAdmission(
         return fail("space-target-post-answer", target);
     }
     const targetCheck = checkLoadTargetCounts(targets, {
-      allowTransferProbe,
       transferStartSeq,
       transferEndSeq,
       transferTargetPosts,

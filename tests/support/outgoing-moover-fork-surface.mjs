@@ -1,8 +1,9 @@
 // The pinned fork's request and UI surface as recorded against the managed
-// @atproto/pds 0.6.0 platform (not re-recorded for the release in
-// tests/atmosphere/pds-release.json), as data. The A0' recorder, legs and drivers read their rules and
-// selectors from here; none of them may hard-code a selector, a tolerated
-// foreign request or a Spaces rule of their own.
+// @atproto/pds 0.6.0 platform, as data. What the managed PDS answers about
+// Spaces was re-recorded for the release in tests/atmosphere/pds-release.json.
+// The A0' recorder, legs and drivers read their rules and selectors from
+// here; none of them may hard-code a selector, a tolerated foreign request or
+// a Spaces rule of their own.
 //
 // Every entry carries `provenance`: where the rule was read. `source` names
 // the tree the file belongs to:
@@ -10,13 +11,15 @@
 //                   root)
 //   pds             @atproto/pds@0.6.0 by tag, the release the answers were
 //                   recorded against (the recorded image now runs a later one)
+//   pds-recorded    @atproto/pds@0.7.1 by tag, the release that image runs
+//                   (paths relative to the repository root)
 //   oauth-client    @atproto/oauth-client@0.10.0, as the fork's lockfile
 //                   resolves it (paths relative to the package)
 //   oauth-resolver  @atproto/oauth-resolver@0.0.6, likewise
 //   handle-resolver @atproto-labs/handle-resolver@0.4.12, likewise
-//   oauth-provider  @atproto/oauth-provider@0.22.5, the issuer's provider
+//   oauth-provider  @atproto/oauth-provider@0.29.2, the issuer's provider
 //                   package as this repository resolves it
-//   oauth-scopes    @atproto/oauth-scopes@0.5.10, likewise
+//   oauth-scopes    @atproto/oauth-scopes@0.6.0, likewise
 //   entryway        this repository, line numbers checked against the sign-in
 //                   screen rebuild on top of 34cdfdf4
 // `line` is a line number or an inclusive range written "start-end".
@@ -25,6 +28,7 @@
 export const provenanceSources = Object.freeze([
   "fork",
   "pds",
+  "pds-recorded",
   "oauth-client",
   "oauth-resolver",
   "handle-resolver",
@@ -39,6 +43,21 @@ const forkAt = (file, line) => at("fork", file, line);
 const pageAt = (line) => forkAt(page, line);
 const pdsAt = (file, line) =>
   at("pds", `packages/pds/src/api/com/atproto/${file}`, line);
+// listSpaces answers an OAuth session only when its token carries the
+// matching `space:` permission, and lists only the caller's own Spaces.
+const listSpacesAnswer = [
+  at(
+    "pds-recorded",
+    "packages/pds/src/api/com/atproto/space/listSpaces.ts",
+    "19-55",
+  ),
+  at("pds-recorded", "packages/pds/src/auth-verifier.ts", "671-687"),
+  at(
+    "pds-recorded",
+    "packages/oauth/oauth-scopes/src/scope-permissions.ts",
+    "118-122",
+  ),
+];
 
 function deepFreeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -73,17 +92,16 @@ export const forkSurface = deepFreeze({
   forkRevision: derivedForkRevision,
   managedPds: {
     package: "@atproto/pds",
-    version: "0.6.0",
+    version: "0.7.1",
     // The issuer filters a requested scope to the values its scope package
-    // recognises; that package has no Space permission, so `space:*` never
-    // reaches the access token (§0.2). Entryway-mode PDSes authenticate the
-    // fork's DPoP token as an OAuth credential and `assertSpace` then refuses
-    // it (listSpaces.ts:22-30), so the source supports branch A (403), not
-    // branch B (200). That the live hosts behave so is unobserved.
-    issuerDropsSpaceScope: true,
+    // recognises. That package knows the Space permission, so the scope the
+    // fork asks for reaches the access token once the user approves it, and
+    // the managed PDS answers listSpaces (branch B, 200). `assertSpace` still
+    // refuses a token without it. Observed on the sandbox.
+    issuerDropsSpaceScope: false,
     provenance: [
-      at("oauth-provider", "dist/request/request-manager.js", "102-108"),
-      at("oauth-scopes", "dist/atproto-oauth-scope.js", "26-34"),
+      at("oauth-provider", "dist/request/request-manager.js", "105-109"),
+      at("oauth-scopes", "dist/atproto-oauth-scope.js", "35"),
       forkAt("web-ui/src/lib/oauth/scopes.ts", "33-43"),
     ],
   },
@@ -162,7 +180,7 @@ export const forkSurface = deepFreeze({
       pathname: "/oauth/par",
       provenance: [
         at("oauth-client", "dist/oauth-client.js", "106-108"),
-        at("oauth-provider", "dist/request/request-manager.js", "102-108"),
+        at("oauth-provider", "dist/request/request-manager.js", "105-109"),
       ],
     },
     {
@@ -339,7 +357,7 @@ export const forkSurface = deepFreeze({
     auditLogProvenance: [forkAt("packages/moover/lib/plc-ops.ts", 133)],
   },
 
-  // §2 of plan 012: what the managed 0.6.0 sign-in and the wizard send about
+  // §2 of plan 012: what the managed sign-in and the wizard send about
   // Spaces, per fork document load with a session. The unit is a main-frame
   // navigation request to the fork origin that finds a session: the OAuth
   // callback document, then each reload. A SvelteKit `goto` opens no load.
@@ -347,6 +365,12 @@ export const forkSurface = deepFreeze({
   // discards.
   spaces: {
     unit: "fork-document-load-with-session",
+    // What the sign-in must have been granted for the managed PDS to answer
+    // the reads below.
+    grantedScope: {
+      value: "space:*?authority=*&action=read_self",
+      provenance: [forkAt("web-ui/src/lib/oauth/scopes.ts", "33")],
+    },
     perLoadWithSession: {
       managedPost: {
         origin: "managed",
@@ -376,9 +400,9 @@ export const forkSurface = deepFreeze({
         query: "limit=1",
         // Only after this load's managedPost was answered.
         after: "managedPost",
-        answer: { status: 403 },
+        answer: { status: 200 },
         // One 401 `use_dpop_nonce` challenge of the same request may precede
-        // the 403; it is the same logical read.
+        // the answer; it is the same logical read.
         mayBePrecededBy: {
           status: 401,
           error: "use_dpop_nonce",
@@ -393,26 +417,39 @@ export const forkSurface = deepFreeze({
           forkAt("packages/moover/lib/migrator.ts", "403-407"),
           pageAt("421"),
         ],
-        answerProvenance: [
-          at("pds", "packages/xrpc-server/src/server.ts", "468-477"),
-          pdsAt("space/listSpaces.ts", "8-31"),
-          at("pds", "packages/pds/src/auth-verifier.ts", "314-337"),
-          at(
-            "pds",
-            "packages/oauth/oauth-scopes/src/scope-permissions.ts",
-            "118-129",
-          ),
-          at(
-            "pds",
-            "packages/oauth/oauth-scopes/src/scope-missing-error.ts",
-            "1-15",
-          ),
-          at("pds", "packages/xrpc-server/src/errors.ts", "100-102"),
-          at(
-            "pds",
-            "packages/oauth/oauth-scopes/src/scope-permissions-transition.ts",
-            "56-66",
-          ),
+        answerProvenance: listSpacesAnswer,
+      },
+    },
+    // What migrate() sends about Spaces after the account exists on the
+    // destination: it asks the destination again, then lists the account's
+    // Spaces. The fixture has none, so nothing follows.
+    perTransfer: {
+      managedList: {
+        origin: "managed",
+        method: "GET",
+        pathname: "/xrpc/com.atproto.space.listSpaces",
+        // The whole query string, exactly: one page, no cursor.
+        query: "limit=100",
+        answer: { status: 200 },
+        maxPerTransfer: 1,
+        provenance: [
+          forkAt("packages/moover/lib/spaces.ts", "493-496"),
+          forkAt("packages/moover/lib/migrator.ts", "761-779"),
+        ],
+        answerProvenance: listSpacesAnswer,
+      },
+      // The same request as `targetPost` below, with other credentials: the
+      // destination session the fork opened with the new account's password,
+      // a bearer token the managed PDS was never sent.
+      targetPost: {
+        origin: "target",
+        method: "POST",
+        pathname: "/xrpc/com.atproto.space.authorizeSpaceSync",
+        credentials: "destination-session",
+        maxPerTransfer: 1,
+        provenance: [
+          forkAt("packages/moover/lib/migrator.ts", "769"),
+          forkAt("packages/moover/lib/migrator.ts", "487-498"),
         ],
       },
     },
@@ -420,9 +457,9 @@ export const forkSurface = deepFreeze({
       // The wizard's one request to the chosen destination, decided by
       // plan 012 U-1 (supervisors, 2026-12-05): admitted exactly, matched on
       // status and error name, never on the message. D-CR-2 (2026-12-07)
-      // extends outward departure to admit the A0' Spaces probes plus at most
-      // one refused unauthenticated destination probe inside migrate(), while
-      // the no-fallback control variant stays fail-closed.
+      // extends outward departure to admit the A0' Spaces probes plus what
+      // `perTransfer` lists inside migrate(), while the no-fallback control
+      // variant stays fail-closed.
       targetPost: {
         origin: "target",
         method: "POST",
@@ -456,8 +493,8 @@ export const forkSurface = deepFreeze({
     },
     neverAdmitted: [
       "listSpaces with any other query (limit=0 included)",
-      "a 2xx answer on any of the three",
-      "any other status on any of the three",
+      "a 2xx answer on either authorizeSpaceSync probe",
+      "any other status than the one a rule names",
       "a second request of a kind in one load",
       "any Space method on another origin",
       "any other com.atproto.space.* or memberspace.* method",
@@ -593,8 +630,8 @@ export const forkSurface = deepFreeze({
       },
       spacesNotice: {
         selector: "#spaces-no-access",
-        // Rendered on step 1 when the Spaces probe reads `no-access`, which
-        // is branch A (§0.2). It stays rendered after the choice below.
+        // Rendered on step 1 only when the Spaces probe reads `no-access`
+        // (a sign-in that did not grant the Space scope).
         provenance: [pageAt("1296-1322")],
       },
       continueWithoutSpaces: {
@@ -640,15 +677,10 @@ export const forkSurface = deepFreeze({
         provenance: [pageAt("1563")],
       },
       confirmation: { selector: "#confirmation", provenance: [pageAt("1639")] },
-      // Rendered at the review step in A0' (see reviewStepSpacesWarning); the
-      // drivers do not wait for it and never tick it.
+      // Not rendered for the fixture (see reviewStepSpacesWarning).
       spacesLeftBehind: {
         selector: "#spaces-left-behind",
         provenance: [pageAt("1602")],
-      },
-      acceptSpacesLeftBehind: {
-        selector: "#accept-spaces-left-behind",
-        provenance: [pageAt("1632")],
       },
       moveSubmit: {
         role: "button",
@@ -727,23 +759,13 @@ export const forkSurface = deepFreeze({
         provenance: [pageAt("1661-1663"), pageAt("641-726")],
       },
     ],
-    // Derived for plan 012 §2's open question. After "Continue without
-    // Spaces" the review step renders #spaces-left-behind
-    // (showSpacesWarning = spacesAtRisk && !spacesMove, with
-    // spacesAtRisk true for access `no-access` and spacesMove false once
-    // migrateSpaces is cleared). Its checkbox `acceptSpacesLeftBehind` is
-    // read only by submitMoove, which A0' never triggers. It therefore gates
-    // nothing A0' presses: step 3 Next and the arrival at the review step do
-    // not read it.
+    // The review step renders #spaces-left-behind only when a Space would
+    // stay on the old PDS (showSpacesWarning = spacesAtRisk && !spacesMove).
+    // The managed PDS answers that the fixture has no Spaces, so there is
+    // nothing to warn about and the move submit asks for no extra consent.
     reviewStepSpacesWarning: {
-      rendered: true,
-      gatesPressedControl: false,
-      provenance: [
-        pageAt("599-613"),
-        pageAt("362-365"),
-        pageAt("668-671"),
-        pageAt("1120-1142"),
-      ],
+      rendered: false,
+      provenance: [pageAt("599-613"), pageAt("668-671")],
     },
   },
 
@@ -752,9 +774,9 @@ export const forkSurface = deepFreeze({
   a2Risks: [
     {
       id: "migrate-destination-probe",
-      risk: "migrate() sends its own pre-create destination probe, unauthenticated, before any account exists",
+      risk: "migrate() asks the destination about Spaces again with the new account's session; an account that has Spaces, or whose Spaces cannot be read, adds an unauthenticated probe before the account exists",
       provenance: [
-        forkAt("packages/moover/lib/migrator.ts", "570-572"),
+        forkAt("packages/moover/lib/migrator.ts", "566-572"),
         forkAt("packages/moover/lib/migrator.ts", "769"),
       ],
     },
@@ -773,12 +795,12 @@ export const forkSurface = deepFreeze({
     },
     {
       id: "spaces-warning-checkbox",
-      risk: "the move submit requires #accept-spaces-left-behind while the warning shows; the A2 move phase must tick it",
+      risk: "the move submit requires #accept-spaces-left-behind while the warning shows; the fixture has no Spaces, so the move with that warning is not exercised",
       provenance: [pageAt("668-671"), pageAt("1632")],
     },
     {
       id: "departure-spaces-admission",
-      risk: "the departure opts into separate Spaces judgment at sign-in and pre-transfer (zeroMoveLeg with spacesJudgedByRun: true, judged by evaluateSpacesAdmission / spacesLeg), admitting the managed Spaces probe, the pre-transfer wizard destination probe, and at most one refused unauthenticated destination probe bounded inside the transfer window [transferStartSeq, transferEndSeq) (see migrate-destination-probe); the no-fallback control run keeps zeroMoveLeg without spacesJudgedByRun and fails closed on any Spaces request",
+      risk: "the departure opts into separate Spaces judgment at sign-in and pre-transfer (zeroMoveLeg with spacesJudgedByRun: true, judged by evaluateSpacesAdmission / spacesLeg), admitting the managed Spaces probe, the pre-transfer wizard destination probe, and, bounded inside the transfer window [transferStartSeq, transferEndSeq), at most one refused destination probe with the new account's session and one list of the account's Spaces (see migrate-destination-probe); the no-fallback control run keeps zeroMoveLeg without spacesJudgedByRun and fails closed on any Spaces request",
       provenance: [
         forkAt("packages/moover/lib/spaces.ts", "101-111"),
         forkAt("packages/moover/lib/spaces.ts", "260-274"),

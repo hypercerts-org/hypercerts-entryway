@@ -16,7 +16,7 @@ The database adapters, shared operation ownership, and bounded deployment lifecy
 
 ## Remaining integration work
 
-Browser access resolves exclusively through established Better Auth user-ID-to-DID bindings (`account_bindings`), with post-OTP account selection when multiple bindings exist. Startup and login never infer bindings from email matches, and joining-PDS association import remains unimplemented. For full binding, shared-email, and chooser rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
+Browser access resolves exclusively through established Better Auth user-ID-to-DID bindings (`account_bindings`), with post-OTP account selection when multiple bindings exist. Startup and login never infer bindings from email matches, and joining-PDS association import binds confirmed emails by default (see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds)). For full binding, shared-email, and chooser rules, see [Account identity and ownership](data-custody.md#account-identity-and-ownership).
 
 Current gaps across authentication, typing, and migration:
 

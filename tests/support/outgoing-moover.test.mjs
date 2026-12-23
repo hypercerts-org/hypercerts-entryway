@@ -34,6 +34,7 @@ import {
   forkUpstreamBase,
   launcherCommand,
   launcherDestination,
+  recordedPdsCompose,
   routes,
   sandboxRevision,
   spendDepartureGuard,
@@ -517,6 +518,17 @@ test("pinned AiaB registry may add only the consumer's four template registratio
       { ...installed.at(-1), file: "foreign.yaml" },
     ]),
   );
+});
+
+test("the expected PDS service differs from the pinned AiaB file only in its image", () => {
+  const image = "ghcr.io/bluesky-social/pds:0.4.7001@sha256:abc";
+  const service = (name) =>
+    `services:\n  pds3:\n    image: ${name}\n    user: "0:0"\n`;
+  const stock = service("ghcr.io/bluesky-social/pds:0.4");
+  assert.equal(recordedPdsCompose(stock, image), service(image));
+  // A file whose image line is missing or ambiguous has no expected form.
+  assert.throws(() => recordedPdsCompose(service("other/pds:1"), image));
+  assert.throws(() => recordedPdsCompose(stock + stock, image));
 });
 
 test("runner lifetime boundary refuses before spending the host guard", (t) => {
@@ -1247,7 +1259,6 @@ const validNonceChallenge = {
   wwwAuthenticate: 'DPoP error="use_dpop_nonce"',
 };
 const accepted = { ...writeEndpoint, outcome: 200 };
-const refused = { ...writeEndpoint, outcome: "auth-refusal" };
 
 test("one verified DPoP challenge followed by success is one accepted write", () => {
   const success = attempt({ status: 200 });
@@ -1272,7 +1283,7 @@ test("one verified DPoP challenge followed by success is one accepted write", ()
   );
 });
 
-test("a lone or malformed DPoP challenge cannot authorize password fallback", () => {
+test("a lone or malformed DPoP challenge is no accepted write", () => {
   for (const challenge of [
     validNonceChallenge,
     { ...validNonceChallenge, nonce: false },
@@ -1283,56 +1294,30 @@ test("a lone or malformed DPoP challenge cannot authorize password fallback", ()
     },
   ]) {
     assert.throws(() =>
-      matchDepartureAttempts([attempt(challenge)], [refused]),
+      matchDepartureAttempts([attempt(challenge)], [accepted]),
     );
   }
 });
 
-test("a definite terminal deactivation refusal is distinct from the password write", () => {
-  const refusal = attempt({
-    status: 401,
-    nonce: true,
-    error: "InvalidToken",
-    wwwAuthenticate: 'DPoP error="invalid_token"',
-  });
-  assert.deepEqual(matchDepartureAttempts([refusal], [refused]), [refusal]);
+test("a refused deactivation is no accepted write, even when a retry succeeds", () => {
   const success = attempt({ status: 200 });
-  assert.deepEqual(
-    matchDepartureAttempts(
-      [attempt(validNonceChallenge), refusal, success],
-      [refused, accepted],
-    ),
-    [refusal, success],
-  );
+  for (const result of [
+    { status: 403, nonce: true, error: "ScopeMissingError" },
+    {
+      status: 401,
+      nonce: true,
+      error: "InvalidToken",
+      wwwAuthenticate: 'DPoP error="invalid_token"',
+    },
+  ]) {
+    assert.throws(() => matchDepartureAttempts([attempt(result)], [accepted]));
+    assert.throws(() =>
+      matchDepartureAttempts([attempt(result), success], [accepted]),
+    );
+  }
 });
 
-test("403 ScopeMissingError permits only the deactivation fallback followed by one success", () => {
-  const scope = attempt({
-    status: 403,
-    nonce: true,
-    error: "ScopeMissingError",
-  });
-  const success = attempt({ status: 200 });
-  assert.deepEqual(
-    matchDepartureAttempts([scope, success], [refused, accepted]),
-    [scope, success],
-  );
-  assert.throws(() =>
-    matchDepartureAttempts(
-      [attempt({ ...scope.result, status: 401 })],
-      [refused],
-    ),
-  );
-  for (const other of [
-    { method: "GET" },
-    { pathname: "/xrpc/com.atproto.server.activateAccount" },
-  ])
-    assert.throws(() =>
-      matchDepartureAttempts(
-        [{ ...scope, ...other }],
-        [{ ...refused, ...other }],
-      ),
-    );
+test("a missing scope is no evidence of a denied session", () => {
   assert.throws(() =>
     sessionObservation(
       { status: 403, content: Buffer.from('{"error":"ScopeMissingError"}') },
@@ -1360,8 +1345,9 @@ test("a request missing its response is ambiguous even when another request succ
     [attempt(validNonceChallenge), attempt()],
     [attempt()],
   ]) {
-    assert.throws(() => matchDepartureAttempts(attempts, [accepted]));
-    assert.throws(() => matchDepartureAttempts(attempts, [refused]));
+    assert.throws(() => matchDepartureAttempts(attempts, [accepted]), {
+      name: "AssertionError",
+    });
   }
 });
 
@@ -1479,12 +1465,8 @@ test("the departure wires D-CR-2 Spaces admission, cooperative rotation-key remo
   assert.match(journey, /spacesLeg\(/);
   assert.match(journey, /traffic\.markDestinationChosen\(\)/);
   assert.match(journey, /traffic\.beginTransfer\(\)/);
-  // M2: the warning is waited for and ticked through the surface entries.
-  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.waitFor\(\)/);
-  assert.match(
-    journey,
-    /wizard\.acceptSpacesLeftBehind\.selector\)\.check\(\)/,
-  );
+  // M2: the warning is looked for through its surface entry, never accepted.
+  assert.match(journey, /wizard\.spacesLeftBehind\.selector\)\.count\(\)/);
   assert.doesNotMatch(
     journey,
     /#accept-spaces-left-behind|#spaces-left-behind/,

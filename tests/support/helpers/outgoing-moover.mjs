@@ -698,7 +698,7 @@ export async function acquireLoopbackOAuthSession({
   }
 }
 
-function hasDpopError(wwwAuthenticate, errorCode) {
+export function hasDpopError(wwwAuthenticate, errorCode) {
   if (typeof wwwAuthenticate !== "string" || /[\r\n]/.test(wwwAuthenticate))
     return false;
   const trimmed = wwwAuthenticate.trimEnd();
@@ -743,19 +743,7 @@ export function matchDepartureAttempts(attempts, expected) {
       attempt = take();
       assert.ok(!nonceSignal(attempt.result));
     }
-    const { status, error, nonce, wwwAuthenticate } = attempt.result;
-    if (outcome === "auth-refusal") {
-      const deactivationScopeRefusal =
-        method === "POST" &&
-        pathname === "/xrpc/com.atproto.server.deactivateAccount" &&
-        status === 403 &&
-        error === "ScopeMissingError";
-      assert.ok(deactivationScopeRefusal || isAuthRefusal(status, error));
-      // A bare nonce and a generic 401 cannot distinguish a terminal refusal
-      // from a challenge whose WWW-Authenticate header was not observed.
-      if (status === 401 && error === "InvalidToken" && nonce)
-        assert.ok(hasDpopError(wwwAuthenticate, "invalid_token"));
-    } else assert.equal(status, outcome);
+    assert.equal(attempt.result.status, outcome);
     return attempt;
   });
   assert.equal(index, attempts.length);
