@@ -481,6 +481,10 @@ export async function fixture(
       getDocument: async () => {
         directoryReads++;
         plcReads++;
+        if (directoryFault === "document")
+          throw Object.assign(new Error("PLC directory unavailable"), {
+            status: 503,
+          });
         return plc.formatDidDoc({
           did,
           ...plc.normalizeOp(audit.at(-1).operation),
@@ -618,7 +622,8 @@ export async function fixture(
     setPublicationMode: (value) => {
       publicationMode = value;
     },
-    /** "unavailable" makes the directory answer 503; "head-race" moves the head
+    /** "unavailable" makes the audit read answer 503; "document" makes the
+     * document read answer 503; "head-race" moves the head
      * between observation reads; "" restores normal behaviour. */
     setDirectoryFault: (value) => {
       directoryFault = value;

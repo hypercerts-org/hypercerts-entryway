@@ -7,10 +7,13 @@ import { createOperationOwnership } from "../../dist/src/accounts/operation-owne
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { test } from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
+import { CustodyPlcClient } from "../../dist/src/plc/observations.js";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 import { mountXrpc } from "../../dist/src/compose-protocol.mjs";
 import { refuseOAuthAccountMethod } from "../../dist/src/http/protocol-authentication.mjs";
@@ -180,6 +183,128 @@ async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
     statusChanges,
   };
 }
+
+/** The real directory client against a server that is "up", "failing" (503),
+ * "hanging" (never answers) or "absent" (404). */
+async function directory(t, document) {
+  const state = { mode: "up" };
+  const answers = {
+    up: [200, document],
+    failing: [503, { message: "private upstream text" }],
+    absent: [404, { message: "DID not registered" }],
+  };
+  const server = createServer((_req, res) => {
+    if (state.mode === "hanging") return;
+    if (state.mode === "malformed") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>proxy error</body></html>");
+      return;
+    }
+    const [status, body] = answers[state.mode];
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  state.client = new CustodyPlcClient(
+    `http://127.0.0.1:${server.address().port}`,
+  );
+  return state;
+}
+
+const getSession = (invoke, token) =>
+  invoke("server.getSession", {
+    method: "get",
+    authorization: `Bearer ${token}`,
+  });
+
+for (const mode of ["failing", "hanging", "malformed"])
+  test(
+    `password sessions omit didDoc while the directory is ${mode}, and forwarded tokens are refused as unavailable`,
+    { timeout: 20_000 },
+    async (t) => {
+      const { alice, accounts, legacy, invoke, service, statusChanges } =
+        await fixture(t, { protocolOperations: { rateLimit: async () => {} } });
+      const plcDirectory = await directory(
+        t,
+        await accounts.plcClient.getDocument(alice.did),
+      );
+      accounts.plcClient = plcDirectory.client;
+      const warn = t.mock.method(console, "warn", () => {});
+      const password = "password for a directory outage";
+      await legacy.setPassword(alice.did, password);
+      const signIn = () =>
+        invoke("server.createSession", {
+          body: { identifier: alice.did, password },
+        });
+      const refresh = ({ refreshJwt }) =>
+        invoke("server.refreshSession", {
+          authorization: `Bearer ${refreshJwt}`,
+        });
+      const read = (token) => getSession(invoke, token);
+      const before = await signIn();
+      assert.equal(before.didDoc.id, alice.did);
+
+      plcDirectory.mode = mode;
+      const forwarded = await service("server.getSession");
+      const deactivation = await service("server.deactivateAccount");
+      const unavailable = { status: 503, error: "UpstreamUnavailable" };
+      const start = performance.now();
+      const [created, refreshed, current] = await Promise.all([
+        signIn(),
+        refresh(before),
+        read(before.accessJwt),
+        assert.rejects(read(forwarded), unavailable),
+        assert.rejects(
+          invoke("server.deactivateAccount", {
+            authorization: `Bearer ${deactivation}`,
+          }),
+          unavailable,
+        ),
+      ]);
+      // Three-second deadline, read in parallel: well under a raised limit.
+      assert.ok(performance.now() - start < 4_900);
+      for (const answer of [created, refreshed, current]) {
+        assert.equal(answer.did, alice.did);
+        assert.equal(answer.handle, alice.handle);
+        assert.equal(answer.active, true);
+        assert.equal(answer.didDoc, undefined);
+      }
+      assert.deepEqual(statusChanges, []);
+      // The whole line is pinned: no DID, address or upstream text.
+      const expectedStatus =
+        mode === "failing" ? 503 : mode === "malformed" ? 502 : 500;
+      const line = JSON.stringify({
+        event: "session.did-doc-omitted",
+        status: expectedStatus,
+      });
+      assert.deepEqual(
+        warn.mock.calls.map((call) => call.arguments),
+        [[line], [line], [line]],
+      );
+
+      plcDirectory.mode = "up";
+      for (const session of [created, refreshed])
+        assert.equal((await refresh(session)).didDoc.id, alice.did);
+      // The refusal did not spend the forwarded token.
+      assert.equal((await read(forwarded)).did, alice.did);
+    },
+  );
+
+test("a directory that does not know the signer still refuses a forwarded token as invalid", async (t) => {
+  const { accounts, invoke, service } = await fixture(t);
+  const plcDirectory = await directory(t, {});
+  plcDirectory.mode = "absent";
+  accounts.plcClient = plcDirectory.client;
+  await assert.rejects(getSession(invoke, await service("server.getSession")), {
+    status: 401,
+    error: "InvalidToken",
+  });
+});
 
 test("revoked stateless PDS access cannot establish a durable app password through a fresh service JWT", async (t) => {
   const { db, alice, legacy, invoke, service } = await fixture(t);

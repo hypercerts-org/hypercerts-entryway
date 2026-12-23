@@ -12,8 +12,19 @@ const assertLegacyMainScope = (actor) => {
 const isEligibleTokenlessUnconfirmed = (row, actor) =>
   row.emailVerified === false &&
   actor.kind === "legacy" &&
-  !actor.retainedSource &&
-  (actor.scope === "com.atproto.access" || actor.service === true);
+  actor.scope === "com.atproto.access";
+
+// An unconfirmed address may be wrong, so a service token a PDS forwards must
+// not set or replace it, with or without a code. A main-password session sent
+// to Entryway itself can.
+const assertNotServiceOnUnconfirmed = (row, actor) => {
+  if (row.emailVerified === false && actor.service === true)
+    throw fail(
+      400,
+      "InvalidRequest",
+      "An unconfirmed email cannot be changed through a PDS. Confirm the current address first, or send the change to Entryway's own address with a main-password session",
+    );
+};
 
 export function createAccountSettingsSecurity({
   db,
@@ -46,6 +57,7 @@ export function createAccountSettingsSecurity({
   ) => {
     const row = await principal(actor);
     assertLegacyMainScope(actor);
+    assertNotServiceOnUnconfirmed(row, actor);
     if (isEligibleTokenlessUnconfirmed(row, actor))
       return { tokenRequired: false };
     const issued = await issue(
@@ -97,6 +109,7 @@ export function createAccountSettingsSecurity({
       throw fail(400, "InvalidRequest", "Email second factor is not supported");
     const row = await principal(actor);
     assertLegacyMainScope(actor);
+    assertNotServiceOnUnconfirmed(row, actor);
     const allowTokenlessUnconfirmed = isEligibleTokenlessUnconfirmed(
       row,
       actor,
@@ -223,7 +236,12 @@ export function createAccountSettingsSecurity({
     },
     async requestEmailConfirmation(actor) {
       const row = await principal(actor);
-      const pending = await pendingEmail(row.did);
+      // A PDS service token cannot complete a pending email change while the
+      // current address is unconfirmed, so confirm the address on file instead.
+      const pending =
+        row.emailVerified === false && actor.service === true
+          ? null
+          : await pendingEmail(row.did);
       return await issue(
         pending ? "email-new" : "email-confirm",
         row,
@@ -235,6 +253,7 @@ export function createAccountSettingsSecurity({
       email = normalizeEmail(email);
       const pending = await pendingEmail(row.did);
       if (pending?.email === email && !pending.recovery) {
+        assertNotServiceOnUnconfirmed(row, actor);
         return commitProof(token, "email-new", { did: row.did, email }, () =>
           changeEmailAuthority(row.did, email),
         );

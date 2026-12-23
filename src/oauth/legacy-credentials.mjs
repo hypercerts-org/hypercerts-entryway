@@ -16,6 +16,7 @@ import {
 } from "../accounts/app-password-rules.js";
 import { importJWK, jwtVerify, SignJWT } from "jose";
 import { HttpError } from "../http/http-error.mjs";
+import { didDocForSession } from "../plc/session-document.js";
 import {
   invalidateLegacyFamilies,
   invalidateLegacyFamily,
@@ -390,7 +391,7 @@ export async function createLegacy({
     handle: account.handle,
     email: account.email,
     emailConfirmed: account.emailVerified !== false,
-    didDoc: await accounts.plcClient.getDocument(account.did),
+    didDoc: await didDocForSession(accounts.plcClient, account.did),
     active: account.status === "active" && !isTakenDown(account),
     ...(isTakenDown(account)
       ? { status: "takendown" }

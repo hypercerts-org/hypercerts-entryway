@@ -1,12 +1,22 @@
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { verifyJwt } from "@atproto/xrpc-server";
-import { getVerificationMaterial } from "@atproto/common";
+import { getPdsEndpoint, getVerificationMaterial } from "@atproto/common";
 import { getDidKeyFromMultibase } from "@atproto/identity";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { HttpError } from "./http-error.mjs";
+import { matchesManagedPlcEndpoint } from "../plc/departure-key-policy.js";
+import { isDirectoryOutage } from "../plc/observations.js";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
+
+/** A service token whose key cannot be checked while the directory is down. */
+const directoryUnavailable = () =>
+  new HttpError(
+    503,
+    "UpstreamUnavailable",
+    "The identity directory is unavailable",
+  );
 
 export const phaseOneUnsupported = [
   "com.atproto.server.createSession",
@@ -142,6 +152,19 @@ export async function createProtocolRouting({
       void accounts.maybeObserveDeparture(account.did);
     }
   };
+  /** Whether a DID document names a PDS of this fleet. Any fleet host counts:
+   * a managed move names the target before the account row does. */
+  const namesFleetHost = async (document) => {
+    const endpoint = getPdsEndpoint(document);
+    return (
+      endpoint !== undefined &&
+      (await accounts.associatedPds()).some(
+        ({ plcEndpoint }) =>
+          plcEndpoint !== null &&
+          matchesManagedPlcEndpoint(endpoint, plcEndpoint),
+      )
+    );
+  };
   const authenticate = async (req, nsid) => {
     const method = nsid.split(".").at(-1);
     if (schemeCredential(req.headers.authorization, "DPoP") !== undefined) {
@@ -213,6 +236,7 @@ export async function createProtocolRouting({
         "A supported authorization credential is required",
       );
     let did;
+    let document;
     try {
       const { typ } = decodeProtectedHeader(token);
       if (typ === "at+jwt") {
@@ -239,8 +263,13 @@ export async function createProtocolRouting({
             async (iss) => {
               if (iss.includes("#"))
                 throw new Error("Unsupported signing identity");
-              const doc = await accounts.plcClient.getDocument(iss);
-              const material = getVerificationMaterial(doc, "atproto");
+              document = await accounts.plcClient
+                .getDocument(iss)
+                .catch((error) => {
+                  if (!isDirectoryOutage(error)) throw error;
+                  throw directoryUnavailable();
+                });
+              const material = getVerificationMaterial(document, "atproto");
               if (!material) throw new Error("Missing signing key");
               return getDidKeyFromMultibase(material);
             },
@@ -251,7 +280,11 @@ export async function createProtocolRouting({
           // the moved DID document no longer names. Only that deactivation
           // may verify against the key of the last operation on the managed
           // host; every other method still needs the current key.
-          if (method !== "deactivateAccount") throw error;
+          if (
+            method !== "deactivateAccount" ||
+            error.error === "UpstreamUnavailable"
+          )
+            throw error;
           // Read the directory only for a token that could otherwise pass:
           // right audience and method, not yet expired.
           const { iss, aud, lxm, exp } = decodeJwt(token);
@@ -262,7 +295,13 @@ export async function createProtocolRouting({
             lxm === nsid &&
             Number.isInteger(exp) &&
             exp > Math.floor(Date.now() / 1000)
-              ? await accounts.retainedSourceSigningKey(iss)
+              ? await accounts.retainedSourceSigningKey(iss).catch((error_) => {
+                  // Only an unreachable or failing directory is unavailable;
+                  // absent, invalid or mismatching history stays a refusal.
+                  throw error_?.code === "CustodyEvidenceUnavailable"
+                    ? directoryUnavailable()
+                    : error_;
+                })
               : null;
           if (!retainedKey) throw error;
           payload = await verifyJwt(
@@ -301,7 +340,7 @@ export async function createProtocolRouting({
         if (!admitted) throw new Error("Replayed service credential");
       }
     } catch (e) {
-      if (e.status === 403) throw e;
+      if (e.status === 403 || e.error === "UpstreamUnavailable") throw e;
       throw new HttpError(
         401,
         "InvalidToken",
@@ -316,6 +355,20 @@ export async function createProtocolRouting({
       account.status === "departed"
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
+    // The document's key belongs to the host it names. Once that host is outside
+    // the fleet, its tokens may only deactivate the copy left here.
+    if (
+      req.auth.service &&
+      method !== "deactivateAccount" &&
+      !(await namesFleetHost(document))
+    ) {
+      triggerOpportunisticDeparture(account, method);
+      throw new HttpError(
+        401,
+        "InvalidToken",
+        "The DID document does not name a PDS of this Entryway",
+      );
+    }
     // Covers service tokens, which is how the PDS forwards these methods. The
     // stock PDS also delivers operator mail to a taken-down recipient; only the
     // service token is let through, never a user credential.

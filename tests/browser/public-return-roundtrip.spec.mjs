@@ -251,7 +251,25 @@ async function createExternalSession({
   });
   // activateAccount takes no input; a stock PDS refuses any request body.
   await xrpc(targetOrigin, "server.activateAccount", { token: targetToken });
-  await xrpc(config.issuer, "server.deactivateAccount", {
+  // The DID now names the outside host, whose key signs this token. This
+  // method starts no departure check that could race the deactivation below.
+  const outside = await call(config.issuer, handoffMethod, {
+    token: await serviceAuth(
+      access,
+      config,
+      { accessJwt: targetToken },
+      handoffMethod,
+    ),
+    body: { operation: signed.operation },
+  });
+  expect(outside.status).toBe(401);
+  // A wrong signature has the same error name; only the message differs.
+  expect(json(outside).message).toBe(
+    "The DID document does not name a PDS of this Entryway",
+  );
+  // Migration tools send this to the old PDS, which forwards it signed with
+  // the former key.
+  await xrpc(sourceOrigin, "server.deactivateAccount", {
     token: sourceToken,
     body: {},
   });
