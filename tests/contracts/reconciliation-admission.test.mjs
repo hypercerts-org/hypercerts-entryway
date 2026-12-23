@@ -370,6 +370,8 @@ for (const change of ["removed", "postponed", "replaced"])
         : new Date(
             Date.now() + (change === "postponed" ? 60000 : -1000),
           ).toISOString();
+    // Only reactivation removes a date; deactivating again keeps it.
+    if (change === "removed") await current.setStatus(row.did, "active");
     await current.setStatus(row.did, "deactivated", { deleteAfter });
     const operations = await f.db.read("authority_operations"),
       calls = f.calls.length;

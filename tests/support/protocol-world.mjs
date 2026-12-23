@@ -13,6 +13,7 @@ import {
   applicationIssuer,
   assembleApplication,
 } from "./application-fixture.mjs";
+import { stubDomainRecords } from "./domain-records.mjs";
 import { loadProtocolLexicons } from "./lexicons.mjs";
 
 export const protocol = await loadProtocolLexicons();
@@ -86,7 +87,9 @@ async function assembleWorld(
 
   // The PDS hosts.
   const originalRequest = https.request;
-  const stock = createStockPds(directory);
+  const domains = stubDomainRecords();
+  closers.push(domains.restore);
+  const stock = createStockPds(directory, domains);
   https.request = (input, options, callback) => {
     const request = new EventEmitter();
     const chunks = [];
@@ -291,6 +294,7 @@ async function assembleWorld(
     signUp,
     signIn,
     mailAfter,
+    domains,
     expire,
     asAdmin,
     serviceToken,
@@ -306,7 +310,9 @@ async function assembleWorld(
  * It keeps the repository key of each account, so a test can sign what the
  * PDS would sign.
  */
-function createStockPds(directory) {
+function createStockPds(directory, domains) {
+  // Domains whose record this PDS cannot see yet, though Entryway can.
+  const hiddenDomains = new Set();
   const accounts = new Map();
   const keys = new Map();
   const violations = [];
@@ -363,9 +369,38 @@ function createStockPds(directory) {
           },
         };
       }
-      case "com.atproto.admin.updateAccountHandle":
-        account(body.did).handle = body.handle;
+      case "com.atproto.identity.resolveHandle": {
+        const handle = query.get("handle");
+        const did = hiddenDomains.has(handle)
+          ? undefined
+          : domains.records.get(handle);
+        if (!did)
+          return {
+            status: 400,
+            body: {
+              error: "InvalidRequest",
+              message: "Unable to resolve handle",
+            },
+          };
+        return { body: { did } };
+      }
+      case "com.atproto.admin.updateAccountHandle": {
+        // The reference PDS's own checks and messages, in its order.
+        const { did, handle } = body;
+        const refuse = (message) => ({
+          status: 400,
+          body: { error: "InvalidRequest", message },
+        });
+        if (
+          !handle.endsWith(".example.test") &&
+          (hiddenDomains.has(handle) || domains.records.get(handle) !== did)
+        )
+          return refuse("External handle did not resolve to DID");
+        if (directory.get(did).at(-1).alsoKnownAs[0] !== `at://${handle}`)
+          return refuse("Handle does not match DID doc");
+        account(did).handle = handle;
         return {};
+      }
       case "com.atproto.admin.deleteAccount":
         accounts.delete(body.did);
         return {};
@@ -412,6 +447,7 @@ function createStockPds(directory) {
   return {
     accounts,
     violations,
+    hiddenDomains,
     failNext: (method, answer) =>
       unavailable.set(
         method,
@@ -435,7 +471,7 @@ function createStockPds(directory) {
       const answer = await reply(request);
       if (lostReply.delete(method))
         return { status: 503, body: { error: "UpstreamFailure" } };
-      if ((answer.status ?? 200) === 200)
+      if ((answer.status ?? 200) < 400)
         verify("answer", method, () =>
           protocol.assertValidXrpcOutput(method, answer.body ?? {}),
         );

@@ -3,6 +3,7 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "./database-fixture.mjs";
+import { stubDomainRecords } from "./domain-records.mjs";
 import {
   insertPlacedAccount as insertPlacedAccountThroughPlacement,
   seedRegistry,
@@ -39,6 +40,7 @@ export async function fixture(
   const plcHeads = new Map();
   const plcHistory = new Map();
   const previous = globalThis.fetch;
+  const domains = stubDomainRecords();
   globalThis.fetch = async (url, init = {}) => {
     const method = new URL(url).pathname.split("/").at(-1);
     const body = init.body ? JSON.parse(init.body) : undefined;
@@ -93,6 +95,16 @@ export async function fixture(
     }
     if (method === "com.atproto.admin.updateAccountHandle")
       remote.get(body.did).handle = body.handle;
+    if (method === "com.atproto.identity.resolveHandle") {
+      const handle = new URL(url).searchParams.get("handle");
+      const did = domains.records.get(handle);
+      return did
+        ? Response.json({ did })
+        : Response.json(
+            { error: "InvalidRequest", message: "Unable to resolve handle" },
+            { status: 400 },
+          );
+    }
     if (method === "com.atproto.admin.deleteAccount") remote.delete(body.did);
     if (
       [
@@ -124,6 +136,7 @@ export async function fixture(
   let db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(async () => {
     globalThis.fetch = previous;
+    domains.restore();
     await db.close();
   });
   // Tests may supply a stub placement; otherwise the fixture seeds a real
@@ -192,6 +205,7 @@ export async function fixture(
       return accounts;
     },
     config,
+    domains,
     hosts: [host],
     seeded,
     calls,

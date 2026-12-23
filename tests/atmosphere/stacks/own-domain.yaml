@@ -1,0 +1,4 @@
+services:
+  dns:
+    volumes:
+      - ${OWN_DOMAIN_ZONE:?}:/config/zones/own-domain.server:ro,z

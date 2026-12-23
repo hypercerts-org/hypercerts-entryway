@@ -544,6 +544,18 @@ test("same-entryway migration preserves DID, snapshots before cutover, imports d
   assert.ok(!f.state.calls.some((call) => call.includes("deleteAccount")));
 });
 
+test("a completed move leaves no scheduled deletion on the account", async (t) => {
+  const f = await fixture(t);
+  await f.accounts.save({
+    ...(await f.accounts.get(f.row.did)),
+    deleteAfter: new Date(Date.now() - 1000).toISOString(),
+  });
+  assert.equal((await importAccountTo(f, "pds2")).status, "complete");
+  const moved = await f.accounts.get(f.row.did);
+  assert.equal(moved.status, "active");
+  assert.equal(moved.deleteAfter, undefined);
+});
+
 test("a managed move names the KEM key the destination reserved", async (t) => {
   const f = await fixture(t);
   const kemKey = (await P256Keypair.create()).did();

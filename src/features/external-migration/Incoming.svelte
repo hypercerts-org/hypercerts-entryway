@@ -124,9 +124,14 @@
           type="text"
           maxlength="253"
           autocomplete="off"
+          aria-describedby="handle-help"
           required
         />
       </label>
+      <small id="handle-help">
+        Use a name under this service's domain, or a domain that already points
+        to your DID.
+      </small>
       <label>
         Source rotation keys to retire at cutover (optional, staged migration
         only)<Textarea

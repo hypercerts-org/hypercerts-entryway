@@ -405,6 +405,22 @@ test("the existing ID is attached only to the OperationPending refusal of the us
   const h = await incomingHttp(t, f);
   const first = await claim(f, h);
   const repeat = () => h.browser("/incoming/prepare", prepareBody(f));
+  // The own claimed arrival is answered before anything is prepared. A repeat
+  // that races past that read still must not leak the ID on other failures.
+  const repeatPastEarlyRead = async () => {
+    const read = f.arrivals.readArrivalAccess;
+    let early = true;
+    f.arrivals.readArrivalAccess = async (...args) => {
+      if (!early) return read(...args);
+      early = false;
+      return null;
+    };
+    try {
+      return await repeat();
+    } finally {
+      f.arrivals.readArrivalAccess = read;
+    }
+  };
   // An unrelated refusal or a server failure never carries the ID.
   const createArrival = f.arrivals.createArrival;
   f.arrivals.createArrival = async () => {
@@ -414,14 +430,14 @@ test("the existing ID is attached only to the OperationPending refusal of the us
       "Another operation is waiting",
     );
   };
-  const unrelated = await repeat();
+  const unrelated = await repeatPastEarlyRead();
   assert.equal(unrelated.status, 409);
   assert.equal(unrelated.json.error, "OperationRecoveryRequired");
   assert.equal(unrelated.json.operationId, undefined);
   f.arrivals.createArrival = async () => {
     throw new Error("boom");
   };
-  const failure = await repeat();
+  const failure = await repeatPastEarlyRead();
   assert.equal(failure.status, 500);
   assert.equal(failure.text.includes(first.operationId), false);
   f.arrivals.createArrival = createArrival;

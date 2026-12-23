@@ -31,6 +31,10 @@ export interface AccountReader {
     email: string;
   }): Promise<boolean>;
   getHandleClaim(handle: string): Promise<string | null>;
+  /** Throws the refusal `reserveHandle` would give, and changes nothing. */
+  assertHandleReservable(handle: string, did: string): Promise<void>;
+  /** Whether another DID's active arrival or migration reservation holds `handle`. */
+  hasForeignHandleReservation(handle: string, did: string): Promise<boolean>;
   getVerifiedBinding(did: string): Promise<VerifiedBinding | null>;
   getVerifiedOwner(input: OwnerSession): Promise<VerifiedOwner | null>;
   hasPendingExternalMigration(did: string): Promise<boolean>;

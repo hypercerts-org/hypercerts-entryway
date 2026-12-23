@@ -570,6 +570,12 @@ for (const kind of ["primary", "pending", "backup", "handle"])
       await bind(await allocate(prepared.version));
       for (const ownerUserId of [undefined, "user-a", "unrelated-owner"]) {
         const before = await claimSnapshot(db);
+        // The read-only check refuses what the reservation refuses.
+        if (kind === "handle")
+          await assert.rejects(
+            accounts.assertHandleReservable("alternate.entryway.test", did),
+            { code: "HandleNotAvailable" },
+          );
         await assert.rejects(
           kind === "handle"
             ? accounts.reserveHandle("alternate.entryway.test", did)

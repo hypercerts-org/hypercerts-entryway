@@ -72,7 +72,7 @@ test("replacing the handle domains does not strand a pending handle change", asy
   // The removed domain no longer admits new handles.
   await assert.rejects(
     accounts.updateHandle(a.did, "again.entryway.atmosbox.test"),
-    { error: "InvalidHandle" },
+    { error: "InvalidRequest" },
   );
 });
 test("pending handle claims prevent two users publishing the same hosted handle", async (t) => {
@@ -187,18 +187,20 @@ test("handle policy failures and conflicts cause no signing or remote mutation",
     throw Error("Unexpected signing");
   };
   const before = f.calls.length;
-  for (const handle of [
-    null,
-    123,
-    "Alice.entryway.atmosbox.test",
-    "-alice.entryway.atmosbox.test",
-    "alice.other.test",
-  ]) {
+  for (const handle of [null, 123, "-alice.entryway.atmosbox.test"]) {
     await assert.rejects(f.accounts.updateHandle(account.did, handle), {
       status: 400,
       error: "InvalidHandle",
     });
   }
+  // A domain outside the hosted ones needs a record that names the account.
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "alice.other.test"),
+    {
+      status: 400,
+      error: "InvalidRequest",
+    },
+  );
   await assert.rejects(f.accounts.updateHandle(account.did, other.handle), {
     status: 409,
     error: "HandleNotAvailable",

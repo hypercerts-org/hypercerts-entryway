@@ -15,6 +15,7 @@ export const databaseDomains = {
     "account-departure-verifier",
     "account-security",
     "account-completion",
+    "own-domain-handles",
   ],
   operations: [
     "reconciliation-admission",
@@ -22,6 +23,7 @@ export const databaseDomains = {
     "external-operation-ownership",
     "mail-ownership",
     "shared-authentication",
+    "schedule-deletion",
     "admin-delete-account",
     "src/features/account-takedown/set-takedown.test.mjs",
   ],

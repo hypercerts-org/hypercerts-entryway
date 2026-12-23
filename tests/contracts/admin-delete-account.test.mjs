@@ -67,6 +67,19 @@ const recover = async (did, action) => {
 };
 const reconcile = async () =>
   (await world.succeeds(RECONCILE, { ...world.asAdmin(), body: {} })).results;
+const scheduleDeletion = async (account, deleteAfter) => {
+  await world.succeeds("com.atproto.server.deactivateAccount", {
+    ...asSession(account),
+    body: {},
+  });
+  const where = eq(world.db.tables.accounts.did, account.did);
+  const [row] = await world.db.read("accounts", { where, limit: 1 });
+  await world.db.update(
+    "accounts",
+    { data: JSON.stringify({ ...JSON.parse(row.data), deleteAfter }) },
+    where,
+  );
+};
 const basic = (secret) =>
   `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`;
 
@@ -148,10 +161,10 @@ test("one call deletes the account at both servers", async () => {
 
 test("a takedown or a scheduled deletion does not stop the operator", async () => {
   const account = await newAccount();
-  await world.succeeds("com.atproto.server.deactivateAccount", {
-    ...asSession(account),
-    body: { deleteAfter: new Date(Date.now() + 86_400_000).toISOString() },
-  });
+  await scheduleDeletion(
+    account,
+    new Date(Date.now() + 86_400_000).toISOString(),
+  );
   world.stock.failNext("com.atproto.admin.updateSubjectStatus");
   assert.deepEqual(
     await world.refused("com.atproto.admin.updateSubjectStatus", {
@@ -347,10 +360,7 @@ test("an operator joins a deletion that the owner confirmed", async () => {
 
 test("an operator who meets a started scheduled deletion changes nothing until recovery", async () => {
   const account = await newAccount();
-  await world.succeeds("com.atproto.server.deactivateAccount", {
-    ...asSession(account),
-    body: { deleteAfter: new Date(Date.now() - 1000).toISOString() },
-  });
+  await scheduleDeletion(account, new Date(Date.now() - 1000).toISOString());
   world.stock.failNext(METHOD, {
     status: 401,
     body: { error: "AuthRequired" },
@@ -449,10 +459,7 @@ test("a hold that lands while the deletion is queued still refuses it", async ()
 
 test("an operator who meets a scheduled deletion the PDS confirmed changes nothing", async () => {
   const account = await newAccount();
-  await world.succeeds("com.atproto.server.deactivateAccount", {
-    ...asSession(account),
-    body: { deleteAfter: new Date(Date.now() - 1000).toISOString() },
-  });
+  await scheduleDeletion(account, new Date(Date.now() - 1000).toISOString());
   // The PDS deletes the account, but the local save that ends the operation fails.
   const set = world.db.set;
   world.db.set = (table, key, value, ...rest) => {

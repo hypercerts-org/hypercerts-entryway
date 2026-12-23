@@ -654,69 +654,77 @@ integration(
   },
 );
 
+/** Opens the PDS identity stream. Its `event` settles with the event that names
+ * `handle` for the test account, once it arrives. */
+async function watchIdentity(t, handle) {
+  const { decodeAll } = await import("@atproto/lex-cbor");
+  const ws = new WebSocket(
+    pds.url.replace("https:", "wss:") + "/xrpc/com.atproto.sync.subscribeRepos",
+  );
+  ws.binaryType = "arraybuffer";
+  t.after(() => ws.close());
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Identity stream did not open")),
+      10000,
+    );
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("Identity stream failed"));
+      },
+      { once: true },
+    );
+  });
+  const event = new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Identity event missing")),
+      15000,
+    );
+    t.after(() => clearTimeout(timer));
+    ws.addEventListener("message", ({ data }) => {
+      const [header, body] = decodeAll(new Uint8Array(data));
+      if (
+        header.t === "#identity" &&
+        body.did === account.did &&
+        body.handle === handle
+      ) {
+        clearTimeout(timer);
+        resolve(body);
+      }
+    });
+  });
+  return { event };
+}
+const updateHandleAtPds = async (handle) =>
+  request(
+    endpoint(pds.url, "com.atproto.identity.updateHandle"),
+    await access(),
+    {
+      method: "POST",
+      body: { handle },
+    },
+  );
+
 integration(
   "handle callback emits a PDS identity event after bidirectional resolution",
   async (t) => {
-    const { decodeAll } = await import("@atproto/lex-cbor");
     const handle = `i-${randomBytes(4).toString("hex")}.entryway.atmosbox.test`;
-    const ws = new WebSocket(
-      pds.url.replace("https:", "wss:") +
-        "/xrpc/com.atproto.sync.subscribeRepos",
-    );
-    ws.binaryType = "arraybuffer";
-    t.after(() => ws.close());
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error("Identity stream did not open")),
-        10000,
-      );
-      ws.addEventListener(
-        "open",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-      ws.addEventListener(
-        "error",
-        () => {
-          clearTimeout(timer);
-          reject(new Error("Identity stream failed"));
-        },
-        { once: true },
-      );
-    });
-    const event = new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error("Identity event missing")),
-        15000,
-      );
-      t.after(() => clearTimeout(timer));
-      ws.addEventListener("message", ({ data }) => {
-        const [header, body] = decodeAll(new Uint8Array(data));
-        if (
-          header.t === "#identity" &&
-          body.did === account.did &&
-          body.handle === handle
-        ) {
-          clearTimeout(timer);
-          resolve(body);
-        }
-      });
-    });
+    const { event } = await watchIdentity(t, handle);
     // Observe both failures together so a failed callback cannot leave an unhandled timeout.
     await Promise.all([
       event,
       (async () => {
-        const response = await request(
-          endpoint(pds.url, "com.atproto.identity.updateHandle"),
-          await access(),
-          {
-            method: "POST",
-            body: { handle },
-          },
-        );
+        const response = await updateHandleAtPds(handle);
         assert.equal(response.status, 200, await response.clone().text());
       })(),
     ]);
@@ -732,6 +740,70 @@ integration(
     );
     const session = await request(sessionUrl(), await access());
     assert.equal((await session.json()).handle, handle);
+  },
+);
+
+integration(
+  "a user's own domain becomes the handle through the stock PDS",
+  async (t) => {
+    const { resolveTxt } = await import("node:dns/promises");
+    // The sandbox zone names did:plc:<id> for <id>.own-domain.test.
+    const id = account.did.slice("did:plc:".length);
+    const domain = `${id}.own-domain.test`;
+    const asked = `_atproto.${domain}`;
+    // A broken zone must not look like a broken product.
+    const deadline = Date.now() + 10000;
+    let records = [];
+    while (Date.now() < deadline) {
+      records = await resolveTxt(asked).catch(() => []);
+      if (records.length > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    assert.deepEqual(records, [[`did=${account.did}`]]);
+    const operations = async () =>
+      (await fetch(`${config.plcUrl}/${account.did}/log`).then((r) => r.json()))
+        .length;
+    const before = await operations();
+
+    // A domain that names another DID is refused and publishes nothing.
+    const refused = await updateHandleAtPds(
+      "aaaaaaaaaaaaaaaaaaaaaaaa.own-domain.test",
+    );
+    assert.equal(refused.status, 400, await refused.clone().text());
+    assert.equal(await operations(), before);
+
+    const { event } = await watchIdentity(t, domain);
+    await Promise.all([
+      event,
+      (async () => {
+        const response = await updateHandleAtPds(domain.toUpperCase());
+        assert.equal(response.status, 200, await response.clone().text());
+      })(),
+    ]);
+    assert.equal(await operations(), before + 1);
+    const described = await fetch(
+      endpoint(pds.url, `com.atproto.repo.describeRepo?repo=${account.did}`),
+    ).then((r) => r.json());
+    assert.equal(described.handle, domain);
+    const resolved = await fetch(
+      endpoint(
+        config.issuer,
+        `com.atproto.identity.resolveHandle?handle=${domain}`,
+      ),
+    ).then((r) => r.json());
+    assert.equal(resolved.did, account.did);
+
+    const hosted = `o-${randomBytes(4).toString("hex")}.entryway.atmosbox.test`;
+    const back = await updateHandleAtPds(hosted);
+    assert.equal(back.status, 200, await back.clone().text());
+    const gone = await fetch(
+      endpoint(
+        config.issuer,
+        `com.atproto.identity.resolveHandle?handle=${domain}`,
+      ),
+    );
+    assert.equal(gone.status, 400);
+    assert.equal((await gone.json()).error, "HandleNotFound");
   },
 );
 

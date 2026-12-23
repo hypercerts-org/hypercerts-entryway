@@ -188,7 +188,7 @@ This section details the wire rules, persistence invariants, and safety checks f
 The user signs in with a verified destination email, enters the incoming DID and requested handle, and confirms preparation. Entryway verifies that:
 
 - The DID is not hosted, bound, or claimed by another arrival.
-- The requested handle is neither hosted nor reserved (`HandleNotAvailable`).
+- The requested handle is free and unreserved. It is either one label of 3 to 18 characters under a hosted domain, or a domain that resolves to the DID by DNS TXT record or HTTPS file (`HandleNotAvailable`, `InvalidHandle` or `InvalidRequest`). A handle the DID still holds from an earlier stay is not looked up again. Repeating preparation for the user's own claimed arrival returns `OperationPending` before the handle is checked. When the account returns to its former host with a different handle, activation makes that PDS look the domain up itself: keep the record published until activation. If the PDS cannot see it, activation stops with 502 "The destination account cannot be observed" and can be repeated once the record is visible.
 - The destination email is available (`EmailNotAvailable`).
 - The source PLC audit log validates cryptographically against the current head, preserving the original signed modern or legacy `create` encoding and CID.
 - The ordered rotation key list preserves all existing source keys in order and appends Entryway's hot rotation key only if absent (lists exceeding the PLC maximum of five keys fail instead of truncating).
@@ -339,7 +339,7 @@ The following table summarizes the stable error codes and HTTP statuses returned
 
 | Error code | HTTP status | Condition |
 | --- | --- | --- |
-| `InvalidRequest` | 400 | Invalid body schema, unknown field, invalid `recoveryKey`, or failed origin/CSRF check |
+| `InvalidRequest` | 400 | Invalid body schema, unknown field, invalid `recoveryKey`, requested domain that does not resolve to the migrating DID, or failed origin/CSRF check |
 | `InvalidPassword` | 400 | Optional `password` outside 12–256 characters |
 | `InvalidPlcOperation` | 400 | Malformed or invalid signed PLC operation |
 | `ExpiredToken` | 400 | Revoked or expired tracked arrival token while the arrival is unfinished |
@@ -352,6 +352,7 @@ The following table summarizes the stable error codes and HTTP statuses returned
 | `OperationRecoveryRequired` | 409 | Cancel on claimed arrival, renew with uncertain reservation, unresolved external attempt, or transient PLC observation race |
 | `OperationNoLongerPending` | 409 | Operation no longer has an active pending claim |
 | `HandleNotAvailable` | 409 | Requested handle hosted or reserved |
+| `InvalidHandle` | 400 | Requested handle is not one free label of 3 to 18 characters under a hosted domain, and is not a domain with a valid top-level domain |
 | `EmailNotAvailable` | 409 | Destination email already taken |
 | `IdentityConflict` | 409 | DID already hosted/bound or canonical PLC state disagrees with saved facts |
 | `MigrationPending` | 409 | Account mutation blocked while an arrival is unfinished |

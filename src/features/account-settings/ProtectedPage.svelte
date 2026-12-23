@@ -98,7 +98,7 @@
   <p>
     {active
       ? "Deactivation pauses repository writes and signs out connected apps. You can reactivate the account later."
-      : "Reactivation restores repository writes."}
+      : "Reactivation restores repository writes and cancels a scheduled deletion."}
   </p>
   <form method="post" action="/account/status">
     <input type="hidden" name="csrf" value={csrf} /><input
