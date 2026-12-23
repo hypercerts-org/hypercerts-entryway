@@ -55,6 +55,15 @@ A generic HTTP 400 response does not meet these conditions. When a rejection mat
 
 This settlement path is excluded if another unfinished obligation, a staged workflow, a stale execution, or a mismatched attempt exists. The local continuation stops, and its cleanup cannot release a later owner. A crash before settlement leaves the operation pending, while a committed rejection cannot leave an acknowledged-but-pending PLC orphan. Unknown errors, malformed or interrupted bodies, response loss, and post-publication errors keep the standard recovery requirement. Empty successful replies remain supported. This classification applies only to one-shot `submitPlcOperation`, not to account creation, status changes, migrations, or other upstream writes.
 
+### Directory precondition on Entryway's own PLC updates
+
+Entryway submits PLC operations directly to the configured directory in four places: PLC key rotation of imported accounts, handle changes, incoming handoffs and staged cutovers, and retained returns. All four use the shared `CustodyPlcClient`, which enforces the following precondition rules:
+
+- **Update-only header.** `CustodyPlcClient.sendOperation` attaches `If-Match: *` whenever the submitted operation carries a non-empty string `prev`. Creations never carry `If-Match`, and Entryway submits no creation to the directory itself.
+- **Directory behavior.** Sending `If-Match: *` tells supporting directories to apply their update rate limits rather than identifier-creation limits and to reject the request with HTTP 412 when the directory does not hold the DID. Directories without support for the header ignore it.
+- **HTTP 412 outcomes.** `sendOperation` never repeats a request. Dispatched writes (handle changes, incoming handoffs, and retained returns) stay pending and are not resent without operator recovery. Key rotation records `PlcRejected`, continues with the remaining due accounts in the batch, and starts a new attempt later with backoff.
+- **Contrast with hosted `submitPlcOperation`.** On the hosted `submitPlcOperation` path above, the pinned PDS sends `If-Match: "<head-cid>"` instead of `*`. Entryway sends `*` because `*` is what the directory asks for to get update limits; sending a head CID would also refuse operations whose predecessor moved and make HTTP 412 ambiguous between a moved head and an already-applied duplicate, so compare-and-swap requires a separate design.
+
 ### Local completion and custody refresh markers
 
 Final row and journal updates share a single transaction. Deletion's feature-owned recovery cleanup runs inside that final transaction, and handle completion releases only the previous handle claim in its transaction.
