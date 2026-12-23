@@ -10,6 +10,7 @@ import {
 } from "../support/database-fixture.mjs";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
+import { requestDigest } from "../../dist/src/accounts/operation-ownership.js";
 import {
   claimSnapshot,
   day,
@@ -869,11 +870,12 @@ test("releasing an unpublished handoff cancels the arrival, closes its receipt a
     const prepared = await prepare();
     const handoff = { kind: "handoff", ...(await signed()) };
     const recorded = await recordSigned(prepared.version, handoff);
+    const intentDigest = requestDigest({ did, cid: handoff.cid });
     const receipt = await ownership.beginExternal(claim, {
       step: "incoming-handoff",
       target: endpoint,
       method: handoffMethod,
-      intentDigest: hash("e"),
+      intentDigest,
     });
     await accounts.insertAccount(ordinaryAccount);
     await assert.rejects(
@@ -883,7 +885,7 @@ test("releasing an unpublished handoff cancels the arrival, closes its receipt a
     const outcome = await arrivals.releaseUnpublishedHandoff(
       claim,
       recorded.version,
-      { operationId: "op-1", did, cid: handoff.cid },
+      { operationId: "op-1", did, cid: handoff.cid, target: endpoint },
     );
     assert.deepEqual(outcome, {
       kind: "applied",
@@ -902,7 +904,7 @@ test("releasing an unpublished handoff cancels the arrival, closes its receipt a
     assert.equal(closed.state, "acknowledged");
     assert.deepEqual(JSON.parse(closed.result), {
       recovery: "superseded",
-      intentDigest: hash("e"),
+      intentDigest,
     });
     // The handle and email are free for another DID.
     await accounts.reserveHandle("dest.entryway.test", otherDid);
@@ -911,26 +913,27 @@ test("releasing an unpublished handoff cancels the arrival, closes its receipt a
   }
 });
 
-const openHandoffReceipt = (f) =>
+const openHandoffReceipt = (f, handoff, overrides = {}) =>
   f.ownership.beginExternal(f.claim, {
     step: "incoming-handoff",
     target: endpoint,
     method: handoffMethod,
-    intentDigest: hash("e"),
+    intentDigest: requestDigest({ did, cid: handoff.cid }),
+    ...overrides,
   });
 
 for (const [label, arrange] of [
   [
     "another CID",
-    async (f) => {
-      await openHandoffReceipt(f);
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff);
       return { cid: (await signed("b")).cid };
     },
   ],
   [
     "a recorded canonical handoff",
     async (f, handoff, version) => {
-      await openHandoffReceipt(f);
+      await openHandoffReceipt(f, handoff);
       const settled = await f.arrivals.recordCanonicalHandoff(
         f.claim,
         version,
@@ -951,6 +954,44 @@ for (const [label, arrange] of [
         target: endpoint,
         method: "com.atproto.server.createAccount",
         intentDigest: hash("f"),
+      });
+      return {};
+    },
+  ],
+  [
+    "a settled receipt",
+    async (f, handoff) => {
+      const receipt = await openHandoffReceipt(f, handoff);
+      await query(
+        f.db,
+        "UPDATE external_operation_attempts SET state = 'acknowledged' WHERE id = ?",
+        [receipt.id],
+        "run",
+      );
+      return {};
+    },
+  ],
+  [
+    "a receipt for another directory",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, {
+        target: "https://other-plc.example.test",
+      });
+      return {};
+    },
+  ],
+  [
+    "a receipt for another intent",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, { intentDigest: hash("f") });
+      return {};
+    },
+  ],
+  [
+    "a receipt of another method",
+    async (f, handoff) => {
+      await openHandoffReceipt(f, handoff, {
+        method: "com.atproto.server.createAccount",
       });
       return {};
     },
@@ -977,6 +1018,7 @@ for (const [label, arrange] of [
           operationId: "op-1",
           did,
           cid: changed.cid ?? handoff.cid,
+          target: endpoint,
         }),
         { code: "OperationRecoveryRequired" },
       );
@@ -1004,7 +1046,7 @@ test("the release, the reservation and the checkpoint commit together or not at 
       step: "incoming-handoff",
       target: "https://plc.example.test",
       method: handoffMethod,
-      intentDigest: hash("e"),
+      intentDigest: requestDigest({ did, cid: handoff.cid }),
     });
     const release = (afterwards) =>
       db.transact(async () => {
@@ -1012,6 +1054,7 @@ test("the release, the reservation and the checkpoint commit together or not at 
           operationId: "op-1",
           did,
           cid: handoff.cid,
+          target: "https://plc.example.test",
         });
         const reservation = await f.registryFixture.placement.read(claim);
         await f.registryFixture.placement.releaseUnused(claim, reservation.id);

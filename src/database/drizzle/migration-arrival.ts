@@ -1127,6 +1127,10 @@ export function createArrivalStorage(
               ),
             }),
           ]);
+          const expectedIntent = requestDigest({
+            did: saved.did,
+            cid: input.cid,
+          });
           if (
             readCustody(saved.approved_rotation_keys).staged ||
             saved.canonical_handoff_cid !== null ||
@@ -1136,24 +1140,30 @@ export function createArrivalStorage(
             signed.length !== 1 ||
             signed[0]!.kind !== "handoff" ||
             signed[0]!.cid !== input.cid ||
-            receipts.some((item) => item.step !== "incoming-handoff")
+            receipts.some(
+              (item) =>
+                item.step !== "incoming-handoff" ||
+                item.method !== "com.atproto.identity.submitPlcOperation" ||
+                item.target !== input.target ||
+                item.intent_digest !== expectedIntent ||
+                !["dispatched", "recovery-approved"].includes(item.state),
+            )
           )
             throw recoveryRequired();
           const now = await db.databaseTime();
           for (const receipt of receipts)
-            if (["dispatched", "recovery-approved"].includes(receipt.state))
-              await db.update(
-                "external_operation_attempts",
-                {
-                  state: "acknowledged",
-                  result: JSON.stringify({
-                    recovery: "superseded",
-                    intentDigest: receipt.intent_digest,
-                  }),
-                  updated_at: now,
-                },
-                eq(db.tables.external_operation_attempts.id, receipt.id),
-              );
+            await db.update(
+              "external_operation_attempts",
+              {
+                state: "acknowledged",
+                result: JSON.stringify({
+                  recovery: "superseded",
+                  intentDigest: receipt.intent_digest,
+                }),
+                updated_at: now,
+              },
+              eq(db.tables.external_operation_attempts.id, receipt.id),
+            );
           if (
             !(await transfers.release({
               did: saved.did,

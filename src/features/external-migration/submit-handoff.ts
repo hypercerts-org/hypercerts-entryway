@@ -332,7 +332,8 @@ export function createAuthenticatedArrival({
   /** Ends a claim whose handoff the directory can never accept, then throws
    * `IdentityConflict`. Otherwise the claim stays pending: the handoff is in the
    * audit log, a key of higher priority than the replacement signed it, or its
-   * receipt is settled. Returns the open receipt, null when nothing was sent. */
+   * receipt is settled. Returns the open receipt, or null when no open receipt
+   * exists (nothing sent, or already settled). */
   const releaseSuperseded = async (
     owner: OperationClaim,
     saved: ArrivalRecord,
@@ -340,7 +341,7 @@ export function createAuthenticatedArrival({
   ) => {
     const receipt = await readHandoffReceipt(owner, saved, handoff);
     if (receipt && !["dispatched", "recovery-approved"].includes(receipt.state))
-      return receipt;
+      return null;
     if (!(await isHandoffSuperseded(client, saved.did, handoff)))
       return receipt;
     await transact(async () => {
@@ -349,6 +350,7 @@ export function createAuthenticatedArrival({
         operationId: saved.operationId,
         did: saved.did,
         cid: handoff.cid,
+        target: client.url,
       });
       const reservation = await placement.read(owner);
       if (reservation) await placement.releaseUnused(owner, reservation.id);
@@ -524,6 +526,12 @@ export function createAuthenticatedArrival({
       !move
     ) {
       const result = await api.continueHandoff(input);
+      if (result.state === "diverged")
+        throw new DomainError(
+          "OperationRecoveryRequired",
+          409,
+          "Canonical identity changed before handoff dispatch",
+        );
       if (result.state === "uncertain")
         return { state: "pending" as const, operationId: input.operationId };
     }

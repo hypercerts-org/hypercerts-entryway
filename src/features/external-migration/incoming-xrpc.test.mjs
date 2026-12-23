@@ -1178,7 +1178,8 @@ for (const [label, change] of [
     const s = await stuck(t);
     await query(s.f.db, change, [], "run");
     const response = await resume(s);
-    assert.notEqual(response.json.error, "IdentityConflict", response.text);
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "OperationRecoveryRequired");
     const states = await rows(s.f, "external_operation_attempts");
     assert.equal(
       states.some((item) => item.result?.includes("superseded")),

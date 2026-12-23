@@ -128,7 +128,7 @@ export interface ArrivalTransactor {
   releaseUnpublishedHandoff(
     owner: OperationClaim,
     expectedVersion: number,
-    input: { operationId: string; did: string; cid: string },
+    input: { operationId: string; did: string; cid: string; target: string },
   ): Promise<ArrivalOutcome>;
   /** Records an unclaimed preparation and deletes the user's earlier one. */
   createArrival(
