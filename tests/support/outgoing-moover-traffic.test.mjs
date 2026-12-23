@@ -683,7 +683,12 @@ async function replay(build) {
         { status: options.status ?? 400, body: '{"error":"InvalidRequest"}' },
       );
     },
-    managedRead({ query = "?limit=1", status = 403, nonce = false } = {}) {
+    managedRead({
+      query = "?limit=1",
+      status = 403,
+      nonce = false,
+      discarded = false,
+    } = {}) {
       exchanges.emitResponse(
         exchanges.emitRequest(
           `${runtime.managed}${listSpaces}${query}`,
@@ -695,7 +700,13 @@ async function replay(build) {
           ? {
               status: 401,
               body: '{"error":"use_dpop_nonce"}',
-              headers: { "dpop-nonce": "n" },
+              unreadable: discarded,
+              headers: {
+                "dpop-nonce": "n",
+                ...(discarded && {
+                  "www-authenticate": 'DPoP error="use_dpop_nonce"',
+                }),
+              },
             }
           : { status, body: '{"error":"ScopeMissingError"}' },
       );
@@ -760,6 +771,18 @@ const goodLoad = (api) => {
   api.managedPost();
   api.managedRead();
 };
+
+test("a Spaces read may follow a challenge whose body the fork discarded", async () => {
+  const verdict = await replay((api) => {
+    api.load();
+    api.session();
+    api.managedPost();
+    api.managedRead({ nonce: true, discarded: true });
+    api.managedRead();
+  });
+  assert.equal(verdict.ok, true, JSON.stringify(verdict));
+  assert.equal(verdict.counts.managedReads, 1);
+});
 
 test("three loads with a session pass with counts 3/3/1", async () => {
   const verdict = await replay((api) => {

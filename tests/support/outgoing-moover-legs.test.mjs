@@ -1659,6 +1659,40 @@ rowC4b(
   { "pds-nonce-challenges": 1, "loads-with-session": 1 },
 );
 rowC4b(
+  "nonce-challenge-named-by-its-header",
+  "new: the fork discards a challenge's body before its retry; the header names it",
+  "nonce",
+  (ex, recorder) => {
+    sessionLoad(ex, recorder);
+    openLoad(ex, "/moover");
+    emitSession(ex, { challenge: true, unreadable: true });
+    emitSession(ex);
+  },
+  pass,
+  { "pds-nonce-challenges": 1, "loads-with-session": 2 },
+);
+for (const [label, wwwAuthenticate] of [
+  ["another-dpop-error", 'DPoP error="invalid_token"'],
+  ["another-scheme", 'Bearer error="use_dpop_nonce"'],
+])
+  rowC4b(
+    `nonce-unread-401-with-${label}`,
+    "new: an unread managed 401 whose header names no DPoP nonce challenge fails",
+    "nonce",
+    (ex, recorder) => {
+      sessionLoad(ex, recorder);
+      ex.emitResponse(ex.emitRequest(sessionUrl, "GET", "", proof), {
+        status: 401,
+        unreadable: true,
+        headers: {
+          "dpop-nonce": "synthetic-nonce",
+          "www-authenticate": wwwAuthenticate,
+        },
+      });
+    },
+    fail("await-resource-nonce-read"),
+  );
+rowC4b(
   "nonce-two-challenges-in-one-load",
   "new: two challenges for one load with a session exceed the bound",
   "nonce",

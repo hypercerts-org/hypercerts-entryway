@@ -34,6 +34,7 @@ import {
   forkUpstreamBase,
   launcherCommand,
   launcherDestination,
+  recordedPdsCompose,
   routes,
   sandboxRevision,
   spendDepartureGuard,
@@ -517,6 +518,17 @@ test("pinned AiaB registry may add only the consumer's four template registratio
       { ...installed.at(-1), file: "foreign.yaml" },
     ]),
   );
+});
+
+test("the expected PDS service differs from the pinned AiaB file only in its image", () => {
+  const image = "ghcr.io/bluesky-social/pds:0.4.7001@sha256:abc";
+  const service = (name) =>
+    `services:\n  pds3:\n    image: ${name}\n    user: "0:0"\n`;
+  const stock = service("ghcr.io/bluesky-social/pds:0.4");
+  assert.equal(recordedPdsCompose(stock, image), service(image));
+  // A file whose image line is missing or ambiguous has no expected form.
+  assert.throws(() => recordedPdsCompose(service("other/pds:1"), image));
+  assert.throws(() => recordedPdsCompose(stock + stock, image));
 });
 
 test("runner lifetime boundary refuses before spending the host guard", (t) => {

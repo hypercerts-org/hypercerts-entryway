@@ -696,7 +696,7 @@ export async function acquireLoopbackOAuthSession({
   }
 }
 
-function hasDpopError(wwwAuthenticate, errorCode) {
+export function hasDpopError(wwwAuthenticate, errorCode) {
   if (typeof wwwAuthenticate !== "string" || /[\r\n]/.test(wwwAuthenticate))
     return false;
   const trimmed = wwwAuthenticate.trimEnd();

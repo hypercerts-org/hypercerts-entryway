@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hasDpopError } from "./helpers/outgoing-moover.mjs";
 import { forkOrigin } from "./outgoing-moover-gate.mjs";
 import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 
@@ -429,9 +430,16 @@ export const spaceKinds = Object.freeze([
 ]);
 const { mayBePrecededBy } = managedRead;
 
-const isNonceChallenge = (entry) =>
-  entry.facts?.status === mayBePrecededBy.status &&
-  entry.facts.rejection?.error === mayBePrecededBy.error;
+// The fork's OAuth client discards the body of a challenge before it retries,
+// so the browser may have no body left to read. The WWW-Authenticate header is
+// what the client itself acts on, and it names the challenge on its own.
+export const isHeaderNonceChallenge = ({ facts }) =>
+  facts?.status === mayBePrecededBy.status &&
+  hasDpopError(facts.rejection?.wwwAuthenticate, mayBePrecededBy.error);
+export const isNonceChallenge = (entry) =>
+  isHeaderNonceChallenge(entry) ||
+  (entry.facts?.status === mayBePrecededBy.status &&
+    entry.facts.rejection?.error === mayBePrecededBy.error);
 
 // Evaluates D-CR-2 target-probe count limits for one load, updating the
 // cross-load transfer-probe counter. Returns the first offending target entry

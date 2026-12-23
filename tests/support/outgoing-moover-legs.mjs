@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { matchDepartureAttempts } from "./helpers/outgoing-moover.mjs";
-import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 import { isStepToken } from "./outgoing-moover-preflight.mjs";
 import {
   evaluateSpacesAdmission,
+  isHeaderNonceChallenge,
+  isNonceChallenge,
   spaceKinds,
 } from "./outgoing-moover-traffic.mjs";
 
@@ -433,7 +434,8 @@ export function refreshLeg(records, runtime, resumeSeq) {
 }
 
 // Resource nonce challenges: every answered managed-origin 401 was classified
-// on arrival (its body read finished), so none hides behind an unread body. A
+// on arrival (its body was read, or its header alone names a nonce challenge),
+// so no other refusal hides behind an unread body. A
 // use_dpop_nonce challenge (by its JSON error or its WWW-Authenticate
 // challenge, as the departure matcher reads it) carried the DPoP-Nonce
 // header, and the challenges are at most one per document load that holds a
@@ -467,7 +469,11 @@ export function resourceNonceLeg(records) {
         .filter(
           (record) => record.role === "managed" && record.facts?.status === 401,
         )
-        .every(({ facts }) => facts.rejection.bodyRead === true),
+        .every(
+          (record) =>
+            record.facts.rejection.bodyRead === true ||
+            isHeaderNonceChallenge(record),
+        ),
       "every managed 401 was classified when it arrived",
     );
     reach("await-resource-nonce-header");
@@ -502,14 +508,10 @@ export function spacesLeg(
   } = {},
 ) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
-  const { mayBePrecededBy } = forkSurface.spaces.perLoadWithSession.managedRead;
-  const challenge = ({ facts }) =>
-    facts?.status === mayBePrecededBy.status &&
-    facts.rejection?.error === mayBePrecededBy.error;
   const counts = {
     "spaces-managed-posts": ofKind("space-managed-post").length,
     "spaces-managed-reads": ofKind("space-managed-read").filter(
-      (record) => !challenge(record),
+      (record) => !isNonceChallenge(record),
     ).length,
     "spaces-target-posts": ofKind("space-target-post").length,
   };
