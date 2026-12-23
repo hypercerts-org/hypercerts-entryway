@@ -1441,12 +1441,11 @@ test("D-CR-2 admits one refused destination probe inside transfer and rejects ex
   );
 });
 
-test("Spaces reads require a DPoP token matching the approved source grant", async () => {
-  const listSpaces = "/xrpc/com.atproto.space.listSpaces";
-  const scope = "atproto space:*?authority=*&action=read_self";
-  const run = async (readHeaders) => {
-    const exchanges = fakeExchanges();
-    const recorder = record(exchanges);
+const listSpacesPath = "/xrpc/com.atproto.space.listSpaces";
+const startSpacesScenario = ({ tokenGrant, headers = proof } = {}) => {
+  const exchanges = fakeExchanges();
+  const recorder = record(exchanges);
+  if (tokenGrant) {
     exchanges.emitResponse(
       exchanges.emitRequest(
         `${runtime.issuer}/oauth/token`,
@@ -1454,56 +1453,78 @@ test("Spaces reads require a DPoP token matching the approved source grant", asy
         "grant_type=authorization_code&code=z",
         proof,
       ),
-      {
-        status: 200,
-        body: JSON.stringify({
-          sub: did,
-          access_token: "approved-source-token",
-          scope,
-        }),
-      },
+      { status: 200, body: JSON.stringify(tokenGrant) },
     );
+  }
+  exchanges.emitRequest(
+    `${forkOrigin}/moover`,
+    "GET",
+    "",
+    {},
+    { navigation: true },
+  );
+  exchanges.emitResponse(
     exchanges.emitRequest(
-      `${forkOrigin}/moover`,
+      `${runtime.managed}/xrpc/com.atproto.server.getSession`,
       "GET",
       "",
-      {},
-      { navigation: true },
-    );
+      headers,
+    ),
+    { status: 200, body: JSON.stringify(identity) },
+  );
+  exchanges.emitResponse(
+    exchanges.emitRequest(
+      `${runtime.managed}${spaceMethod}`,
+      "POST",
+      "{}",
+      headers,
+    ),
+    { status: 400, body: '{"error":"InvalidRequest"}' },
+  );
+  const readManaged = (
+    readHeaders,
+    response = { status: 200, body: '{"spaces":[]}' },
+  ) =>
     exchanges.emitResponse(
       exchanges.emitRequest(
-        `${runtime.managed}/xrpc/com.atproto.server.getSession`,
-        "GET",
-        "",
-        { ...proof, authorization: "DPoP approved-source-token" },
-      ),
-      { status: 200, body: JSON.stringify(identity) },
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(`${runtime.managed}${spaceMethod}`, "POST", "{}", {
-        ...proof,
-        authorization: "DPoP approved-source-token",
-      }),
-      { status: 400, body: '{"error":"InvalidRequest"}' },
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(
-        `${runtime.managed}${listSpaces}?limit=1`,
+        `${runtime.managed}${listSpacesPath}?limit=1`,
         "GET",
         "",
         readHeaders,
       ),
-      { status: 200, body: '{"spaces":[]}' },
+      response,
     );
+  const postTarget = (targetHeaders = {}) =>
+    exchanges.emitResponse(
+      exchanges.emitRequest(
+        `${runtime.target}${spaceMethod}`,
+        "POST",
+        "{}",
+        targetHeaders,
+      ),
+      { status: 400, body: '{"error":"InvalidRequest"}' },
+    );
+  return { exchanges, recorder, readManaged, postTarget };
+};
+
+test("Spaces reads require a DPoP token matching the approved source grant", async () => {
+  const scope = "atproto space:*?authority=*&action=read_self";
+  const approvedHeaders = {
+    ...proof,
+    authorization: "DPoP approved-source-token",
+  };
+  const run = async (readHeaders) => {
+    const { recorder, readManaged } = startSpacesScenario({
+      tokenGrant: { sub: did, access_token: "approved-source-token", scope },
+      headers: approvedHeaders,
+    });
+    readManaged(readHeaders);
     const snapshot = await recorder.snapshot();
     assert.ok(!JSON.stringify(snapshot).includes("approved-source-token"));
     return evaluateSpacesAdmission(snapshot, recorder.destinationMarks());
   };
 
-  assert.equal(
-    (await run({ ...proof, authorization: "DPoP approved-source-token" })).ok,
-    true,
-  );
+  assert.equal((await run(approvedHeaders)).ok, true);
   for (const [label, headers] of [
     ["wrong DPoP token", { ...proof, authorization: "DPoP other-account" }],
     [
@@ -1521,66 +1542,31 @@ test("Spaces reads require a DPoP token matching the approved source grant", asy
 });
 
 test("destination credential check is independent of response timing and binds to issued destination sessions", async () => {
-  const listSpaces = "/xrpc/com.atproto.space.listSpaces";
-  const exchanges = fakeExchanges();
-  const recorder = record(exchanges);
-  exchanges.emitRequest(
-    `${forkOrigin}/moover`,
-    "GET",
-    "",
-    {},
-    { navigation: true },
-  );
-  exchanges.emitResponse(
-    exchanges.emitRequest(
-      `${runtime.managed}/xrpc/com.atproto.server.getSession`,
-      "GET",
-      "",
-      proof,
-    ),
-    { status: 200, body: JSON.stringify(identity) },
-  );
-  exchanges.emitResponse(
-    exchanges.emitRequest(
-      `${runtime.managed}${spaceMethod}`,
-      "POST",
-      "{}",
-      proof,
-    ),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
+  const delayed = startSpacesScenario();
   // Delayed managed read finishes reading its headers/body AFTER the
   // destination probe has already resolved.
-  const slowManaged = exchanges.emitRequest(
-    `${runtime.managed}${listSpaces}?limit=1`,
+  const slowManaged = delayed.exchanges.emitRequest(
+    `${runtime.managed}${listSpacesPath}?limit=1`,
     "GET",
     "",
     { ...proof, authorization: "DPoP  delayed-source-token" },
   );
-  recorder.onResponse({
-    url: () => `${runtime.managed}${listSpaces}?limit=1`,
+  delayed.recorder.onResponse({
+    url: () => `${runtime.managed}${listSpacesPath}?limit=1`,
     request: () => slowManaged,
     status: () => 200,
     headerValue: async () => null,
     text: () =>
       new Promise((resolve) => setTimeout(() => resolve('{"spaces":[]}'), 30)),
   });
-  recorder.markDestinationChosen();
-  exchanges.emitResponse(
-    exchanges.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {}),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
-  const transferStartSeq = recorder.position();
+  delayed.recorder.markDestinationChosen();
+  delayed.postTarget();
+  const transferStartSeq = delayed.recorder.position();
   // Destination probe finishes immediately carrying the source token as Bearer.
-  exchanges.emitResponse(
-    exchanges.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {
-      authorization: "Bearer delayed-source-token",
-    }),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
+  delayed.postTarget({ authorization: "Bearer delayed-source-token" });
   const verdict = evaluateSpacesAdmission(
-    await recorder.snapshot(),
-    recorder.destinationMarks(),
+    await delayed.recorder.snapshot(),
+    delayed.recorder.destinationMarks(),
     { transferStartSeq },
   );
   assert.deepEqual(
@@ -1590,43 +1576,13 @@ test("destination credential check is independent of response timing and binds t
 
   // When target createAccount issues an accessJwt, another unseen Bearer token
   // is refused even if it is not a source token.
-  const bound = fakeExchanges();
-  const boundRecorder = record(bound);
-  bound.emitRequest(
-    `${forkOrigin}/moover`,
-    "GET",
-    "",
-    {},
-    { navigation: true },
-  );
-  bound.emitResponse(
-    bound.emitRequest(
-      `${runtime.managed}/xrpc/com.atproto.server.getSession`,
-      "GET",
-      "",
-      proof,
-    ),
-    { status: 200, body: JSON.stringify(identity) },
-  );
-  bound.emitResponse(
-    bound.emitRequest(`${runtime.managed}${spaceMethod}`, "POST", "{}", proof),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
-  bound.emitResponse(
-    bound.emitRequest(`${runtime.managed}${listSpaces}?limit=1`, "GET", "", {
-      ...proof,
-      authorization: "DPoP src-tok",
-    }),
-    { status: 200, body: '{"spaces":[]}' },
-  );
-  boundRecorder.markDestinationChosen();
-  bound.emitResponse(
-    bound.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {}),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
-  const boundStart = boundRecorder.position();
-  bound.emitResponse(
-    bound.emitRequest(
+  const bound = startSpacesScenario();
+  bound.readManaged({ ...proof, authorization: "DPoP src-tok" });
+  bound.recorder.markDestinationChosen();
+  bound.postTarget();
+  const boundStart = bound.recorder.position();
+  bound.exchanges.emitResponse(
+    bound.exchanges.emitRequest(
       `${runtime.target}/xrpc/com.atproto.server.createAccount`,
       "POST",
       "{}",
@@ -1634,15 +1590,10 @@ test("destination credential check is independent of response timing and binds t
     ),
     { status: 200, body: JSON.stringify({ accessJwt: "dest-access-jwt" }) },
   );
-  bound.emitResponse(
-    bound.emitRequest(`${runtime.target}${spaceMethod}`, "POST", "{}", {
-      authorization: "Bearer unrelated-token",
-    }),
-    { status: 400, body: '{"error":"InvalidRequest"}' },
-  );
+  bound.postTarget({ authorization: "Bearer unrelated-token" });
   const boundVerdict = evaluateSpacesAdmission(
-    await boundRecorder.snapshot(),
-    boundRecorder.destinationMarks(),
+    await bound.recorder.snapshot(),
+    bound.recorder.destinationMarks(),
     { transferStartSeq: boundStart },
   );
   assert.deepEqual(
@@ -1652,7 +1603,6 @@ test("destination credential check is independent of response timing and binds t
 });
 
 test("a Spaces 401 nonce challenge without DPoP-Nonce is not folded into the retry", async () => {
-  const listSpaces = "/xrpc/com.atproto.space.listSpaces";
   const headers = { ...proof, authorization: "DPoP src-tok" };
   for (const [label, challengeResponse] of [
     [
@@ -1668,54 +1618,12 @@ test("a Spaces 401 nonce challenge without DPoP-Nonce is not folded into the ret
       },
     ],
   ]) {
-    const exchanges = fakeExchanges();
-    const recorder = record(exchanges);
-    exchanges.emitRequest(
-      `${forkOrigin}/moover`,
-      "GET",
-      "",
-      {},
-      { navigation: true },
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(
-        `${runtime.managed}/xrpc/com.atproto.server.getSession`,
-        "GET",
-        "",
-        proof,
-      ),
-      { status: 200, body: JSON.stringify(identity) },
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(
-        `${runtime.managed}${spaceMethod}`,
-        "POST",
-        "{}",
-        proof,
-      ),
-      { status: 400, body: '{"error":"InvalidRequest"}' },
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(
-        `${runtime.managed}${listSpaces}?limit=1`,
-        "GET",
-        "",
-        headers,
-      ),
-      challengeResponse,
-    );
-    exchanges.emitResponse(
-      exchanges.emitRequest(
-        `${runtime.managed}${listSpaces}?limit=1`,
-        "GET",
-        "",
-        headers,
-      ),
-      { status: 200, body: '{"spaces":[]}' },
-    );
+    const scenario = startSpacesScenario();
+    scenario.readManaged(headers, challengeResponse);
+    scenario.readManaged(headers);
     const verdict = evaluateSpacesAdmission(
-      await recorder.snapshot(),
-      recorder.destinationMarks(),
+      await scenario.recorder.snapshot(),
+      scenario.recorder.destinationMarks(),
     );
     assert.deepEqual(
       [verdict.ok, verdict.rule],
