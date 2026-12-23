@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { findRequestByCode } from "./oauth-state-rows.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import {
@@ -12,6 +13,22 @@ import {
   InvalidGrantError,
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
+
+/**
+ * The replay key for a nonce. Ordinary nonces keep their plain key, so nodes of
+ * the old and the new release agree during an upgrade. A nonce is the caller's
+ * own text (a DPoP proof's `jti`), so one that PostgreSQL cannot store in a
+ * key (a NUL, an unpaired surrogate, or enough length to overflow an index
+ * entry) is replaced by a hash of the whole key.
+ */
+function replayKey(namespace, nonce) {
+  const key = `${namespace}/${nonce}`;
+  if (key.length <= 512 && !key.includes("\u0000") && key.isWellFormed())
+    return key;
+  // JSON.stringify escapes what the plain string cannot hold, so distinct keys
+  // stay distinct.
+  return `sha256:${createHash("sha256").update(JSON.stringify(key)).digest("base64url")}`;
+}
 
 /** Constructor-injected upstream persistence, with database-owned transactions. */
 export function createOAuthStores(db, accounts) {
@@ -565,7 +582,7 @@ export function createOAuthStores(db, accounts) {
     async unique(namespace, nonce, timeFrame) {
       try {
         return await transaction(async () => {
-          const key = `${namespace}/${nonce}`,
+          const key = replayKey(namespace, nonce),
             expiresAt = await get("replay", key);
           if (expiresAt && expiresAt > Date.now()) return false;
           await set("replay", key, Date.now() + timeFrame);

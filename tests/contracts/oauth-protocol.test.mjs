@@ -285,7 +285,40 @@ test("a storage failure while authenticating a DPoP token keeps its own status",
       failing.mock.restore();
     }
   }
+  // A failure before the library runs (reading the hosts the token may name)
+  // is not the library's to wrap.
+  const associatedPds = mock.method(world.db, "transact", async () => {
+    throw new Error("registry unavailable");
+  });
+  try {
+    const answer = await client.resource(getSession, token);
+    assert.equal(answer.status, 500);
+    assert.equal(answer.headers["www-authenticate"], undefined);
+  } finally {
+    associatedPds.mock.restore();
+  }
   assert.equal((await client.resource(getSession, token)).status, 200);
+});
+
+test("a proof's jti the database cannot store as a key still works once", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+  const url = `${issuer}/xrpc/${getSession}`;
+  // The jti is the caller's own text. PostgreSQL refuses a NUL in a key and an
+  // index entry of a few kilobytes that does not compress; the header limit
+  // still lets the proof carry about 8 kB.
+  const jtis = [
+    ["a NUL", `nul-\u0000-${randomBytes(8).toString("hex")}`],
+    ["8 kB of random text", randomBytes(6000).toString("base64url")],
+  ];
+  for (const [what, jti] of jtis) {
+    const proof = await client.dpop(url, "GET", { token, claims: { jti } });
+    const first = await client.resource(getSession, token, { dpop: proof });
+    assert.equal(first.status, 200, `${what}: ${JSON.stringify(first.body)}`);
+    const again = await client.resource(getSession, token, { dpop: proof });
+    assert.equal(again.status, 401, what);
+    assert.equal(again.body?.error, "invalid_dpop_proof", what);
+  }
 });
 
 test("a wrong PKCE value is refused for a public client", async () => {

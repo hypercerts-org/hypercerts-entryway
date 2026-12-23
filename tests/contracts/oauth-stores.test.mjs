@@ -366,6 +366,25 @@ test("DPoP and PKCE replay records survive process restart and expire", async (t
   assert.equal(await f.store.unique("dpop", "nonce", 60_000), true);
 });
 
+test("a replay nonce the database cannot store as a key is still recorded once", async (t) => {
+  const f = await fixture(t);
+  const nonces = [
+    "plain",
+    "with-\u0000-nul",
+    "lone-\ud800-surrogate",
+    "x".repeat(8000),
+    // Distinct text stays distinct once it is hashed.
+    `${"y".repeat(600)}a`,
+    `${"y".repeat(600)}b`,
+  ];
+  for (const nonce of nonces)
+    assert.equal(await f.store.unique("dpop", nonce, 60_000), true, nonce);
+  for (const nonce of nonces)
+    assert.equal(await f.store.unique("dpop", nonce, 60_000), false, nonce);
+  // An ordinary nonce keeps its plain key, which an older node also reads.
+  assert.ok((await f.db.get("oauth:replay", "dpop/plain")) > Date.now());
+});
+
 test("historical token IDs persist only for family revocation across restart", async (t) => {
   const f = await fixture(t);
   await createApprovedToken(
