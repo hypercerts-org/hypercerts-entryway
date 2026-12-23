@@ -204,6 +204,8 @@ export interface ArrivalAggregate {
   };
   /** A durable cutover receipt prevents source reapproval. */
   readonly hasCutoverReceipt?: boolean;
+  /** A dispatched request of this arrival has no recorded outcome. */
+  readonly hasOpenDispatch: boolean;
   readonly attempts: readonly {
     readonly ownershipOperationId: string;
     readonly attemptId: string;

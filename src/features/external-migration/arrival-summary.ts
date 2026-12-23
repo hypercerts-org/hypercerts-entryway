@@ -56,6 +56,7 @@ export function summarizeArrival(aggregate: ArrivalAggregate): ArrivalSummary {
         }
       : {}),
     codeExpiresAt: arrival.codeExpiresAt,
-    unresolvedAttempt: hasUnresolvedAttempt(aggregate),
+    unresolvedAttempt:
+      hasUnresolvedAttempt(aggregate) || aggregate.hasOpenDispatch,
   };
 }

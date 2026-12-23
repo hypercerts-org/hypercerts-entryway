@@ -1004,21 +1004,22 @@ export function createArrivalStorage(
         const attempts = await db.read("arrival_attempts", {
           where: eq(db.tables.arrival_attempts.operation_id, operationId),
         });
-        const cutoverReceipts = saved.claim_operation_id
+        const receipts = saved.claim_operation_id
           ? await db.read("external_operation_attempts", {
-              where: and(
-                eq(
-                  db.tables.external_operation_attempts.operation_id,
-                  saved.claim_operation_id,
-                ),
-                eq(
-                  db.tables.external_operation_attempts.step,
-                  "incoming-cutover",
-                ),
+              where: eq(
+                db.tables.external_operation_attempts.operation_id,
+                saved.claim_operation_id,
               ),
             })
           : [];
+        const cutoverReceipts = receipts.filter(
+          (item) => item.step === "incoming-cutover",
+        );
         return {
+          hasOpenDispatch: receipts.some(
+            (item) =>
+              item.state !== "acknowledged" && item.state !== "rejected",
+          ),
           hasCutoverReceipt:
             cutoversPermitReapproval(
               cutoverReceipts,

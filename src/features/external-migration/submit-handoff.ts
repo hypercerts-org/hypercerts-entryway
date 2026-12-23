@@ -695,6 +695,21 @@ export function createAuthenticatedArrival({
         approvedRotationKeys: saved.approvedRotationKeys,
         source: saved.source,
       });
+      const cid = String(await cidForCbor(signed));
+      // Read before the claim and outside any transaction: a superseded handoff
+      // holds nothing, so the user can prepare again.
+      const observed = await observeIncomingHandoff(
+        client,
+        saved.did,
+        cid,
+        saved.sourcePlcHead,
+      );
+      if (observed.diverged)
+        throw new DomainError(
+          "IdentityConflict",
+          409,
+          "The source identity changed after this arrival was prepared, so this handoff was not published. Prepare the arrival again.",
+        );
       return ownership.run(
         `arrival:${saved.did}`,
         arrivalClaimInput(saved),
@@ -730,7 +745,7 @@ export function createAuthenticatedArrival({
               operationId: saved.operationId,
               did: saved.did,
               operation: signed as unknown as Record<string, unknown>,
-              cid: String(await cidForCbor(signed)),
+              cid,
             });
             await ownership.checkpoint("arrival-claimed", {
               operationId: saved.operationId,

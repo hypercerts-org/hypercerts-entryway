@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as plc from "@did-plc/lib";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
 import {
   fixture,
   handle,
@@ -973,8 +974,75 @@ test("an admission replaced before acquiring its claim cannot replay the replace
   assert.equal(f.publicationAttempts.length, 1);
 });
 
+/** Appends an operation to the directory's log, as a handle change at the source does. */
+const pushOperation = async (f, operation) => {
+  f.audit.push({
+    did: f.did,
+    operation,
+    cid: String(await cidForCbor(operation)),
+    nullified: false,
+    createdAt: new Date().toISOString(),
+  });
+};
+const moveHead = async (f) => {
+  const { sig: _sig, ...facts } = f.predecessor;
+  await pushOperation(
+    f,
+    await plc.signOperation(
+      {
+        ...facts,
+        alsoKnownAs: ["at://renamed.example.test"],
+        prev: f.head,
+      },
+      f.source,
+    ),
+  );
+};
+const holdsNothing = async (f) => {
+  for (const table of [
+    "operation_admissions",
+    "external_operation_attempts",
+    "active_did_transfers",
+    "arrival_replay",
+  ])
+    assert.deepEqual(await rows(f, table), [], table);
+  assert.equal((await rows(f, "arrivals"))[0].claim_operation_id, null);
+};
+
+test("a superseded handoff is refused and holds nothing, so the user can prepare again", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  const version = (await rows(f, "arrivals"))[0].version;
+  await moveHead(f);
+  const refused = await submit(s);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, "IdentityConflict");
+  await untouched(f);
+  await holdsNothing(f);
+  assert.equal((await rows(f, "arrivals"))[0].version, version);
+  const again = await f.prepare();
+  const next = {
+    ...s,
+    prepared: again,
+    operation: await plc.signOperation(again.handoff, f.source),
+  };
+  const ok = await submit(next);
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+test("a handoff already at the head is admitted without a second publication", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  await pushOperation(f, s.operation);
+  const ok = await submit(s);
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 0);
+  assert.deepEqual(await rows(f, "external_operation_attempts"), []);
+});
+
 for (const fault of ["unavailable", "head-race"])
-  test(`a ${fault} directory during handoff dispatch is retryable, never an identity conflict`, async (t) => {
+  test(`a ${fault} directory during handoff admission is retryable, never an identity conflict`, async (t) => {
     const s = await begin(t);
     s.f.setDirectoryFault(fault);
     const response = await submit(s);
@@ -982,6 +1050,8 @@ for (const fault of ["unavailable", "head-race"])
     assert.equal(response.json.error, "OperationRecoveryRequired");
     assert.notEqual(response.json.error, "IdentityConflict");
     assert.equal(s.f.publicationAttempts.length, 0);
+    assert.equal((await rows(s.f, "arrivals"))[0].claim_operation_id, null);
+    assert.deepEqual(await rows(s.f, "arrival_replay"), []);
     // No dispatch marker was written, so the exact retry completes.
     s.f.setDirectoryFault("");
     const retry = await submit(s);
