@@ -1,0 +1,5 @@
+---
+"hypercerts-entryway": patch
+---
+
+An incoming arrival held by a handoff that the source has since overtaken is now released instead of staying held. This covers a source change, such as a handle change, in the moment between the head check and the submission, and arrivals already held this way. The release happens when the owner chooses **Resume saved steps** or the tool repeats the exact handoff, without operator approval, and only when the directory can never accept the handoff: it is absent from the PLC audit log, nullified entries included, and the operation that replaced it was signed by a key of equal or higher priority. The request answers `409 IdentityConflict`, the DID, handle and email are freed, and the user prepares the arrival again. A handoff that is in the log, or that was signed by a higher-priority key than the operation that replaced it, stays held; operator recovery refuses a diverged head, so nothing releases it. The `/incoming` notice for an unresolved request now says to choose **Resume saved steps** once and contact the operator if it stays. No schema change, so no coordinated cutover.

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { after, test } from "node:test";
+import express from "express";
 import * as plc from "@did-plc/lib";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
+import { cidForCbor } from "@atproto/common";
 import {
   fixture,
   handle,
@@ -18,6 +20,68 @@ import {
   parseArrivalRequest,
 } from "../../../dist/src/features/external-migration/arrival-request.js";
 import { createInvites } from "../../../dist/src/features/account-registration/invites.mjs";
+import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
+
+const accountRule =
+  "an account-rule refusal under Entryway's own name; the lexicon declares no such error";
+const arrivalAdmission =
+  "an arrival-admission refusal under Entryway's own name; the lexicon declares no such error";
+const operationOwnership =
+  "a refusal from the account-operation ownership that serializes work on one account; the lexicon declares no such error";
+const unexpectedFailure = "an unexpected failure is reported without its cause";
+
+// The four methods are answered by the real incoming adapters here, so every
+// answer must conform to the reference lexicons. The refusals listed are the
+// ones this file reaches that no other file does.
+const conformance = await installProtocolConformance(
+  express,
+  [
+    "com.atproto.identity.submitPlcOperation",
+    "com.atproto.server.createAccount",
+    "com.atproto.server.refreshSession",
+    "com.atproto.server.activateAccount",
+  ],
+  {
+    ignoreStatuses: [418],
+    differences: {
+      "com.atproto.identity.submitPlcOperation": {
+        "AccountMismatch 403": accountRule,
+        "ArrivalDestinationChanged 409": arrivalAdmission,
+        "ArrivalExpired 409": arrivalAdmission,
+        "EmailNotAvailable 409": accountRule,
+        "HandleNotAvailable 409": accountRule,
+        "IdentityConflict 409": accountRule,
+        "InvalidPlcOperation 400":
+          "the handoff operation is refused under Entryway's own name; the lexicon declares no such error",
+        "OperationConflict 409": operationOwnership,
+        "OperationRecoveryRequired 409": operationOwnership,
+        "PdsLifecycleIneligible 409":
+          "the destination PDS's lifecycle state refuses new arrivals; the lexicon declares no such error",
+        "RequestFailed 500": unexpectedFailure,
+      },
+      "com.atproto.server.activateAccount": {
+        "ExpiredToken 400":
+          "an arrival credential that expired or was revoked; the lexicon declares no error",
+      },
+      "com.atproto.server.createAccount": {
+        "AccountMismatch 403": accountRule,
+        "AccountUnavailable 502":
+          "the destination PDS could not take the account; the lexicon declares no such error",
+        "ArrivalExpired 409": arrivalAdmission,
+        "InvalidAccount 400": accountRule,
+        "OperationConflict 409": operationOwnership,
+        "OperationLeaseLost 409": operationOwnership,
+        "OperationRecoveryRequired 409": operationOwnership,
+        "RequestFailed 500": unexpectedFailure,
+      },
+    },
+  },
+);
+after(() => {
+  conformance.restore();
+  assert.deepEqual(conformance.unexplained(), []);
+  assert.deepEqual(conformance.unused(), []);
+});
 
 const submitPath = "/xrpc/com.atproto.identity.submitPlcOperation";
 const createPath = "/xrpc/com.atproto.server.createAccount";
@@ -973,8 +1037,269 @@ test("an admission replaced before acquiring its claim cannot replay the replace
   assert.equal(f.publicationAttempts.length, 1);
 });
 
+/** Appends an operation to the directory's log, as a handle change at the source does. */
+const pushOperation = async (f, operation) => {
+  f.audit.push({
+    did: f.did,
+    operation,
+    cid: String(await cidForCbor(operation)),
+    nullified: false,
+    createdAt: new Date().toISOString(),
+  });
+};
+const moveHead = async (f, signer = f.source) => {
+  const { sig: _sig, ...facts } = f.predecessor;
+  await pushOperation(
+    f,
+    await plc.signOperation(
+      {
+        ...facts,
+        alsoKnownAs: ["at://renamed.example.test"],
+        prev: f.head,
+      },
+      signer,
+    ),
+  );
+};
+const holdsNothing = async (f) => {
+  for (const table of [
+    "operation_admissions",
+    "external_operation_attempts",
+    "active_did_transfers",
+    "arrival_replay",
+  ])
+    assert.deepEqual(await rows(f, table), [], table);
+  assert.equal((await rows(f, "arrivals"))[0].claim_operation_id, null);
+};
+
+test("a superseded handoff is refused and holds nothing, so the user can prepare again", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  const version = (await rows(f, "arrivals"))[0].version;
+  await moveHead(f);
+  const refused = await submit(s);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, "IdentityConflict");
+  await untouched(f);
+  await holdsNothing(f);
+  assert.equal((await rows(f, "arrivals"))[0].version, version);
+  const again = await f.prepare();
+  const next = {
+    ...s,
+    prepared: again,
+    operation: await plc.signOperation(again.handoff, f.source),
+  };
+  const ok = await submit(next);
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+/** Prepares again for the same DID, handle and email and signs the new handoff. */
+const again = async (s) => {
+  const prepared = await s.f.prepare();
+  return {
+    ...s,
+    prepared,
+    operation: await plc.signOperation(prepared.handoff, s.f.source),
+  };
+};
+
+test("a head that moves after the check releases the claim, so the user can prepare again", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  const run = f.ownership.run;
+  const patch = t.mock.method(f.ownership, "run", async (...args) => {
+    await moveHead(f);
+    return run.apply(f.ownership, args);
+  });
+  const refused = await submit(s);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.json.error, "IdentityConflict");
+  patch.mock.restore();
+  assert.equal(f.publicationAttempts.length, 0);
+  const [arrival] = await rows(f, "arrivals");
+  assert.notEqual(arrival.cancelled_at, null);
+  assert.equal(arrival.did_root, null);
+  assert.deepEqual(
+    (await rows(f, "pds_placement_reservations")).map((item) => item.state),
+    ["released"],
+  );
+  for (const table of ["operation_admissions", "active_did_transfers"])
+    assert.deepEqual(await rows(f, table), [], table);
+  const ok = await submit(await again(s));
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 1);
+});
+
+/** A handoff whose dispatch failed with no outcome, then a source change, as
+ * left behind before the check existed. */
+async function stuck(t, { creation = false } = {}) {
+  const s = await begin(t);
+  const { f } = s;
+  f.setPublicationMode("lost-unapplied");
+  assert.notEqual((await submit(s)).status, 200);
+  f.setPublicationMode("normal");
+  const code = creation ? await invite(f) : undefined;
+  if (creation) {
+    const response = await create(s, { handle, inviteCode: code });
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "OperationRecoveryRequired");
+  }
+  await moveHead(f);
+  return { ...s, code };
+}
+const receiptStates = async (f) =>
+  (await rows(f, "external_operation_attempts")).map((item) => ({
+    state: item.state,
+    result: item.result && JSON.parse(item.result).recovery,
+  }));
+const released = async (s) => {
+  const { f } = s;
+  assert.deepEqual(await receiptStates(f), [
+    { state: "acknowledged", result: "superseded" },
+  ]);
+  const [arrival] = await rows(f, "arrivals");
+  assert.notEqual(arrival.cancelled_at, null);
+  assert.equal(arrival.did_root, null);
+  assert.deepEqual(await rows(f, "active_did_transfers"), []);
+  const next = await again(s);
+  const ok = await submit(next);
+  assert.equal(ok.status, 200, ok.text);
+  if (s.code) {
+    const response = await create(next, { handle, inviteCode: s.code });
+    assert.equal(response.status, 200, response.text);
+  }
+};
+
+for (const creation of [false, true])
+  test(`Resume saved steps releases an arrival held by a superseded handoff${creation ? " that also has a creation" : ""}`, async (t) => {
+    const s = await stuck(t, { creation });
+    const response = await s.h.browser("/incoming/resume", {
+      operationId: s.prepared.operationId,
+      otp: undefined,
+    });
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "IdentityConflict");
+    await released(s);
+  });
+
+test("the tool's exact replay releases an arrival held by a superseded handoff", async (t) => {
+  const s = await stuck(t);
+  const response = await submit(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "IdentityConflict");
+  await released(s);
+});
+
+test("a handoff signed by a higher-priority key than the replacement is not released", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  // The recovery key outranks the source key that signs the head move.
+  s.operation = await plc.signOperation(s.prepared.handoff, f.recovery);
+  f.setPublicationMode("lost-unapplied");
+  assert.notEqual((await submit(s)).status, 200);
+  await moveHead(f);
+  const response = await s.h.browser("/incoming/resume", {
+    operationId: s.prepared.operationId,
+    otp: undefined,
+  });
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  assert.deepEqual(
+    (await rows(f, "external_operation_attempts")).map((item) => item.state),
+    ["dispatched"],
+  );
+  const [arrival] = await rows(f, "arrivals");
+  assert.equal(arrival.cancelled_at, null);
+  assert.notEqual(arrival.claim_operation_id, null);
+});
+
+const resume = (s) =>
+  s.h.browser("/incoming/resume", {
+    operationId: s.prepared.operationId,
+    otp: undefined,
+  });
+/** Still claimed, and no release was recorded. */
+const stillHeld = async (f, receipts) => {
+  assert.deepEqual(
+    (await rows(f, "external_operation_attempts")).map((item) => item.state),
+    receipts,
+  );
+  const [arrival] = await rows(f, "arrivals");
+  assert.equal(arrival.cancelled_at, null);
+  assert.notEqual(arrival.claim_operation_id, null);
+};
+
+for (const [label, change] of [
+  [
+    "for another directory",
+    "UPDATE external_operation_attempts SET target = 'https://other-plc.example.test'",
+  ],
+  ["settled", "UPDATE external_operation_attempts SET state = 'acknowledged'"],
+])
+  test(`a superseded handoff whose receipt is ${label} is not released`, async (t) => {
+    const s = await stuck(t);
+    await query(s.f.db, change, [], "run");
+    const response = await resume(s);
+    assert.equal(response.status, 409, response.text);
+    assert.equal(response.json.error, "OperationRecoveryRequired");
+    const states = await rows(s.f, "external_operation_attempts");
+    assert.equal(
+      states.some((item) => item.result?.includes("superseded")),
+      false,
+    );
+    const [arrival] = await rows(s.f, "arrivals");
+    assert.equal(arrival.cancelled_at, null);
+    assert.notEqual(arrival.claim_operation_id, null);
+  });
+
+test("a held handoff that was never sent writes no dispatch receipt", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  s.operation = await plc.signOperation(s.prepared.handoff, f.recovery);
+  const dispatch = t.mock.method(f.ownership, "dispatch", async () => {
+    throw new Error("interrupted before dispatch");
+  });
+  assert.notEqual((await submit(s)).status, 200);
+  dispatch.mock.restore();
+  await moveHead(f);
+  const response = await resume(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  await stillHeld(f, []);
+  assert.deepEqual(
+    (await rows(f, "pds_placement_reservations")).map((item) => item.state),
+    ["reserved"],
+  );
+});
+
+test("a handoff that was published and then nullified stays held", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  f.setPublicationMode("lost-applied");
+  assert.notEqual((await submit(s)).status, 200);
+  f.setPublicationMode("normal");
+  // The recovery key outranks the source key that signed the handoff.
+  f.audit.at(-1).nullified = true;
+  await moveHead(f, f.recovery);
+  const response = await resume(s);
+  assert.equal(response.status, 409, response.text);
+  assert.equal(response.json.error, "OperationRecoveryRequired");
+  await stillHeld(f, ["dispatched"]);
+});
+
+test("a handoff already at the head is admitted without a second publication", async (t) => {
+  const s = await begin(t);
+  const { f } = s;
+  await pushOperation(f, s.operation);
+  const ok = await submit(s);
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(f.publicationAttempts.length, 0);
+  assert.deepEqual(await rows(f, "external_operation_attempts"), []);
+});
+
 for (const fault of ["unavailable", "head-race"])
-  test(`a ${fault} directory during handoff dispatch is retryable, never an identity conflict`, async (t) => {
+  test(`a ${fault} directory during handoff admission is retryable, never an identity conflict`, async (t) => {
     const s = await begin(t);
     s.f.setDirectoryFault(fault);
     const response = await submit(s);
@@ -982,6 +1307,8 @@ for (const fault of ["unavailable", "head-race"])
     assert.equal(response.json.error, "OperationRecoveryRequired");
     assert.notEqual(response.json.error, "IdentityConflict");
     assert.equal(s.f.publicationAttempts.length, 0);
+    assert.equal((await rows(s.f, "arrivals"))[0].claim_operation_id, null);
+    assert.deepEqual(await rows(s.f, "arrival_replay"), []);
     // No dispatch marker was written, so the exact retry completes.
     s.f.setDirectoryFault("");
     const retry = await submit(s);

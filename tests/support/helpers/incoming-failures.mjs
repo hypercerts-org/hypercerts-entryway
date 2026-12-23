@@ -332,8 +332,7 @@ export async function arrivalSummary(page, config, operationId) {
       (await page
         .getByRole("alert")
         .filter({
-          hasText:
-            "A saved server request is unresolved. Contact the service operator",
+          hasText: "A saved server request is unresolved.",
         })
         .count()) > 0,
   };

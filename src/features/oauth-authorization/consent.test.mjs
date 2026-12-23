@@ -1,6 +1,95 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
+
+const render = async (flow) =>
+  (
+    await createConsent({ flows: {} }).consentForm(
+      { id: "flow", parameters: { scope: "atproto" }, ...flow },
+      { csrf: "token" },
+      { did: "did:plc:example", handle: "owner.example" },
+    )
+  ).body;
+
+test("consent hides an untrusted client's declared name and prints its address", async () => {
+  const clientId = "https://evil.example/c.json?a=1&b=2";
+  // The last shape is a flow stored by a release that kept only `clientName`.
+  for (const extra of [
+    { client: { trusted: false, name: "Bluesky" } },
+    { client: { trusted: false, name: "Bluesky", logoUri: "https://x/l.png" } },
+    { clientName: "Bluesky" },
+  ]) {
+    const html = await render({ clientId, ...extra });
+    assert.match(consentClientText(html), /^An application wants to /);
+    assert.match(
+      consentClientText(html),
+      /Application address: https:\/\/evil\.example\/c\.json\?a=1&b=2/,
+    );
+    assert.doesNotMatch(html, /Bluesky/);
+  }
+});
+
+test("consent shows a trusted client's name with its address", async () => {
+  const clientId = "https://partner.example/c.json";
+  const named = consentClientText(
+    await render({ clientId, client: { trusted: true, name: "Partner App" } }),
+  );
+  assert.match(named, /^Partner App wants to /);
+  assert.match(
+    named,
+    /Application address: https:\/\/partner\.example\/c\.json/,
+  );
+  assert.match(
+    consentClientText(
+      await render({ clientId, client: { trusted: true, name: "  " } }),
+    ),
+    /^An application wants to /,
+  );
+});
+
+test("consent describes a loopback client as an application on the device", async () => {
+  const text = consentClientText(
+    await render({
+      clientId:
+        "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%2F&scope=atproto",
+      client: { trusted: false, name: "Mine" },
+    }),
+  );
+  assert.match(text, /^An application on your device wants to /);
+  assert.match(
+    text,
+    /http:\/\/localhost\/\?redirect_uri=http%3A%2F%2F127\.0\.0\.1%2F&scope=atproto/,
+  );
+});
+
+test("consent prints the parsed address and emphasizes the real host", async () => {
+  const homograph = await render({ clientId: "https://b\u0455ky.app/c.json" });
+  assert.match(
+    consentClientText(homograph),
+    /https:\/\/xn--bky-fhd\.app\/c\.json/,
+  );
+  const bidi = await render({
+    clientId: "https://client.example/c.json?x=\u202E",
+  });
+  assert.match(consentClientText(bidi), /%E2%80%AE/);
+  // Neither the row nor the technical details carry the raw character.
+  assert.ok(!bidi.includes("\u202E"));
+  const subdomain = await render({
+    clientId: "https://bsky.app.evil.example/https://bsky.app/c.json",
+  });
+  assert.match(subdomain, /<b>bsky\.app\.evil\.example<\/b>/);
+  assert.doesNotMatch(subdomain, /<code>\s|\s<\/code>/);
+});
+
+test("consent prints a very long client ID in full", async () => {
+  const path = `/${"a".repeat(3000)}`;
+  assert.ok(
+    consentClientText(
+      await render({ clientId: `https://client.example${path}` }),
+    ).includes(`client.example${path}`),
+  );
+});
 
 function consentFor(status, extra = {}) {
   const pages = [];
@@ -196,8 +285,12 @@ test("consent shows the reference's rows for the four scopes of the feedback, in
     page.body,
     /Grant access to your account:\s*<span class="consent-account">@alice\.example<\/span>/,
   );
-  // An untrusted application is named by its client ID's host.
+  // An untrusted application is anonymous; its host stands out in the address.
   assert.match(page.body, /<b>certified\.app<\/b>/);
+  assert.match(
+    consentClientText(page.body),
+    /^An application wants to .* Application address: https:\/\/certified\.app\/\.well-known\/oauth-client-metadata\.json$/,
+  );
   // No dangerous access: no acknowledgment; and no Back-less request.
   assert.doesNotMatch(page.body, /name="acknowledge"/);
   assert.match(page.body, /formaction="\/auth\/choose"/);
@@ -235,7 +328,11 @@ test("consent retains every scope no row covers, in a row and in the technical d
     page.body,
     /<pre>atproto repo:app\.bsky\.feed\.post\?action=create /,
   );
-  assert.match(page.body, /<pre>client-id<\/pre>/);
+  // The details print the client ID the same way the row does.
+  assert.match(
+    page.body,
+    /<pre>(?:<!--[^>]*-->)*client-id(?:<!--[^>]*-->)*<\/pre>/,
+  );
   assert.match(page.body, /<pre>did:plc:example<\/pre>/);
   // Spaces across the network are dangerous: the acknowledgment is asked.
   assert.match(page.body, /name="acknowledge" value="acknowledged" required/);
@@ -245,7 +342,7 @@ test("consent retains every scope no row covers, in a row and in the technical d
     /I trust this app with sensitive access to my account/,
   );
   // A client ID that is not a URL is shown as it is.
-  assert.match(page.body, /wants to access your account/);
+  assert.match(consentClientText(page.body), /Application address: client-id$/);
 });
 
 test("consent links only https terms, offers the email switch only without transition scopes, and no Back with a PAR hint", async () => {
@@ -287,6 +384,7 @@ test("consent links only https terms, offers the email switch only without trans
   const legacy = await consentPage({
     id: "flow",
     clientId: "https://client.example",
+    client: { trusted: false, name: "Example Client" },
     parameters: { scope: "atproto transition:chat.bsky transition:email" },
   });
   assert.match(legacy.text, /Chat\s*Read and send messages/);
@@ -294,22 +392,9 @@ test("consent links only https terms, offers the email switch only without trans
   assert.match(legacy.body, /formaction="\/auth\/choose"/);
   // An untrusted client's declared name is never shown.
   assert.doesNotMatch(legacy.body, /Example Client/);
-  // A non-conventional client ID shows in full, with its address dimmed.
-  let withoutComments = "";
-  for (let index = 0; index < legacy.body.length;) {
-    const start = legacy.body.indexOf("<!--", index);
-    if (start === -1) {
-      withoutComments += legacy.body.slice(index);
-      break;
-    }
-    withoutComments += legacy.body.slice(index, start);
-    const end = legacy.body.indexOf("-->", start + 4);
-    if (end === -1) break;
-    index = end + 3;
-  }
   assert.match(
-    withoutComments,
-    /<span class="permission-faded">https:\/\/<\/span>\s*<b>client\.example<\/b>/,
+    consentClientText(legacy.body),
+    /^An application wants to .* Application address: https:\/\/client\.example\/$/,
   );
 });
 

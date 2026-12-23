@@ -105,7 +105,7 @@ step "start PostgreSQL"
 docker network create "$network" >/dev/null
 docker run --detach --name "$postgres" --network "$network" \
   --env POSTGRES_USER=entryway --env POSTGRES_PASSWORD=entryway --env POSTGRES_DB=entryway \
-  postgres:16.15-alpine3.24 >/dev/null
+  postgres:18.7-trixie >/dev/null
 pg_deadline=$((SECONDS + 120))
 until docker exec "$postgres" pg_isready --host 127.0.0.1 --user entryway --dbname entryway >/dev/null 2>&1; do
   ((SECONDS < pg_deadline)) || { echo "entryway-smoke: PostgreSQL did not become ready" >&2; exit 1; }

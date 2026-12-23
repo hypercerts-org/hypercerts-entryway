@@ -10,7 +10,7 @@ What changes for people:
 
 - `/oauth/authorize` on a device with remembered accounts shows those accounts first. Choosing one signs in without a code when the session is fresh, and skips the consent page only when the client already holds every requested scope and the provider's existing approval policy allows it. Untrusted public clients, `prompt=consent` and new scopes still show consent.
 - The code page shows a masked address (`al***@example.com`). "Send a new code" and "Use a different email" sit side by side; "Recover with backup email" follows.
-- An application's own name and logo appear on the sign-in page, the consent page and the code email only when the application is a trusted client. Otherwise the sign-in page shows its client ID host and the consent page its URL, as the reference provider does.
+- An application's own name and logo appear on the sign-in page, the consent page and the code email only when the application is a trusted client. Otherwise the sign-in page shows its client ID host and the consent page calls it "An application". The consent page always prints the full client ID as the application's address, for trusted applications too.
 - Once both terms links are set (below), the email form ends with "By signing in, you agree to Certified's Terms of Use and Privacy Policy", and the account chooser and the consent page carry short "Terms" and "Privacy" links. The code page, the handle page and notices carry none.
 
 What changes for applications:

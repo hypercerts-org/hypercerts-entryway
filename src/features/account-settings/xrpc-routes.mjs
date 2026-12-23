@@ -31,13 +31,13 @@ export function mountAccountSettingsXrpc({
     ["deactivateAccount", "deactivated"],
   ])
     authenticatedRoute("post", `server.${name}`, async (req, a) => {
-      // The former repository key only deactivates the retained source; it
-      // never schedules erasure of the copy Entryway keeps after a departure.
-      if (req.auth?.retainedSource && req.body?.deleteAfter !== undefined)
+      // A PDS never schedules erasure of the copy Entryway keeps; only the
+      // account's password session or OAuth token used at Entryway does.
+      if (req.auth?.service && req.body?.deleteAfter !== undefined)
         throw new HttpError(
           400,
           "InvalidRequest",
-          "A retained source cannot schedule deletion",
+          "Scheduled deletion cannot be requested through a PDS; use Entryway directly",
         );
       if (
         req.body?.deleteAfter &&

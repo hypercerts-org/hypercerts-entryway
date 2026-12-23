@@ -9,14 +9,9 @@ const assertLegacyMainScope = (actor) => {
     throw fail(403, "InsufficientScope", "A main-password session is required");
 };
 
-const isEligibleTokenlessUnconfirmed = (row, actor) =>
-  row.emailVerified === false &&
-  actor.kind === "legacy" &&
-  !actor.retainedSource &&
-  (actor.scope === "com.atproto.access" || actor.service === true);
-
 export function createAccountSettingsSecurity({
   db,
+  config,
   proofs,
   authority,
   accounts,
@@ -36,6 +31,19 @@ export function createAccountSettingsSecurity({
     revokeAccount,
     serialized,
   } = proofs;
+  // An unconfirmed address may be wrong, so a code sent to it proves nothing, and
+  // apps give their tokens to the PDS. Only the console, which signs in by a code
+  // sent to that address, changes it here. Everyone else enters the main password
+  // on the account-recovery page.
+  const setEmailUrl = new URL("/recover/email", config.issuer).href;
+  const assertMayChangeEmail = (row, actor) => {
+    if (row.emailVerified === false && actor.kind !== "better-auth")
+      throw fail(
+        400,
+        "InvalidRequest",
+        `This account's email was never confirmed, so an app cannot change it. Set it with your main password at ${setEmailUrl}`,
+      );
+  };
   const readLoginEmailUsage = async (email) => ({
     claims: await accounts.storage.listEmailClaims(email),
     reservations: await accounts.storage.listExternalReservationsByEmail(email),
@@ -46,8 +54,7 @@ export function createAccountSettingsSecurity({
   ) => {
     const row = await principal(actor);
     assertLegacyMainScope(actor);
-    if (isEligibleTokenlessUnconfirmed(row, actor))
-      return { tokenRequired: false };
+    assertMayChangeEmail(row, actor);
     const issued = await issue(
       "email-old",
       row,
@@ -62,56 +69,34 @@ export function createAccountSettingsSecurity({
       ...(issued.challengeId ? { challengeId: issued.challengeId } : {}),
     };
   };
-  const reserveEmailUpdatePending = async (actor, row, email, token) => {
-    if (token)
-      return commitProof(
-        token,
-        "email-old",
-        { did: row.did, email: row.email },
-        () =>
-          authority.reservePendingEmail({
-            did: row.did,
-            email,
-            recovery: false,
-            expiresAt: Date.now() + 600_000,
-          }),
-      );
-    return db.transact(async () => {
-      const current = await principal(actor);
-      if (!isEligibleTokenlessUnconfirmed(current, actor))
-        throw fail(400, "TokenRequired", "Verify the current email first");
-      return authority.reservePendingEmail({
-        did: row.did,
-        email,
-        recovery: false,
-        expiresAt: Date.now() + 600_000,
-      });
-    });
-  };
   const performEmailUpdate = async (
     actor,
     { email, token, emailAuthFactor },
     { exposeChallengeId = false } = {},
   ) => {
+    if (emailAuthFactor !== undefined)
+      throw fail(400, "InvalidRequest", "Email second factor is not supported");
     const row = await principal(actor);
-    if (emailAuthFactor === false)
-      throw fail(
-        400,
-        "InvalidRequest",
-        "Email authentication cannot be disabled for an email-based account",
-      );
     assertLegacyMainScope(actor);
-    const allowTokenlessUnconfirmed = isEligibleTokenlessUnconfirmed(
-      row,
-      actor,
-    );
-    if (!token && !allowTokenlessUnconfirmed)
+    assertMayChangeEmail(row, actor);
+    if (!token)
       throw fail(400, "TokenRequired", "Verify the current email first");
     email = await assertEmailAvailable(email, row.did, {
       purpose: "pending",
       allowSameOwnerActiveMigrationReservation: true,
     });
-    const proof = await reserveEmailUpdatePending(actor, row, email, token);
+    const proof = await commitProof(
+      token,
+      "email-old",
+      { did: row.did, email: row.email },
+      () =>
+        authority.reservePendingEmail({
+          did: row.did,
+          email,
+          recovery: false,
+          expiresAt: Date.now() + 600_000,
+        }),
+    );
     const issued = await issue(
       "email-new",
       proof.row,
@@ -192,7 +177,12 @@ export function createAccountSettingsSecurity({
             return { kind: "account-requires-repair" };
         }
       }
-      if (resolution.kind === "single")
+      // A bound `provisioning` account is an unfinished incoming move: its email
+      // was verified at binding and the row stays frozen until activation.
+      if (
+        resolution.kind === "single" &&
+        resolution.account.status !== "provisioning"
+      )
         await authority.syncBoundAccountEmailVerification({
           did: resolution.account.did,
           email,
@@ -222,7 +212,12 @@ export function createAccountSettingsSecurity({
     },
     async requestEmailConfirmation(actor) {
       const row = await principal(actor);
-      const pending = await pendingEmail(row.did);
+      // No token can complete a pending email change while the current address
+      // is unconfirmed, so confirm the address on file instead.
+      const pending =
+        row.emailVerified === false && actor.kind !== "better-auth"
+          ? null
+          : await pendingEmail(row.did);
       return await issue(
         pending ? "email-new" : "email-confirm",
         row,
@@ -234,6 +229,7 @@ export function createAccountSettingsSecurity({
       email = normalizeEmail(email);
       const pending = await pendingEmail(row.did);
       if (pending?.email === email && !pending.recovery) {
+        assertMayChangeEmail(row, actor);
         return commitProof(token, "email-new", { did: row.did, email }, () =>
           changeEmailAuthority(row.did, email),
         );

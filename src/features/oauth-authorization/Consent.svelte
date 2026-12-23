@@ -17,6 +17,7 @@
     Users,
   } from "@lucide/svelte";
   import LearnMore from "../../ui/LearnMore.svelte";
+  import { clientAddress } from "./client-address.js";
   import type {
     Inline,
     PermissionIcon,
@@ -26,7 +27,7 @@
   } from "./permissions.js";
 
   interface ClientDisplay {
-    /** The raw client ID, shown in the technical details. */
+    /** The client ID, printed in full as an address on the page. */
     id: string;
     /** How the application is named on this screen. */
     name: Inline;
@@ -65,6 +66,9 @@
     backAction,
     error = "",
   }: Props = $props();
+
+  // The client ID as the page prints it: parsed, so every part is ASCII.
+  const address = $derived(clientAddress(client.id));
 
   // The row's title as plain words, for an accessible name.
   const plain = (inline: Inline) => inline.map((part) => part.text).join("");
@@ -149,6 +153,10 @@
   </table>
 {/snippet}
 
+{#snippet clientAddressText()}
+  {address.scheme}{#if address.host}<b>{address.host}</b>{/if}{address.rest}
+{/snippet}
+
 {#snippet details(row: PermissionRow, id: string)}
   <div {id} popover class="permission-detail">
     <button
@@ -218,6 +226,10 @@
           ? "wants to uniquely identify you through your account"
           : "wants to access your account"}
       </p>
+      <p class="consent-address">
+        Application address:
+        <code>{@render clientAddressText()}</code>
+      </p>
     </div>
     <button
       type="button"
@@ -238,7 +250,7 @@
       Close
     </button>
     <p>This application identifies itself as:</p>
-    <pre>{client.id}</pre>
+    <pre>{@render clientAddressText()}</pre>
     <p>Your account:</p>
     <pre>{did}</pre>
     {#if scope}

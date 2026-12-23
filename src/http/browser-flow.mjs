@@ -253,9 +253,6 @@ export function createBrowserFlow({
       requestRecordId: current.requestRecordId,
       requestOwner: current.requestOwner,
       clientId: current.clientId,
-      // Read by no page of this release, but by the consent page of the
-      // previous one, which shares the flow table during a cutover.
-      clientName: current.clientName,
       // The client's trust, name, logo and links, and the consent page's
       // context, travel with the request through every replacement.
       ...(current.client ? { client: current.client } : {}),

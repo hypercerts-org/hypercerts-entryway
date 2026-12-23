@@ -7,32 +7,12 @@
  * 2022-2026 Bluesky Social PBC, and Contributors.
  *
  * An application's self-declared name is shown only when the provider trusts
- * it. Any other application is named by what the person can check themselves:
- * the address of its client ID.
+ * it. Any other application is anonymous in the heading, and the consent page
+ * prints its client ID in full next to it (see `client-address.ts`), which is
+ * what the person can check themselves.
  */
 import type { Inline } from "./permissions.js";
-
-const CONVENTIONAL_METADATA_PATH = "/oauth-client-metadata.json";
-
-/**
- * Whether the client ID is the conventional
- * `<origin>/oauth-client-metadata.json`. One host can serve any number of
- * clients, so naming an unconventional one by its host alone would make them
- * indistinguishable.
- */
-export function isConventionalOAuthClientId(clientId: string): boolean {
-  try {
-    const url = new URL(clientId);
-    return (
-      url.protocol === "https:" &&
-      url.pathname === CONVENTIONAL_METADATA_PATH &&
-      !url.port &&
-      !url.search
-    );
-  } catch {
-    return false;
-  }
-}
+import { clientAddress } from "./client-address.js";
 
 export interface ClientIdentity {
   clientId: string;
@@ -41,36 +21,25 @@ export interface ClientIdentity {
   trusted: boolean;
 }
 
-/** The consent screen's name for the application. */
+/**
+ * The consent screen's heading for the application: its declared name when it
+ * is trusted, otherwise "An application", or "An application on your device"
+ * for a loopback client.
+ */
 export function describeClient({
   clientId,
   name,
   trusted,
 }: ClientIdentity): Inline {
-  let url: URL | null;
-  try {
-    url = new URL(clientId);
-  } catch {
-    url = null;
-  }
   const declared = name?.trim();
   if (trusted && declared) return [{ text: declared }];
-  if (url?.protocol === "http:")
-    return [{ text: "An application on your device" }];
-  if (url?.protocol === "https:") {
-    const simplified = isConventionalOAuthClientId(clientId);
-    return [
-      ...(simplified ? [] : [{ text: `${url.protocol}//`, faded: true }]),
-      { text: url.host, bold: true },
-      ...(simplified
-        ? []
-        : [
-            { text: url.pathname, faded: true },
-            { text: url.search, faded: true },
-          ]),
-    ];
-  }
-  return [{ text: clientId }];
+  return [
+    {
+      text: clientAddress(clientId).loopback
+        ? "An application on your device"
+        : "An application",
+    },
+  ];
 }
 
 /**

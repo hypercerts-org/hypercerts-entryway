@@ -56,8 +56,9 @@ export function renderConsentPage({
     handle: account.handle ? `@${account.handle}` : account.did,
     client: {
       id: clientId,
-      // A self-declared name is shown only for a trusted client; any other
-      // is named by its client ID, as the reference UI does.
+      // A self-declared name is shown only for a trusted client; any other is
+      // "An application" (or "An application on your device" for a loopback
+      // client). The page prints the client ID itself as the address.
       name: describeClient({
         clientId,
         name: client?.name,

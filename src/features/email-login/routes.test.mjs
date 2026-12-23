@@ -616,6 +616,7 @@ async function verificationFixture(
   stage,
   {
     inactivePrimary = false,
+    primaryStatus = inactivePrimary ? "deactivated" : "active",
     inactiveSecond = false,
     standalone = false,
     loginHint,
@@ -634,7 +635,7 @@ async function verificationFixture(
     did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
     email: "old@example.test",
     handle: "owner.example.test",
-    status: inactivePrimary ? "deactivated" : "active",
+    status: primaryStatus,
   };
   const secondRow = {
     did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
@@ -737,7 +738,7 @@ async function verificationFixture(
     lastOtpSentAt: Date.now() - 10_000,
     requestUri: standalone ? undefined : "request",
     clientId: "client-id",
-    clientName: "Example Client",
+    client: { trusted: false, name: "Example Client" },
     parameters: {
       redirect_uri: "https://client.example.test/callback",
       scope: "atproto transition:generic",
@@ -1044,12 +1045,12 @@ test("another email starts a new flow while retaining the request and budgets", 
   for (const key of [
     "requestUri",
     "clientId",
-    "clientName",
     "otpRequestCount",
     "lastOtpSentAt",
   ])
     assert.equal(replacement[key], old[key]);
   assert.deepEqual(replacement.parameters, old.parameters);
+  assert.deepEqual(replacement.client, old.client);
   assert.equal(
     new Date(replacement.createdAt).getTime(),
     new Date(old.createdAt).getTime(),
@@ -1587,6 +1588,12 @@ test("an existing unbound account gets a repair page instead of signup", async (
 
   assert.equal(response.statusCode, 409);
   assert.match(response.body, /Account requires repair/);
+  assert.match(response.body, /needs repair before sign-in can continue/);
+  assert.match(
+    response.body,
+    /If your account's email was never confirmed.*<a href="\/recover\/email">Set your account email<\/a>/,
+  );
+  assert.match(response.body, /contact support for help/);
   assert.doesNotMatch(response.body, /Signup form/);
   assert.equal(f.cookies, 0);
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
@@ -1760,6 +1767,25 @@ test("refresh after unbound verification resumes at the signup form without a ne
   assert.equal(f.loginEmailResolutions, 2);
 });
 
+test("a pending account's verified email gets a session and the signup notice, never consent or a remembered device", async (t) => {
+  const f = await verificationFixture(t, "single", {
+    primaryStatus: "provisioning",
+    loginHint: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  });
+  const verified = await f.request("/auth/verify", { otp: "controlled-proof" });
+  const resumed = await f.resume();
+  for (const shown of [verified, resumed]) {
+    assert.equal(shown.statusCode, 200);
+    assert.match(shown.body, /Signup form/);
+    assert.doesNotMatch(shown.body, /action="\/auth\/(?:consent|select)"/);
+  }
+  assert.equal(f.cookies, 1);
+  const flow = await f.db.get("auth-flows", f.flow.id);
+  assert.equal(flow.authEmail, "old@example.test");
+  assert.equal(flow.authDid, undefined);
+  assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
+});
+
 test("a resumed signup resumes as chooser or consent once the mailbox gained a binding", async (t) => {
   const f = await verificationFixture(t, "unbound");
   await f.request("/auth/verify", { otp: "controlled-proof" });
@@ -1836,6 +1862,12 @@ test("a resumed signup still refuses a mailbox whose account needs repair", asyn
   const repair = await f.resume();
   assert.equal(repair.statusCode, 409);
   assert.match(repair.body, /Account requires repair/);
+  assert.match(repair.body, /needs repair before sign-in can continue/);
+  assert.match(
+    repair.body,
+    /If your account's email was never confirmed.*<a href="\/recover\/email">Set your account email<\/a>/,
+  );
+  assert.match(repair.body, /contact support for help/);
   assert.doesNotMatch(repair.body, /Signup form/);
   assert.equal(f.sent, 0);
 });

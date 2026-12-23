@@ -1,3 +1,4 @@
+import { didDocForSession } from "../../plc/session-document.js";
 export function mountEmailLoginXrpc({
   app,
   accounts,
@@ -18,7 +19,7 @@ export function mountEmailLoginXrpc({
           : {}),
         active: a.status === "active",
         ...(a.status === "deactivated" ? { status: "deactivated" } : {}),
-        didDoc: await accounts.plcClient.getDocument(a.did),
+        didDoc: await didDocForSession(accounts.plcClient, a.did),
       });
     } catch (e) {
       next(e);

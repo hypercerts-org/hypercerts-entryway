@@ -12,6 +12,7 @@ import {
   createLoginForms,
   maskEmail,
 } from "../../../dist/src/features/email-login/page.mjs";
+import { consentClientText } from "../../../tests/support/consent-markup.mjs";
 import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
 import { mountEmailLogin } from "../../../dist/src/features/email-login/routes.mjs";
 
@@ -224,6 +225,7 @@ async function fixture(
         client: {
           id: "client-id",
           metadata: { client_name: "Example Client" },
+          isTrusted: client.isTrusted,
         },
         requestUri: "request-uri",
         parameters,
@@ -263,7 +265,6 @@ async function fixture(
   const flow = await flows.newFlow(browser, {
     requestUri: "request-uri",
     clientId: "client-id",
-    clientName: "Example Client",
     // What admission stores from the provider's resolved client.
     client: { trusted: client.isTrusted === true, name: "Example Client" },
     parameters,
@@ -277,6 +278,7 @@ async function fixture(
     priorConsentSkip,
     requiresAcknowledgment,
     getFreshDeviceAccount,
+    consentForm: renderedConsentForm,
   } = createConsent({
     pendingArrival: { isPending: async () => false },
     db,
@@ -381,6 +383,7 @@ async function fixture(
     flows,
     browser,
     stores,
+    renderedConsentForm,
     approved,
     upserts,
     emailCodes,
@@ -1771,3 +1774,26 @@ test("a request whose permissions are too large to show is refused, never shown 
   assert.match(refused.redirectUrl, /state=original-state/);
   assert.equal((await f.db.list("auth-flows")).length, before);
 });
+
+for (const trusted of [false, true]) {
+  test(`consent shows the declared name only for a trusted client (trusted: ${trusted})`, async (t) => {
+    const f = await fixture(t, {
+      realAdmission: true,
+      client: { isConfidential: true, isTrusted: trusted },
+    });
+    await f.startAuthorization();
+    const record = await f.stores.readRequest("request-id");
+    const original = await f.db.get("auth-flows", record.entryFlowId);
+    const replacement = await f.db.transact(() =>
+      f.flows.replaceFlow(original, f.browser),
+    );
+    const { body: html } = await f.renderedConsentForm(replacement, f.browser, {
+      did: hostedFirst.did,
+      handle: "account-1.example.test",
+    });
+    const text = consentClientText(html);
+    assert.match(text, /Application address: client-id/);
+    assert.equal(/^Example Client wants to /.test(text), trusted);
+    assert.equal(html.includes("Example Client"), trusted);
+  });
+}

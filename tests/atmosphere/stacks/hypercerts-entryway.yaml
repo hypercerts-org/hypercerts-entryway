@@ -14,14 +14,14 @@ x-runtime: &runtime
   networks: [atmosinabox]
 services:
   entryway-postgres:
-    image: postgres:16.15-alpine3.24
+    image: postgres:18.7-trixie
     profiles: [database]
     environment:
       POSTGRES_DB: account_authority
       POSTGRES_USER: authority_owner
       POSTGRES_HOST_AUTH_METHOD: trust
     volumes:
-      - entryway-postgres-data:/var/lib/postgresql/data
+      - entryway-postgres-data:/var/lib/postgresql
       - database-profile-backup:/backup
     networks: [atmosinabox]
     healthcheck:

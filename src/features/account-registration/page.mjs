@@ -118,7 +118,7 @@ export function createSignupForm({
     // to "retry" or complete it here.
     if (await createPendingArrivalGuard(accounts.storage).isPending(account))
       return {
-        title: createTitle,
+        title: "Migration in progress",
         body: renderSignup({ ...base, pendingArrival: pendingArrivalMessage })
           .body,
       };

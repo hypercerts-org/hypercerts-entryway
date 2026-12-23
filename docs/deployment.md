@@ -98,7 +98,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `MAIL_SMTP_USER` | yes | no | `resend` | |
 | `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
 | `MAIL_FROM` | yes | no | `Certified <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. A bare address is sent as `Certified`; a display name you set is kept. |
-| `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. |
+| `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. Only trusted clients show their own name on the consent page; others show only their address. |
 | `PRIVATE_NETWORK_CLIENT_METADATA_URL` | no | no | leave unset | One client metadata document that may resolve to a private address. Unset for public clients. Must be `https` with path `/oauth-client-metadata.json`. Does not make the client trusted. |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | `1000`–`600000`; `2 × interval + timeout < 45000`. |
 | `PDS_HEALTH_TIMEOUT_MS` | no | no | `3000` | `100`–`10000`. |
@@ -141,7 +141,7 @@ CREATE ROLE entryway LOGIN PASSWORD '<password>';
 CREATE DATABASE entryway OWNER entryway;
 ```
 
-For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. CI runs the database contracts on PostgreSQL 16 and 18; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
+For a self-managed remote server, append `?sslmode=verify-full` to `DATABASE_URL`. When using a private CA, also append `&sslrootcert=<path-to-CA-bundle>` inside the container. CI runs the database contracts on PostgreSQL 18; Railway's `${{Postgres.DATABASE_URL}}` needs neither parameter.
 
 **Schema upgrades.** Startup runs native Drizzle migrations automatically and keeps existing data intact. Releases with schema migrations are a forward cutover: once a new node advances `schema_identity`, older nodes return HTTP 503 on `/_readyz` and stop admitting requests, so take a pre-deploy database backup if you need to roll back. If a database schema is unrecognized, diverged, or newer than the running release, startup stops with `SchemaConflict` without changing application data (it still creates the small `schema_identity_cutover` bookkeeping table); see [When a deploy fails with `SchemaConflict`](#when-a-deploy-fails-with-schemaconflict). For the multi-node procedure, see [Upgrade several nodes](#upgrade-several-nodes).
 
@@ -154,7 +154,7 @@ umask 077
 docker network create entryway
 docker run -d --name entryway-postgres --network entryway \
   -e POSTGRES_USER=entryway -e POSTGRES_PASSWORD=entryway -e POSTGRES_DB=entryway \
-  postgres:16.15-alpine3.24
+  postgres:18.7-trixie
 until docker exec entryway-postgres pg_isready -h 127.0.0.1 --user entryway --dbname entryway; do sleep 1; done
 { cat entryway.env; cat <<'EOF'
 OAUTH_ISSUER_URL=https://entryway.localhost
@@ -523,7 +523,7 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 
 - **A node restarted in place (the same container) behind the shipped ingress fails no request while another node is ready.** It answers `/_readyz` with 503 `draining` as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. See [What clients see](#what-clients-see) for the other faults.
 - **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
-- **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`.
+- **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`. That return works for 24 hours after the request expired.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
 
 ## Sign-in settings after upgrading
@@ -655,7 +655,7 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts.
-- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname`, the optional `platform` and `fingerprint`; the log line is how to read the configuration of a node the ingress has withdrawn) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `registry.keyring.unavailable`, `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). Correlate requests by `x-request-id` (which equals `operationId`):
+- **Structured JSON logs.** `entryway.started` (with `issuer`, `instanceId`, `deploymentMode`, `databaseBackend`, `hostname`, the optional `platform` and `fingerprint`; the log line is how to read the configuration of a node the ingress has withdrawn) and `entryway.stopped` (with `outcome`, `instanceId`, `hostname` and the optional `platform`) write to stdout; `registry.keyring.unavailable`, `worker.failed`, `request.failed`, `pds-health.sample.failed`, `login-hint.lookup-failed`, `session.did-doc-omitted`, and `entryway.stop.failed` write to stderr. `railway logs --json` flattens the JSON line to top-level fields (`.event`, `.code`, `.outcome`, `.operationId`). `session.did-doc-omitted` carries the directory's HTTP `status`, or 500 when it did not answer. Correlate requests by `x-request-id` (which equals `operationId`):
 
   ```sh
   railway logs --service entryway --lines 200 --json
@@ -740,7 +740,7 @@ Run these checks once after the first deployment:
      ```
 
      Confirm `X-Forwarded-For` still reports your public address and never `198.51.100.7` or `198.51.100.8`.
-   - If the probe reports an edge or CGNAT address (such as `100.64.0.x` on Railway), the platform proxy sits outside Caddy's `private_ranges` and all clients share that proxy's per-IP request budgets until trusted:
+   - If the probe reports an edge or CGNAT address (such as `100.64.0.x` on Railway), the platform proxy sits outside Caddy's `private_ranges` and all clients share that proxy's per-IP request budgets (including the 50 sign-in starts per 5 minutes of each public app) until trusted:
      - **On Railway:** both proxy hops rotate across addresses (so a `/32` fails) and Railway publishes no proxy CIDR list. Set `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` on `ingress-probe` and repeat the preceding three probes across several requests:
 
        ```sh

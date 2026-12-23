@@ -2027,6 +2027,27 @@ main[data-layout="settings"] > .hc-lockup {
     color: var(--muted-foreground, var(--muted));
     overflow-wrap: anywhere;
   }
+  /* The application's full client ID, host emphasized, wrapping at any width. */
+  main.container .consent-address {
+    margin: 4px 0 0;
+    font-size: 13px;
+    line-height: 1.375;
+    color: var(--muted-foreground, var(--muted));
+    overflow-wrap: anywhere;
+  }
+  .consent-address code {
+    display: block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .consent-address code b {
+    font-weight: 700;
+    color: var(--text);
+  }
+  .permission-detail pre b {
+    font-weight: 700;
+  }
   main.container .permission-warning {
     display: flex;
     align-items: flex-start;

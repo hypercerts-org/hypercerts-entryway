@@ -2,6 +2,7 @@ import { cidForCbor } from "@atproto/common";
 import * as plc from "@did-plc/lib";
 import {
   validateAuditObservation,
+  readAuditedCustodyObservation,
   readCustodyObservation,
 } from "./observations.js";
 
@@ -29,7 +30,44 @@ export async function observeIncomingHandoff(
   };
 }
 import { PlcError } from "./errors.js";
-import { sameSignedOperation, validateUnsignedOperation } from "./policy.js";
+import {
+  canDisplace,
+  sameSignedOperation,
+  validateUnsignedOperation,
+} from "./policy.js";
+
+/** Whether the directory can never accept this handoff: it is absent from the
+ * whole audit log, nullified entries included, and the operation that now
+ * follows its predecessor was signed by a key of equal or higher priority. PLC's
+ * 72-hour recovery window is deliberately ignored, as for staged moves. */
+export async function isHandoffSuperseded(
+  client: plc.Client,
+  did: string,
+  handoff: { cid: string; operation: unknown },
+) {
+  const { observation, signedOperations } = await readAuditedCustodyObservation(
+    client,
+    did,
+  );
+  if (signedOperations.has(handoff.cid)) return false;
+  const operation = plc.def.compatibleOp.parse(handoff.operation);
+  const { chain } = observation.snapshot;
+  const index = operation.prev === null ? -1 : chain.indexOf(operation.prev);
+  const predecessor = signedOperations.get(operation.prev ?? "");
+  const next = signedOperations.get(chain[index + 1] ?? "");
+  if (
+    index === -1 ||
+    !predecessor ||
+    !next ||
+    predecessor.type === "plc_tombstone"
+  )
+    return false;
+  return !(await canDisplace(
+    plc.normalizeOp(predecessor).rotationKeys,
+    operation,
+    next,
+  ));
+}
 
 /** For incoming-migration orchestration: retain the signed predecessor, not the
  * unsigned custody projection. History establishes identity state, not ownership. */

@@ -188,9 +188,9 @@ export const forkSurface = deepFreeze({
         at(
           "entryway",
           "src/features/oauth-authorization/authorization-routes.mjs",
-          705,
+          701,
         ),
-        at("entryway", "src/features/oauth-authorization/Consent.svelte", 204),
+        at("entryway", "src/features/oauth-authorization/Consent.svelte", 212),
       ],
     },
     {
@@ -529,7 +529,7 @@ export const forkSurface = deepFreeze({
           at(
             "entryway",
             "src/features/oauth-authorization/Consent.svelte",
-            204,
+            212,
           ),
         ],
       },
@@ -539,16 +539,20 @@ export const forkSurface = deepFreeze({
           at(
             "entryway",
             "src/features/oauth-authorization/Consent.svelte",
-            207,
+            215,
           ),
         ],
       },
-      // The fork is not a trusted client, so consent names it by the host of
-      // its client ID and never by the name it declares.
-      clientName: {
-        text: "moover.atmosbox.internal",
+      // The fork is not a trusted client, so consent never names it; it
+      // prints the client ID in full as the application's address.
+      clientAddress: {
+        selector: ".consent-address code",
         provenance: [
-          at("entryway", "src/features/oauth-authorization/client-name.ts", 64),
+          at(
+            "entryway",
+            "src/features/oauth-authorization/Consent.svelte",
+            231,
+          ),
         ],
       },
       // Required because the fork asks for full control of the identity.
@@ -558,7 +562,7 @@ export const forkSurface = deepFreeze({
           at(
             "entryway",
             "src/features/oauth-authorization/Consent.svelte",
-            351,
+            363,
           ),
         ],
       },
@@ -569,7 +573,7 @@ export const forkSurface = deepFreeze({
           at(
             "entryway",
             "src/features/oauth-authorization/Consent.svelte",
-            "378-386",
+            "390-398",
           ),
         ],
       },

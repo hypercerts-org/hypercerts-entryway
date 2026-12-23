@@ -139,3 +139,4 @@
     "The code expires after ten minutes. If it does not arrive, check your spam folder or request a new one.",
   ]}
 />
+<a href="/recover" class="recovery-link">Can't sign in?</a>

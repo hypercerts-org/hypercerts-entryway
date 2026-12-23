@@ -3,37 +3,58 @@ import { cidForCbor } from "@atproto/common";
 import { PlcError } from "./errors.js";
 import type { CustodyObservation } from "./types.js";
 
-export class CustodyPlcClient extends plc.Client {
-  override async getAuditableLog(did: string): Promise<plc.ExportedOp[]> {
-    let response: Response;
-    let data: unknown;
+const AUDIT_TIMEOUT_MS = 15_000;
+/** The stock PDS's default deadline for the same read. */
+const DOCUMENT_TIMEOUT_MS = 3_000;
+
+/** The library sets no deadline, so a silent directory would hold its caller. */
+async function readDirectory(url: string, timeoutMs: number): Promise<unknown> {
+  let response: Response;
+  let data: unknown;
+  try {
+    response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const body = await response.text();
     try {
-      response = await fetch(
-        `${this.url}/${encodeURIComponent(did)}/log/audit`,
-        {
-          signal: AbortSignal.timeout(15_000),
-        },
-      );
-      const body = await response.text();
-      try {
-        data = JSON.parse(body);
-      } catch {
-        data = body;
-      }
-    } catch (error) {
-      throw new plc.PlcClientError(
-        500,
-        undefined,
-        error instanceof Error ? error.message : "Directory request failed",
-      );
+      data = JSON.parse(body);
+    } catch {
+      data = body;
     }
-    if (!response.ok)
+  } catch (error) {
+    throw new plc.PlcClientError(
+      500,
+      undefined,
+      error instanceof Error ? error.message : "Directory request failed",
+    );
+  }
+  if (!response.ok)
+    throw new plc.PlcClientError(
+      response.status,
+      data,
+      `Request failed with status code ${response.status}`,
+    );
+  return data;
+}
+
+export class CustodyPlcClient extends plc.Client {
+  override async getDocument(did: string): Promise<plc.DidDocument> {
+    const data = await readDirectory(
+      `${this.url}/${encodeURIComponent(did)}`,
+      DOCUMENT_TIMEOUT_MS,
+    );
+    if (typeof data !== "object" || data === null || Array.isArray(data))
       throw new plc.PlcClientError(
-        response.status,
-        data,
-        `Request failed with status code ${response.status}`,
+        502,
+        undefined,
+        "Directory returned invalid DID document",
       );
-    return data as plc.ExportedOp[];
+    return data as plc.DidDocument;
+  }
+
+  override async getAuditableLog(did: string): Promise<plc.ExportedOp[]> {
+    return (await readDirectory(
+      `${this.url}/${encodeURIComponent(did)}/log/audit`,
+      AUDIT_TIMEOUT_MS,
+    )) as plc.ExportedOp[];
   }
 }
 
@@ -161,6 +182,25 @@ export async function validateAuditObservation(
   return observation;
 }
 
+/** True when the directory did not answer usefully: 408, 429, 5xx, a timeout or a connection failure. */
+export function isDirectoryOutage(error: unknown): boolean {
+  const failure = error as {
+    status?: unknown;
+    name?: unknown;
+    cause?: { code?: unknown };
+  };
+  return typeof failure?.status === "number"
+    ? failure.status === 408 || failure.status === 429 || failure.status >= 500
+    : ["TimeoutError", "AbortError"].includes(String(failure?.name)) ||
+        [
+          "ECONNRESET",
+          "ECONNREFUSED",
+          "ETIMEDOUT",
+          "EAI_AGAIN",
+          "ENETUNREACH",
+        ].includes(String(failure?.cause?.code));
+}
+
 async function fetchAuditableLog(
   client: plc.Client,
   did: string,
@@ -168,25 +208,7 @@ async function fetchAuditableLog(
   try {
     return await client.getAuditableLog(did);
   } catch (error) {
-    const failure = error as {
-      status?: unknown;
-      name?: unknown;
-      cause?: { code?: unknown };
-    };
-    const transient =
-      typeof failure?.status === "number"
-        ? failure.status === 408 ||
-          failure.status === 429 ||
-          failure.status >= 500
-        : ["TimeoutError", "AbortError"].includes(String(failure?.name)) ||
-          [
-            "ECONNRESET",
-            "ECONNREFUSED",
-            "ETIMEDOUT",
-            "EAI_AGAIN",
-            "ENETUNREACH",
-          ].includes(String(failure?.cause?.code));
-    if (transient)
+    if (isDirectoryOutage(error))
       throw new PlcError(
         "CustodyEvidenceUnavailable",
         "Directory evidence is temporarily unavailable",

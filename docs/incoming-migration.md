@@ -208,7 +208,7 @@ Entryway-Arrival-Code: <arrival code>
 Content-Type: application/json
 ```
 
-The request body must be exactly `{"operation": <signed PLC operation object>}` (an object, not an encoded string). Entryway validates the arrival code, source service JWT, operation signature, saved predecessor, source facts, and ordered custody before taking any ownership lease or DID claim.
+The request body must be exactly `{"operation": <signed PLC operation object>}` (an object, not an encoded string). Entryway validates the arrival code, source service JWT, operation signature, saved predecessor, source facts, and ordered custody before taking any ownership lease or DID claim. It then reads the DID's live PLC head, also before any claim and outside any transaction. A head that is no longer the saved predecessor, and is not this handoff, means the source changed the identity after preparation: the handoff is refused and nothing is claimed. A replay of an already admitted handoff skips this check.
 
 In one database transaction, Entryway claims `arrival:<did>`, acquires the shared active-transfer claim, records the replay binding, signed operation, CID, and `arrival-claimed` checkpoint, and then dispatches the signed operation to the PLC directory. If the database transaction fails, everything rolls back and the DID stays unclaimed. Once committed, failures during dispatch keep the arrival pending for retry or reconciliation.
 
@@ -218,7 +218,12 @@ Handoff admission refuses:
 - An existing shared active-transfer claim for the DID (`OperationConflict`, 409).
 - A handle or email taken since preparation (`HandleNotAvailable` or `EmailNotAvailable`, 409).
 - A DID that became hosted or bound (`IdentityConflict`, 409).
+- A source PLC head that changed since preparation (`IdentityConflict`, 409). Nothing is claimed, so the user prepares the arrival again.
+
+If the directory cannot be read during the check, nothing is claimed; repeat the same request.
 - A superseded, cancelled, unknown, or expired arrival code (`ArrivalExpired`, 409).
+
+If the source changes the DID between this check and the submission, Entryway releases the claim and answers `IdentityConflict` once the directory proves it can never accept the handoff. The same release applies to an arrival already held this way, when its owner chooses **Resume saved steps** or the tool repeats the exact handoff. See [Uncertain writes and operator recovery](#uncertain-writes-and-operator-recovery).
 
 Destination creation becomes eligible only after Entryway observes the exact signed handoff as canonical in the PLC directory. An exact already-applied handoff reconciles on retry; a changed body or PLC head never silently replaces the accepted operation.
 
@@ -257,14 +262,14 @@ A stock destination without entryway migration support publishes a PLC move at c
 
 On the default path, Entryway observes the destination via administrator `com.atproto.admin.getAccountInfo` (only authenticated `NotFound` means absent) and pauses it via `com.atproto.admin.updateSubjectStatus` (`repoRef` with `deactivated: {applied: true}`). Once provisioning and deactivation are observed, Entryway atomically commits the local `provisioning` account, saved-user binding, email authority, placement, invitation completion, and migration-pending checkpoint.
 
-Entryway then returns tracked legacy credentials (`did`, `handle`, `email`, `emailConfirmed`, `didDoc`, `accessJwt`, `refreshJwt`, `active: false`, `status: "deactivated"`). The access token is an `at+jwt` with audience equal to the destination PDS DID and scope `com.atproto.access`; the refresh token is a `refresh+jwt` with audience equal to Entryway's service DID and scope `com.atproto.refresh`.
+Entryway then returns tracked legacy credentials (`did`, `handle`, `email`, `emailConfirmed`, `didDoc` (omitted while the directory cannot be read), `accessJwt`, `refreshJwt`, `active: false`, `status: "deactivated"`). The access token is an `at+jwt` with audience equal to the destination PDS DID and scope `com.atproto.access`; the refresh token is a `refresh+jwt` with audience equal to Entryway's service DID and scope `com.atproto.refresh`.
 
 Credential lifecycle rules:
 
 - First-family issuance runs once per bound arrival; repeating `createAccount` after issuance returns `OperationConflict` (409).
 - Issuance and recovery require observed provisioning, observed deactivation, the saved-user binding, a matching `provisioning` account on the registry host, and no unresolved external attempts.
 - Refresh requires the same bound unfinished state under the ownership fence, remains allowed while an external attempt is unresolved, and invalidates the family on refresh replay.
-- Ordinary sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. On the default path, that family becomes an ordinary session after activation; on the staged path, activation revokes the tracked migration families so clients must sign in for a new session.
+- Ordinary XRPC sign-in, access verification, and refresh refuse `provisioning` accounts with `AccountUnavailable` without revoking the tracked family. On the default path, that family becomes an ordinary session after activation; on the staged path, activation revokes the tracked migration families so clients must sign in for a new session.
 
 ### Repository and blob transfer
 
@@ -365,6 +370,7 @@ While an arrival is pending:
 - Status, handle, account-deletion, and PLC-change operations return 409 `MigrationPending`.
 - Ordinary XRPC authentication, login, and refresh refuse the `provisioning` account with `AccountUnavailable` without revoking tracked migration families.
 - `/.well-known/atproto-did` returns 404 until activation.
+- Browser email-code sign-in succeeds, at `/login` and during OAuth authorization. It creates a session and shows the pending notice with a link to `/incoming`; it offers no consent and issues no authorization code. That session cannot open account settings.
 - Account console, signup, and OAuth consent pages render a pending-migration notice instead of ordinary settings or reactivation controls.
 
 ## Recovery, cancellation, and known limits
@@ -386,6 +392,7 @@ A lost response during key reservation, PLC publication, destination creation, d
 - Only the active worker holding the current lease and fence may retry a `replay-safe` key reservation after re-reading the attempt and confirming no other dispatch is in flight.
 - A destination key that differs from the saved one, whether returned by a retried reservation or read again from a staged destination, records `saved-key-differs` and blocks later steps with `OperationRecoveryRequired`.
 - A staged creation whose receipt has settled needs no recovery: a retry reads the installed key again and never sends a second creation.
+- A default-path handoff the source has since overtaken is released without operator approval when the directory can never accept it: the handoff is absent from the whole audit log, nullified entries included, and the operation that now follows its predecessor was signed by a key of equal or higher priority (PLC's 72-hour recovery window is ignored, as for staged moves). One transaction closes the open handoff receipt as superseded, cancels the arrival and releases the DID, handle, email, destination reservation and pending operation, and the request answers `IdentityConflict` (409). A handoff that is in the log, or that was signed by a higher-priority key than the operation that replaced it, stays pending and is not released. Operator recovery (`observe` or `retry-if-safe`) refuses a diverged head, so such an arrival stays held; see [Known defects and limitations](#known-defects-and-limitations). The release reads the handoff receipt first and never releases on a settled receipt or one for another directory or intent.
 - Every other uncertain external write requires operator inspection via `POST /_operations/status` with resource `arrival:<did>` and explicit approval via `POST /_operations/recovery` (`observe` or `retry-if-safe`) after isolating the old dispatcher and draining upstream work (see [Supported operator recovery](shared-operations.md#supported-operator-recovery)).
 - Only acknowledged-but-unobserved `incoming-activation` and `incoming-cutover` receipts accept recovery approval (`observe` or `retry-if-safe`; for `incoming-activation`, `observe` completes if observed active and `retry-if-safe` resends only if observed paused; for `incoming-cutover`, see [Supported operator recovery](shared-operations.md#supported-operator-recovery)). Every other acknowledged receipt is final.
 
@@ -406,14 +413,13 @@ Recovery logs and status responses retain only public custody evidence and safe 
 
 Cancellation (`POST /incoming/cancel`) is safe only while an arrival is unclaimed, because no PDS reservation or PLC submission exists yet. Cancelling deletes the preparation row, so a repeated cancel returns `AccountNotFound` (404).
 
-Once an arrival is claimed — at handoff admission on the default path, or at `createAccount` admission on the staged path — cancellation always returns `OperationRecoveryRequired` (409) without reading remote services. Claimed arrivals never auto-expire or auto-delete; they finish by completion or operator recovery. Deleting local state never reverses published PLC operations.
+Once an arrival is claimed — at handoff admission on the default path, or at `createAccount` admission on the staged path — cancellation always returns `OperationRecoveryRequired` (409) without reading remote services. A handoff refused for a changed source head never claims the arrival, so it can be cancelled or prepared again. Claimed arrivals never auto-expire or auto-delete; they finish by completion or operator recovery, except a superseded handoff, which is released as described under [Uncertain writes and operator recovery](#uncertain-writes-and-operator-recovery), and the held arrivals described under [Known defects and limitations](#known-defects-and-limitations). Deleting local state never reverses published PLC operations.
 
 ### Known defects and limitations
 
 The following defects and limits apply to the current implementation:
 
-- **Browser email sign-in for a pending account returns 404.** At `/login` and during OAuth authorization, `/auth/verify` currently returns 404 "Account not found" without committing a session because `assertLoginEmail` (`src/features/account-settings/security.mjs`) calls `syncBoundAccountEmailVerification`, whose lookup excludes `provisioning` accounts. As a result, the OAuth consent pending page is not yet reached live after fresh email-code sign-in.
-- **Superseded non-staged handoff holds the claim.** On the default path, if the source PLC head advances after preparation, a handoff signed on the old predecessor passes validation and commits the arrival claim and dispatch marker before `src/features/external-migration/submit-handoff.ts` checks head divergence. Entryway returns 409 `OperationRecoveryRequired` without publishing, but the DID, handle, and email remain held with no operator release path and no unresolved-request banner on `/incoming` (the source retains full DID control).
+- **A handoff the source overtook can stay held.** If the head moved after the handoff was sent or could be sent, and the directory has not proved it can never accept the handoff, the arrival stays claimed: the handoff is in the audit log (a published handoff whose reply was lost, or one later nullified), a higher-priority key signed it, or its predecessor was itself nullified. The DID, handle and email stay held, and cancel, a new preparation and operator recovery (`observe` or `retry-if-safe`) all refuse it. Operator recovery still works while the head has not moved or is the handoff itself.
 - **Abandoned published handoff retains Entryway's rotation key.** If a default-path handoff publishes and destination creation never occurs, Entryway's rotation key stays appended after the source's keys on the DID. Until automated removal exists, the user removes it through the source PDS via `requestPlcOperationSignature` and `signPlcOperation`.
 - **Recovered access tokens remain valid on the PDS until expiry.** Credential recovery revokes Entryway refresh families immediately, but stateless access JWTs already issued continue working against the stock PDS until their 5-minute expiry.
 - **Qualification scope.** Repository acceptance tests cover the full public journey and failure suite using Entryway's public-endpoint client on single-node sandboxes; two-node PostgreSQL testing is manual rather than a CI gate, and no unmodified third-party migration tool has been qualified yet.

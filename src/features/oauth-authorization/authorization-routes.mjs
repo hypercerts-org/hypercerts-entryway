@@ -486,10 +486,6 @@ export function mountAuthorizationRoutes({
               requestOwner: owner,
               initialEntry: true,
               clientId: result.client.id,
-              // No page of this release reads it. The previous release, which
-              // shares the flow table during a cutover, names the application on
-              // its consent page from it.
-              clientName: result.client.metadata.client_name,
               client: consentClient(result.client),
               consentContext,
               branding,

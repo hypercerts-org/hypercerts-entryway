@@ -67,7 +67,8 @@
   <p class="muted">
     Whitelisted OAuth clients are trusted by Entryway's OAuth provider in
     addition to any clients configured via <code>OAUTH_TRUSTED_CLIENTS</code>.
-    Provide the exact normalized HTTPS client metadata URL.
+    Provide the exact normalized HTTPS client metadata URL. The consent page
+    shows a trusted client's own name; other clients show only their address.
   </p>
 
   <form method="post" action="/admin/clients/add" class="admin-form">

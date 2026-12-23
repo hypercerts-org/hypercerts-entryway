@@ -16,6 +16,7 @@ import {
 } from "../accounts/app-password-rules.js";
 import { importJWK, jwtVerify, SignJWT } from "jose";
 import { HttpError } from "../http/http-error.mjs";
+import { didDocForSession } from "../plc/session-document.js";
 import {
   invalidateLegacyFamilies,
   invalidateLegacyFamily,
@@ -312,6 +313,14 @@ export async function createLegacy({
     );
     return index === -1 ? null : importedApps[index].value;
   };
+  const findAppPassword = async (did, password) => {
+    const appPassword = canonicalAppPassword(password);
+    const hmacApp =
+      did && appPassword
+        ? await get("apps", appDigest(did, appPassword))
+        : null;
+    return hmacApp ?? (await findImportedAppPassword(did, password));
+  };
   const verifyPassword = async (did, password) => {
     await countAttempt(did);
     const row = await accounts.get(did);
@@ -325,7 +334,13 @@ export async function createLegacy({
     const rows = await accounts.storage.listByEmail(email);
     return rows.length === 1 ? rows[0] : null;
   };
-  const authenticate = async (input, password, options = {}) => {
+  // `mainPasswordOnly` leaves app passwords out for every account alike, so the
+  // work still does not depend on the account.
+  const authenticate = async (
+    input,
+    password,
+    { mainPasswordOnly = false, ...options } = {},
+  ) => {
     const normalized =
       typeof input === "string" ? input.trim().toLowerCase() : "";
     if (!normalized || normalized.length > 320) throw denied();
@@ -342,12 +357,7 @@ export async function createLegacy({
     await countAttempt(attemptKey);
     const credential = did ? await get("passwords", did) : null;
     const mainPassword = await passwordMatches(did, password, credential);
-    const appPassword = canonicalAppPassword(password);
-    const hmacApp =
-      did && appPassword
-        ? await get("apps", appDigest(did, appPassword))
-        : null;
-    const app = hmacApp ?? (await findImportedAppPassword(did, password));
+    const app = mainPasswordOnly ? null : await findAppPassword(did, password);
     if (!mainPassword && !app) throw denied();
     // Like the stock PDS, a taken-down account signs in with its main password only.
     if (!mainPassword && isTakenDown(initialAccount)) throw denied();
@@ -390,7 +400,7 @@ export async function createLegacy({
     handle: account.handle,
     email: account.email,
     emailConfirmed: account.emailVerified !== false,
-    didDoc: await accounts.plcClient.getDocument(account.did),
+    didDoc: await didDocForSession(accounts.plcClient, account.did),
     active: account.status === "active" && !isTakenDown(account),
     ...(isTakenDown(account)
       ? { status: "takendown" }
@@ -430,6 +440,10 @@ export async function createLegacy({
     ]);
     return { accessJwt, refreshJwt };
   };
+  /** Refuses when the password changed after it was verified. */
+  const assertPasswordCurrent = async (did, revision) => {
+    if ((await get("passwords", did))?.revision !== revision) throw denied();
+  };
   const issueSession = async (
     authenticated,
     { allowTakendown = false } = {},
@@ -462,12 +476,8 @@ export async function createLegacy({
     ]);
     await transaction(async () => {
       await currentAccount(family);
-      if (
-        authenticated.passwordRevision &&
-        (await get("passwords", family.did))?.revision !==
-          authenticated.passwordRevision
-      )
-        throw denied();
+      if (authenticated.passwordRevision)
+        await assertPasswordCurrent(family.did, authenticated.passwordRevision);
       await set("sessions", family.id, family);
       await set("refresh", family.currentJti, {
         familyId: family.id,
@@ -917,6 +927,7 @@ export async function createLegacy({
     hasPassword,
     verifyPassword,
     authenticate,
+    assertPasswordCurrent,
     createSession,
     createAccountSession,
     refreshSession,

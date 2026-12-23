@@ -7,7 +7,7 @@
 # The data directory is tmpfs and the server skips fsync: the contracts only
 # need a correct database for the length of one run. Nothing the profile checks
 # for backup or restore realism runs here; see `database-profile`.
-local_postgres_image=postgres:16.15-alpine3.24
+local_postgres_image=postgres:18.7-trixie
 
 # local_postgres_start <container> <listen_addresses> [docker run option...]
 # Starts the container detached. Extra options place it: a volume and an empty
@@ -16,7 +16,7 @@ local_postgres_start() {
   local container=$1 listen_addresses=$2
   shift 2
   docker --context "$DOCKER_CONTEXT" run --detach --name "$container" "$@" \
-    --tmpfs /var/lib/postgresql/data:rw \
+    --tmpfs /var/lib/postgresql:rw \
     --env POSTGRES_DB=account_authority \
     --env POSTGRES_USER=authority_owner \
     --env POSTGRES_HOST_AUTH_METHOD=trust \

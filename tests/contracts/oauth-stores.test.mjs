@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
+import { createOAuthExpiry } from "../../dist/src/database/drizzle/oauth-state-rows.js";
 
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-oauth-store-"));
@@ -44,6 +45,7 @@ async function fixture(t) {
   };
   const config = {};
   const fixture = {
+    path,
     row,
     rows,
     db,
@@ -909,4 +911,127 @@ test("a taken-down account has no usable OAuth state and its tokens stop resolvi
   // Reversing the takedown lets the same token resolve again.
   delete f.row.takedownRef;
   assert.ok(await f.store.readToken("token-1"));
+});
+
+test("a code is found without listing requests, and only its own request is consumed", async (t) => {
+  const f = await fixture(t);
+  const hostile = [
+    '"code":"wanted"',
+    // PostgreSQL refuses these as jsonb, so they must never be cast.
+    "\u0000 \ud800",
+  ];
+  for (const [index, state] of hostile.entries())
+    await pendingRequest(f, `other-${index}`, {
+      code: `other-${index}`,
+      did: f.row.did,
+      parameters: { state, redirect_uri: "https://client.example/cb" },
+    });
+  await pendingRequest(f, "wanted", { code: "wanted", did: f.row.did });
+
+  const list = f.db.list;
+  let enumerations = 0;
+  f.db.list = async (...args) => {
+    enumerations++;
+    return await list(...args);
+  };
+  const consumed = await f.store.consumeRequestCode("wanted");
+  assert.equal(consumed.requestId, "wanted");
+  assert.equal(await f.store.consumeRequestCode("unknown"), null);
+  assert.equal(enumerations, 0);
+  assert.equal(await f.store.readRequest("wanted"), null);
+  assert.ok(await f.store.readRequest("other-0"));
+  assert.ok(await f.store.readRequest("other-1"));
+});
+
+const ago = (ms) => new Date(Date.now() - ms);
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+test("clean-up removes only rows past their retention, whatever their text", async (t) => {
+  const f = await fixture(t);
+  await pendingRequest(f, "live", {
+    expiresAt: new Date(Date.now() + MINUTE),
+    parameters: {
+      state: '"expiresAt":{"$date":"2000-01-01T00:00:00.000Z"}',
+      redirect_uri: "https://client.example/cb",
+    },
+  });
+  await pendingRequest(f, "unopened-9m", { expiresAt: ago(9 * MINUTE) });
+  await pendingRequest(f, "unopened-11m", {
+    expiresAt: ago(11 * MINUTE),
+    parameters: {
+      state: '\u0000 \ud800 "deviceId":"x"',
+      redirect_uri: "https://client.example/cb",
+    },
+  });
+  await pendingRequest(f, "opened-23h", {
+    deviceId: "browser",
+    expiresAt: ago(23 * HOUR),
+  });
+  await pendingRequest(f, "opened-25h", {
+    deviceId: "browser",
+    expiresAt: ago(25 * HOUR),
+  });
+  await f.db.set("oauth:requests", "entry-only", {
+    clientId: "https://client.example/metadata",
+    deviceId: null,
+    entryDevice: "browser",
+    did: null,
+    code: null,
+    parameters: { redirect_uri: "https://client.example/cb" },
+    expiresAt: ago(11 * MINUTE),
+  });
+  await f.store.unique("dpop", "live", 60_000);
+  await f.db.set("oauth:replay", "dpop/lapsed", Date.now() - 11 * MINUTE);
+  await f.db.set("oauth:replay", "dpop/recent", Date.now() - 9 * MINUTE);
+  for (const [id, age] of [
+    ["now", 0],
+    ["23h", 23 * HOUR],
+    ["25h", 25 * HOUR],
+  ])
+    await f.db.set("auth-flows", id, { id, createdAt: ago(age) });
+
+  await createOAuthExpiry(f.db)();
+
+  for (const id of ["live", "unopened-9m", "opened-23h", "entry-only"])
+    assert.ok(await f.store.readRequest(id), `${id} is kept`);
+  for (const id of ["unopened-11m", "opened-25h"])
+    assert.equal(await f.store.readRequest(id), null, `${id} is gone`);
+  assert.equal(await f.store.unique("dpop", "live", 60_000), false);
+  assert.ok(await f.db.get("oauth:replay", "dpop/recent"));
+  assert.equal(await f.db.get("oauth:replay", "dpop/lapsed"), null);
+  assert.ok(await f.db.get("auth-flows", "now"));
+  assert.ok(await f.db.get("auth-flows", "23h"));
+  assert.equal(await f.db.get("auth-flows", "25h"), null);
+  // The sign-in a browser opened can still return its user to the app.
+  await assert.rejects(
+    admitTo(f, "opened-23h", "browser", () => {
+      throw new Error("expired request reran authorization");
+    }),
+    (error) => {
+      assert.equal(error.error, "access_denied");
+      assert.equal(error.parameters.state, "state-opened-23h");
+      return true;
+    },
+  );
+});
+
+test("two cleaners work off a backlog without failing or touching live rows", async (t) => {
+  const f = await fixture(t);
+  await f.db.setMany(
+    "oauth:replay",
+    Array.from({ length: 1200 }, (_, index) => ({
+      key: `dpop/old-${index}`,
+      value: Date.now() - HOUR,
+    })),
+  );
+  await f.db.set("oauth:replay", "dpop/live", Date.now() + HOUR);
+  const second =
+    f.db.backend === "postgresql"
+      ? await openDatabase(await testDatabaseConfiguration(f.path))
+      : f.db;
+  if (second !== f.db) t.after(() => second.close());
+  await Promise.all([createOAuthExpiry(f.db)(), createOAuthExpiry(second)()]);
+  assert.equal((await f.db.list("oauth:replay")).length, 1);
+  assert.ok(await f.db.get("oauth:replay", "dpop/live"));
 });

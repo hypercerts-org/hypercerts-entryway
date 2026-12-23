@@ -379,16 +379,9 @@ test("the UI contract names the two controls that are never pressed, and no driv
       issuer.sendCode.name,
       issuer.verifyCode.name,
       issuer.allowAccess.name,
-      issuer.clientName.text,
       wizard.reviewHeading.name,
     ],
-    [
-      "Continue",
-      "Verify",
-      "Authorize",
-      "moover.atmosbox.internal",
-      "Sign the papers",
-    ],
+    ["Continue", "Verify", "Authorize", "Sign the papers"],
   );
 });
 

@@ -17,7 +17,6 @@ import {
 import {
   describeClient,
   httpsUrl,
-  isConventionalOAuthClientId,
   signInClient,
 } from "../../../dist/src/features/oauth-authorization/client-name.js";
 
@@ -566,30 +565,26 @@ test("an application is named by its declared name only when trusted", () => {
   const id = "https://certified.app/.well-known/oauth-client-metadata.json";
   assert.deepEqual(
     describeClient({ clientId: id, name: "Evil", trusted: false }),
-    [
-      { text: "https://", faded: true },
-      { text: "certified.app", bold: true },
-      { text: "/.well-known/oauth-client-metadata.json", faded: true },
-      { text: "", faded: true },
-    ],
+    [{ text: "An application" }],
   );
   assert.deepEqual(
     describeClient({ clientId: id, name: "Certified", trusted: true }),
     [{ text: "Certified" }],
   );
-  // A conventional client ID is named by its host alone.
-  const conventional = "https://client.example/oauth-client-metadata.json";
-  assert.equal(isConventionalOAuthClientId(conventional), true);
-  assert.equal(isConventionalOAuthClientId(id), false);
-  assert.deepEqual(describeClient({ clientId: conventional, trusted: false }), [
-    { text: "client.example", bold: true },
+  // A trusted client without a usable name is as anonymous as any other.
+  assert.deepEqual(describeClient({ clientId: id, name: " ", trusted: true }), [
+    { text: "An application" },
   ]);
+  // A loopback client runs on the person's own device.
   assert.deepEqual(
-    describeClient({ clientId: "http://127.0.0.1:8080/cb", trusted: false }),
+    describeClient({
+      clientId: "http://localhost?scope=atproto",
+      trusted: false,
+    }),
     [{ text: "An application on your device" }],
   );
   assert.deepEqual(describeClient({ clientId: "client-id", trusted: false }), [
-    { text: "client-id" },
+    { text: "An application" },
   ]);
   // The sign-in subtitle: the name when trusted, otherwise the host.
   assert.equal(
