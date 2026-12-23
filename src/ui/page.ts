@@ -136,21 +136,41 @@ function trustedLogo(
   return { url: parsed.href, origin, alt: String(logo.alt ?? "") };
 }
 
+function safeHttpsUrl(value: unknown): string | undefined {
+  if (
+    typeof value !== "string" ||
+    value.length > 2048 ||
+    /[\p{Cc} ]/u.test(value)
+  )
+    return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+    return undefined;
+  return parsed.href;
+}
+
 function renderTerms(
   terms: PagePolicy["terms"],
   screen: "sign-in" | "handle" | "authorize",
 ): string {
-  // `readLegalLinks` validates both URLs before they reach the policy; a
-  // partial pair shows nothing.
-  if (!terms?.termsOfServiceUrl || !terms.privacyPolicyUrl) return "";
+  // Both URLs must be safe https URLs without credentials; a partial or
+  // invalid pair shows nothing.
+  const termsUrl = safeHttpsUrl(terms?.termsOfServiceUrl);
+  const privacyUrl = safeHttpsUrl(terms?.privacyPolicyUrl);
+  if (!termsUrl || !privacyUrl) return "";
   const attributes =
     ' class="terms-link" target="_blank" rel="noopener noreferrer"';
-  const service = `<a href="${escapeHtml(terms.termsOfServiceUrl)}"${attributes}>Terms of Use</a>`;
-  const privacy = `<a href="${escapeHtml(terms.privacyPolicyUrl)}"${attributes}>Privacy Policy</a>`;
+  const service = `<a href="${escapeHtml(termsUrl)}"${attributes}>Terms of Use</a>`;
+  const privacy = `<a href="${escapeHtml(privacyUrl)}"${attributes}>Privacy Policy</a>`;
   // The sign-in sentence sits under the card; a consent card lists the two
   // as short links of its own.
   return screen === "authorize"
-    ? `<div class="terms card-links"><a href="${escapeHtml(terms.termsOfServiceUrl)}"${attributes}>Terms</a><a href="${escapeHtml(terms.privacyPolicyUrl)}"${attributes}>Privacy</a></div>`
+    ? `<div class="terms card-links"><a href="${escapeHtml(termsUrl)}"${attributes}>Terms</a><a href="${escapeHtml(privacyUrl)}"${attributes}>Privacy</a></div>`
     : `<div class="terms">By signing in, you agree to Certified's ${service} and ${privacy}.</div>`;
 }
 

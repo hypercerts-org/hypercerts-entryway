@@ -75,8 +75,8 @@ function page({
     encodeURIComponent,
     Uint8Array,
     AbortController,
-    setTimeout(callback) {
-      timers.push(callback);
+    setTimeout(callback, delay = 0) {
+      timers.push({ callback, delay });
       return timers.length;
     },
     clearTimeout(id) {
@@ -111,8 +111,8 @@ function page({
     submit,
     requests,
     // The user presses Enter or the Create button.
-    submitPage() {
-      for (const listener of listeners.submit) listener({});
+    submitPage(event = {}) {
+      for (const listener of listeners.submit) listener(event);
     },
     // The page comes back from the back-forward cache.
     restore() {
@@ -123,7 +123,17 @@ function page({
       for (const [, listener] of listeners.input) listener();
     },
     async fireTimers() {
-      while (timers.length) timers.shift()?.();
+      while (timers.length) timers.shift()?.callback();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    async fireImmediate() {
+      for (let i = 0; i < timers.length; i += 1) {
+        if (timers[i]?.delay === 0) {
+          const entry = timers[i];
+          timers[i] = undefined;
+          entry.callback();
+        }
+      }
       await new Promise((resolve) => setImmediate(resolve));
     },
     click() {
@@ -364,6 +374,10 @@ test("a submission in flight keeps the Create button disabled until the page ret
   assert.equal(p.submit.disabled, false);
 
   p.submitPage();
+  // The button stays enabled during the submit event itself, then disables
+  // when the timer runs so form data is not affected.
+  assert.equal(p.submit.disabled, false);
+  await p.fireImmediate();
   assert.equal(p.submit.disabled, true);
   // The submit feedback disabled the generate button too; typing keeps it so.
   p.randomButton.disabled = true;
@@ -382,5 +396,20 @@ test("a submission in flight keeps the Create button disabled until the page ret
   await p.fireTimers();
   await p.settle();
   assert.equal(p.status.textContent, "✓ Available!");
+  assert.equal(p.submit.disabled, false);
+});
+
+test("a prevented submit event does not lock the Create button disabled", async () => {
+  const p = page({
+    answers: [reply(200, { available: true })],
+  });
+
+  p.type("alice");
+  await p.fireTimers();
+  await p.settle();
+  assert.equal(p.submit.disabled, false);
+
+  p.submitPage({ defaultPrevented: true });
+  await p.fireTimers();
   assert.equal(p.submit.disabled, false);
 });

@@ -372,12 +372,25 @@ test("the terms line needs both links and follows the screen", () => {
     render({ terms, screen: "authorize" }),
     /<p>b<\/p><div class="terms card-links"><a href="https:\/\/example\.org\/terms"[^>]*>Terms<\/a><a href="https:\/\/example\.org\/privacy"[^>]*>Privacy<\/a><\/div><\/main>/,
   );
-  // URLs are validated by readLegalLinks; the renderer only needs the pair.
-  for (const partial of [
+  // Both URLs must be safe https URLs without credentials; partial or unsafe
+  // values are refused at the renderer too.
+  for (const invalid of [
     { termsOfServiceUrl: terms.termsOfServiceUrl },
     { privacyPolicyUrl: terms.privacyPolicyUrl },
+    {
+      termsOfServiceUrl: "javascript:alert(1)",
+      privacyPolicyUrl: terms.privacyPolicyUrl,
+    },
+    {
+      termsOfServiceUrl: "http://example.org/terms",
+      privacyPolicyUrl: terms.privacyPolicyUrl,
+    },
+    {
+      termsOfServiceUrl: "https://user:pass@example.org/terms",
+      privacyPolicyUrl: terms.privacyPolicyUrl,
+    },
   ])
-    assert.doesNotMatch(render({ terms: partial }), /class="terms/);
+    assert.doesNotMatch(render({ terms: invalid }), /class="terms/);
 });
 
 test("a Hypercerts-themed standalone page keeps its plain footer, as the account console shows it", () => {

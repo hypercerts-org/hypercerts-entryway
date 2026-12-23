@@ -159,9 +159,10 @@ const SCRIPT = `(function () {
   // The page's submit feedback disables every button after a submission; the
   // Create button must not come back before the page does, and a page
   // restored from the back-forward cache gets its own state back.
-  document.addEventListener("submit", function () {
+  document.addEventListener("submit", function (event) {
+    if (event && event.defaultPrevented) return;
     inFlight = true;
-    updateSubmit();
+    setTimeout(updateSubmit, 0);
   });
   window.addEventListener("pageshow", function (event) {
     if (!event.persisted) return;

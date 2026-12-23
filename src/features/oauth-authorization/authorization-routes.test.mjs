@@ -8,9 +8,11 @@ import { createBrowserFlow } from "../../../dist/src/http/browser-flow.mjs";
 import { mountAuthorizationRoutes } from "../../../dist/src/features/oauth-authorization/authorization-routes.mjs";
 import { authorizationRedirect } from "../../../dist/src/features/oauth-authorization/redirect.mjs";
 import { createConsent } from "../../../dist/src/features/oauth-authorization/consent.mjs";
-import { maskEmail } from "../../../dist/src/features/email-login/page.mjs";
+import {
+  createLoginForms,
+  maskEmail,
+} from "../../../dist/src/features/email-login/page.mjs";
 import { fakeApp, fakeResponse } from "../../../tests/support/fake-http.mjs";
-import { createLoginForms } from "../../../dist/src/features/email-login/page.mjs";
 import { mountEmailLogin } from "../../../dist/src/features/email-login/routes.mjs";
 
 const verifiedEmail = "owner@example.test";

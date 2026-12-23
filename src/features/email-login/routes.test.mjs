@@ -1172,6 +1172,28 @@ test("a verified chooser can change its account before consent is granted", asyn
   assert.equal(current.authUserId, "verified-user");
 });
 
+test("Back from consent restarts when an account hint narrows a shared email to one account", async (t) => {
+  const f = await verificationFixture(t, "multiple-accounts");
+  await f.request("/auth/verify", { otp: "valid-proof" });
+  const first = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+  await f.request("/auth/select", { did: first });
+  const current = await f.db.get("auth-flows", f.flow.id);
+  await f.db.set("auth-flows", f.flow.id, { ...current, accountHint: first });
+
+  const back = await f.request("/auth/choose", {});
+  assert.equal(back.statusCode, 303);
+  assert.match(
+    back.redirectUrl,
+    /^\/oauth\/authorize\?client_id=client-id&request_uri=request$/,
+  );
+  const replacement = (await f.db.list("auth-flows")).find(
+    ({ value }) => value.id !== f.flow.id,
+  )?.value;
+  assert.ok(replacement);
+  assert.equal(replacement.initialEntry, true);
+  assert.equal(replacement.accountHint, undefined);
+});
+
 test("changing the chooser account requires the same verified user", async (t) => {
   const f = await verificationFixture(t, "multiple-accounts");
   await f.request("/auth/verify", { otp: "valid-proof" });

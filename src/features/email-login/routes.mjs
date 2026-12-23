@@ -642,17 +642,17 @@ export function mountEmailLogin({
         const identity = await requireChooserIdentity(req, flow);
         const resolution =
           await getAccountSecurity()?.assertLoginEmail(identity);
-        if (resolution?.kind === "selection-required")
+        const offered =
+          resolution?.kind === "selection-required"
+            ? resolution.accounts.filter((account) =>
+                matchesLoginHint(flow, account),
+              )
+            : [];
+        if (offered.length > 1)
           return pageForFlow(
             res,
             "Choose an account",
-            forms.accountSelectionForm(
-              flow,
-              browser,
-              resolution.accounts.filter((account) =>
-                matchesLoginHint(flow, account),
-              ),
-            ),
+            forms.accountSelectionForm(flow, browser, offered),
             flow,
             200,
             { screen: "authorize", terms: true },
@@ -660,6 +660,8 @@ export function mountEmailLogin({
       }
       const replacement = await db.transact(async () => {
         const current = await refreshFlow(flow, browser);
+        if (current.email && !current.authEmail)
+          await mail.supersedeOtp({ email: current.email, type: "sign-in" });
         return flows.replaceFlow(current, browser, {
           initialEntry: true,
           accountHint: undefined,
