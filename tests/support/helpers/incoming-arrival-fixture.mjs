@@ -450,7 +450,7 @@ export async function fixture(
     ownership,
     storage,
     get: (value) => storage.getByDid(value),
-    assertHandleNotReserved: async (candidate) => {
+    assertArrivalHandle: async (candidate) => {
       if (
         isReservedHandle(candidate, DEFAULT_RESERVED_HANDLES, [".example.test"])
       )

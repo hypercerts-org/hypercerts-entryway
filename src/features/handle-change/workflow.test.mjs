@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cidForCbor } from "@atproto/common";
+import { Secp256k1Keypair } from "@atproto/crypto";
+import * as plc from "@did-plc/lib";
 import { fixture, alice } from "../../../tests/support/account-fixture.mjs";
 
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
@@ -108,13 +110,12 @@ test("same-handle pds-pending recovery preserves signed identity and releases th
   assert.equal(await f.accounts.storage.getHandleClaim(alice.handle), null);
 });
 
-test("inactive accounts and pending migrations reject before signing or handle reservation", async (t) => {
-  for (const blocked of ["inactive", "migration"]) {
+test("deleted accounts and pending migrations reject before signing or handle reservation", async (t) => {
+  for (const blocked of ["deleted", "migration"]) {
     await t.test(blocked, async (t) => {
       const f = await fixture(t);
       const row = await f.accounts.create(alice);
-      if (blocked === "inactive")
-        await f.accounts.setStatus(row.did, "deactivated");
+      if (blocked === "deleted") await f.accounts.deleteAccount(row.did);
       else
         await f.db.set("migration:operations", `migrate:${row.did}`, {
           phase: "prepared",
@@ -123,7 +124,7 @@ test("inactive accounts and pending migrations reject before signing or handle r
       const before = f.calls.length;
       await assert.rejects(f.accounts.updateHandle(row.did, handle), {
         error:
-          blocked === "inactive" ? "AccountUnavailable" : "MigrationPending",
+          blocked === "deleted" ? "AccountUnavailable" : "MigrationPending",
       });
       assert.equal(signed.length, 0);
       assert.equal(f.calls.length, before);
@@ -288,7 +289,185 @@ for (const callbackFails of [false, true]) {
   });
 }
 
-test("unavailable custody evidence before publication remains fatal", async (t) => {
+const ownDomain = "mine.own-domain.test";
+/** The reference PDS's check of a domain handle: it compares the DID document
+ * last. `state.down` makes the callback after publication fail once. */
+const pdsComparesDocument =
+  (state) =>
+  ({ method, body }) => {
+    if (method !== "com.atproto.admin.updateAccountHandle") return;
+    const named = state.f.plcHeads.get(body.did).alsoKnownAs[0];
+    if (named !== `at://${ownDomain}`)
+      return {
+        status: 400,
+        body: {
+          error: "InvalidRequest",
+          message: "Handle does not match DID doc",
+        },
+      };
+    if (state.down) {
+      state.down = false;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+  };
+
+test("a signed change finishes although its domain has stopped answering", async (t) => {
+  const state = { down: true };
+  const f = (state.f = await fixture(t, pdsComparesDocument(state)));
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const signed = trackSigning(f);
+  await assert.rejects(f.accounts.updateHandle(row.did, ownDomain));
+  assert.equal((await operation(f, row.did)).phase, "pds-pending");
+
+  f.domains.records.delete(ownDomain);
+  await f.recover(row.did);
+  assert.equal((await f.accounts.reconcile())[0].status, "complete");
+  assert.equal((await f.accounts.get(row.did)).handle, ownDomain);
+  assert.equal(signed.length, 1);
+  assert.deepEqual(f.domains.lookups, [ownDomain]);
+});
+
+test("a signed own-domain change interrupted before publication resumes without a second proof", async (t) => {
+  const state = { down: false };
+  const f = (state.f = await fixture(t, pdsComparesDocument(state)));
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const signed = trackSigning(f);
+  const sign = f.accounts.plcSigner.signHandleUpdate;
+  f.accounts.plcSigner.signHandleUpdate = async (...args) => {
+    await sign(...args);
+    throw Error("Fixture interruption after signed commit");
+  };
+  await assert.rejects(
+    f.accounts.updateHandle(row.did, ownDomain),
+    /after signed commit/,
+  );
+  assert.equal((await operation(f, row.did)).phase, "plc-pending");
+
+  // The domain no longer answers, and the resumed change must not need it.
+  f.domains.records.delete(ownDomain);
+  f.accounts.plcSigner.signHandleUpdate = async () =>
+    assert.fail("resume must not sign");
+  await f.accounts.updateHandle(row.did, ownDomain);
+  assert.equal((await operation(f, row.did)).phase, "complete");
+  assert.equal((await f.accounts.get(row.did)).handle, ownDomain);
+  assert.equal(signed.length, 1);
+  assert.deepEqual(f.domains.lookups, [ownDomain]);
+});
+
+test("a change the PDS already applied is finished by reconciliation after the callback fails to start", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  // The user publishes the handle in the DID document themselves.
+  const key = await Secp256k1Keypair.import(f.config.plcRotationKeyHex);
+  await f.accounts.plcClient.sendOperation(
+    row.did,
+    await plc.updateHandleOp(f.plcHeads.get(row.did), key, ownDomain),
+  );
+  const published = f.plcHeads.get(row.did);
+  // The host is unavailable before the callback's attempt is recorded.
+  const dispatch = f.accounts.ownership.dispatch;
+  let stopped = false;
+  f.accounts.ownership.dispatch = async (...args) => {
+    if (!stopped && args[0].step === "com.atproto.admin.updateAccountHandle") {
+      stopped = true;
+      throw new Error("Host unavailable before the attempt");
+    }
+    return dispatch(...args);
+  };
+  const signed = trackSigning(f);
+  await assert.rejects(
+    f.accounts.updateHandle(row.did, ownDomain),
+    /before the attempt/,
+  );
+  assert.equal((await operation(f, row.did)).phase, "pds-pending");
+
+  assert.equal((await f.accounts.reconcile())[0].status, "complete");
+  assert.equal((await operation(f, row.did)).phase, "complete");
+  assert.equal(f.remote.get(row.did).handle, ownDomain);
+  assert.equal(f.plcHeads.get(row.did), published);
+  assert.equal(signed.length, 0);
+});
+
+test("an interrupted PDS write when the DID document already names the domain stays pending and recovers without re-proving", async (t) => {
+  let loseResponse = true;
+  let f;
+  f = await fixture(t, ({ method, body }) => {
+    if (method === "com.atproto.admin.updateAccountHandle" && loseResponse) {
+      loseResponse = false;
+      // The PDS applied the handle before the response was lost.
+      f.remote.get(body.did).handle = body.handle;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+  });
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const key = await Secp256k1Keypair.import(f.config.plcRotationKeyHex);
+  await f.accounts.plcClient.sendOperation(
+    row.did,
+    await plc.updateHandleOp(f.plcHeads.get(row.did), key, ownDomain),
+  );
+  const signed = trackSigning(f);
+  await assert.rejects(f.accounts.updateHandle(row.did, ownDomain));
+
+  // Entryway saved durable pending state before sending the PDS update.
+  assert.equal((await operation(f, row.did)).phase, "pds-pending");
+  assert.ok(await f.accounts.ownership.pendingExternal(row.did));
+  assert.equal((await f.accounts.get(row.did)).handle, ownDomain);
+
+  // Even after the domain stops answering, recovery observes the PDS and finishes.
+  f.domains.records.delete(ownDomain);
+  await f.recover(row.did);
+  assert.equal((await f.accounts.reconcile())[0].status, "complete");
+  assert.equal((await operation(f, row.did)).phase, "complete");
+  assert.equal(f.remote.get(row.did).handle, ownDomain);
+  assert.equal(await f.accounts.storage.getHandleClaim(alice.handle), null);
+  assert.equal(signed.length, 0);
+  assert.deepEqual(f.domains.lookups, [ownDomain]);
+});
+
+test("lease loss during own-domain lookup aborts before probing the PDS", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const before = f.calls.length;
+  const assertActive = f.accounts.ownership.assertActive;
+  let checkedAfterLookup = false;
+  f.accounts.ownership.assertActive = async () => {
+    if (f.domains.lookups.includes(ownDomain)) {
+      checkedAfterLookup = true;
+      throw Object.assign(new Error("Lease lost"), {
+        code: "OperationLeaseLost",
+      });
+    }
+    return assertActive();
+  };
+  await assert.rejects(f.accounts.updateHandle(row.did, ownDomain), {
+    code: "OperationLeaseLost",
+  });
+  assert.equal(checkedAfterLookup, true);
+  assert.equal(f.calls.length, before);
+});
+
+test("a change stopped before signing leaves no claim even when nothing can release one", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  f.accounts.storage.releaseHandle = async () => {
+    throw Error("Release unavailable");
+  };
+  f.accounts.plcSigner.signHandleUpdate = async () => {
+    throw Error("Signing stopped");
+  };
+  await assert.rejects(
+    f.accounts.updateHandle(row.did, handle),
+    /Signing stopped/,
+  );
+  assert.equal(await f.accounts.storage.getHandleClaim(handle), null);
+});
+
+test("unavailable custody evidence before publication remains fatal and releases the requested handle", async (t) => {
   const f = await fixture(t);
   const row = await f.accounts.create(alice);
   const signed = trackSigning(f);
@@ -306,6 +485,7 @@ test("unavailable custody evidence before publication remains fatal", async (t) 
   assert.equal((await f.accounts.get(row.did)).handle, alice.handle);
   assert.equal(await operation(f, row.did), null);
   assert.equal(await f.db.get("custody:refresh-pending", row.did), null);
+  assert.equal(await f.accounts.storage.getHandleClaim(handle), null);
 });
 
 for (const failure of [

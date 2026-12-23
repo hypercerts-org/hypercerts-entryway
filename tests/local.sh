@@ -1703,6 +1703,8 @@ JS
     ;;
   contracts)
     require_state
+    # Serve the TXT records that the own-domain handle contract needs.
+    OWN_DOMAIN_ZONE="$root/tests/atmosphere/own-domain.server" compose -f "$root/tests/atmosphere/stacks/own-domain.yaml" up -d --no-deps --force-recreate --wait --wait-timeout 60 dns
     compose run --rm --no-deps test node tests/support/smtp-tls-relay.mjs
     compose run --rm --no-deps test node tests/support/smtp-data-faults.mjs
     compose run --rm --no-deps test node tests/support/run-contracts.mjs --live 2>&1 | tee "$artifacts/contracts.log" | python3 "$root/scripts/ci-summary.py"

@@ -1,0 +1,11 @@
+own-domain.test:53 {
+  errors
+  template IN TXT own-domain.test {
+    match "^_atproto[.](?P<id>[a-z2-7]{24})[.]own-domain[.]test[.]$"
+    answer "{{ .Name }} 60 IN TXT \"did=did:plc:{{ .Group.id }}\""
+    fallthrough
+  }
+  template ANY ANY own-domain.test {
+    rcode NXDOMAIN
+  }
+}

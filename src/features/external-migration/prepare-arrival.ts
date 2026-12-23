@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ensureValidHandle } from "@atproto/syntax";
 import type {
   BrowserAuthentication,
   BrowserRequest,
@@ -48,6 +47,15 @@ export type PrepareArrivalInput = {
   retireRotationKeys?: string[];
 };
 
+function operationPending(existing: { operationId: string; version: number }) {
+  const pending = new DomainError(
+    "OperationPending",
+    409,
+    "An incoming migration is already pending",
+  );
+  return Object.assign(pending, { existing });
+}
+
 export function createIncomingPreparation({
   arrivals,
   authentication,
@@ -55,7 +63,7 @@ export function createIncomingPreparation({
   loadBrowser,
   rateLimit,
   offerPds,
-  assertHandleNotReserved,
+  assertArrivalHandle,
   plcClient,
   entrywayKey,
   entrywayDid,
@@ -69,7 +77,7 @@ export function createIncomingPreparation({
   loadBrowser: (request: BrowserRequest) => Promise<unknown>;
   rateLimit: (subject: string) => Promise<void>;
   offerPds: () => Promise<Placement>;
-  assertHandleNotReserved: (handle: string, did: string) => Promise<void>;
+  assertArrivalHandle: (handle: string, did: string) => Promise<void>;
   plcClient: plc.Client;
   entrywayKey: string;
   entrywayDid: string;
@@ -88,28 +96,24 @@ export function createIncomingPreparation({
     const identity = await requireFreshProof(request, otp, "incoming-prepare");
     if (!/^did:plc:[a-z2-7]{24}$/.test(input.did))
       throw new HttpError(400, "InvalidRequest", "A PLC DID is required");
-    ensureValidHandle(input.handle);
+    // The user's own claimed arrival answers before the handle is checked, so a
+    // lost operation ID stays recoverable whatever the domain does now.
+    const claimed = await ownClaimedArrival(identity.userId, input.did);
+    if (claimed) throw operationPending(claimed);
     // Not checked again when the arrival is claimed: a code lives 24 hours, and
     // a list changed in between applies to the next preparation.
-    await assertHandleNotReserved(input.handle, input.did);
+    const handle = String(input.handle).toLowerCase();
+    await assertArrivalHandle(handle, input.did);
     try {
       const pds = await offerPds();
-      return await prepareOwned(identity, input, pds);
+      return await prepareOwned(identity, { ...input, handle }, pds);
     } catch (error) {
       if (
         error instanceof Error &&
         error.message === "PdsLifecycleIneligible"
       ) {
         const existing = await ownClaimedArrival(identity.userId, input.did);
-        if (existing) {
-          const pending = new DomainError(
-            "OperationPending",
-            409,
-            "An incoming migration is already pending",
-          );
-          Object.assign(pending, { existing });
-          throw pending;
-        }
+        if (existing) throw operationPending(existing);
         throw new DomainError(
           "PdsLifecycleIneligible",
           409,

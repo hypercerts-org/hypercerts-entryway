@@ -72,7 +72,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh down` | Stop the current project while retaining volumes and state |
 | `./tests/local.sh all` | Run `prepare`, `up`, and all 9 ordered single-project acceptance steps |
 | `./tests/local.sh browser` | Run browser scenarios in the owned project after `up` |
-| `./tests/local.sh contracts` | Run contract scenarios in the test container after `up` |
+| `./tests/local.sh contracts` | Run contract scenarios in the test container after `up`. It first recreates the sandbox `dns` service with the `own-domain.test` zone, which answers `_atproto.<24 characters>.own-domain.test` with the TXT record `did=did:plc:<those characters>`, so the own-domain handle contract needs no record created in advance. It proves the DNS lookup only: Entryway refuses private addresses and `.test` over HTTPS, so the HTTPS proof is checked on staging |
 | `./tests/local.sh migration` | Run synthetic external-source migration with two Entryway restarts |
 | `./tests/local.sh migration-resume` | Resume a reviewed interrupted migration fixture |
 | `./tests/local.sh reverify` | Re-check an already completed migration fixture |

@@ -15,6 +15,7 @@ export const databaseDomains = {
     "account-departure-verifier",
     "account-security",
     "account-completion",
+    "own-domain-handles",
   ],
   operations: [
     "reconciliation-admission",

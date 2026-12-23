@@ -12,6 +12,7 @@ Prerequisites depend on whether you are running a local Docker verification cont
 
 - An AT Protocol DID to set as `ADMIN_SEED_DID` so you can sign into `/admin` with your AT Protocol handle.
 - Docker to build the image and run containers locally (add `--context rootless` to every `docker` command when using rootless Docker).
+- Entryway and every PDS need outbound DNS, including TXT records, and HTTPS to the public internet to accept handles on users' own domains.
 
 ### Local Docker
 
