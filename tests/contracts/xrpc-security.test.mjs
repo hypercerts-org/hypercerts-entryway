@@ -195,6 +195,11 @@ async function directory(t, document) {
   };
   const server = createServer((_req, res) => {
     if (state.mode === "hanging") return;
+    if (state.mode === "malformed") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>proxy error</body></html>");
+      return;
+    }
     const [status, body] = answers[state.mode];
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
@@ -217,7 +222,7 @@ const getSession = (invoke, token) =>
     authorization: `Bearer ${token}`,
   });
 
-for (const mode of ["failing", "hanging"])
+for (const mode of ["failing", "hanging", "malformed"])
   test(
     `password sessions omit didDoc while the directory is ${mode}, and forwarded tokens are refused as unavailable`,
     { timeout: 20_000 },
@@ -271,9 +276,11 @@ for (const mode of ["failing", "hanging"])
       }
       assert.deepEqual(statusChanges, []);
       // The whole line is pinned: no DID, address or upstream text.
+      const expectedStatus =
+        mode === "failing" ? 503 : mode === "malformed" ? 502 : 500;
       const line = JSON.stringify({
         event: "session.did-doc-omitted",
-        status: mode === "failing" ? 503 : 500,
+        status: expectedStatus,
       });
       assert.deepEqual(
         warn.mock.calls.map((call) => call.arguments),

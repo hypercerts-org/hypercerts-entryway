@@ -11,11 +11,13 @@ const DOCUMENT_TIMEOUT_MS = 3_000;
 async function readDirectory(url: string, timeoutMs: number): Promise<unknown> {
   let response: Response;
   let data: unknown;
+  let parsedJson = false;
   try {
     response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     const body = await response.text();
     try {
       data = JSON.parse(body);
+      parsedJson = true;
     } catch {
       data = body;
     }
@@ -32,22 +34,42 @@ async function readDirectory(url: string, timeoutMs: number): Promise<unknown> {
       data,
       `Request failed with status code ${response.status}`,
     );
+  if (!parsedJson)
+    throw new plc.PlcClientError(
+      502,
+      undefined,
+      "Directory returned non-JSON response",
+    );
   return data;
 }
 
 export class CustodyPlcClient extends plc.Client {
   override async getDocument(did: string): Promise<plc.DidDocument> {
-    return (await readDirectory(
+    const data = await readDirectory(
       `${this.url}/${encodeURIComponent(did)}`,
       DOCUMENT_TIMEOUT_MS,
-    )) as plc.DidDocument;
+    );
+    if (typeof data !== "object" || data === null || Array.isArray(data))
+      throw new plc.PlcClientError(
+        502,
+        undefined,
+        "Directory returned invalid DID document",
+      );
+    return data as plc.DidDocument;
   }
 
   override async getAuditableLog(did: string): Promise<plc.ExportedOp[]> {
-    return (await readDirectory(
+    const data = await readDirectory(
       `${this.url}/${encodeURIComponent(did)}/log/audit`,
       AUDIT_TIMEOUT_MS,
-    )) as plc.ExportedOp[];
+    );
+    if (!Array.isArray(data))
+      throw new plc.PlcClientError(
+        502,
+        undefined,
+        "Directory returned invalid audit log",
+      );
+    return data as plc.ExportedOp[];
   }
 }
 
