@@ -7,7 +7,10 @@ import { createAccountConsole } from "./http/account-console.mjs";
 import { HttpError } from "./http/http-error.mjs";
 import { mountAccountSettingsPage } from "./features/account-settings/page.mjs";
 import { createAccountSettingsActions } from "./features/account-settings/actions.mjs";
-import { mountRecoveryPage } from "./features/account-recovery/page.mjs";
+import {
+  mountRecoveryPage,
+  mountSetEmailPage,
+} from "./features/account-recovery/page.mjs";
 import { createConnectedAppsActions } from "./features/connected-apps/actions.mjs";
 import {
   queryConnectedApps,
@@ -118,6 +121,7 @@ export function mountAccountUi(context) {
     handle: "&view=account#handle",
   });
   mountRecoveryPage(dependencies);
+  mountSetEmailPage(dependencies);
   // Retain the account console's authenticated error response for unknown actions.
   context.app.post(
     "/account/:action",

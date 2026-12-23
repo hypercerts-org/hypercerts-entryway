@@ -445,13 +445,7 @@ export function mountEmailLogin({
         const verifiedEmail = identity.email.toLowerCase();
         if (hintMismatch) return accountNotLinkedPage(res, flow, rotated);
         if (resolution?.kind === "account-requires-repair")
-          return pageForFlow(
-            res,
-            "Account requires repair",
-            '<p role="alert">This email is associated with an existing account that needs repair before sign-in can continue. Signup is unavailable for this email. Contact support for help.</p>',
-            flow,
-            409,
-          );
+          return accountRequiresRepairPage(res, flow);
         if (
           !resolution ||
           resolution.kind === "unbound" ||
@@ -555,6 +549,17 @@ export function mountEmailLogin({
         '<p role="alert">Your verified email is not linked to the requested account. Use the email associated with that account.</p>',
       status: 403,
     });
+  // An imported account whose email was never confirmed has no binding yet, so
+  // the code just verified cannot sign in. Its owner sets the email with the
+  // main password on the recovery page.
+  const accountRequiresRepairPage = (res, flow) =>
+    pageForFlow(
+      res,
+      "Account requires repair",
+      `<p role="alert">This email belongs to an account that never confirmed it, so you cannot sign in with it yet.</p><p><a href="/recover/email">Set your account email</a> with your handle and main password. If you have no password, contact support.${flow.requestUri ? " Then start signing in again from your app." : ""}</p>`,
+      flow,
+      409,
+    );
   app.post(
     "/auth/another-account",
     form,
@@ -715,13 +720,7 @@ export function mountEmailLogin({
       };
       const resolution = await getAccountSecurity()?.assertLoginEmail(identity);
       if (resolution?.kind === "account-requires-repair")
-        return pageForFlow(
-          res,
-          "Account requires repair",
-          '<p role="alert">This email is associated with an existing account that needs repair before sign-in can continue. Signup is unavailable for this email. Contact support for help.</p>',
-          flow,
-          409,
-        );
+        return accountRequiresRepairPage(res, flow);
       if (resolution?.kind === "selection-required") {
         let verifiedFlow;
         let selectionAccounts;

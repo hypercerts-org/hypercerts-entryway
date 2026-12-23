@@ -2,15 +2,35 @@ import { randomBytes } from "node:crypto";
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
 import { isTakenDown } from "../../accounts/takedown.js";
 
+const SET_EMAIL = "recovery-set-email";
+const assertUnconfirmed = (row) => {
+  if (row.emailVerified !== false)
+    throw fail(
+      409,
+      "EmailConfirmed",
+      "This account's email is already confirmed, so it cannot be set here. Sign in to change it in account settings, or contact support if you cannot sign in.",
+    );
+};
+
 export function createAccountRecovery({
+  db,
   proofs,
   authority,
   accounts,
   legacy,
   changeEmailAuthority,
 }) {
-  const { pendingEmail, rate, issue, commitProof, revokeAccount, serialized } =
-    proofs;
+  const {
+    account,
+    assertEmailAvailable,
+    ownership,
+    pendingEmail,
+    rate,
+    issue,
+    commitProof,
+    revokeAccount,
+    serialized,
+  } = proofs;
   const operations = {
     async requestPasswordReset({ email }) {
       email = normalizeEmail(email);
@@ -159,11 +179,83 @@ export function createAccountRecovery({
         return changeEmailAuthority(proof.did, proof.email, { recovery: true });
       });
     },
+    // The proof is the main password typed on Entryway's own page. Apps give
+    // their session tokens to the PDS, so no token may start or finish this.
+    async startSetEmail({ identifier, password, email, deviceId }) {
+      if (identifier.includes("@"))
+        throw fail(
+          400,
+          "InvalidRequest",
+          "Enter your handle, such as you.example.org, or your DID.",
+        );
+      email = normalizeEmail(email);
+      const { account: row, passwordRevision } = await legacy.authenticate(
+        identifier,
+        password,
+        { allowDeactivated: true, mainPasswordOnly: true },
+      );
+      assertUnconfirmed(row);
+      const issued = await ownership.accountStep(
+        row.did,
+        { kind: "security:startSetEmail", request: { did: row.did, email } },
+        async () => {
+          await legacy.assertPasswordCurrent(row.did, passwordRevision);
+          if (email !== row.email)
+            await assertEmailAvailable(email, row.did, {
+              purpose: "pending",
+              allowSameOwnerActiveMigrationReservation: true,
+            });
+          return issue(
+            SET_EMAIL,
+            row,
+            email,
+            { deviceId },
+            { exposeChallengeId: true },
+          );
+        },
+      );
+      if (!issued.challengeId)
+        throw fail(
+          409,
+          "IdentityChanged",
+          "This account changed. Start again.",
+        );
+      return { challengeId: issued.challengeId };
+    },
+    async completeSetEmail({ token, deviceId }) {
+      // Another browser neither completes this nor spends its guesses.
+      const challenge = await db.get(
+        "security:challenges",
+        token.split(".")[0],
+      );
+      if (
+        challenge?.purpose !== SET_EMAIL ||
+        challenge.data?.deviceId !== deviceId
+      )
+        throw fail(400, "InvalidToken", "Invalid or already used token");
+      return commitProof(
+        token,
+        SET_EMAIL,
+        { did: challenge.did },
+        async (proof) => {
+          const row = await account(proof.did);
+          // Confirming the address on file does not void this code, so check again.
+          assertUnconfirmed(row);
+          if (row.email === proof.email) {
+            await authority.confirmEmail({ did: row.did, email: row.email });
+            return { email: row.email, changed: false };
+          }
+          await changeEmailAuthority(row.did, proof.email);
+          return { email: proof.email, changed: true };
+        },
+      );
+    },
   };
   operations.completeRecovery = serialized(operations.completeRecovery);
   operations.resetPassword = serialized(operations.resetPassword);
   operations.completeRecoveryEmail = serialized(
     operations.completeRecoveryEmail,
   );
+  operations.completeSetEmail = serialized(operations.completeSetEmail);
   return operations;
 }

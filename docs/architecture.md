@@ -80,7 +80,7 @@ Every application instance runs the same vertical features. Each feature owns it
 | `account-settings` | Email, backup, and password changes, status, and account summary |
 | `account-deletion` | Deletion proof and durable PDS deletion completion |
 | `handle-change` | Hosted-handle validation, PLC publication, and PDS callback |
-| `account-recovery` | Backup proof and replacement email recovery |
+| `account-recovery` | Backup proof, replacement email recovery, and setting an unconfirmed email with the main password |
 | `oauth-authorization` | Provider configuration, authorization and consent, and scope references |
 | `connected-apps` | Grants, device memberships, browser sessions, and app passwords |
 | `pds-migration` | Existing-account movement between managed hosts and its proof and progress |
