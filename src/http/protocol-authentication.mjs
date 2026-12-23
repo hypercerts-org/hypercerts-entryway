@@ -356,20 +356,18 @@ export async function createProtocolRouting({
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
     // The document's key belongs to the host it names. Once that host is outside
-    // the fleet, its tokens may only deactivate the copy left here. The retained
-    // source's key was accepted because the DID is outside.
+    // the fleet, its tokens may only deactivate the copy left here.
     if (
       req.auth.service &&
-      (req.auth.retainedSource || !(await namesFleetHost(document)))
+      method !== "deactivateAccount" &&
+      !(await namesFleetHost(document))
     ) {
-      if (method !== "deactivateAccount") {
-        triggerOpportunisticDeparture(account, method);
-        throw new HttpError(
-          401,
-          "InvalidToken",
-          "The DID document does not name a PDS of this Entryway",
-        );
-      }
+      triggerOpportunisticDeparture(account, method);
+      throw new HttpError(
+        401,
+        "InvalidToken",
+        "The DID document does not name a PDS of this Entryway",
+      );
     }
     // Covers service tokens, which is how the PDS forwards the three methods.
     if (isTakenDown(account) && !takendownMethods.has(method))
