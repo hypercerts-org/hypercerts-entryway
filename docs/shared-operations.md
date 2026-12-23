@@ -124,6 +124,10 @@ Entryway sends email for browser sign-in and resend, signup, account verificatio
 
 Requests that cannot identify an eligible account return neutral responses and send no email. Password reset and recovery queue eligible messages for the worker so responses do not expose SMTP outages. Browser forms can keep an issued selector and accept the emailed code, while protocol clients use the compound proof token included in the email. SMS signup verification remains a separate channel.
 
+### Operator mail format
+
+`com.atproto.admin.sendEmail` takes `content` of up to 16,000 characters. Content containing an HTML tag, comment or doctype is sent as the HTML part, with a plain-text copy made from the markup alone: nothing is fetched, scripts, styles and comments are dropped, entities are decoded and a link's address follows its text. Other content is sent as plain text exactly as written, with no HTML part, so line breaks, `<` and `&` arrive unchanged. Plain text that itself contains a tag such as `<b>` is therefore treated as HTML, and markup with no readable text is refused with 400 `InvalidRequest`. The content never reaches a header; the subject keeps its existing single-line limit. The HTML part is stored in the mail outbox beside the text, and a node of the previous release delivers a queued message as its text copy.
+
 ## Durable mail attempts
 
 Queueing a proof message atomically expires and supersedes older proof messages for the same recipient and purpose. Administrative messages are independent and do not supersede proofs or each other.

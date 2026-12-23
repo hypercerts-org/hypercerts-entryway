@@ -122,9 +122,7 @@ test("a confirmation code confirms the address", async () => {
   );
 });
 
-// `emailAuthFactor: true` is not tested here: what it should answer is open
-// (matrix row 15), so `updateEmail` stays Partial.
-test("an email second factor cannot be switched off", async () => {
+test("an email second factor is refused either way before anything is used", async () => {
   const { succeeds, refused, signUp, mailAfter } = world;
   const account = await signUp("factor");
   const session = asSession(account);
@@ -135,19 +133,22 @@ test("an email second factor cannot be switched off", async () => {
   });
   const token = tokenIn(await mailAfter(since, account.email));
 
-  assert.deepEqual(
-    await sendsNoMail(() =>
-      refused("com.atproto.server.updateEmail", {
-        ...session,
-        body: { email: account.email, emailAuthFactor: false, token },
-      }),
-    ),
-    { status: 400, error: "InvalidRequest" },
-  );
-  assert.equal(
-    (await succeeds("com.atproto.server.getSession", session)).email,
-    account.email,
-  );
+  for (const emailAuthFactor of [false, true]) {
+    assert.deepEqual(
+      await sendsNoMail(() =>
+        refused("com.atproto.server.updateEmail", {
+          ...session,
+          body: { email: "factor-new@example.com", emailAuthFactor, token },
+        }),
+      ),
+      { status: 400, error: "InvalidRequest" },
+    );
+  }
+  // The token was not used up: the same token still changes the email.
+  await succeeds("com.atproto.server.updateEmail", {
+    ...session,
+    body: { email: "factor-new@example.com", token },
+  });
 });
 
 test("a password reset changes every credential", async () => {
@@ -405,6 +406,88 @@ test("operator mail reaches the named account only", async () => {
     },
   });
   await deliver();
+  // So does the PDS, as it does for a taken-down account on the stock PDS.
+  const sent = world.mails.length;
+  await succeeds(nsid, {
+    authorization: bearer(await serviceToken(recipient.did, nsid)),
+    body,
+  });
+  const forwarded = await mailsSince(sent);
+  assert.deepEqual(
+    forwarded.map((message) => message.recipient),
+    [recipient.email],
+  );
+  // A user credential gains nothing from the takedown exemption, not even
+  // the limited session a taken-down user may open.
+  const limited = await succeeds("com.atproto.server.createSession", {
+    body: {
+      identifier: recipient.email,
+      password,
+      allowTakendown: true,
+    },
+  });
+  assert.deepEqual(await refusal(asSession(limited)), {
+    status: 401,
+    error: "InvalidToken",
+  });
+});
+
+test("operator mail keeps HTML as the HTML part and plain text as it was written", async () => {
+  const { succeeds, refused, signUp, asAdmin } = world;
+  const recipient = await signUp("operator-html");
+  const nsid = "com.atproto.admin.sendEmail";
+  const base = {
+    recipientDid: recipient.did,
+    senderDid: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+    subject: "A message from the operator",
+  };
+  const deliver = async (content) => {
+    const sent = world.mails.length;
+    await succeeds(nsid, { ...asAdmin(), body: { ...base, content } });
+    const [message, ...rest] = await mailsSince(sent);
+    assert.deepEqual(rest, []);
+    return message;
+  };
+
+  const html =
+    "<p>Hello &amp; welcome</p><p>See <a href='https://example.test/a?b=1&amp;c=2'>the report</a>.</p>" +
+    "<style>p{color:red}</style><ul><li>one</li><li>two</li></ul>";
+  const rich = await deliver(html);
+  assert.equal(rich.html, html);
+  assert.equal(
+    rich.text,
+    "Hello & welcome\n\nSee the report (https://example.test/a?b=1&c=2).\n\n- one\n- two",
+  );
+
+  const plain = "Dear user,\n\nyour balance is < 5 & falling.\n  Thanks";
+  const typed = await deliver(plain);
+  assert.equal(typed.text, plain);
+  assert.equal(typed.html, "");
+
+  // Content cannot reach a header, and a subject that tries is refused.
+  const hostile = await deliver("<p>Hi</p>\r\nBcc: evil@example.test");
+  assert.equal(hostile.subject, base.subject);
+  assert.equal(hostile.recipient, recipient.email);
+  assert.deepEqual(
+    await sendsNoMail(() =>
+      refused(nsid, {
+        ...asAdmin(),
+        body: {
+          ...base,
+          subject: "Hi\r\nBcc: evil@example.test",
+          content: html,
+        },
+      }),
+    ),
+    { status: 400, error: "InvalidRequest" },
+  );
+  // Markup with nothing to read is refused rather than sent blank.
+  assert.deepEqual(
+    await sendsNoMail(() =>
+      refused(nsid, { ...asAdmin(), body: { ...base, content: "<p> </p>" } }),
+    ),
+    { status: 400, error: "InvalidRequest" },
+  );
 });
 
 test("each route the PDS forwards to refuses what the stock PDS refuses", async () => {

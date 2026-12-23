@@ -372,6 +372,7 @@ test("administrative messages are independent and terminal payloads are redacted
     email: "admin-recipient@example.test",
     subject: "First",
     text: "First body",
+    html: "<p>First body</p>",
   });
   await entered.promise;
   assert.equal(
@@ -392,6 +393,8 @@ test("administrative messages are independent and terminal payloads are redacted
     assert.equal(row.state, "delivered");
     assert.equal(row.subject, null);
     assert.equal(row.text, null);
+    assert.equal(row.html, null);
+    assert.equal(row.from_name, null);
     assert.equal(row.proof_token, null);
   }
 });

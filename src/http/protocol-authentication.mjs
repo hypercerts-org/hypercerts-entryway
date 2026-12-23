@@ -316,8 +316,12 @@ export async function createProtocolRouting({
       account.status === "departed"
     )
       throw new HttpError(401, "AccountNotFound", "Account not found");
-    // Covers service tokens, which is how the PDS forwards the three methods.
-    if (isTakenDown(account) && !takendownMethods.has(method))
+    // Covers service tokens, which is how the PDS forwards these methods. The
+    // stock PDS also delivers operator mail to a taken-down recipient; only the
+    // service token is let through, never a user credential.
+    const operatorMail =
+      nsid === "com.atproto.admin.sendEmail" && req.auth.service;
+    if (isTakenDown(account) && !takendownMethods.has(method) && !operatorMail)
       throw accountTakenDown();
     // The signature proves control of the user's repository key; never trust a
     // body.did supplied independently of that verified subject.

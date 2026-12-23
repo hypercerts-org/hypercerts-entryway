@@ -286,6 +286,7 @@ What a taken-down account can do at Entryway:
 | Requesting or confirming deletion | Refused. A scheduled deletion that has not started waits until the takedown is reversed. A deletion already confirmed, or one that has started, finishes. |
 | Password reset by email | Allowed, as on the PDS, so the user can still open the limited takendown session, for example to export the repository |
 | `requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount` | Allowed |
+| Operator mail (`com.atproto.admin.sendEmail`) | Delivered, as on the PDS, when the PDS forwards it with a service token; a user credential, including the limited takendown session, is refused. A deleted or departed recipient is not found. |
 | Moving to another PDS with a standard tool | Not possible while taken down: the stock PDS refuses the service token its `createAccount` needs (`getServiceAuth`, 400 `InvalidRequest`). An operator reverses the takedown first, or the user holds their own means. The repository export stays available. |
 | Handle resolution at Entryway | Not found |
 | Host drain | Not moved, `DrainAccountIneligible`, like a deactivated account |
