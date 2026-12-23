@@ -1,6 +1,7 @@
 import { randomInt, createHmac, timingSafeEqual } from "node:crypto";
 
 import { fail } from "./input.mjs";
+import { createRateLimit } from "./rate-limit.js";
 
 export async function createProtocolChallenges({
   db,
@@ -19,16 +20,7 @@ export async function createProtocolChallenges({
         ]),
       )
       .digest("hex");
-  const rateLimit = async (key, limit = 5, window = 600_000) =>
-    db.transact(async () => {
-      const now = Date.now();
-      const old = await db.get("entryway:limits", key);
-      const row =
-        old && old.until > now ? old : { count: 0, until: now + window };
-      if (row.count >= limit)
-        fail("RateLimitExceeded", "Please wait before trying again", 429);
-      await db.set("entryway:limits", key, { ...row, count: row.count + 1 });
-    });
+  const rateLimit = createRateLimit(db);
   const sendCode = async (purpose, subject, destination, channel, did) => {
     let dispatch;
     await db.transact(async () => {

@@ -79,7 +79,7 @@ Every application instance runs the same vertical features. Each feature owns it
 | `account-registration` | Reservation and provisioning, signup proof, invitations, and signup page |
 | `account-settings` | Email, backup, and password changes, status, and account summary |
 | `account-deletion` | Deletion proof and durable PDS deletion completion |
-| `handle-change` | Hosted-handle validation, PLC publication, and PDS callback |
+| `handle-change` | Handle validation, proof of own domains, PLC publication, and PDS callback |
 | `account-recovery` | Backup proof, replacement email recovery, and setting an unconfirmed email with the main password |
 | `oauth-authorization` | Provider configuration, authorization and consent, and scope references |
 | `connected-apps` | Grants, device memberships, browser sessions, and app passwords |
@@ -200,7 +200,7 @@ Administrators set the hosted handle domains on **Clients & Settings** (`/admin/
 
 - **Stored value, then environment.** The effective list is the stored value when it is valid, otherwise `SERVICE_HANDLE_DOMAINS`. Clearing the field deletes the setting and returns to the environment value.
 - **Read on each use.** There is no cache and no polling worker. Every node shares the database, so all nodes agree at once and a change needs no restart.
-- **A domain in use cannot be removed.** A change that drops a domain refuses with `409 HandleDomainInUse` when an account that is not `deleted` or `departed` holds, or has claimed, a handle of exactly one label under it. The message names the PDSes, and the handles when fewer than five accounts use the domain. The check runs just before the write, so a sign-up that already read the old list can still finish just after a removal. Changing `SERVICE_HANDLE_DOMAINS` is not checked. A handle that its DID already holds, or has claimed in a pending change, stays valid whatever the list says, and handle resolution reads the account table, not the list.
+- **A domain in use cannot be removed.** A change that drops a domain refuses with `409 HandleDomainInUse` when an account that is not `deleted` or `departed` holds, or has claimed, a handle of exactly one label under it. An own-domain handle directly under a domain that is added later counts as use too. The message names the PDSes, and the handles when fewer than five accounts use the domain. The check runs just before the write, so a sign-up that already read the old list can still finish just after a removal. Changing `SERVICE_HANDLE_DOMAINS` is not checked. A handle that its DID already holds, or has claimed in a pending change, stays valid whatever the list says, and handle resolution reads the account table, not the list.
 - **First domain is the default.** Sign-up shows it as the suffix of a bare name. The form and `/auth/check-handle` carry the domain their page displayed, and the server uses it only while it is still hosted; otherwise the form is shown again and nothing is created.
 
 ### Reserved handles
@@ -211,6 +211,20 @@ Administrators set the reserved handles on **Clients & Settings** or through `up
 - **One label, every domain.** An entry is a single label and applies under every hosted handle domain. A handle on someone's own domain, such as `admin.alice.net`, is never affected.
 - **Where it applies.** Sign-up, handle change and incoming migration (at preparation) refuse a reserved handle with `409 HandleNotAvailable`, the answer a stock PDS gives. Import never checks the list, and a handle that its DID already holds or has claimed stays valid.
 - **Service host names.** Add the first label of every service host under a handle domain, such as `entryway` for `entryway.example.org`.
+
+### Handles on a user's own domain
+
+A user can take a domain they own as handle, as on a stock PDS, through `com.atproto.identity.updateHandle` or the account console. Handle changes also accept capital letters (stored in lower case) and deactivated accounts.
+
+- **What counts as an own domain.** Any handle that is not under a hosted domain and has a valid top-level domain. A name under a hosted domain never falls back to a DNS proof: `a.b.users.example.org`, a label shorter than 3 or longer than 18 characters, and a reserved name stay refused whatever their records say. Sign-up offers hosted domains only.
+- **Proof.** The domain must name the account's DID: first a DNS TXT record `_atproto.<domain>` with the value `did=<did>`, then a file at `https://<domain>/.well-known/atproto-did` that contains the DID. The lookup is the one of `@atproto/identity` with its default fetch, which refuses private and literal IP addresses, plain HTTP, custom ports, also after a redirect, and answers over 512 KB. The whole lookup has a 10-second limit, because DNS has none of its own. Entryway and every PDS therefore need outbound DNS and HTTPS.
+- **The PDS checks first.** After its own lookup, Entryway sends the PDS the `updateAccountHandle` call before publishing anything. The PDS runs all its checks, including a lookup of its own, and refuses last with 400 "Handle does not match DID doc" because the DID document does not name the handle yet. That one refusal is the expected answer and means the PDS will accept the handle once it is published. "External handle did not resolve to DID" stops the change with nothing published, so a DNS answer the PDS has cached cannot publish a handle that locks the account. Any other refusal also stops it. A 200 means the document already names the handle and is handled as described under Order below. This call is not an external attempt and has no journal.
+- **Limit.** Ten lookups per account in five minutes, counted where the lookup happens, so every handle change is covered. Arrival preparation does not use it; the one-time code and its own rate limit bound those lookups. The answer is 429 `RateLimitExceeded`.
+- **Order.** Local checks first, including whether the handle can be reserved, so a taken or invalid handle makes no outbound request. Then Entryway checks that it holds a PLC rotation key for the account (409 `AuthorityNotDelegated` otherwise), then the proof. The handle is reserved in the same transaction that records the signed change, so a refused or interrupted change leaves no claim. A signed change is never proven again when it resumes, since its domain may have stopped answering. When the DID document already names the handle, the PDS applies it at the check and Entryway records the change without signing or publishing; repeating the request after a failure completes it.
+- **Not checked again.** Entryway does not look at the domain after the change, as on a stock PDS. When it stops resolving, apps show the handle as invalid, and the Bluesky AppView checks again after an hour at the account's next activity. Sign-in by handle keeps working, since it reads the account table.
+- **One holder.** A domain that another account on this Entryway holds is refused with `409 HandleNotAvailable`, also when that account is departed or deleted: deletion releases no claim. A user who deletes the account and signs up again cannot reuse the domain.
+- **Arriving accounts.** An incoming migration must prove its domain at preparation, by the DNS or HTTPS lookup above and the same handle rules; the PDS is not asked ([Incoming migration](incoming-migration.md)). Import and outgoing migration are unchanged.
+- **Resolution.** `com.atproto.identity.resolveHandle` answers only for accounts hosted here. The PDS resolves every other handle itself and never asks Entryway.
 
 ### Hinted login and code budgets
 

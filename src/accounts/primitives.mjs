@@ -1,6 +1,14 @@
 import { noExternalResult } from "./operation-ownership.js";
-import { ensureValidHandle, isValidDid, isValidHandle } from "@atproto/syntax";
+import {
+  ensureValidHandle,
+  isValidDid,
+  isValidHandle,
+  isValidTld,
+} from "@atproto/syntax";
 import { validateHostedHandle } from "./input-schema.js";
+import { isUnderHostedDomain } from "./hosted-domain.js";
+import { domainNamesDid } from "./own-domain.js";
+import { createRateLimit } from "./rate-limit.js";
 import {
   DEFAULT_RESERVED_HANDLES,
   isReservedHandle,
@@ -67,7 +75,8 @@ export function createAccountPrimitives({
       );
     return pds;
   };
-  const admin = async (row, nsid, body, { previousHandle } = {}) => {
+  const rateLimit = createRateLimit(db);
+  const pdsAdmin = async (row) => {
     const p = await pdsFor(row);
     const credentials = await placement.resolveMigration(row.pdsId, p.revision);
     if (
@@ -92,15 +101,19 @@ export function createAccountPrimitives({
         registryTransport,
       );
     };
+    const basicCredentials = Buffer.from(
+      `admin:${credentials.adminPassword}`,
+    ).toString("base64");
+    const authorization = `Basic ${basicCredentials}`;
+    return { p, call };
+  };
+  const admin = async (row, nsid, body, { previousHandle } = {}) => {
+    const { p, call } = await pdsAdmin(row);
     registryPdsTarget(
       new URL(`/xrpc/${nsid}`, p.internalUrl),
       registryVerifier,
       1024 * 1024,
     );
-    const basicCredentials = Buffer.from(
-      `admin:${credentials.adminPassword}`,
-    ).toString("base64");
-    const authorization = `Basic ${basicCredentials}`;
     return ownership.dispatch(
       {
         step: nsid,
@@ -198,7 +211,7 @@ export function createAccountPrimitives({
     )
       throw new HttpError(409, "HandleNotAvailable", "This handle is reserved");
   };
-  const validateHandle = async (handle, did) => {
+  const validateHandle = async (handle, did, { ownDomain = false } = {}) => {
     if (typeof handle !== "string")
       throw new HttpError(400, "InvalidHandle", "Invalid handle");
     if (config.publicHandles && !config.publicHandles.includes(handle))
@@ -218,17 +231,33 @@ export function createAccountPrimitives({
     // One snapshot serves both checks, so the hosted-domain and reservation
     // decisions cannot see different lists.
     const domains = await handleDomains();
+    const hosted = isUnderHostedDomain(handle, domains);
+    const claimed = Boolean(did) && claim === did;
     // A handle this DID already holds was admitted earlier. Changing the domain
     // list must not strand it or a pending change that has claimed it.
-    if (!did || claim !== did) {
-      try {
-        validateHostedHandle(handle, domains);
-      } catch {
+    if (!claimed) {
+      if (!hosted && !ownDomain)
         throw new HttpError(
           400,
           "InvalidHandle",
-          "Hosted handle labels must contain 3 to 18 characters",
+          "This service does not host that handle domain",
         );
+      if (!hosted && !isValidTld(handle))
+        throw new HttpError(
+          400,
+          "InvalidHandle",
+          "This top-level domain cannot be used in a handle",
+        );
+      if (hosted) {
+        try {
+          validateHostedHandle(handle, domains);
+        } catch {
+          throw new HttpError(
+            400,
+            "InvalidHandle",
+            "Hosted handle labels must contain 3 to 18 characters",
+          );
+        }
       }
     }
     await assertHandleNotReserved(handle, did, claim, domains);
@@ -245,6 +274,57 @@ export function createAccountPrimitives({
         "HandleNotAvailable",
         "This handle is already reserved",
       );
+    return { hosted, claimed };
+  };
+  const assertDomainNames = async (handle, did) => {
+    if (!(await domainNamesDid(handle, did)))
+      throw new HttpError(
+        400,
+        "InvalidRequest",
+        `The domain does not point to this account. Publish a DNS TXT record _atproto.${handle} with the value did=${did}, or serve ${did} at https://${handle}/.well-known/atproto-did`,
+      );
+  };
+  /** Everything that must hold before a domain handle is signed: the domain names
+   * the account, for Entryway and for its PDS. The PDS makes its own lookup and
+   * compares the DID document last. Normally the document cannot name the handle
+   * yet, and that one refusal means the PDS will accept it once it is published:
+   * the answer is `false`. When the document already names the handle the PDS
+   * applies the change itself and answers 200: the answer is `true`, and the
+   * caller must carry the change through at Entryway. */
+  const proveOwnDomain = async (row, handle) => {
+    await rateLimit(`own-domain:${row.did}`, 10, 300_000);
+    await assertDomainNames(handle, row.did);
+    const { call } = await pdsAdmin(row);
+    try {
+      await call("com.atproto.admin.updateAccountHandle", {
+        did: row.did,
+        handle,
+      });
+      return true;
+    } catch (error) {
+      if (error.status !== 400)
+        throw new HttpError(
+          503,
+          "UpstreamUnavailable",
+          "The data server did not answer",
+        );
+      if (error.message === "Handle does not match DID doc") return false;
+      if (error.message === "External handle did not resolve to DID")
+        throw new HttpError(
+          400,
+          "InvalidRequest",
+          "Your data server cannot see the domain's record yet. Nothing was changed. Try again later.",
+        );
+      throw error;
+    }
+  };
+  // A migrating account meets the rules of a handle change. A handle the DID
+  // still holds here from an earlier stay was proven or hosted then.
+  const assertArrivalHandle = async (handle, did) => {
+    const { hosted, claimed } = await validateHandle(handle, did, {
+      ownDomain: true,
+    });
+    if (!hosted && !claimed) await assertDomainNames(handle, did);
   };
   const serialized = (
     did,
@@ -263,7 +343,8 @@ export function createAccountPrimitives({
     journal,
     assertNoMigration,
     validateHandle,
-    assertHandleNotReserved,
+    proveOwnDomain,
+    assertArrivalHandle,
     serialized,
     storage,
   };

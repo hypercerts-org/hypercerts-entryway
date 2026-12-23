@@ -9,6 +9,7 @@ import type { AccountRow } from "../../accounts/types.js";
 import type { AccountTransactor } from "../../database/accounts.port.js";
 import type { createOperationOwnership } from "../../accounts/operation-ownership.js";
 import type { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
+import { normalizeOp } from "@did-plc/lib";
 import type { Client, Operation } from "@did-plc/lib";
 interface HandleOperation {
   id: string;
@@ -29,7 +30,13 @@ interface Context {
   get(did: string): Promise<AccountRow | null>;
   save(row: AccountRow): Promise<void>;
   claimHandle(handle: string, did: string): Promise<void>;
-  validateHandle(handle: string, did: string): Promise<void>;
+  validateHandle(
+    handle: string,
+    did: string,
+    options?: { ownDomain?: boolean },
+  ): Promise<{ hosted: boolean }>;
+  /** True when the PDS already applied the handle, as the DID document names it. */
+  proveOwnDomain(row: AccountRow, handle: string): Promise<boolean>;
   journal(operation: HandleOperation): Promise<void>;
   serialized<T>(
     did: string,
@@ -48,7 +55,8 @@ interface Context {
   plcSigner: Secp256k1MigrationPlcSigner;
   ownership: ReturnType<typeof createOperationOwnership>;
 }
-/** Return an admitted hosted-handle update for an active DID. The supplied
+/** Return an admitted handle update for an active or deactivated DID: a hosted
+ * handle, or a domain the user owns and has proven. The supplied
  * custody writer must share db: signed intent, history and checkpoint commit
  * together before publication. Invalid handles, conflicts and fence loss reject;
  * uncertain publication requires observation/recovery, never blind re-signing. */
@@ -61,6 +69,7 @@ export function createHandleChange({
   save,
   claimHandle,
   validateHandle,
+  proveOwnDomain,
   journal,
   serialized,
   assertNoMigration,
@@ -70,10 +79,12 @@ export function createHandleChange({
   plcSigner,
   ownership,
 }: Context) {
+  const changesHandle = (row: AccountRow | null): row is AccountRow =>
+    row?.status === "active" || row?.status === "deactivated";
   const loadEligibleChange = async (did: string, handle: string) => {
     await assertNoMigration(did);
     const row = await get(did);
-    if (row?.status !== "active")
+    if (!changesHandle(row))
       throw new HttpError(403, "AccountUnavailable", "Account is unavailable");
     const existingOp = (await db.get(
       "operations",
@@ -89,8 +100,27 @@ export function createHandleChange({
         "OperationPending",
         "Reconcile the pending handle change before requesting another",
       );
-    await validateHandle(handle, did);
-    return { row, existingOp };
+    const { hosted } = await validateHandle(handle, did, { ownDomain: true });
+    if (row.handle !== handle)
+      await storage.assertHandleReservable(handle, did);
+    // A pending change was proven before it was signed.
+    const resumed = existingOp !== null && existingOp.phase !== "complete";
+    let pdsApplied = false;
+    if (!hosted && !resumed && row.handle !== handle) {
+      // The PDS probe can change the PDS, so Entryway must be able to finish.
+      const last = await plcClient.getLastOp(did);
+      if (
+        last.type === "plc_tombstone" ||
+        !normalizeOp(last).rotationKeys.includes(plcSigner.publicKey())
+      )
+        throw new HttpError(
+          409,
+          "AuthorityNotDelegated",
+          "This entryway cannot sign identity changes for this account until its PLC rotation key is added",
+        );
+      pdsApplied = await proveOwnDomain(row, handle);
+    }
+    return { row, existingOp, pdsApplied };
   };
   const completePdsUpdate = async (row: AccountRow, op: HandleOperation) => {
     const { did, handle } = op;
@@ -119,13 +149,16 @@ export function createHandleChange({
           // interruption cannot leave a released signature without its journal.
           await db.transact(async () => {
             const fresh = await get(did);
-            if (fresh?.status !== "active" || fresh.handle !== row.handle)
+            if (!changesHandle(fresh) || fresh.handle !== row.handle)
               throw new HttpError(
                 409,
                 "AccountUnavailable",
                 "Handle authority changed",
               );
             await assertNoMigration(did);
+            // Reserved with the signature, so a refusal here publishes nothing
+            // and a stopped process leaves no claim behind.
+            await claimHandle(handle, did);
             await custody.recordSigned({
               id: crypto.randomUUID(),
               did,
@@ -199,7 +232,11 @@ export function createHandleChange({
       throw error;
     }
   }
-  const commitLocalHandle = async (row: AccountRow, op: HandleOperation) => {
+  const commitLocalHandle = async (
+    row: AccountRow,
+    op: HandleOperation,
+    reserve = false,
+  ) => {
     const { did, handle } = op;
     let refreshPending = false;
     try {
@@ -219,8 +256,12 @@ export function createHandleChange({
     // Commit authority with its pending callback so recovery can finish PDS sync.
     row.handle = handle;
     await db.transact(async () => {
+      if (reserve) await claimHandle(handle, did);
       await save(row);
       await journal({ ...op, phase: "pds-pending" });
+      // Without a signed change to checkpoint, this is what marks the operation
+      // pending, so reconciliation finishes the PDS callback after a stop.
+      if (reserve) await ownership.checkpoint("pds-pending", { did, handle });
       // Recovery must retain the deferred observation whenever the handle commits.
       if (refreshPending)
         await db.set("custody:refresh-pending", did, {
@@ -229,11 +270,16 @@ export function createHandleChange({
         });
     });
   };
-  const updateHandle = (did: string, handle: string) =>
-    serialized(
+  const updateHandle = (did: string, requested: string) => {
+    const handle =
+      typeof requested === "string" ? requested.toLowerCase() : requested;
+    return serialized(
       did,
       async () => {
-        const { row, existingOp } = await loadEligibleChange(did, handle);
+        const { row, existingOp, pdsApplied } = await loadEligibleChange(
+          did,
+          handle,
+        );
         if (row.handle === handle) {
           const pendingOp = (await db.get(
             "operations",
@@ -244,7 +290,6 @@ export function createHandleChange({
             await completePdsUpdate(row, pendingOp);
           return row;
         }
-        await claimHandle(handle, did);
         const op: HandleOperation =
           existingOp?.phase === "plc-pending"
             ? existingOp
@@ -257,19 +302,14 @@ export function createHandleChange({
                 phase: "plc-pending",
                 at: new Date(),
               };
-        let signed;
-        try {
-          signed = await prepareSignedIntent(row, op);
-        } catch (error: unknown) {
-          // Nothing was signed or journaled, so the refusal must not strand
-          // the requested handle.
-          if (
-            error instanceof HttpError &&
-            error.error === "AuthorityNotDelegated"
-          )
-            await storage.releaseHandle(handle, did);
-          throw error;
+        if (pdsApplied) {
+          // The DID document already names the handle and the PDS applied it:
+          // nothing is left to sign or publish, only Entryway's own record.
+          await commitLocalHandle(row, op, true);
+          await completePdsUpdate(row, op);
+          return row;
         }
+        const signed = await prepareSignedIntent(row, op);
         await publishSignedIntent(signed);
         await commitLocalHandle(row, op);
         await completePdsUpdate(row, op);
@@ -277,5 +317,6 @@ export function createHandleChange({
       },
       { kind: "handle", request: { handle } },
     );
+  };
   return updateHandle;
 }

@@ -428,40 +428,48 @@ export function createAccountStorage(
         }
       }
     });
+  /** The claim `did` would end up holding, or null when it holds none yet.
+   * Refuses a handle another DID holds, or an arrival or move has reserved. */
+  const claimableHandle = async (handle: string, did: string) => {
+    const arrival = await one(
+      "arrivals",
+      and(
+        eq(t.arrivals.active, 1),
+        isNotNull(t.arrivals.did_root),
+        or(
+          eq(sql`lower(${t.arrivals.handle})`, handle),
+          eq(t.arrivals.did, did),
+        ),
+      )!,
+    );
+    if (arrival)
+      throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
+    const external = await one(
+      "migration_reservations",
+      and(
+        eq(sql`lower(${t.migration_reservations.handle})`, handle),
+        ne(t.migration_reservations.state, "complete"),
+      )!,
+    );
+    const existing = await one(
+      "handle_claims",
+      eq(sql`lower(${t.handle_claims.handle})`, handle),
+    );
+    if (
+      (external && external.did !== did) ||
+      (existing && existing.did !== did)
+    )
+      throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
+    return existing;
+  };
+  const assertHandleReservable = async (handle: string, did: string) => {
+    await claimableHandle(handle.trim().toLowerCase(), did);
+  };
   const reserveHandle = async (handle: string, did: string) =>
     db.transact(async () => {
       assertNotDeparted((await accountByDid(did))?.status);
       handle = handle.trim().toLowerCase();
-      const arrival = await one(
-        "arrivals",
-        and(
-          eq(t.arrivals.active, 1),
-          isNotNull(t.arrivals.did_root),
-          or(
-            eq(sql`lower(${t.arrivals.handle})`, handle),
-            eq(t.arrivals.did, did),
-          ),
-        )!,
-      );
-      if (arrival)
-        throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
-      const external = await one(
-        "migration_reservations",
-        and(
-          eq(sql`lower(${t.migration_reservations.handle})`, handle),
-          ne(t.migration_reservations.state, "complete"),
-        )!,
-      );
-      const existing = await one(
-        "handle_claims",
-        eq(sql`lower(${t.handle_claims.handle})`, handle),
-      );
-      if (
-        (external && external.did !== did) ||
-        (existing && existing.did !== did)
-      )
-        throw new DomainError("HandleNotAvailable", 409, "Handle is reserved");
-      if (!existing) {
+      if (!(await claimableHandle(handle, did))) {
         try {
           await db.insert("handle_claims", { handle, did });
         } catch (error) {
@@ -936,6 +944,7 @@ export function createAccountStorage(
     reserveExternalMigration,
     reserveEmail,
     reserveHandle,
+    assertHandleReservable,
     async releaseEmail(email, did, purpose) {
       await db.transact(async () => {
         assertNotDeparted((await accountByDid(did))?.status);

@@ -3,6 +3,7 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "./database-fixture.mjs";
+import { stubDomainRecords } from "./domain-records.mjs";
 import {
   insertPlacedAccount as insertPlacedAccountThroughPlacement,
   seedRegistry,
@@ -39,6 +40,7 @@ export async function fixture(
   const plcHeads = new Map();
   const plcHistory = new Map();
   const previous = globalThis.fetch;
+  const domains = stubDomainRecords();
   globalThis.fetch = async (url, init = {}) => {
     const method = new URL(url).pathname.split("/").at(-1);
     const body = init.body ? JSON.parse(init.body) : undefined;
@@ -124,6 +126,7 @@ export async function fixture(
   let db = await openDatabase(await testDatabaseConfiguration(path));
   t.after(async () => {
     globalThis.fetch = previous;
+    domains.restore();
     await db.close();
   });
   // Tests may supply a stub placement; otherwise the fixture seeds a real
@@ -192,6 +195,7 @@ export async function fixture(
       return accounts;
     },
     config,
+    domains,
     hosts: [host],
     seeded,
     calls,

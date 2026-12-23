@@ -99,5 +99,7 @@ export interface AccountTransactor extends AccountReader {
   unbindAccount(did: string, expectedUserId?: string): Promise<void>;
   rebindVerifiedIdentity(input: BindVerifiedIdentity): Promise<void>;
   reserveHandle(handle: string, did: string): Promise<void>;
+  /** Throws the refusal `reserveHandle` would give, and changes nothing. */
+  assertHandleReservable(handle: string, did: string): Promise<void>;
   releaseHandle(handle: string, did: string): Promise<void>;
 }
