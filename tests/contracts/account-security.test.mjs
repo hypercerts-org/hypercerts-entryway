@@ -3566,7 +3566,31 @@ test("a PDS service token cannot set or replace an unconfirmed email, while Entr
   );
 
   // Confirming the address on file with a code mailed to it stays possible
-  // through a PDS, and ends the unconfirmed state.
+  // through a PDS even while a pending email change exists, and ends the
+  // unconfirmed state.
+  const pendingConfirm = await seedUnconfirmedImportedAccount(f, {
+    did: "did:plc:svcpendingconfirm44444444",
+    email: "svc-pending-confirm@example.com",
+    handle: "svc-pending-confirm.entryway.atmosbox.test",
+    password: "svc-pending-confirm-password",
+  });
+  await f.security.updateEmail(
+    {
+      did: pendingConfirm.did,
+      kind: "legacy",
+      scope: LEGACY_SCOPES.access,
+      authenticatedAt: new Date(),
+    },
+    { email: "svc-pending-confirm-new@example.com" },
+  );
+  const [pendingService] = serviceActors(pendingConfirm.did);
+  await f.security.requestEmailConfirmation(pendingService);
+  await f.security.confirmEmail(pendingService, {
+    email: pendingConfirm.email,
+    token: await f.token(pendingConfirm.email),
+  });
+  assert.equal((await f.accounts.get(pendingConfirm.did)).emailVerified, true);
+
   const [service] = serviceActors(unbound.did);
   await f.security.requestEmailConfirmation(service);
   await f.security.confirmEmail(service, {

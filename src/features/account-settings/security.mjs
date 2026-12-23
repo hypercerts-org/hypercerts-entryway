@@ -236,7 +236,12 @@ export function createAccountSettingsSecurity({
     },
     async requestEmailConfirmation(actor) {
       const row = await principal(actor);
-      const pending = await pendingEmail(row.did);
+      // A PDS service token cannot complete a pending email change while the
+      // current address is unconfirmed, so confirm the address on file instead.
+      const pending =
+        row.emailVerified === false && actor.service === true
+          ? null
+          : await pendingEmail(row.did);
       return await issue(
         pending ? "email-new" : "email-confirm",
         row,

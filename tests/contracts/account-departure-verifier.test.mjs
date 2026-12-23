@@ -827,6 +827,12 @@ test("once a DID names an outside PDS its key only deactivates, and a refusal st
   assert.deepEqual(checks.dids, []);
 
   await assert.rejects(
+    serviceRequest(f.newRepo, "com.atproto.identity.submitPlcOperation"),
+    outsideFleet,
+  );
+  assert.deepEqual(checks.dids, []);
+
+  await assert.rejects(
     serviceRequest(f.newRepo, createAppPassword),
     outsideFleet,
   );

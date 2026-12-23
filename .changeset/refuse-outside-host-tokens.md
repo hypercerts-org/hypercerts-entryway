@@ -1,5 +1,5 @@
 ---
-"hypercerts-entryway": patch
+"hypercerts-entryway": minor
 ---
 
 While an account's DID document names a PDS outside the fleet, Entryway no longer accepts that PDS's service tokens for account methods. It used to accept service tokens signed with the new PDS's key until it had recorded the departure, or for as long as the departure was held. Account methods now answer them with `401 InvalidToken` as soon as the DID document names a PDS that is not an associated host, or no PDS at all. `deactivateAccount` still works, so migration tools can finish a move. Once the departure is recorded, every method answers `401 AccountNotFound`.
