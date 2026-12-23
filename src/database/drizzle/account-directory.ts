@@ -1,0 +1,248 @@
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  lt,
+  ne,
+  sql,
+  type SQL,
+} from "drizzle-orm";
+import {
+  ACCOUNT_ATTENTION,
+  type AccountAttention,
+  type AccountDirectory,
+  type AccountDirectoryItem,
+  type AccountSearch,
+} from "../account-directory.port.js";
+import type { DatabaseExecutor, StoredRow } from "../executor.js";
+
+const SHARED_EMAIL_LIMIT = 50;
+
+/** The only payload fields that leave this adapter. */
+function payloadFields(row: StoredRow<"accounts">) {
+  const payload = JSON.parse(row.data) as Record<string, unknown>;
+  return {
+    emailConfirmed: payload.emailVerified !== false,
+    deleteAfter:
+      typeof payload.deleteAfter === "string" ? payload.deleteAfter : null,
+  };
+}
+
+export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
+  const {
+    accounts,
+    account_bindings: bindings,
+    account_departure_holds: holds,
+    active_did_transfers: transfers,
+    backup_emails: backups,
+    operation_admissions: admissions,
+    session,
+  } = db.tables;
+
+  // Written as the expression indexes define them, so both planners match.
+  const emailKey = sql`lower(${accounts.email})`;
+  const handleKey = sql`lower(${accounts.handle})`;
+
+  const matches = (search: AccountSearch): SQL => {
+    switch (search.by) {
+      case "did":
+        return eq(accounts.did, search.did);
+      case "email":
+        return eq(emailKey, search.email);
+      case "handle":
+        return sql`${handleKey} LIKE ${`${search.prefix}%`}`;
+    }
+  };
+
+  const transferOf = (kind: "managed" | "incoming") =>
+    sql`${accounts.did} IN (SELECT ${transfers.did} FROM ${transfers}
+      WHERE ${transfers.transfer_kind} = ${kind})`;
+
+  const needs = (attention: AccountAttention): SQL => {
+    switch (attention) {
+      case "takenDown":
+        return isNotNull(accounts.takedown_ref);
+      case "takedownPending":
+        return eq(accounts.takedown_sync_pending, true);
+      case "departureHold":
+        return sql`EXISTS (SELECT 1 FROM ${holds}
+          WHERE ${holds.did} = ${accounts.did}
+          AND ${holds.hosting_generation} = ${accounts.hosting_generation})`;
+      case "transfer":
+        return transferOf("managed");
+      case "arrival":
+        return transferOf("incoming");
+      case "operation":
+        return sql`${accounts.did} IN (SELECT ${admissions.resource} FROM ${admissions})`;
+    }
+  };
+
+  /** The states that hold for each of `rows`, in the declared order. */
+  const attentionOf = async (rows: StoredRow<"accounts">[]) => {
+    const dids = rows.map((row) => row.did);
+    const kinds = new Map(
+      (
+        await db.read("active_did_transfers", {
+          where: inArray(transfers.did, dids),
+        })
+      ).map((row) => [row.did, row.transfer_kind]),
+    );
+    const held = new Set(
+      (
+        await db.read("account_departure_holds", {
+          where: inArray(holds.did, dids),
+        })
+      ).map((row) => `${row.hosting_generation} ${row.did}`),
+    );
+    const admitted = new Set(
+      (
+        await db.read("operation_admissions", {
+          where: inArray(admissions.resource, dids),
+        })
+      ).map((row) => row.resource),
+    );
+    return (row: StoredRow<"accounts">): AccountAttention[] => {
+      const holdsFor: Record<AccountAttention, boolean> = {
+        takenDown: row.takedown_ref !== null,
+        takedownPending: row.takedown_sync_pending,
+        departureHold: held.has(`${row.hosting_generation} ${row.did}`),
+        transfer: kinds.get(row.did) === "managed",
+        arrival: kinds.get(row.did) === "incoming",
+        operation: admitted.has(row.did),
+      };
+      return ACCOUNT_ATTENTION.filter((state) => holdsFor[state]);
+    };
+  };
+
+  return {
+    list: ({ limit, before, hostId, status, attention, search }) =>
+      db.snapshot(async () => {
+        const rows = await db.read("accounts", {
+          where: and(
+            before === undefined ? undefined : lt(accounts.sequence, before),
+            hostId === undefined ? undefined : eq(accounts.pds_id, hostId),
+            status === undefined ? undefined : eq(accounts.status, status),
+            attention === undefined ? undefined : needs(attention),
+            search === undefined ? undefined : matches(search),
+          ),
+          orderBy: [desc(accounts.sequence)],
+          limit: limit + 1,
+        });
+        const shown = rows.slice(0, limit);
+        const last = shown.at(-1);
+        if (!last) return { accounts: [], next: null };
+        const attentionFor = await attentionOf(shown);
+        return {
+          accounts: shown.map((row): AccountDirectoryItem => ({
+            did: row.did,
+            handle: row.handle,
+            email: row.email,
+            emailConfirmed: payloadFields(row).emailConfirmed,
+            hostId: row.pds_id,
+            status: row.status,
+            attention: attentionFor(row),
+          })),
+          next: rows.length > limit ? last.sequence : null,
+        };
+      }),
+
+    read: (did) =>
+      db.snapshot(async () => {
+        const [row] = await db.read("accounts", {
+          where: eq(accounts.did, did),
+          limit: 1,
+        });
+        if (!row) return null;
+        const [binding] = await db.read("account_bindings", {
+          where: eq(bindings.did, did),
+          limit: 1,
+        });
+        const siblings = await db.read("accounts", {
+          where: and(
+            sql`${emailKey} = lower(${row.email})`,
+            ne(accounts.did, did),
+          ),
+          orderBy: [asc(accounts.sequence)],
+          limit: SHARED_EMAIL_LIMIT + 1,
+        });
+        const backupRows = await db.read("backup_emails", {
+          where: eq(backups.did, did),
+          orderBy: [asc(backups.email)],
+        });
+        const [transfer] = await db.read("active_did_transfers", {
+          where: eq(transfers.did, did),
+          limit: 1,
+        });
+        const [hold] = await db.read("account_departure_holds", {
+          where: and(
+            eq(holds.did, did),
+            eq(holds.hosting_generation, row.hosting_generation),
+          ),
+          limit: 1,
+        });
+        const [admission] = await db.read("operation_admissions", {
+          where: eq(admissions.resource, did),
+          limit: 1,
+        });
+        // Counted in the database so that no session token is loaded.
+        const sessions = binding
+          ? await db.countBy(
+              "session",
+              session.userId,
+              and(
+                eq(session.userId, binding.user_id),
+                gt(session.expiresAt, new Date()),
+              ),
+            )
+          : null;
+        const { emailConfirmed, deleteAfter } = payloadFields(row);
+        return {
+          did: row.did,
+          handle: row.handle,
+          email: row.email,
+          emailConfirmed,
+          signInBound: binding !== undefined,
+          hostId: row.pds_id,
+          status: row.status,
+          takedown: {
+            applied: row.takedown_ref !== null,
+            ref: row.takedown_ref,
+            confirmed: !row.takedown_sync_pending,
+          },
+          deleteAfter,
+          backupEmails: backupRows.map((backup) => backup.email),
+          sharedEmailAccounts: siblings
+            .slice(0, SHARED_EMAIL_LIMIT)
+            .map((sibling) => ({
+              did: sibling.did,
+              handle: sibling.handle,
+              hostId: sibling.pds_id,
+              status: sibling.status,
+            })),
+          sharedEmailMore: siblings.length > SHARED_EMAIL_LIMIT,
+          transfer: transfer
+            ? {
+                kind:
+                  transfer.transfer_kind === "incoming"
+                    ? "incoming"
+                    : "managed",
+              }
+            : null,
+          departureHold: hold
+            ? {
+                sourceHostId: hold.source_host_id,
+                reason: hold.reason,
+                createdAt: hold.created_at_ms,
+              }
+            : null,
+          operationPending: admission !== undefined,
+          browserSessions:
+            binding && sessions ? (sessions.get(binding.user_id) ?? 0) : 0,
+        };
+      }),
+  };
+}

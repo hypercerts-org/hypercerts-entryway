@@ -8,6 +8,7 @@ export const databaseDomains = {
     "plc-signing",
     "plc-rejection",
     "account-access",
+    "account-directory",
     "account-schema",
     "account-departure-storage",
     "account-departure-cutoff",

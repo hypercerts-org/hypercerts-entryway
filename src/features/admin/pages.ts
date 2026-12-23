@@ -2,7 +2,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import { rateLimit } from "express-rate-limit";
+import { isValidDid } from "@atproto/syntax";
 import {
+  renderAccountDetail,
   renderAccountsPage,
   renderAdminLogin,
   renderAdminShell,
@@ -36,6 +38,10 @@ import {
   TERMS_OF_SERVICE_URL,
 } from "../../accounts/legal-links.js";
 import { readLegalLinkForm, storedLegalLink } from "./legal-links-form.js";
+import {
+  ACCOUNT_ATTENTION,
+  ACCOUNT_STATUSES,
+} from "../../database/account-directory.port.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
@@ -965,32 +971,79 @@ export function mountAdminPages(options: {
     "/admin/accounts",
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
-      const available = (await currentPhase()).phase === "registry-serving";
-      const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
-      let account = null;
-      let notFound = false;
-      if (available && query) {
-        try {
-          account = await operations.getAccountTakedown(query);
-        } catch (error) {
-          const mapped = mapAdminHttpError(error);
-          if (!(mapped instanceof HttpError) || mapped.status !== 404)
-            throw error;
-          notFound = true;
-        }
+      const text = (name: string) => {
+        const value = req.query[name];
+        return typeof value === "string" ? value.slice(0, 320) : "";
+      };
+      // What the form shows again; the operation reads the raw values.
+      const filters = {
+        q: text("q"),
+        hostId: text("hostId"),
+        status: text("status"),
+        attention: text("attention"),
+      };
+      let listed: Awaited<ReturnType<AdminOperations["listAccounts"]>> = {
+        accounts: [],
+      };
+      let refusal: string | null = null;
+      try {
+        const { q, hostId, status, attention, cursor } = req.query;
+        listed = await operations.listAccounts({
+          q,
+          hostId,
+          status,
+          attention,
+          cursor,
+        });
+      } catch (error) {
+        const mapped = mapAdminHttpError(error);
+        if (!(mapped instanceof HttpError) || mapped.status !== 400)
+          throw error;
+        refusal = mapped.message;
       }
+      const hostIds = await operations.listHostIds();
+      if (filters.hostId && !hostIds.includes(filters.hostId))
+        hostIds.push(filters.hostId);
+      const next = new URLSearchParams(
+        Object.entries(filters).filter(([, value]) => value),
+      );
+      if (listed.cursor) next.set("cursor", listed.cursor);
       const content = renderAccountsPage({
-        csrf: session.csrf,
-        available,
-        query,
-        account,
-        notFound,
+        filters,
+        hostIds,
+        statuses: ACCOUNT_STATUSES,
+        attentionKinds: ACCOUNT_ATTENTION,
+        accounts: listed.accounts,
+        nextHref: listed.cursor ? `/admin/accounts?${next.toString()}` : null,
+        error: refusal,
       }).body;
       await renderShell(req, res, session, {
         title: "Accounts · Admin",
         heading: "Accounts",
         section: "accounts",
         content,
+        status: refusal === null ? 200 : 400,
+      });
+    }),
+  );
+
+  app.get(
+    "/admin/accounts/:did",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res, session) => {
+      const account = await operations.getAccount(req.params.did);
+      const content = renderAccountDetail({
+        csrf: session.csrf,
+        account,
+        takedownAvailable: (await currentPhase()).phase === "registry-serving",
+      }).body;
+      await renderShell(req, res, session, {
+        title: `${account.handle} · Admin`,
+        heading: account.handle,
+        section: "accounts",
+        content,
+        backHref: "/admin/accounts",
+        backLabel: "Accounts",
       });
     }),
   );
@@ -1000,8 +1053,15 @@ export function mountAdminPages(options: {
     adminPageRateLimit,
     formParser,
     requireAdminPost(
-      (req) =>
-        `/admin/accounts?q=${encodeURIComponent(stringField((req.body ?? {}) as Record<string, unknown>, "did"))}`,
+      (req) => {
+        const did = stringField(
+          (req.body ?? {}) as Record<string, unknown>,
+          "did",
+        );
+        return isValidDid(did)
+          ? `/admin/accounts/${encodeURIComponent(did)}`
+          : "/admin/accounts";
+      },
       async (_req, _res, _session, body) => {
         const ref = stringField(body, "ref");
         const applied = stringField(body, "applied") === "true";

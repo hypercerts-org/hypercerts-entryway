@@ -1,3 +1,4 @@
+import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
 import type {
   PdsImportState,
   PdsOnboardingMode,
@@ -16,6 +17,39 @@ export type {
   KeyRotationException,
   PdsKeyRotationStatus,
 } from "../../database/pds-key-rotation.port.js";
+
+export type {
+  AccountAttention,
+  AccountDirectoryItem as AdminAccountListItem,
+} from "../../database/account-directory.port.js";
+
+export interface AdminAccountCredentialCounts {
+  devices: number;
+  oauthSessions: number;
+  oauthGrants: number;
+  passwordSessions: number;
+  appPasswords: number;
+}
+
+/** An external attempt on the account whose outcome is uncertain. */
+export interface AdminAccountAttempt {
+  resource: string;
+  status: "recovery-required" | "recovery-authorized";
+  operationId: string;
+  externalAttemptId: string;
+  executionAttemptId: string;
+  step: string;
+  method: string;
+  target: string;
+  authorization: { id: string; version: number; action: string } | null;
+}
+
+export interface AdminAccountDetail extends AccountDirectoryDetail {
+  /** Null on a node that does not serve accounts. */
+  credentials: AdminAccountCredentialCounts | null;
+  /** Null on a node that does not serve accounts. */
+  attempts: AdminAccountAttempt[] | null;
+}
 
 export interface AdminFlashMessage {
   kind: "success" | "error";

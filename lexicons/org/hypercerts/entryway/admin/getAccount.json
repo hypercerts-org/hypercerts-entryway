@@ -1,0 +1,33 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getAccount",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the authority state of one account.",
+      "parameters": {
+        "type": "params",
+        "required": ["did"],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#accountDetail"
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account."
+        }
+      ]
+    }
+  }
+}

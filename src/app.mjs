@@ -46,6 +46,7 @@ import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
+import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -456,6 +457,25 @@ export async function createApp({
     keyRotation: registryRuntime.keyRotation,
     handleDomainUsage: createHandleDomainUsage(db),
     accountTakedown,
+    accountDirectory: createAccountDirectory(db),
+    accountCredentials: async (did) => {
+      const [devices, tokens, grants, sessions, apps] = await Promise.all([
+        oauth.stores.listDeviceAccounts({ did }),
+        oauth.stores.listAccountTokens(did),
+        oauth.stores.listAccountGrants(did),
+        legacy.listSessions(did),
+        legacy.listAppPasswords(did),
+      ]);
+      return {
+        devices: devices.length,
+        oauthSessions: tokens.length,
+        oauthGrants: grants.length,
+        passwordSessions: sessions.length,
+        appPasswords: apps.passwords.length,
+      };
+    },
+    pendingExternalAttempt: (resource) =>
+      accounts.ownership.pendingExternal(resource),
     verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),

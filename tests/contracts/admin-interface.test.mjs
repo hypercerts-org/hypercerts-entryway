@@ -13,6 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { eq } from "drizzle-orm";
 import express from "express";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
@@ -20,6 +21,7 @@ import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-cr
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
+import { createAccountDirectory } from "../../dist/src/database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "../../dist/src/database/drizzle/handle-domain-usage.js";
 import { createPdsKeyRotationStore } from "../../dist/src/database/drizzle/pds-key-rotation.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
@@ -35,13 +37,13 @@ import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-boots
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../../dist/src/app.mjs";
-import { HttpError } from "../../dist/src/http/http-error.mjs";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { mountAdminFeature } from "../../dist/src/features/admin/index.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
+import { departureHold } from "../support/departure-fixture-rows.mjs";
 import { passingRegistryObservation } from "../support/registry-fixture.mjs";
 import {
   installLexiconConformance,
@@ -98,6 +100,8 @@ async function createAdminHarness(
     seedDid = SEED_DID,
     outbound = passingRegistryObservation,
     accountTakedown,
+    accountCredentials,
+    pendingExternalAttempt,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -223,7 +227,10 @@ async function createAdminHarness(
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
     handleDomainUsage: createHandleDomainUsage(db),
+    accountDirectory: createAccountDirectory(db),
     ...(accountTakedown ? { accountTakedown } : {}),
+    ...(accountCredentials ? { accountCredentials } : {}),
+    ...(pendingExternalAttempt ? { pendingExternalAttempt } : {}),
     oauthAdapter,
     handleResolver,
     trust,
@@ -1581,11 +1588,20 @@ test("admin interface edits the reserved handles and rejects unusable lists", as
 });
 
 let nextUsageSequence = 1000;
-async function insertAccountWithClaim(db, { seed, handle, pdsId, status }) {
+async function insertAccountWithClaim(
+  db,
+  {
+    seed,
+    handle,
+    pdsId = "pds-a",
+    status = "active",
+    email = `usage-${seed}@example.test`,
+  },
+) {
   const did = `did:plc:${seed.toString(2).padStart(24, "a").replaceAll("0", "a").replaceAll("1", "b")}`;
   await db.insert("accounts", {
     did,
-    email: `usage-${seed}@example.test`,
+    email,
     handle,
     pds_id: pdsId,
     status,
@@ -3097,6 +3113,23 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     "the submitted key appears in no response, page, redirect or log",
   );
 
+  // An imported account can be read before activation; the counts and attempts
+  // need a node that serves accounts.
+  const readImported = async (server) => {
+    const response = await xrpcCall(server, "GET", "getAccount", {
+      auth: basic,
+      query: { did: aConfirmed.did },
+    });
+    assert.equal(response.status, 200);
+    const { handle, credentials, attempts } = response.json();
+    return { handle, credentials, attempts };
+  };
+  assert.deepEqual(await readImported(bootstrapServer), {
+    handle: aConfirmed.handle,
+    credentials: null,
+    attempts: null,
+  });
+
   const activated = await xrpcCall(
     bootstrapServer,
     "POST",
@@ -3130,6 +3163,17 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const servingSession = await loginOnServer(servingServer);
 
   await assertBrandAssetsServed(servingServer);
+  assert.deepEqual(await readImported(servingServer), {
+    handle: aConfirmed.handle,
+    credentials: {
+      devices: 0,
+      oauthSessions: 0,
+      oauthGrants: 0,
+      passwordSessions: 0,
+      appPasswords: 0,
+    },
+    attempts: [],
+  });
 
   const bConfirmed = makeImportAccount(3, {
     handle: "carol-import.example.test",
@@ -3564,96 +3608,260 @@ function innerOfTestId(html, testId) {
   return html.slice(open, html.indexOf(`</${tag}>`, open));
 }
 
-// A stand-in for the takedown operation that keeps the state a real one would.
+// A stand-in for the takedown operation that stores the state a real one would.
 function takedownStub() {
-  const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-  const account = {
-    did,
-    handle: "carol.certified.test",
-    hostId: "pds-a",
-    accountStatus: "active",
-    applied: false,
-    ref: null,
-    confirmed: true,
-  };
   const calls = [];
   return {
     calls,
     pdsDown: false,
-    account,
-    async status(id) {
-      if (![account.did, account.handle].includes(id))
-        throw new HttpError(404, "AccountNotFound", "Account not found");
-      return { ...account };
-    },
-    async set(target, { applied, ref }) {
-      calls.push({ did: target, applied, ref });
-      account.applied = applied;
-      account.ref = applied ? (account.ref ?? ref ?? "stamp") : null;
-      account.confirmed = !this.pdsDown;
-      return { ...account };
+    db: null,
+    async set(did, { applied, ref }) {
+      calls.push({ did, applied, ref });
+      const state = {
+        did,
+        applied,
+        ref: applied ? (ref ?? "stamp") : null,
+        confirmed: !this.pdsDown,
+      };
+      await this.db.update(
+        "accounts",
+        {
+          takedown_ref: state.ref,
+          takedown_sync_pending: !state.confirmed,
+        },
+        eq(this.db.tables.accounts.did, did),
+      );
+      return state;
     },
   };
 }
 
-test("the Accounts page looks an account up, takes it down and reverses it", async (t) => {
-  const stub = takedownStub();
-  const h = await createPolicyHarness(t, { accountTakedown: stub });
-  // Without a session the page and the action both send the user to sign in.
-  for (const [path, init] of [
-    ["/admin/accounts", {}],
-    ["/admin/accounts/takedown", { method: "POST" }],
-  ]) {
-    const response = await fetch(`${h.origin}${path}`, {
-      redirect: "manual",
-      ...init,
-    });
-    assert.equal(response.status, 303, path);
-    assert.equal(response.headers.get("location"), "/admin/login");
-  }
+const accountPath = (did) => `/admin/accounts/${encodeURIComponent(did)}`;
 
-  // Before registry serving there are no accounts to look up.
-  assert.match(
-    await h.page("/admin/accounts?q=carol.certified.test"),
-    /data-testid="accounts-unavailable"/,
+const listedDids = (html) =>
+  [...html.matchAll(/data-testid="account-row-([^"]+)"/g)].map(
+    ([, did]) => did,
   );
-  await h.stage("pds-a");
-  await h.associate("pds-a");
+
+/** Status and markup of a console page, read with the signed-in browser. */
+async function readPage(h, path) {
+  const response = await fetch(`${h.origin}${path}`, {
+    headers: { cookie: cookieHeader(h.jar) },
+    redirect: "manual",
+  });
+  return { status: response.status, html: await response.text() };
+}
+
+async function activate(h) {
   await h.xrpc("activateAuthority", {
     expectedGeneration: 1,
     commandKey: "activate",
   });
+}
 
-  for (const q of [stub.account.handle, stub.account.did]) {
-    const html = await h.page(`/admin/accounts?q=${encodeURIComponent(q)}`);
-    assert.match(html, /data-testid="account-result"/);
-    assert.match(html, new RegExp(stub.account.did));
-    assert.match(html, /href="\/admin\/pds\/pds-a"/);
-    assert.ok(innerOfTestId(html, "account-takedown").includes("None"));
-    assert.ok(!innerOfTestId(html, "account-takedown").includes("Taken down"));
-    assert.match(html, /Take down account/);
-    assert.doesNotMatch(html, /Reverse takedown/);
+test("the accounts list needs a session, pages newest first, filters and searches", async (t) => {
+  const h = await createPolicyHarness(t);
+  const markup = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "<b>bold</b>.certified.test",
+    pdsId: "pds-b",
+    email: "<i>slanted</i>@example.test",
+  });
+  for (const path of ["/admin/accounts", accountPath(markup)]) {
+    const response = await fetch(`${h.origin}${path}`, { redirect: "manual" });
+    assert.equal(response.status, 303, path);
+    assert.equal(response.headers.get("location"), "/admin/login");
   }
-  assert.match(
-    await h.page("/admin/accounts?q=nobody.certified.test"),
-    /data-testid="account-not-found"/,
+
+  const carol = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "carol.certified.test",
+    email: "carol@example.test",
+  });
+  const everything = await h.page("/admin/accounts");
+  assert.deepEqual(listedDids(everything), [carol, markup]);
+  assert.match(everything, /href="\/admin\/pds\/pds-b"/);
+  assert.ok(everything.includes(`href="${accountPath(carol)}"`));
+  assert.doesNotMatch(everything, /<b>bold|<i>slanted/);
+  assert.match(everything, /&lt;b>bold/);
+  assert.match(everything, /&lt;i>slanted/);
+  assert.doesNotMatch(everything, /data-testid="accounts-next"/);
+
+  for (const q of [carol, "carol@example.test", "caro", "@caro"])
+    assert.deepEqual(
+      listedDids(await h.page(`/admin/accounts?${new URLSearchParams({ q })}`)),
+      [carol],
+      q,
+    );
+
+  // Several states of one account read as separate words.
+  await h.db.update(
+    "accounts",
+    { takedown_ref: "case-1", takedown_sync_pending: true },
+    eq(h.db.tables.accounts.did, carol),
+  );
+  const flagged = await h.page("/admin/accounts?attention=takenDown");
+  const text = [...flagged.matchAll(/>([^<]*)/g)]
+    .map(([, run]) => run)
+    .join("");
+  assert.match(text, /Taken down\s+Takedown not confirmed by the PDS/);
+
+  const nothing = await readPage(h, "/admin/accounts?q=nobody");
+  assert.equal(nothing.status, 200);
+  assert.match(nothing.html, /data-testid="accounts-empty"/);
+
+  // With carol, 51 accounts on pds-a: one more than a page holds.
+  const newestFirst = [carol];
+  for (let seed = 3; seed < 53; seed++)
+    newestFirst.unshift(
+      await insertAccountWithClaim(h.db, {
+        seed,
+        handle: `user${seed}.certified.test`,
+      }),
+    );
+  const first = await h.page("/admin/accounts?hostId=pds-a");
+  assert.deepEqual(listedDids(first), newestFirst.slice(0, 50));
+  const link = /<a href="([^"]+)"[^>]*data-testid="accounts-next"/.exec(first);
+  const next = new URL(link[1].replaceAll("&amp;", "&"), h.origin);
+  assert.equal(next.searchParams.get("hostId"), "pds-a");
+  assert.ok(next.searchParams.get("cursor"));
+  const second = await h.page(`${next.pathname}${next.search}`);
+  assert.deepEqual(listedDids(second), [carol]);
+  assert.doesNotMatch(second, /data-testid="accounts-next"/);
+});
+
+test("the accounts list refuses malformed filters", async (t) => {
+  const h = await createPolicyHarness(t);
+  await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  for (const query of ["status=bogus", "cursor=abc", "q=a&q=b"]) {
+    const { status, html } = await readPage(h, `/admin/accounts?${query}`);
+    assert.equal(status, 400, query);
+    assert.match(html, /role="alert" data-testid="accounts-error"/, query);
+    assert.doesNotMatch(html, /data-testid="accounts-table"/, query);
+  }
+});
+
+test("an account page shows its authority state, credential counts and uncertain attempts", async (t) => {
+  const counted = [];
+  const asked = [];
+  const h = await createPolicyHarness(t, {
+    accountCredentials: async (did) => {
+      counted.push(did);
+      return {
+        devices: 11,
+        oauthSessions: 12,
+        oauthGrants: 13,
+        passwordSessions: 14,
+        appPasswords: 15,
+      };
+    },
+    pendingExternalAttempt: async (resource) => {
+      asked.push(resource);
+      return resource.startsWith("arrival:") ? uncertainAttempt() : null;
+    },
+  });
+  const email = "shared@example.test";
+  const sibling = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "sibling.certified.test",
+    pdsId: "pds-b",
+    email,
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "carol.certified.test",
+    status: "deactivated",
+    email,
+  });
+
+  const html = await h.page(accountPath(did));
+  const identity = sectionByTestId(html, "account-identity");
+  assert.match(identity, /carol\.certified\.test/);
+  assert.ok(identity.includes(did));
+  assert.match(identity, /shared@example\.test/);
+  assert.match(identity, /href="\/admin\/pds\/pds-a"/);
+  assert.match(innerOfTestId(html, "account-status"), /deactivated/);
+  const shared = sectionByTestId(html, "account-shared-email");
+  assert.ok(shared.includes(`href="${accountPath(sibling)}"`));
+  assert.ok(!shared.includes(did));
+
+  assert.deepEqual(counted, [did]);
+  assert.deepEqual(
+    [
+      ...sectionByTestId(html, "account-sessions").matchAll(
+        /<dt>([^<]+)<\/dt>\s*<dd>(\d+)<\/dd>/g,
+      ),
+    ].map(([, label, count]) => [label, count]),
+    [
+      ["Remembered devices", "11"],
+      ["OAuth sessions", "12"],
+      ["OAuth grants", "13"],
+      ["Password sessions", "14"],
+      ["App passwords", "15"],
+    ],
   );
 
-  const query = `/admin/accounts?q=${encodeURIComponent(stub.account.did)}`;
-  const csrf = extractHiddenInput(await h.page(query), "csrf");
+  assert.deepEqual(asked, [did, `arrival:${did}`]);
+  const operations = sectionByTestId(html, "account-operations");
+  for (const shown of [
+    "recovery-authorized",
+    `arrival:${did}`,
+    "incoming-activation",
+    "com.atproto.server.activateAccount",
+    "https://pds-a.example",
+    "operation-1",
+    "external-1",
+    "execution-1",
+  ])
+    assert.ok(operations.includes(shown), shown);
+
+  const unknown = await readPage(h, accountPath("did:plc:nobody"));
+  assert.equal(unknown.status, 404);
+  assert.match(unknown.html, /Account not found/);
+  assert.equal((await readPage(h, "/admin/accounts/not-a-did")).status, 400);
+});
+
+test("an account page takes the account down and reverses it", async (t) => {
+  const stub = takedownStub();
+  const h = await createPolicyHarness(t, { accountTakedown: stub });
+  stub.db = h.db;
+  // Without a session the action sends the user to sign in.
+  const anonymous = await fetch(`${h.origin}/admin/accounts/takedown`, {
+    method: "POST",
+    redirect: "manual",
+  });
+  assert.equal(anonymous.status, 303);
+  assert.equal(anonymous.headers.get("location"), "/admin/login");
+
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await activate(h);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const path = accountPath(did);
+
+  const before = await h.page(path);
+  assert.ok(innerOfTestId(before, "account-takedown").includes("None"));
+  assert.ok(!innerOfTestId(before, "account-takedown").includes("Taken down"));
+  assert.match(before, /Take down account/);
+  assert.doesNotMatch(before, /Reverse takedown/);
+
+  const csrf = extractHiddenInput(before, "csrf");
   const applied = await h.post("/admin/accounts/takedown", {
     csrf,
-    did: stub.account.did,
+    did,
     applied: "true",
     ref: "case-9",
   });
-  assert.equal(applied.pathname, "/admin/accounts");
-  assert.equal(applied.searchParams.get("q"), stub.account.did);
+  assert.equal(applied.pathname, path);
   assert.equal(applied.searchParams.get("notice"), "Account taken down.");
-  assert.deepEqual(stub.calls, [
-    { did: stub.account.did, applied: true, ref: "case-9" },
-  ]);
-  const taken = await h.page(query);
+  assert.deepEqual(stub.calls, [{ did, applied: true, ref: "case-9" }]);
+  const taken = await h.page(path);
   const takenText = innerOfTestId(taken, "account-takedown");
   assert.ok(takenText.includes("Taken down"));
   assert.ok(takenText.includes("case-9"));
@@ -3665,53 +3873,281 @@ test("the Accounts page looks an account up, takes it down and reverses it", asy
   stub.pdsDown = true;
   const pending = await h.post("/admin/accounts/takedown", {
     csrf,
-    did: stub.account.did,
+    did,
     applied: "false",
   });
+  assert.equal(pending.pathname, path);
   assert.match(
     pending.searchParams.get("notice"),
     /in force at Entryway\. The PDS has not confirmed it yet; Entryway keeps trying\./,
   );
   assert.ok(
-    innerOfTestId(await h.page(query), "account-takedown-pending").includes(
+    innerOfTestId(await h.page(path), "account-takedown-pending").includes(
       "The PDS has not confirmed this yet.",
     ),
   );
   stub.pdsDown = false;
   const reversed = await h.post("/admin/accounts/takedown", {
     csrf,
-    did: stub.account.did,
+    did,
     applied: "false",
   });
+  assert.equal(reversed.pathname, path);
   assert.equal(reversed.searchParams.get("notice"), "Takedown reversed.");
   assert.ok(
-    innerOfTestId(await h.page(query), "account-takedown").includes("None"),
+    innerOfTestId(await h.page(path), "account-takedown").includes("None"),
   );
 
   // A form without the session's token changes nothing.
   const callsBefore = stub.calls.length;
   const refused = await h.post("/admin/accounts/takedown", {
     csrf: "wrong",
-    did: stub.account.did,
+    did,
     applied: "true",
   });
+  assert.equal(refused.pathname, path);
   assert.ok(refused.searchParams.get("error"));
+  assert.equal(stub.calls.length, callsBefore);
+
+  // Only a DID is put into the redirect.
+  const elsewhere = await h.post("/admin/accounts/takedown", {
+    csrf,
+    did: "../clients",
+    applied: "true",
+  });
+  assert.equal(elsewhere.pathname, "/admin/accounts");
+  assert.ok(elsewhere.searchParams.get("error"));
   assert.equal(stub.calls.length, callsBefore);
 });
 
-test("the Accounts page answers 503 where takedowns are not available", async (t) => {
+test("accounts can be read on a node that does not serve them, and not taken down", async (t) => {
   const h = await createPolicyHarness(t);
   await h.stage("pds-a");
   await h.associate("pds-a");
-  await h.xrpc("activateAuthority", {
-    expectedGeneration: 1,
-    commandKey: "activate",
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
   });
-  const response = await fetch(
-    `${h.origin}/admin/accounts?q=carol.certified.test`,
-    {
-      headers: { cookie: cookieHeader(h.jar) },
-    },
+  const path = accountPath(did);
+
+  assert.deepEqual(listedDids(await h.page("/admin/accounts")), [did]);
+  const before = await readPage(h, path);
+  assert.equal(before.status, 200);
+  assert.doesNotMatch(before.html, /action="\/admin\/accounts\/takedown"/);
+  assert.match(before.html, /data-testid="account-credentials-unavailable"/);
+  const detail = await h.xrpc(`getAccount?did=${encodeURIComponent(did)}`);
+  assert.equal(detail.credentials, null);
+  assert.equal(detail.attempts, null);
+
+  await activate(h);
+  const after = await h.page(path);
+  assert.match(after, /action="\/admin\/accounts\/takedown"/);
+  const refused = await h.post("/admin/accounts/takedown", {
+    csrf: extractHiddenInput(after, "csrf"),
+    did,
+    applied: "true",
+  });
+  assert.equal(refused.pathname, path);
+  assert.equal(
+    refused.searchParams.get("error"),
+    "Account takedown is unavailable",
   );
-  assert.equal(response.status, 503);
+  const unchanged = await h.xrpc(`getAccount?did=${encodeURIComponent(did)}`);
+  assert.deepEqual(unchanged.takedown, detail.takedown);
+});
+
+// An uncertain attempt as the ownership store reports it.
+function uncertainAttempt(overrides = {}) {
+  return {
+    id: "external-1",
+    operationId: "operation-1",
+    executionAttemptId: "execution-1",
+    workerId: "worker-1",
+    fence: 1,
+    step: "incoming-activation",
+    method: "com.atproto.server.activateAccount",
+    target: "https://pds-a.example",
+    state: "recovery-approved",
+    result: null,
+    recovery: {
+      id: "authorization-1",
+      version: 1,
+      action: "observe",
+      principal: "operator",
+    },
+    recoveryHistory: [],
+    ...overrides,
+  };
+}
+
+test("listAccounts and getAccount answer administrators only", async (t) => {
+  const credentials = {
+    devices: 1,
+    oauthSessions: 2,
+    oauthGrants: 3,
+    passwordSessions: 4,
+    appPasswords: 5,
+  };
+  const h = await createPolicyHarness(t, {
+    accountCredentials: async () => credentials,
+    pendingExternalAttempt: async (resource) =>
+      resource.startsWith("arrival:")
+        ? uncertainAttempt({
+            id: "external-2",
+            state: "dispatched",
+            recovery: null,
+          })
+        : uncertainAttempt(),
+  });
+  await h.stage("pds-a");
+  const newestFirst = [];
+  for (let seed = 1; seed <= 5; seed++)
+    newestFirst.unshift(
+      await insertAccountWithClaim(h.db, {
+        seed,
+        handle: `user${seed}.certified.test`,
+        email: "shared@example.test",
+      }),
+    );
+  const [did] = newestFirst;
+  await h.db.insert("active_did_transfers", {
+    did,
+    operation_id: "transfer-1",
+    transfer_kind: "managed",
+  });
+  const now = await h.db.databaseTime();
+  await h.db.insert(
+    "account_departure_holds",
+    await departureHold(h.db, { did, source: "pds-a", now }),
+  );
+
+  const pages = [];
+  let cursor;
+  do {
+    const page = await h.xrpc(
+      `listAccounts?limit=2${cursor ? `&cursor=${cursor}` : ""}`,
+    );
+    pages.push(page.accounts.map((account) => account.did));
+    cursor = page.cursor;
+  } while (cursor && pages.length < 5);
+  assert.deepEqual(pages, [
+    newestFirst.slice(0, 2),
+    newestFirst.slice(2, 4),
+    newestFirst.slice(4),
+  ]);
+  const held = await h.xrpc("listAccounts?attention=departureHold");
+  assert.deepEqual(held.accounts, [
+    {
+      did,
+      handle: "user5.certified.test",
+      email: "shared@example.test",
+      emailConfirmed: true,
+      hostId: "pds-a",
+      status: "active",
+      attention: ["departureHold", "transfer"],
+    },
+  ]);
+
+  const detail = await h.xrpc(`getAccount?did=${encodeURIComponent(did)}`);
+  assert.equal(detail.did, did);
+  assert.deepEqual(detail.transfer, { kind: "managed" });
+  assert.equal(detail.departureHold.createdAt, now);
+  assert.equal(detail.sharedEmailAccounts.length, 4);
+  assert.deepEqual(detail.credentials, credentials);
+  assert.deepEqual(detail.attempts, [
+    {
+      resource: did,
+      status: "recovery-authorized",
+      operationId: "operation-1",
+      externalAttemptId: "external-1",
+      executionAttemptId: "execution-1",
+      step: "incoming-activation",
+      method: "com.atproto.server.activateAccount",
+      target: "https://pds-a.example",
+      authorization: { id: "authorization-1", version: 1, action: "observe" },
+    },
+    {
+      resource: `arrival:${did}`,
+      status: "recovery-required",
+      operationId: "operation-1",
+      externalAttemptId: "external-2",
+      executionAttemptId: "execution-1",
+      step: "incoming-activation",
+      method: "com.atproto.server.activateAccount",
+      target: "https://pds-a.example",
+      authorization: null,
+    },
+  ]);
+
+  const call = async (name, headers) => {
+    const response = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.${name}`,
+      { headers },
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  const basic = (password) => ({
+    authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+  });
+  for (const name of ["listAccounts", `getAccount?did=${did}`]) {
+    const session = await call(name, { cookie: cookieHeader(h.jar) });
+    assert.equal(session.status, 200, name);
+    for (const headers of [{}, basic("wrong-password")]) {
+      const refused = await call(name, headers);
+      assert.equal(refused.status, 401, name);
+      assert.equal(refused.body.error, "AuthRequired", name);
+    }
+  }
+  const admin = basic(h.config.adminPassword);
+  for (const name of [
+    "listAccounts?status=bogus",
+    "listAccounts?attention=bogus",
+    "listAccounts?limit=101",
+    "listAccounts?limit=0",
+    "listAccounts?hostId=a%20b",
+    "listAccounts?q=100%25",
+    "listAccounts?q=a%00@b.co",
+    "listAccounts?q=@@bad",
+    "listAccounts?q=@",
+    "getAccount",
+    "getAccount?did=carol",
+  ]) {
+    const refused = await call(name, admin);
+    assert.equal(refused.status, 400, name);
+    assert.equal(refused.body.error, "InvalidRequest", name);
+  }
+  const unknown = await call("getAccount?did=did:plc:nobody", admin);
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error, "AccountNotFound");
+});
+
+test("a refused account search does not repeat the term", async (t) => {
+  const { origin, config } = await createAdminHarness(t);
+  const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
+  for (const query of [
+    { q: "secret.marker@@bad" },
+    { q: "did:secret.marker" },
+    { q: "secret.marker/x" },
+    { q: "secret.marker@example.test", cursor: "x" },
+    { q: "secret.marker@example.test", status: "secret.marker" },
+  ]) {
+    const response = await fetch(
+      `${origin}/xrpc/org.hypercerts.entryway.admin.listAccounts?${new URLSearchParams(query)}`,
+      { headers: { authorization } },
+    );
+    const body = await response.text();
+    assert.equal(response.status, 400, body);
+    assert.equal(JSON.parse(body).error, "InvalidRequest");
+    assert.doesNotMatch(body, /secret\.marker/);
+  }
+});
+
+test("a PDS page links to the accounts on that PDS", async (t) => {
+  const h = await createPolicyHarness(t);
+  await h.stage("pds-a");
+  assert.ok(
+    (await h.page("/admin/pds/pds-a")).includes(
+      'href="/admin/accounts?hostId=pds-a"',
+    ),
+  );
 });

@@ -1,5 +1,13 @@
 import { isValidDid } from "@atproto/syntax";
+import {
+  ACCOUNT_ATTENTION,
+  ACCOUNT_STATUSES,
+  type AccountDirectory,
+  type AccountSearch,
+} from "../../database/account-directory.port.js";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import type { ExternalAttempt } from "../../database/operation-ownership.port.js";
+import { normalizeEmail } from "../../accounts/rules.js";
 import {
   MAX_APP_PASSWORDS,
   normalizeImportedAppPassword,
@@ -49,7 +57,14 @@ import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
-import type { VerifierPolicyAction } from "./types.js";
+import { normalizeHandleInput } from "./auth.js";
+import type {
+  AdminAccountAttempt,
+  AdminAccountCredentialCounts,
+  AdminAccountDetail,
+  AdminAccountListItem,
+  VerifierPolicyAction,
+} from "./types.js";
 import { isResendWebhookSecret } from "../../mail/resend-webhook-secret.js";
 
 const RELEASE_COUNTS = [
@@ -358,6 +373,99 @@ function assertHostId(value: unknown): string {
   if (typeof value !== "string" || !HOST_ID_PATTERN.test(value))
     throw invalid("Provide a valid hostId");
   return value;
+}
+
+const DEFAULT_ACCOUNT_PAGE = 50;
+const MAX_ACCOUNT_PAGE = 100;
+const MAX_SEARCH_LENGTH = 320;
+// Also keeps LIKE wildcards out of the prefix; see AccountSearch.
+const HANDLE_PREFIX_PATTERN = /^[a-z0-9][a-z0-9.-]{0,252}$/;
+
+/** One query parameter. A form submits an empty field for "not set". */
+function queryText(
+  query: Record<string, unknown>,
+  name: string,
+): string | undefined {
+  const value = query[name];
+  if (value === undefined || value === "") return undefined;
+  if (typeof value !== "string")
+    throw invalid("Provide each query parameter once");
+  return value;
+}
+
+// The refusal never repeats the term, which can be an email address.
+function parseAccountSearch(raw: string): AccountSearch {
+  const term = raw.trim();
+  const refusal = () =>
+    invalid(
+      "Search by a full DID, a full email address or the start of a handle",
+    );
+  // PostgreSQL text cannot hold NUL, and no term needs a control character.
+  if (!term || term.length > MAX_SEARCH_LENGTH || /\p{Cc}/u.test(term))
+    throw refusal();
+  if (term.startsWith("did:")) {
+    if (!isValidDid(term)) throw refusal();
+    return { by: "did", did: term };
+  }
+  // A single leading "@" is the written form of a handle.
+  if (term.lastIndexOf("@") > 0) {
+    try {
+      return { by: "email", email: normalizeEmail(term) };
+    } catch {
+      throw refusal();
+    }
+  }
+  const prefix = normalizeHandleInput(term);
+  if (!HANDLE_PREFIX_PATTERN.test(prefix)) throw refusal();
+  return { by: "handle", prefix };
+}
+
+function parseAccountLimit(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_ACCOUNT_PAGE;
+  const limit = /^[1-9]\d{0,2}$/.test(raw) ? Number(raw) : 0;
+  if (limit < 1 || limit > MAX_ACCOUNT_PAGE)
+    throw invalid("Provide a limit from 1 to 100");
+  return limit;
+}
+
+function parseAccountCursor(raw: string): number {
+  const before = /^[1-9]\d{0,15}$/.test(raw) ? Number(raw) : 0;
+  if (!isPositiveSafeInt(before))
+    throw invalid("Provide the cursor of an earlier page");
+  return before;
+}
+
+function oneOf<T extends string>(
+  allowed: readonly T[],
+  value: string,
+  message: string,
+): T {
+  const found = allowed.find((candidate) => candidate === value);
+  if (found === undefined) throw invalid(message);
+  return found;
+}
+
+function accountAttemptView(
+  resource: string,
+  attempt: ExternalAttempt,
+): AdminAccountAttempt {
+  const { recovery } = attempt;
+  return {
+    resource,
+    status:
+      attempt.state === "recovery-approved"
+        ? "recovery-authorized"
+        : "recovery-required",
+    operationId: attempt.operationId,
+    externalAttemptId: attempt.id,
+    executionAttemptId: attempt.executionAttemptId,
+    step: attempt.step,
+    method: attempt.method,
+    target: attempt.target,
+    authorization: recovery
+      ? { id: recovery.id, version: recovery.version, action: recovery.action }
+      : null,
+  };
 }
 
 function isPositiveSafeInt(value: unknown): value is number {
@@ -680,7 +788,6 @@ function verifierPolicyAction(
 
 /** What the console needs from the account takedown operation. */
 export interface AccountTakedownOperations {
-  status(id: string): Promise<AccountTakedownStatus>;
   set(
     did: string,
     input: { applied: boolean; ref?: string | undefined },
@@ -689,9 +796,6 @@ export interface AccountTakedownOperations {
 
 export interface AccountTakedownStatus {
   did: string;
-  handle?: string;
-  hostId?: string;
-  accountStatus?: string;
   applied: boolean;
   ref: string | null;
   /** Whether the PDS has confirmed this state. */
@@ -712,6 +816,13 @@ export interface AdminOperationsDependencies {
   };
   handleDomainUsage?: HandleDomainUsage;
   accountTakedown?: AccountTakedownOperations;
+  accountDirectory: AccountDirectory;
+  /** Present where accounts are served. */
+  accountCredentials?: (did: string) => Promise<AdminAccountCredentialCounts>;
+  /** Present where accounts are served. */
+  pendingExternalAttempt?: (
+    resource: string,
+  ) => Promise<ExternalAttempt | null>;
   adminStore: AdminStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
@@ -844,6 +955,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     keyRotation,
     handleDomainUsage,
     accountTakedown,
+    accountDirectory,
+    accountCredentials,
+    pendingExternalAttempt,
     resolveHandle,
     trust,
     keyring,
@@ -1366,12 +1480,64 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
-    async getAccountTakedown(rawIdentifier: unknown) {
-      const identifier =
-        typeof rawIdentifier === "string" ? rawIdentifier.trim() : "";
-      if (!identifier || identifier.length > 320)
-        throw invalid("Enter a handle or DID");
-      return requireAccountTakedown().status(identifier);
+    async listAccounts(
+      rawQuery: unknown,
+    ): Promise<{ accounts: AdminAccountListItem[]; cursor?: string }> {
+      if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
+      const cursor = queryText(rawQuery, "cursor");
+      const hostId = queryText(rawQuery, "hostId");
+      const status = queryText(rawQuery, "status");
+      const attention = queryText(rawQuery, "attention");
+      const search = queryText(rawQuery, "q");
+      const { accounts, next } = await accountDirectory.list({
+        limit: parseAccountLimit(queryText(rawQuery, "limit")),
+        ...(cursor === undefined ? {} : { before: parseAccountCursor(cursor) }),
+        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+        ...(status === undefined
+          ? {}
+          : {
+              status: oneOf(
+                ACCOUNT_STATUSES,
+                status,
+                "Provide a known account status",
+              ),
+            }),
+        ...(attention === undefined
+          ? {}
+          : {
+              attention: oneOf(
+                ACCOUNT_ATTENTION,
+                attention,
+                "Provide a known attention state",
+              ),
+            }),
+        ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
+      });
+      return { accounts, ...(next === null ? {} : { cursor: String(next) }) };
+    },
+
+    async getAccount(rawDid: unknown): Promise<AdminAccountDetail> {
+      if (typeof rawDid !== "string" || !isValidDid(rawDid))
+        throw invalid("Provide a valid DID");
+      const account = await accountDirectory.read(rawDid);
+      if (!account)
+        throw new HttpError(404, "AccountNotFound", "Account not found");
+      const credentials = accountCredentials
+        ? await accountCredentials(rawDid)
+        : null;
+      let attempts: AdminAccountAttempt[] | null = null;
+      if (pendingExternalAttempt) {
+        attempts = [];
+        for (const resource of [rawDid, `arrival:${rawDid}`]) {
+          const attempt = await pendingExternalAttempt(resource);
+          if (attempt) attempts.push(accountAttemptView(resource, attempt));
+        }
+      }
+      return { ...account, credentials, attempts };
+    },
+
+    async listHostIds(): Promise<string[]> {
+      return (await registry.listHosts()).map((host) => host.hostId);
     },
 
     async setAccountTakedown(body: unknown) {

@@ -38,6 +38,7 @@ import { mountBrandAssets } from "./ui/brand-assets.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
+import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createPdsKeyRotationStore } from "./database/drizzle/pds-key-rotation.js";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
@@ -290,6 +291,7 @@ export function createRegistryBootstrap({
     pdsImport,
     keyRotation,
     handleDomainUsage: createHandleDomainUsage(db),
+    accountDirectory: createAccountDirectory(db),
     verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),

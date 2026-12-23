@@ -216,6 +216,10 @@ export function mountAdminXrpcRoutes(options: {
     operations.releasePdsRetention(body),
   );
 
+  // Accounts
+  query("listAccounts", (req) => operations.listAccounts(req.query));
+  query("getAccount", (req) => operations.getAccount(req.query.did));
+
   // Administrator roster & handle resolution
   query("listAdmins", () => operations.listAdmins());
   procedure("addAdmin", (body, principal) =>

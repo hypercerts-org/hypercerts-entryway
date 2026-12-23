@@ -233,6 +233,14 @@
         {currentRevision.publicUrl} · <code>{currentRevision.serviceDid}</code>
       </p>
     {/if}
+    <p>
+      <a
+        href={`/admin/accounts?hostId=${encodeURIComponent(host.hostId)}`}
+        data-testid="pds-accounts-link"
+      >
+        View accounts on this PDS
+      </a>
+    </p>
   </div>
 </div>
 
