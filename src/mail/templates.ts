@@ -48,6 +48,60 @@ const purposeLabels: Record<string, string> = {
   reconfirm: "confirm it's you",
 };
 
+function otpSentence(
+  purpose: string,
+  isWelcome: boolean,
+  continueTo: string,
+): string {
+  if (isWelcome) {
+    const separator = continueTo ? "," : " and";
+    return `Enter this code to confirm your email${separator} create your ${SERVICE_NAME} account${continueTo}.`;
+  }
+  if (purpose === "sign-in")
+    return `Use this code to sign in with ${SERVICE_NAME}${continueTo}.`;
+  const action =
+    purposeLabels[purpose] ?? `continue with your ${SERVICE_NAME} account`;
+  return `Use this code to ${action}.`;
+}
+
+function otpHeading(purpose: string, isWelcome: boolean): string {
+  if (isWelcome) return `Welcome to ${SERVICE_NAME}!`;
+  const kind = purpose === "sign-in" ? "sign-in" : "verification";
+  return `Your ${SERVICE_NAME} ${kind} code:`;
+}
+
+function defaultOtpSubject(purpose: string): string {
+  const kind = purpose === "sign-in" ? "sign-in" : "verification";
+  return `Your ${SERVICE_NAME} ${kind} code`;
+}
+
+function renderOtpHtml(
+  subject: string,
+  heading: string,
+  code: string,
+  paragraphs: string[],
+): string {
+  // ePDS's layout with inline styles: many mail clients drop <style>. The
+  // code sits alone in its block, so selecting it copies the plain code.
+  const note = "color:#666;font-size:14px;margin:0 0 14px";
+  const bodyParagraphs = paragraphs
+    .map((paragraph) => `<p style="${note}">${escapeHtml(paragraph)}</p>`)
+    .join("");
+  return [
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light"><title>',
+    escapeHtml(subject),
+    '</title></head><body style="margin:0;padding:20px;background:#ffffff;color:#333;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif"><div style="max-width:600px;margin:0 auto;padding:20px"><h2 style="color:#0f1828;margin:0 0 8px;font-size:20px;font-weight:600">',
+    escapeHtml(heading),
+    "</h2><p style=\"margin:0 0 30px;text-align:center\"><span style=\"display:inline-block;font-size:32px;font-family:'SF Mono','Menlo','Consolas',monospace;letter-spacing:6px;background:#f5f5f5;padding:16px 24px;border-radius:8px;font-weight:600;color:#0f1828\">",
+    escapeHtml(code),
+    "</span></p>",
+    bodyParagraphs,
+    '<hr style="border:none;border-top:1px solid #eee;margin:30px 0"><p style="color:#999;font-size:12px;margin:0">',
+    SERVICE_NAME,
+    "</p></div></body></html>",
+  ].join("");
+}
+
 /**
  * The code-entry mail. The code stands alone on its own line near the top of
  * the text and in one block of the HTML, so it copies without anything else.
@@ -66,16 +120,17 @@ export function createOtpMessage(
     throw Object.assign(new Error("The verification code is invalid"), {
       code: "MailInputInvalid",
     });
+  const fromName = branding?.fromName ? { fromName: branding.fromName } : {};
   if (branding?.subject && branding?.html) {
     return {
       recipient,
       purpose,
-      subject: branding.subject,
+      subject: sanitizeHeaderValue(branding.subject),
       text:
         branding.text ??
         `Your verification code is ${code}. This code expires in 10 minutes. If you did not request it, ignore this message.`,
       html: branding.html,
-      ...(branding.fromName ? { fromName: branding.fromName } : {}),
+      ...fromName,
     };
   }
   const isWelcome = purpose === "sign-in" && branding?.isNewUser === true;
@@ -83,26 +138,18 @@ export function createOtpMessage(
   const appName = sanitizeHeaderValue(branding?.appName ?? "");
   const continueTo =
     purpose === "sign-in" && appName ? ` and continue to ${appName}` : "";
-  const sentence = isWelcome
-    ? `Enter this code to confirm your email${continueTo ? "," : " and"} create your ${SERVICE_NAME} account${continueTo}.`
-    : purpose === "sign-in"
-      ? `Use this code to sign in with ${SERVICE_NAME}${continueTo}.`
-      : `Use this code to ${purposeLabels[purpose] ?? `continue with your ${SERVICE_NAME} account`}.`;
-  const subject =
-    branding?.subject ??
-    (purpose === "sign-in"
-      ? `Your ${SERVICE_NAME} sign-in code`
-      : `Your ${SERVICE_NAME} verification code`);
+  const heading = otpHeading(purpose, isWelcome);
+  const subject = branding?.subject
+    ? sanitizeHeaderValue(branding.subject)
+    : defaultOtpSubject(purpose);
   const paragraphs = [
-    sentence,
+    otpSentence(purpose, isWelcome, continueTo),
     ...(token ? [`Your confirmation token is ${token}.`] : []),
     "This code expires in 10 minutes.",
     "If you didn't request this, you can safely ignore this email.",
   ];
   const text = [
-    isWelcome
-      ? `Welcome to ${SERVICE_NAME}!`
-      : `Your ${SERVICE_NAME} ${purpose === "sign-in" ? "sign-in" : "verification"} code:`,
+    heading,
     "",
     code,
     "",
@@ -110,17 +157,13 @@ export function createOtpMessage(
     "--",
     SERVICE_NAME,
   ].join("\n");
-  // ePDS's layout with inline styles: many mail clients drop <style>. The
-  // code sits alone in its block, so selecting it copies the plain code.
-  const note = "color:#666;font-size:14px;margin:0 0 14px";
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light"><title>${escapeHtml(subject)}</title></head><body style="margin:0;padding:20px;background:#ffffff;color:#333;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif"><div style="max-width:600px;margin:0 auto;padding:20px"><h2 style="color:#0f1828;margin:0 0 8px;font-size:20px;font-weight:600">${isWelcome ? `Welcome to ${SERVICE_NAME}!` : `Your ${SERVICE_NAME} ${purpose === "sign-in" ? "sign-in" : "verification"} code:`}</h2><p style="margin:0 0 30px;text-align:center"><span style="display:inline-block;font-size:32px;font-family:'SF Mono','Menlo','Consolas',monospace;letter-spacing:6px;background:#f5f5f5;padding:16px 24px;border-radius:8px;font-weight:600;color:#0f1828">${escapeHtml(code)}</span></p>${paragraphs.map((paragraph) => `<p style="${note}">${escapeHtml(paragraph)}</p>`).join("")}<hr style="border:none;border-top:1px solid #eee;margin:30px 0"><p style="color:#999;font-size:12px;margin:0">${SERVICE_NAME}</p></div></body></html>`;
   return {
     recipient,
     purpose,
     subject,
     text,
-    html,
-    ...(branding?.fromName ? { fromName: branding.fromName } : {}),
+    html: renderOtpHtml(subject, heading, code, paragraphs),
+    ...fromName,
   };
 }
 

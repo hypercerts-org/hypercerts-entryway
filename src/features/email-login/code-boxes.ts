@@ -25,8 +25,7 @@ export function installCodeBoxes(doc: Document): void {
   let submitted: string | null = null;
   const mark = (event?: Event) => {
     const value = input.value;
-    let caret = input.selectionStart;
-    if (caret === null) caret = value.length;
+    const caret = input.selectionStart ?? value.length;
     const active = doc.activeElement === input;
     cells.forEach((cell, index) => {
       if (index < value.length) cell.setAttribute("data-filled", "");

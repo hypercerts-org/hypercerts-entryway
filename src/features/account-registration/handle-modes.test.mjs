@@ -429,12 +429,28 @@ test("picker mode offers no random handle, and checks availability while typing"
   assert.equal(policy.connectSelf, true);
 });
 
+// Strip Svelte's comment markers without a regex so element order is checked
+// plainly.
+function withoutComments(html) {
+  let result = "";
+  let index = 0;
+  while (index < html.length) {
+    const start = html.indexOf("<!--", index);
+    if (start === -1) return result + html.slice(index);
+    result += html.slice(index, start);
+    const end = html.indexOf("-->", start + 4);
+    if (end === -1) return result;
+    index = end + 3;
+  }
+  return result;
+}
+
 test("the handle page is the ePDS screen: title, text, suffix in the field, Create", async () => {
   const { title, body, policy } = await signupFixture()({
     handleMode: "picker",
   });
   // Without Svelte's fragment markers, so the elements read in order.
-  const html = markup({ body, policy }).replace(/<!--[\s\S]*?-->/g, "");
+  const html = withoutComments(markup({ body, policy }));
 
   assert.equal(title, "Choose your handle");
   assert.equal(policy.screen, "handle");
@@ -687,7 +703,7 @@ test("public test handles are listed under the field of the handle page", async 
     /<small id="handle-help" class="handle-hint">Available public test handles: a\.x\.test, b\.x\.test\.<\/small>/,
   );
   assert.match(
-    page.body.replace(/<!--[\s\S]*?-->/g, ""),
+    withoutComments(page.body),
     /<datalist id="public-handles">\s*<option value="a\.x\.test"><\/option>\s*<option value="b\.x\.test"><\/option>\s*<\/datalist>/,
   );
   assert.match(page.body, /data-busy-label="Creating…">Create</);
@@ -705,7 +721,7 @@ test("an optional or required invite code is asked for above Create", async () =
       page.body,
     )?.[0];
     assert.ok(field, "the invite field is rendered");
-    const plain = field.replace(/<!--[\s\S]*?-->/g, "");
+    const plain = withoutComments(field);
     assert.match(plain, new RegExp(`Invite code\\s*${label}</label>`));
     assert.match(plain, /<input[^>]*id="inviteCode" name="inviteCode"/);
     assert.equal(/ required/.test(field), required);

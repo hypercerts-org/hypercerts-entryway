@@ -63,10 +63,13 @@ function getPackagedAssets() {
 
 /** The sign-in shell's stylesheet; read once, only when a sign-in page asks. */
 function getAuthStyle() {
-  return (authStyle ??= readFileSync(
-    new URL(import.meta.resolve("#entryway-auth-css")),
-    "utf8",
-  ));
+  if (authStyle === undefined) {
+    authStyle = readFileSync(
+      new URL(import.meta.resolve("#entryway-auth-css")),
+      "utf8",
+    );
+  }
+  return authStyle;
 }
 
 const HYPERCERTS_THEME_COLORS = { light: "#f9f6ef", dark: "#141210" };
@@ -174,6 +177,70 @@ function renderTerms(
     : `<div class="terms">By signing in, you agree to Certified's ${service} and ${privacy}.</div>`;
 }
 
+function colorSchemeDeclaration(
+  colorScheme: "light" | "dark" | undefined,
+): string {
+  if (colorScheme === "light") return "color-scheme:light";
+  if (colorScheme === "dark") return "color-scheme:dark";
+  return "color-scheme:light dark";
+}
+
+function darkSchemeCss(
+  colorScheme: "light" | "dark" | undefined,
+  darkVars: string,
+): string {
+  if (colorScheme === "light") return "";
+  if (colorScheme === "dark") return `:root{${darkVars}}`;
+  return `@media(prefers-color-scheme:dark){:root{${darkVars}}}:root[data-color-scheme="dark"]{${darkVars}}`;
+}
+
+function renderLogoMarkup(
+  authShell: boolean,
+  screen: "sign-in" | "handle" | "authorize",
+  logo: { url: string; origin: string; alt: string } | undefined,
+  brandmark: string | undefined,
+): string {
+  if (!authShell || screen === "handle") return "";
+  if (logo)
+    return `<img src="${escapeHtml(logo.url)}" alt="${escapeHtml(logo.alt)}" class="client-logo">`;
+  return `<div class="client-logo" aria-hidden="true">${brandmark}</div>`;
+}
+
+function renderIdentityMarkup(
+  hypercerts: boolean,
+  authShell: boolean,
+  service: string,
+): string {
+  if (hypercerts)
+    return '<span class="hc-lockup" role="img" aria-label="Hypercerts"></span>';
+  if (authShell) return "";
+  return `<small>${service}</small>`;
+}
+
+function renderFooterMarkup(
+  authShell: boolean,
+  screen: "sign-in" | "handle" | "authorize",
+  layout: PagePolicy["layout"],
+  wordmark: string,
+): string {
+  if (authShell) {
+    if (screen === "authorize") return "";
+    return `<footer class="powered-by"><a href="https://certified.app/" target="_blank" rel="noopener noreferrer">Powered by ${wordmark}</a></footer>`;
+  }
+  if (layout === "oauth" || layout === "standalone")
+    return `<footer class="auth-attribution">Powered by ${wordmark}</footer>`;
+  return "";
+}
+
+function renderScreenAttributes(
+  authShell: boolean,
+  screen: "sign-in" | "handle" | "authorize",
+): string {
+  if (!authShell) return "";
+  const slot = screen === "authorize" ? ' data-slot="card"' : "";
+  return ` class="container" data-screen="${screen}"${slot}`;
+}
+
 export function renderExperiencePage({
   title,
   body,
@@ -198,19 +265,9 @@ export function renderExperiencePage({
   // page grey than the palette's. A trusted client's stylesheet still
   // overrides the variable.
   const authMuted = authShell ? "#666" : brand.muted;
-  const colorSchemeRule =
-    colorScheme === "light"
-      ? "color-scheme:light"
-      : colorScheme === "dark"
-        ? "color-scheme:dark"
-        : "color-scheme:light dark";
+  const colorSchemeRule = colorSchemeDeclaration(colorScheme);
   const darkVars = `--page:${DARK_DEFAULTS.page};--page-bg:${DARK_DEFAULTS.page};--surface:${DARK_DEFAULTS.surface};--card-bg:${DARK_DEFAULTS.surface};--text:${DARK_DEFAULTS.text};--muted:${DARK_DEFAULTS.muted};--muted-foreground:${DARK_DEFAULTS.muted};--border:${DARK_DEFAULTS.border};--card-border:${DARK_DEFAULTS.border};--input-border:${DARK_DEFAULTS.border};--accent:${policy.brandColor ?? DARK_DEFAULTS.accent};--accent-text:${DARK_DEFAULTS.accentText};--focus:${policy.brandColor ?? DARK_DEFAULTS.focus};--focus-border:${policy.brandColor ?? DARK_DEFAULTS.focus};--input-bg:${DARK_DEFAULTS.inputBg};--panel-bg:${DARK_DEFAULTS.panelBg};--alert-bg:${DARK_DEFAULTS.alertBg};--alert-border:${DARK_DEFAULTS.alertBorder};--alert-text:${DARK_DEFAULTS.alertText}`;
-  const darkSchemeBlock =
-    colorScheme === "light"
-      ? ""
-      : colorScheme === "dark"
-        ? `:root{${darkVars}}`
-        : `@media(prefers-color-scheme:dark){:root{${darkVars}}}:root[data-color-scheme="dark"]{${darkVars}}`;
+  const darkSchemeBlock = darkSchemeCss(colorScheme, darkVars);
   const style = `@layer entryway-legacy{:root{${colorSchemeRule};--page:${brand.page};--page-bg:${brand.page};--surface:${brand.surface};--card-bg:${brand.surface};--text:${brand.text};--muted:${brand.muted};--muted-foreground:${authMuted};--border:${brand.border};--card-border:${brand.border};--input-border:${brand.border};--accent:${accent};--accent-text:${brand.accentText};--focus:${focus};--focus-border:${focus};--input-bg:#ffffff;--panel-bg:color-mix(in srgb,var(--page) 68%,white);--alert-bg:#fff1f0;--alert-border:#a52828;--alert-text:#681b1b}${darkSchemeBlock}*{box-sizing:border-box}body{font:17px/1.5 system-ui,sans-serif;background:var(--page-bg,var(--page));color:var(--text);margin:0}main{width:min(960px,calc(100% - 32px));margin:clamp(20px,6vh,64px) auto;padding:clamp(20px,4vw,40px);background:var(--card-bg,var(--surface));border:1px solid var(--card-border,var(--border));border-radius:16px;box-shadow:0 12px 36px #10251a12}h1{font-size:clamp(1.65rem,4vw,2.1rem);line-height:1.2;margin:.65rem 0 1.3rem}h2{font-size:1.35rem}label{display:block;margin:18px 0 7px;font-weight:600}input,select,button{font:inherit;box-sizing:border-box;padding:12px 14px;border-radius:8px;border:1px solid var(--input-border,var(--border))}input,select{width:100%;min-height:48px;background:var(--input-bg);color:var(--text)}button{margin-top:14px;background:var(--accent);color:var(--accent-text);cursor:pointer;min-height:48px;font-weight:650}button.secondary{background:var(--card-bg,var(--surface));color:var(--accent)}a.button{display:inline-flex;align-items:center;min-height:48px;padding:12px 14px;border-radius:8px;background:var(--accent);color:var(--accent-text);font-weight:650;text-decoration:none}a.button:hover{filter:brightness(.94)}button:hover{filter:brightness(.94)}:focus-visible{outline:3px solid var(--focus-border,var(--focus));outline-offset:3px}small,.muted{color:var(--muted-foreground,var(--muted))}code{overflow-wrap:anywhere}form{margin-bottom:14px}a{color:var(--accent);text-decoration-thickness:.08em;text-underline-offset:.15em}a:hover{text-decoration-thickness:.13em}section{padding:20px 0;border-top:1px solid var(--border)}section:first-child{border-top:0}.account,.settings-list,.account-context{padding:16px;background:var(--panel-bg);border-radius:10px}.account-context{display:grid;grid-template-columns:1fr 1fr;gap:6px 20px;margin:20px 0}.account-context strong{font-size:1.08rem}.account-context span{overflow-wrap:anywhere}.identity{display:grid;grid-template-columns:minmax(120px,180px) 1fr;gap:10px}.identity dt{color:var(--muted-foreground,var(--muted))}.identity dd{margin:0;overflow-wrap:anywhere}.section-nav{display:flex;flex-wrap:wrap;gap:12px 20px;margin:22px 0}.settings-list{list-style:none;padding:0}.settings-list li{padding:14px;border-bottom:1px solid var(--border);overflow-wrap:anywhere}.settings-list li:last-child{border-bottom:0}.settings-list span{display:block;font-size:14px;margin-top:6px}.check input{width:auto;margin-right:10px}[role=alert]{padding:12px;border-left:4px solid var(--alert-border);background:var(--alert-bg);color:var(--alert-text);border-radius:4px}button:disabled{opacity:.65;cursor:wait}@media(max-width:600px){body{font-size:16px}main{width:100%;margin:0;padding:20px 16px;border-radius:0;min-height:100dvh;border-left:0;border-right:0}.account-context{grid-template-columns:1fr}.identity{grid-template-columns:1fr}.identity dd{margin-bottom:10px}.settings-list li{padding:12px 8px}}}`;
   const assets = policy.layout ? getPackagedAssets() : undefined;
   const componentStyle = assets?.style ?? "";
@@ -227,22 +284,17 @@ export function renderExperiencePage({
   const customStyleTag = policy.customCss
     ? `<style>${policy.customCss}</style>`
     : "";
-  const logoMarkup = !authShell
-    ? ""
-    : screen === "handle"
-      ? ""
-      : logo
-        ? `<img src="${escapeHtml(logo.url)}" alt="${escapeHtml(logo.alt)}" class="client-logo">`
-        : `<div class="client-logo" aria-hidden="true">${assets?.brandmark}</div>`;
+  const logoMarkup = renderLogoMarkup(
+    authShell,
+    screen,
+    logo,
+    assets?.brandmark,
+  );
   const service =
     brand.id === "entryway"
       ? `${brand.name} account service`
       : `${escapeHtml(brand.name)} · Entryway`;
-  const identity = hypercerts
-    ? '<span class="hc-lockup" role="img" aria-label="Hypercerts"></span>'
-    : authShell
-      ? ""
-      : `<small>${service}</small>`;
+  const identity = renderIdentityMarkup(hypercerts, authShell, service);
   // The account layout's shell carries its own lockup and heading.
   const heading =
     policy.layout === "account"
@@ -255,13 +307,7 @@ export function renderExperiencePage({
   const wordmark = `<span role="img" aria-label="Certified">${assets?.wordmark}</span>`;
   // Sign-in pages name the service with a link; a Hypercerts-themed
   // standalone page keeps its plain footer under the card.
-  const footer = authShell
-    ? screen === "authorize"
-      ? ""
-      : `<footer class="powered-by"><a href="https://certified.app/" target="_blank" rel="noopener noreferrer">Powered by ${wordmark}</a></footer>`
-    : policy.layout === "oauth" || policy.layout === "standalone"
-      ? `<footer class="auth-attribution">Powered by ${wordmark}</footer>`
-      : "";
+  const footer = renderFooterMarkup(authShell, screen, policy.layout, wordmark);
   const formOrigin = policy.formOrigin
     ? ` ${escapeHtml(policy.formOrigin)}`
     : "";
@@ -273,9 +319,10 @@ export function renderExperiencePage({
     ...(policy.favicons?.origin ? [escapeHtml(policy.favicons.origin)] : []),
     ...(logo ? [logo.origin] : []),
   ];
+  const imgSrcSuffix = imageOrigins.map((origin) => ` ${origin}`).join("");
   const imgSrc =
     imageOrigins.length || policy.layout
-      ? `img-src 'self'${imageOrigins.map((origin) => ` ${origin}`).join("")}; `
+      ? `img-src 'self'${imgSrcSuffix}; `
       : "";
   const fontSrc = hypercerts ? "font-src 'self'; " : "";
   // The page's own styles are inline, and so is a trusted client's, so
@@ -290,11 +337,7 @@ export function renderExperiencePage({
     hypercerts,
     colorScheme,
   );
-  const screenAttrs = authShell
-    ? ` class="container" data-screen="${screen}"${
-        screen === "authorize" ? ' data-slot="card"' : ""
-      }`
-    : "";
+  const screenAttrs = renderScreenAttributes(authShell, screen);
   const frame = authShell ? [`<div class="page-wrap">`, `</div>`] : ["", ""];
   return {
     html: `<!doctype html><html lang="en" data-hc-theme="${hypercerts ? "hypercerts" : "certified"}" data-brand="${escapeHtml(brand.id)}"${schemeAttr}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${themeColorMeta}${favicons}<title>${escapeHtml(title)} · ${escapeHtml(brand.name)}</title><style>${style}${componentStyle}${authStyle}</style>${customStyleTag}</head><body>${frame[0]}<main${screenAttrs} data-layout="${policy.layout ?? "legacy"}">${logoMarkup}${heading}${body}${cardTerms}</main>${pageTerms}${footer}${frame[1]}</body></html>`,

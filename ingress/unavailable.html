@@ -1038,7 +1038,7 @@ main[data-layout="settings"] > .hc-lockup {
   main.container[data-screen="handle"] .btn-secondary:not(.learn-more-trigger) {
     width: 100%;
     padding: 10px;
-    margin-top: 8px;
+    margin: 4px 0 20px;
     font-size: 15px;
     color: #0f1828;
     background: #ffffff;
@@ -1154,7 +1154,8 @@ main[data-layout="settings"] > .hc-lockup {
     outline: 2px solid var(--focus-border, var(--focus));
     outline-offset: 2px;
   }
-  main.container :is(input, select):focus-visible {
+  main.container
+    :is(input:not([type="checkbox"], [type="radio"]), select):focus-visible {
     outline: none;
     border-color: var(--focus-border, var(--focus));
   }
@@ -1807,9 +1808,6 @@ main[data-layout="settings"] > .hc-lockup {
   }
   main.container[data-screen="handle"] form > .btn-primary {
     margin-top: 24px;
-  }
-  main.container[data-screen="handle"] .btn-secondary:not(.learn-more-trigger) {
-    margin: 4px 0 20px;
   }
   /* ePDS's field size: the shell's 48px minimum does not apply inside. */
   main.container[data-screen="handle"] .handle-row input {

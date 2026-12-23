@@ -18,6 +18,16 @@ export function storedLegalLink(value: unknown): string {
   return isLegalUrl(value) ? value : "";
 }
 
+function legalLinksNotice(hasTerms: boolean, hasPrivacy: boolean): string {
+  if (hasTerms && hasPrivacy)
+    return "Updated the terms of service and privacy policy links.";
+  if (hasTerms)
+    return "Saved the terms of service link. Sign-in pages hide the terms line until both links are set.";
+  if (hasPrivacy)
+    return "Saved the privacy policy link. Sign-in pages hide the terms line until both links are set.";
+  return "Removed the terms of service and privacy policy links.";
+}
+
 /**
  * Reads the Admin form with both links. A blank field removes its setting.
  * One link without the other is saved: sign-in pages then show neither, and
@@ -34,22 +44,14 @@ export function readLegalLinkForm(fields: Record<string, string>): {
     (privacyPolicyUrl && !isLegalUrl(privacyPolicyUrl))
   )
     throw new HttpError(400, "InvalidRequest", LEGAL_LINKS_INVALID);
-  const has = {
-    terms: Boolean(termsOfServiceUrl),
-    privacy: Boolean(privacyPolicyUrl),
-  };
-  const notice = has.terms
-    ? has.privacy
-      ? "Updated the terms of service and privacy policy links."
-      : "Saved the terms of service link. Sign-in pages hide the terms line until both links are set."
-    : has.privacy
-      ? "Saved the privacy policy link. Sign-in pages hide the terms line until both links are set."
-      : "Removed the terms of service and privacy policy links.";
   return {
     settings: {
       [TERMS_OF_SERVICE_URL]: termsOfServiceUrl || null,
       [PRIVACY_POLICY_URL]: privacyPolicyUrl || null,
     },
-    notice,
+    notice: legalLinksNotice(
+      Boolean(termsOfServiceUrl),
+      Boolean(privacyPolicyUrl),
+    ),
   };
 }

@@ -304,6 +304,69 @@ export function spaceAccessLevel({
   return "authority";
 }
 
+function ensureSpaceAccessRow(
+  map: Map<string, SpaceAccessRow>,
+  parsed: SpacePermission,
+  space: SpaceDeclaration | undefined,
+  authority: SpaceAuthorityParam,
+  context: SpaceAccessContext,
+): SpaceAccessRow {
+  const key = `${parsed.spaceType}|${authority}|${parsed.skey}`;
+  const existing = map.get(key);
+  if (existing) return existing;
+  const authorityHandle =
+    authority !== "*" && authority !== "self" && context.spaceHandles
+      ? (context.spaceHandles[authority] ?? null)
+      : undefined;
+  const row: SpaceAccessRow = {
+    key,
+    level: spaceAccessLevel({
+      spaceType: parsed.spaceType,
+      authority,
+    }),
+    type: parsed.spaceType,
+    ...(space ? { space } : {}),
+    authority,
+    ...(authorityHandle !== undefined ? { authorityHandle } : {}),
+    skey: parsed.skey,
+    read: false,
+    readSelf: false,
+    manage: new Set(),
+    writes: new Map(),
+  };
+  map.set(key, row);
+  return row;
+}
+
+function recordSpaceWrites(
+  row: SpaceAccessRow,
+  parsed: SpacePermission,
+  space: SpaceDeclaration | undefined,
+): void {
+  const hasCreate = parsed.action.includes("create");
+  const hasUpdate = parsed.action.includes("update");
+  const hasDelete = parsed.action.includes("delete");
+  if (!hasCreate && !hasUpdate && !hasDelete) return;
+  // A grant without collections writes to those its type declares, which the
+  // provider looks up again for the token. Without that declaration here the
+  // targets are unknown, so say "any" instead of read-only.
+  const targets: readonly SpaceCollectionParam[] | undefined =
+    parsed.collection ??
+    (space || parsed.spaceType === "*" ? undefined : ["*"]);
+  if (!targets) return;
+  for (const coll of targets) {
+    const cell: SpaceWriteCell = row.writes.get(coll) ?? {
+      create: false,
+      update: false,
+      delete: false,
+    };
+    if (hasCreate) cell.create = true;
+    if (hasUpdate) cell.update = true;
+    if (hasDelete) cell.delete = true;
+    row.writes.set(coll, cell);
+  }
+}
+
 export function buildSpaceAccessRows(
   permissions: Iterable<SpacePermission>,
   context: SpaceAccessContext = {},
@@ -326,61 +389,11 @@ export function buildSpaceAccessRows(
         ? "self"
         : parsed.authority;
 
-    const key = `${parsed.spaceType}|${authority}|${parsed.skey}`;
-    let row = map.get(key);
-    if (!row) {
-      const authorityHandle =
-        authority !== "*" && authority !== "self" && context.spaceHandles
-          ? (context.spaceHandles[authority] ?? null)
-          : undefined;
-      row = {
-        key,
-        level: spaceAccessLevel({
-          spaceType: parsed.spaceType,
-          authority,
-        }),
-        type: parsed.spaceType,
-        ...(space ? { space } : {}),
-        authority,
-        ...(authorityHandle !== undefined ? { authorityHandle } : {}),
-        skey: parsed.skey,
-        read: false,
-        readSelf: false,
-        manage: new Set(),
-        writes: new Map(),
-      };
-      map.set(key, row);
-    }
-
+    const row = ensureSpaceAccessRow(map, parsed, space, authority, context);
     if (parsed.action.includes("read")) row.read = true;
     if (parsed.action.includes("read_self")) row.readSelf = true;
     for (const op of parsed.manage ?? []) row.manage.add(op);
-
-    // A collection only matters to the actions that write to it.
-    const writes =
-      parsed.action.includes("create") ||
-      parsed.action.includes("update") ||
-      parsed.action.includes("delete");
-    // A grant without collections writes to those its type declares, which the
-    // provider looks up again for the token. Without that declaration here the
-    // targets are unknown, so say "any" instead of read-only.
-    const targets: readonly SpaceCollectionParam[] | undefined =
-      parsed.collection ??
-      (space || parsed.spaceType === "*" ? undefined : ["*"]);
-
-    if (targets && writes) {
-      for (const coll of targets) {
-        const cell: SpaceWriteCell = row.writes.get(coll) ?? {
-          create: false,
-          update: false,
-          delete: false,
-        };
-        if (parsed.action.includes("create")) cell.create = true;
-        if (parsed.action.includes("update")) cell.update = true;
-        if (parsed.action.includes("delete")) cell.delete = true;
-        row.writes.set(coll, cell);
-      }
-    }
+    recordSpaceWrites(row, parsed, space);
   }
 
   return Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
@@ -573,7 +586,10 @@ function rpcMethodsTable(
     if (!parsed) continue;
 
     let set = map.get(parsed.aud);
-    if (!set) map.set(parsed.aud, (set = new Set()));
+    if (!set) {
+      set = new Set();
+      map.set(parsed.aud, set);
+    }
     for (const value of parsed.lxm) set.add(value);
   }
 
@@ -598,6 +614,24 @@ function rpcMethodsTable(
   };
 }
 
+function mergeRepoCollectionActions(
+  map: Map<CollectionParam, SpaceWriteCell>,
+  parsed: RepoPermission,
+): void {
+  for (const coll of parsed.collection) {
+    const actions = map.get(coll);
+    if (actions) {
+      for (const action of parsed.action) actions[action] = true;
+    } else {
+      map.set(coll, {
+        create: parsed.action.includes("create"),
+        update: parsed.action.includes("update"),
+        delete: parsed.action.includes("delete"),
+      });
+    }
+  }
+}
+
 function repoTable(
   permissions: ScopePermissionsTransition,
 ): { table: PermissionTable; blob: boolean } | undefined {
@@ -605,20 +639,7 @@ function repoTable(
 
   for (const scope of permissions.scopes) {
     const parsed = RepoPermission.fromString(scope);
-    if (!parsed) continue;
-
-    for (const coll of parsed.collection) {
-      const actions = map.get(coll);
-      if (actions) {
-        for (const action of parsed.action) actions[action] = true;
-      } else {
-        map.set(coll, {
-          create: parsed.action.includes("create"),
-          update: parsed.action.includes("update"),
-          delete: parsed.action.includes("delete"),
-        });
-      }
-    }
+    if (parsed) mergeRepoCollectionActions(map, parsed);
   }
 
   const blobScopes = permissions.hasTransitionGeneric
@@ -803,41 +824,44 @@ function spaceSummary(
   ];
 }
 
+function spaceDetailNote(
+  row: SpaceAccessRow,
+): "read-only" | "none" | undefined {
+  if (row.writes.size > 0 || row.manage.size > 0) return undefined;
+  if (row.read) return "read-only";
+  if (row.readSelf) return undefined;
+  return "none";
+}
+
+function spaceManageLines(manage: ReadonlySet<string>): Inline[] {
+  const lines: Inline[] = [];
+  if (manage.has("create"))
+    lines.push(sentence(bold("Create"), text(" spaces.")));
+  if (manage.has("update"))
+    lines.push(
+      sentence(
+        bold("Update"),
+        text(" spaces: change their settings and members."),
+      ),
+    );
+  if (manage.has("delete"))
+    lines.push(sentence(bold("Delete"), text(" spaces.")));
+  return lines;
+}
+
 function spaceDetails(
   rows: readonly SpaceAccessRow[],
   hideAuthority = false,
 ): SpaceDetailLine[] {
   return rows.map((row) => {
     const writes = row.writes;
-    const note =
-      writes.size === 0
-        ? row.read
-          ? row.manage.size
-            ? undefined
-            : "read-only"
-          : row.readSelf || row.manage.size
-            ? undefined
-            : "none"
-        : undefined;
+    const note = spaceDetailNote(row);
+    const showAuthority =
+      !hideAuthority && row.authority !== "*" && row.authority !== "self";
     return {
       label: spaceLabel(row, hideAuthority),
-      ...(!hideAuthority && row.authority !== "*" && row.authority !== "self"
-        ? { authorityDid: row.authority }
-        : {}),
-      manage: [
-        row.manage.has("create")
-          ? sentence(bold("Create"), text(" spaces."))
-          : undefined,
-        row.manage.has("update")
-          ? sentence(
-              bold("Update"),
-              text(" spaces: change their settings and members."),
-            )
-          : undefined,
-        row.manage.has("delete")
-          ? sentence(bold("Delete"), text(" spaces."))
-          : undefined,
-      ].filter(defined),
+      ...(showAuthority ? { authorityDid: row.authority } : {}),
+      manage: spaceManageLines(row.manage),
       readOwnOnly: !row.read && row.readSelf,
       ...(note ? { note } : {}),
       ...(writes.size > 0 ? { writes: writeTable(writes) } : {}),
@@ -937,15 +961,19 @@ function emailRow(
   ]);
 }
 
+function identityAttr(
+  permissions: ScopePermissionsTransition,
+): "*" | "handle" | null {
+  if (permissions.allowsIdentity({ attr: "*" })) return "*";
+  if (permissions.allowsIdentity({ attr: "handle" })) return "handle";
+  return null;
+}
+
 function identityRow(
   permissions: ScopePermissionsTransition,
   level: PermissionLevel,
 ): Described | undefined {
-  const attr = permissions.allowsIdentity({ attr: "*" })
-    ? "*"
-    : permissions.allowsIdentity({ attr: "handle" })
-      ? "handle"
-      : null;
+  const attr = identityAttr(permissions);
   if (!attr) return undefined;
   const row: PermissionRow = {
     icon: "identity",
@@ -1016,6 +1044,26 @@ function accountRow(
  * The row describes the Bluesky collections and private methods its words
  * name and, when it shows tables, every scope they list.
  */
+function blueskyDescription(
+  hasBroadBskyAppRepo: boolean,
+  hasBskyAppRepo: boolean,
+  hasBskyAppRpc: boolean,
+): Inline {
+  if (hasBroadBskyAppRepo && hasBskyAppRpc)
+    return text(
+      "Manage your profile, posts, likes and follows as well as read your private preferences",
+    );
+  if (hasBroadBskyAppRepo)
+    return text("Manage your profile, posts, likes and follows");
+  if (hasBskyAppRepo && hasBskyAppRpc)
+    return text(
+      "Access specific parts of your Bluesky account and read your private preferences",
+    );
+  if (hasBskyAppRepo)
+    return text("Access specific parts of your Bluesky account");
+  return text("Read your private preferences");
+}
+
 function blueskyRow(
   permissions: ScopePermissionsTransition,
 ): Described | undefined {
@@ -1037,32 +1085,24 @@ function blueskyRow(
   if (!hasBskyAppRepo && !hasBskyAppRpc) return undefined;
   const methods = showDetails ? rpcMethodsTable(permissions) : undefined;
   const repo = showDetails ? repoTable(permissions) : undefined;
+  const details = showDetails
+    ? {
+        detail: text(
+          "The application requests the permissions necessary to perform the following actions on your Bluesky account:",
+        ),
+        tables: [methods, repo?.table].filter(defined),
+      }
+    : {};
   const row: PermissionRow = {
     icon: "bluesky",
     title: text("Bluesky"),
-    description:
-      hasBroadBskyAppRepo && hasBskyAppRpc
-        ? text(
-            "Manage your profile, posts, likes and follows as well as read your private preferences",
-          )
-        : hasBroadBskyAppRepo
-          ? text("Manage your profile, posts, likes and follows")
-          : hasBskyAppRepo && hasBskyAppRpc
-            ? text(
-                "Access specific parts of your Bluesky account and read your private preferences",
-              )
-            : hasBskyAppRepo
-              ? text("Access specific parts of your Bluesky account")
-              : text("Read your private preferences"),
+    description: blueskyDescription(
+      hasBroadBskyAppRepo,
+      hasBskyAppRepo,
+      hasBskyAppRpc,
+    ),
     level: "default",
-    ...(showDetails
-      ? {
-          detail: text(
-            "The application requests the permissions necessary to perform the following actions on your Bluesky account:",
-          ),
-          tables: [methods, repo?.table].filter(defined),
-        }
-      : {}),
+    ...details,
   };
   const named = scopesOfType(
     permissions,
@@ -1097,6 +1137,22 @@ function chatRow(
   );
 }
 
+function includedIcon(nsid: string): PermissionIcon {
+  if (isBskyAppNsid(nsid)) return "bluesky";
+  if (isBskyChatNsid(nsid)) return "chat";
+  if (nsid.startsWith("com.atproto.moderation.")) return "moderation";
+  return "atom";
+}
+
+function includedDescription(
+  nsid: string,
+  permissionSet: LexiconPermissionSet | undefined,
+): { description?: Inline } {
+  if (permissionSet?.detail) return { description: text(permissionSet.detail) };
+  if (permissionSet?.title) return { description: text(nsid) };
+  return {};
+}
+
 function includedRows(
   includeScopes: readonly (readonly [IncludeScope, string])[],
   permissionSets: PermissionSets | undefined,
@@ -1110,20 +1166,10 @@ function includedRows(
       : undefined;
     const repo = permissions ? repoTable(permissions) : undefined;
     const row: PermissionRow = {
-      icon: isBskyAppNsid(nsid)
-        ? "bluesky"
-        : isBskyChatNsid(nsid)
-          ? "chat"
-          : nsid.startsWith("com.atproto.moderation.")
-            ? "moderation"
-            : "atom",
+      icon: includedIcon(nsid),
       title: text(permissionSet?.title ?? nsid),
       // Do not use the "nsid" as the detail when it was already used as the title.
-      ...(permissionSet?.detail
-        ? { description: text(permissionSet.detail) }
-        : permissionSet?.title
-          ? { description: text(nsid) }
-          : {}),
+      ...includedDescription(nsid, permissionSet),
       level: "default",
       detail: text(
         "The application requests the permissions necessary to perform the following actions on your behalf:",

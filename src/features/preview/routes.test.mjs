@@ -202,7 +202,7 @@ test("sign-in previews use the sign-in shell with button feedback, and show a lo
       terms,
       path,
     );
-    assert.doesNotMatch(html, /partner\.example\.org\/logo\.png/);
+    assert.equal(html.includes("partner.example.org/logo.png"), false, path);
   }
 
   const handle = await get("/preview/choose-handle");

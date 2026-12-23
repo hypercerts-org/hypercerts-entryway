@@ -140,14 +140,21 @@ async function consentPage(
 ) {
   const { consentForm } = createConsent({ flows: {} });
   const page = await consentForm(flow, { csrf: "token" }, account, options);
-  const plain = (html) =>
-    html
-      .replace(/<[^>]+>/g, "")
+  const plain = (html) => {
+    let text = "";
+    let insideTag = false;
+    for (const ch of html) {
+      if (ch === "<") insideTag = true;
+      else if (ch === ">") insideTag = false;
+      else if (!insideTag) text += ch;
+    }
+    return text
       .replace(/&#39;/g, "'")
       .replace(/&quot;/g, '"')
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&amp;/g, "&");
+  };
   return { ...page, text: plain(page.body) };
 }
 
@@ -288,9 +295,21 @@ test("consent links only https terms, offers the email switch only without trans
   // An untrusted client's declared name is never shown.
   assert.doesNotMatch(legacy.body, /Example Client/);
   // A non-conventional client ID shows in full, with its address dimmed.
+  let withoutComments = "";
+  for (let index = 0; index < legacy.body.length;) {
+    const start = legacy.body.indexOf("<!--", index);
+    if (start === -1) {
+      withoutComments += legacy.body.slice(index);
+      break;
+    }
+    withoutComments += legacy.body.slice(index, start);
+    const end = legacy.body.indexOf("-->", start + 4);
+    if (end === -1) break;
+    index = end + 3;
+  }
   assert.match(
-    legacy.body,
-    /<span class="permission-faded">https:\/\/<\/span>(?:<!--.*?-->|\s)*<b>client\.example<\/b>/,
+    withoutComments,
+    /<span class="permission-faded">https:\/\/<\/span>\s*<b>client\.example<\/b>/,
   );
 });
 

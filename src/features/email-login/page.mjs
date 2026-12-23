@@ -10,12 +10,18 @@ import { codeBoxesScript } from "./code-boxes.js";
 // characters, one for 3–4, two for 5 or more), then `***`, then the domain
 // (`al***@example.com`). The owner recognizes the address; someone else at
 // this browser learns little of it.
+function visibleLocalLength(length) {
+  if (length >= 5) return 2;
+  if (length >= 3) return 1;
+  return 0;
+}
+
 export function maskEmail(email) {
   const text = String(email ?? "");
   const at = text.lastIndexOf("@");
   if (at <= 0) return "your account email";
   const local = Array.from(text.slice(0, at));
-  const visible = local.length >= 5 ? 2 : local.length >= 3 ? 1 : 0;
+  const visible = visibleLocalLength(local.length);
   return `${local.slice(0, visible).join("")}***${text.slice(at)}`;
 }
 

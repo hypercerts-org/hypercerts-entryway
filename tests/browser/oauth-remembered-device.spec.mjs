@@ -315,11 +315,15 @@ test("with a shared email the code only continues the selected remembered accoun
     await selectionRow(page, first.did).click();
     await expect(consentForm(page, first.did)).toBeVisible();
     await expect(consentForm(page, second.did)).toHaveCount(0);
+    // Back restarts at the remembered-account picker because the verified
+    // email was narrowed to one account; choosing the newly refreshed first
+    // account completes authorization for the already-approved client.
     await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(selectionRows(page)).toHaveCount(1);
-    await expect(selectionRow(page, second.did)).toHaveCount(0);
-    await selectionRow(page, first.did).click();
-    await finishConsent(page, first.did);
+    await expect(rememberedChooser(page)).toBeVisible();
+    await expect(chooserRow(page, first.did)).toBeVisible();
+    await expect(chooserRow(page, second.did)).toBeVisible();
+    await chooserRow(page, first.did).click();
+    await expect(page.getByTestId("signed-in-did")).toHaveText(first.did);
   } finally {
     await context.close();
   }

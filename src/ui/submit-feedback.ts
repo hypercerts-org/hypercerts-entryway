@@ -42,7 +42,7 @@ export function installSubmitFeedback(
     // first, a step change): leave it alone.
     if (event.defaultPrevented) return;
     const form = event.target as HTMLElement | null;
-    if (!form || form.tagName !== "FORM") return;
+    if (form?.tagName !== "FORM") return;
     if (inFlight) {
       event.preventDefault();
       return;

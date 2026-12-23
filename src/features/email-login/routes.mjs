@@ -170,8 +170,75 @@ export function mountEmailLogin({
   // was: a resend then shows that flow's code form, and a typed address the
   // email form, both with 503. A failure after the commit keeps the code
   // page, since the code exists but was not delivered.
+  const reserveSignInCode = async (
+    flow,
+    browser,
+    emailValue,
+    options,
+    resolveBranding,
+    onPreparing,
+  ) =>
+    db.transact(async () => {
+      // getFlow authenticated this flow before yielding. Refresh its mutable
+      // request counters and intent under the same lock as the shared budget.
+      const current = await refreshFlow(flow, browser);
+      if (emailValue === undefined && !current.email)
+        throw new InvalidRequestError("Request a sign-in code first");
+      const input = accountEmailSchema.safeParse(
+        emailValue === undefined ? current.email : emailValue,
+      );
+      if (!input.success)
+        throw new InvalidRequestError("Enter a valid email address");
+      const email = input.data;
+      const now = Date.now();
+      const refuse = (reason, left) => ({
+        flow: current,
+        reason,
+        message: REFUSALS[reason](left),
+      });
+      if (current.otpRequestCount >= 5)
+        return refuse(
+          "flow-limit",
+          FLOW_LIFETIME - (now - new Date(current.createdAt).getTime()),
+        );
+      if (
+        current.lastOtpSentAt &&
+        now - current.lastOtpSentAt < RESEND_COOLDOWN
+      )
+        return refuse(
+          "cooldown",
+          RESEND_COOLDOWN - (now - current.lastOtpSentAt),
+        );
+      const budget = codeBudget(current, emailValue, options, email, now);
+      const count = (await db.get("otp-limits", budget.key)) ?? 0;
+      if (count >= budget.limit) return refuse(budget.reason, windowLeft(now));
+      if (current.email && current.email !== email)
+        await mail.supersedeOtp({ email: current.email, type: "sign-in" });
+      await db.set("otp-limits", budget.key, count + 1);
+      current.email = email;
+      // The code page of this release always masks the address. The previous
+      // release, which shares the flow table during a cutover, masks only
+      // when this is set, and would otherwise show the address in full.
+      current.maskEmail = true;
+      if (budget.automaticDid) current.automaticDid = budget.automaticDid;
+      else delete current.automaticDid;
+      current.otpRequestCount = (current.otpRequestCount ?? 0) + 1;
+      current.lastOtpSentAt = now;
+      delete current.authDid;
+      delete current.authEmail;
+      delete current.authUserId;
+      await save(current);
+      // Verification and outbox queue belong to this reservation. The returned
+      // dispatcher performs SMTP only after the outer transaction commits.
+      onPreparing();
+      const dispatch = await authentication.queueSignInCode(
+        email,
+        resolveBranding,
+      );
+      return { flow: current, dispatch };
+    });
+
   const sendCode = async (res, flow, browser, emailValue, options = {}) => {
-    let email;
     let reserved;
     // True only while the code is being queued: a failure then is a delivery
     // problem, not a refused request.
@@ -181,6 +248,7 @@ export function mountEmailLogin({
       emailValue !== undefined && options.maskEmail !== true
         ? accountEmailSchema.safeParse(emailValue)
         : undefined;
+    const prefillEmail = typedEmail?.success ? typedEmail.data : undefined;
     try {
       const candidateEmail = accountEmailSchema.safeParse(
         emailValue === undefined ? flow.email : emailValue,
@@ -192,73 +260,21 @@ export function mountEmailLogin({
               email: candidateEmail.data,
             })
           : undefined;
-      reserved = await db.transact(async () => {
-        // getFlow authenticated this flow before yielding. Refresh its mutable
-        // request counters and intent under the same lock as the shared budget.
-        flow = await refreshFlow(flow, browser);
-        if (emailValue === undefined && !flow.email)
-          throw new InvalidRequestError("Request a sign-in code first");
-        const input = accountEmailSchema.safeParse(
-          emailValue === undefined ? flow.email : emailValue,
-        );
-        if (!input.success)
-          throw new InvalidRequestError("Enter a valid email address");
-        email = input.data;
-        const now = Date.now();
-        const refuse = (reason, left) => ({
-          reason,
-          message: REFUSALS[reason](left),
-        });
-        if (flow.otpRequestCount >= 5)
-          return refuse(
-            "flow-limit",
-            FLOW_LIFETIME - (now - new Date(flow.createdAt).getTime()),
-          );
-        if (flow.lastOtpSentAt && now - flow.lastOtpSentAt < RESEND_COOLDOWN)
-          return refuse(
-            "cooldown",
-            RESEND_COOLDOWN - (now - flow.lastOtpSentAt),
-          );
-        const budget = codeBudget(flow, emailValue, options, email, now);
-        const { automaticDid } = budget;
-        const count = (await db.get("otp-limits", budget.key)) ?? 0;
-        if (count >= budget.limit)
-          return refuse(budget.reason, windowLeft(now));
-        if (flow.email && flow.email !== email)
-          await mail.supersedeOtp({ email: flow.email, type: "sign-in" });
-        await db.set("otp-limits", budget.key, count + 1);
-        flow.email = email;
-        // The code page of this release always masks the address. The previous
-        // release, which shares the flow table during a cutover, masks only
-        // when this is set, and would otherwise show the address in full.
-        flow.maskEmail = true;
-        if (automaticDid) flow.automaticDid = automaticDid;
-        else delete flow.automaticDid;
-        flow.otpRequestCount = (flow.otpRequestCount ?? 0) + 1;
-        flow.lastOtpSentAt = now;
-        delete flow.authDid;
-        delete flow.authEmail;
-        delete flow.authUserId;
-        await save(flow);
-        // Verification and outbox queue belong to this reservation. The returned
-        // dispatcher performs SMTP only after the outer transaction commits.
-        preparingMail = true;
-        const dispatch = await authentication.queueSignInCode(
-          email,
-          resolveBranding,
-        );
-        return { dispatch };
-      });
+      reserved = await reserveSignInCode(
+        flow,
+        browser,
+        emailValue,
+        options,
+        resolveBranding,
+        () => {
+          preparingMail = true;
+        },
+      );
+      flow = reserved.flow;
       if (reserved.reason === "auto-limit" && options.automatic)
         return "auto-limit";
       if (reserved.reason)
-        return refusalPage(
-          res,
-          flow,
-          browser,
-          reserved.message,
-          typedEmail?.success ? typedEmail.data : undefined,
-        );
+        return refusalPage(res, flow, browser, reserved.message, prefillEmail);
       await reserved.dispatch.deliver();
     } catch (error) {
       if (reserved)
@@ -274,7 +290,7 @@ export function mountEmailLogin({
         before:
           '<p role="alert">We could not send your code right now. Check the address and try again.</p>',
         status: 503,
-        ...(typedEmail?.success ? { email: typedEmail.data } : {}),
+        ...(prefillEmail ? { email: prefillEmail } : {}),
       });
     }
     // A resend (`options.resent`) invalidates every earlier code, which the
