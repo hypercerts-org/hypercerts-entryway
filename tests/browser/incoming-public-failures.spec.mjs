@@ -263,7 +263,7 @@ test("email-code sign-in of a pending account creates a session and shows the pe
   });
   const shown = await signInByEmail(page, config, destinationEmail);
   expect(shown.status).toBe(200);
-  expect(shown.heading).toBe("Migration in progress");
+  await expect(shown.heading).toHaveText("Migration in progress");
   await expect(page.getByText(pendingText)).toBeVisible();
   await expect(page.locator('a[href="/incoming"]')).toBeVisible();
   await expect(
