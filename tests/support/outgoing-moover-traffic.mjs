@@ -15,7 +15,9 @@ import { forkSurface } from "./outgoing-moover-fork-surface.mjs";
 // read. Every body is therefore read inside `captureArrival`, started
 // synchronously from the response handler, and never again. Only enumerated
 // facts are kept; no body or URL query is retained, and the only header text
-// kept is the WWW-Authenticate challenge of a rejection.
+// in a record is the WWW-Authenticate challenge of a rejection. The recorder
+// also holds the tokens sent to the managed PDS, for comparison only; no
+// record or snapshot carries them.
 //
 // `runtime` names the sandbox origins and the fixture:
 //   issuer   Entryway's origin

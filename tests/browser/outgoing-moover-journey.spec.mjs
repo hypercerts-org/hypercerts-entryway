@@ -645,8 +645,8 @@ async function waitForDepartureSettlement(
   did,
   sourcePassword,
   // Entryway allows ten password sign-ins per DID in five minutes. The run
-  // spends up to six elsewhere (seed, app password, the password fallback,
-  // two post-settlement probes and the deleteAccount probe), so poll at most
+  // spends up to five elsewhere (seed, app password, two post-settlement
+  // probes and the deleteAccount probe), so poll at most
   // four times; reconciliation settles within one 30 s pass.
   { expectSettled, timeoutMs = 45_000, pollMs = 15_000 } = {},
 ) {

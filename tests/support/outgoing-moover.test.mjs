@@ -1259,7 +1259,6 @@ const validNonceChallenge = {
   wwwAuthenticate: 'DPoP error="use_dpop_nonce"',
 };
 const accepted = { ...writeEndpoint, outcome: 200 };
-const refused = { ...writeEndpoint, outcome: "auth-refusal" };
 
 test("one verified DPoP challenge followed by success is one accepted write", () => {
   const success = attempt({ status: 200 });
@@ -1284,7 +1283,7 @@ test("one verified DPoP challenge followed by success is one accepted write", ()
   );
 });
 
-test("a lone or malformed DPoP challenge cannot authorize password fallback", () => {
+test("a lone or malformed DPoP challenge is no accepted write", () => {
   for (const challenge of [
     validNonceChallenge,
     { ...validNonceChallenge, nonce: false },
@@ -1295,56 +1294,30 @@ test("a lone or malformed DPoP challenge cannot authorize password fallback", ()
     },
   ]) {
     assert.throws(() =>
-      matchDepartureAttempts([attempt(challenge)], [refused]),
+      matchDepartureAttempts([attempt(challenge)], [accepted]),
     );
   }
 });
 
-test("a definite terminal deactivation refusal is distinct from the password write", () => {
-  const refusal = attempt({
-    status: 401,
-    nonce: true,
-    error: "InvalidToken",
-    wwwAuthenticate: 'DPoP error="invalid_token"',
-  });
-  assert.deepEqual(matchDepartureAttempts([refusal], [refused]), [refusal]);
+test("a refused deactivation is no accepted write, even when a retry succeeds", () => {
   const success = attempt({ status: 200 });
-  assert.deepEqual(
-    matchDepartureAttempts(
-      [attempt(validNonceChallenge), refusal, success],
-      [refused, accepted],
-    ),
-    [refusal, success],
-  );
+  for (const result of [
+    { status: 403, nonce: true, error: "ScopeMissingError" },
+    {
+      status: 401,
+      nonce: true,
+      error: "InvalidToken",
+      wwwAuthenticate: 'DPoP error="invalid_token"',
+    },
+  ]) {
+    assert.throws(() => matchDepartureAttempts([attempt(result)], [accepted]));
+    assert.throws(() =>
+      matchDepartureAttempts([attempt(result), success], [accepted]),
+    );
+  }
 });
 
-test("403 ScopeMissingError permits only the deactivation fallback followed by one success", () => {
-  const scope = attempt({
-    status: 403,
-    nonce: true,
-    error: "ScopeMissingError",
-  });
-  const success = attempt({ status: 200 });
-  assert.deepEqual(
-    matchDepartureAttempts([scope, success], [refused, accepted]),
-    [scope, success],
-  );
-  assert.throws(() =>
-    matchDepartureAttempts(
-      [attempt({ ...scope.result, status: 401 })],
-      [refused],
-    ),
-  );
-  for (const other of [
-    { method: "GET" },
-    { pathname: "/xrpc/com.atproto.server.activateAccount" },
-  ])
-    assert.throws(() =>
-      matchDepartureAttempts(
-        [{ ...scope, ...other }],
-        [{ ...refused, ...other }],
-      ),
-    );
+test("a missing scope is no evidence of a denied session", () => {
   assert.throws(() =>
     sessionObservation(
       { status: 403, content: Buffer.from('{"error":"ScopeMissingError"}') },
@@ -1372,8 +1345,9 @@ test("a request missing its response is ambiguous even when another request succ
     [attempt(validNonceChallenge), attempt()],
     [attempt()],
   ]) {
-    assert.throws(() => matchDepartureAttempts(attempts, [accepted]));
-    assert.throws(() => matchDepartureAttempts(attempts, [refused]));
+    assert.throws(() => matchDepartureAttempts(attempts, [accepted]), {
+      name: "AssertionError",
+    });
   }
 });
 

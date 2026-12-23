@@ -11,8 +11,8 @@
 //                   root)
 //   pds             @atproto/pds@0.6.0 by tag, the release the answers were
 //                   recorded against (the recorded image now runs a later one)
-//   pds-recorded    @atproto/pds@0.7.1 by tag, the release in
-//                   tests/atmosphere/pds-release.json
+//   pds-recorded    @atproto/pds@0.7.1 by tag, the release that image runs
+//                   (paths relative to the repository root)
 //   oauth-client    @atproto/oauth-client@0.10.0, as the fork's lockfile
 //                   resolves it (paths relative to the package)
 //   oauth-resolver  @atproto/oauth-resolver@0.0.6, likewise
