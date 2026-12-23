@@ -329,11 +329,11 @@ for (const mode of ["normal", "lost-applied", "lost-unapplied"]) {
   });
 }
 
-test("authenticated handoff 412 precondition failure stays pending until recovery", async (t) => {
+async function admitHandoffWith412(t, publicationMode) {
   const f = await fixture(t);
   const prepared = await f.prepare();
   const operation = await plc.signOperation(prepared.handoff, f.source);
-  f.setPublicationMode("precondition-failed");
+  f.setPublicationMode(publicationMode);
   const input = {
     operationId: prepared.operationId,
     method: incomingHandoffMethod,
@@ -346,6 +346,11 @@ test("authenticated handoff 412 precondition failure stays pending until recover
     assert.equal(error.status, 412);
     return true;
   });
+  return { f, prepared };
+}
+
+test("authenticated handoff 412 precondition failure stays pending until recovery", async (t) => {
+  const { f, prepared } = await admitHandoffWith412(t, "precondition-failed");
   await assert.rejects(
     f.composed.continueHandoff(f.request, prepared.operationId),
     { code: "OperationRecoveryRequired" },
@@ -355,22 +360,7 @@ test("authenticated handoff 412 precondition failure stays pending until recover
 });
 
 test("authenticated handoff stale-head 412 followed by an overtaking source change releases on resume", async (t) => {
-  const f = await fixture(t);
-  const prepared = await f.prepare();
-  const operation = await plc.signOperation(prepared.handoff, f.source);
-  f.setPublicationMode("stale-predecessor");
-  const input = {
-    operationId: prepared.operationId,
-    method: incomingHandoffMethod,
-    body: { operation },
-    presentation: await f.credential(),
-    arrivalCode: prepared.arrivalCode,
-  };
-  await assert.rejects(f.composed.admitIncoming(f.request, input), (error) => {
-    assert.ok(error instanceof plc.PlcClientError);
-    assert.equal(error.status, 412);
-    return true;
-  });
+  const { f, prepared } = await admitHandoffWith412(t, "stale-predecessor");
   const overtaking = await plc.signOperation(
     {
       ...prepared.handoff,
