@@ -75,6 +75,7 @@ function fakePage({ notice = true, emailForm = true } = {}) {
       first: () => child("first"),
       count: act("count"),
       click: act("click"),
+      check: act("check"),
       fill: act("fill"),
       waitFor: act("waitFor"),
       evaluate: act("evaluate"),
@@ -156,6 +157,14 @@ test("sign-in presses continue-without-spaces and never sign-in-again", async (t
     presses.some((path) => path.includes(ui.wizard.step1Next.selector)),
   );
   assertNeverPressed(page);
+  // Consent refuses to submit until the identity access is acknowledged.
+  const acted = (kind, text) =>
+    page.log.findIndex(
+      (entry) => entry.kind === kind && entry.path.includes(text),
+    );
+  const acknowledged = acted("check", 'input[name=\\"acknowledge\\"]');
+  assert.ok(acknowledged >= 0);
+  assert.ok(acknowledged < acted("click", ui.issuer.allowAccess.name));
   assert.ok(
     !touched(page).includes(ui.neverPress[0].selector),
     "sign-in-again is not even located",
@@ -569,6 +578,7 @@ test("no selector, role, name or text literal is spelled outside the surface", (
     ui.signIn.submit,
     ui.issuer.emailForm,
     ui.issuer.consentForm,
+    ui.issuer.acknowledge,
     ui.wizard.continueWithoutSpaces,
     ui.wizard.step1Next,
     ui.wizard.newPds,

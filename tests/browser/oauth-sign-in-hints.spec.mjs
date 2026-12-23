@@ -62,9 +62,13 @@ test.describe("email login_hint on the authorize redirect", () => {
       .fill(account.email);
     await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(
-      fresh.getByRole("heading", { name: "Check your email" }),
+      fresh.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
-    await expect(fresh.locator("#otp-help strong")).toHaveText(account.email);
+    // The page names the hinted address masked: nobody typed it in this browser.
+    await expect(fresh.locator("#otp-help")).toHaveText(
+      "We sent an 8-digit code to hi***@example.test",
+    );
+    expect(await fresh.content()).not.toContain(account.email);
     const message = await waitForMailpitCode({
       recipient: account.email,
       since,
@@ -79,9 +83,9 @@ test.describe("email login_hint on the authorize redirect", () => {
     const victim = `victim-${runId}@example.test`;
     await beginAuthorization(fresh, { email: `${victim}"><script>1</script>` });
     await expect(
-      fresh.getByRole("heading", { name: "Sign in to authorize" }),
+      fresh.getByRole("heading", { name: "Sign in", exact: true }),
     ).toBeVisible();
-    await expect(fresh.getByLabel("Email address")).toBeVisible();
+    await expect(fresh.getByLabel("Email", { exact: true })).toBeVisible();
     expect((await fresh.content()).toLowerCase()).not.toContain(
       `victim-${runId}`,
     );
@@ -99,7 +103,7 @@ test.describe("email login_hint on the authorize redirect", () => {
     });
     // The handle hint sends its automatic code to the account's own email.
     await expect(
-      fresh.getByRole("heading", { name: "Check your email" }),
+      fresh.getByRole("heading", { name: "Enter your code" }),
     ).toBeVisible();
     await waitForMailpitCode({ recipient: account.email, since });
     await expect(
@@ -176,7 +180,7 @@ test.describe("code page heartbeat", () => {
     await expect(startOver).toBeVisible();
     await expect(resend).toBeHidden();
     await expect(
-      fresh.getByRole("button", { name: "Change email and send a new code" }),
+      fresh.getByRole("button", { name: "Use a different email" }),
     ).toBeHidden();
 
     const callback = fresh.waitForRequest((request) =>

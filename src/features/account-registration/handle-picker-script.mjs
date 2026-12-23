@@ -1,7 +1,9 @@
 // Progressive enhancement for the signup form's handle field: a debounced
-// availability check and a "Generate random handle" button that picks a free
-// handle in the browser. Without it the form still works: the server checks
-// the handle on submit, and the button posts to /auth/generate-handle.
+// availability check, a domain suffix that hides once a full handle is typed,
+// and a "Generate random handle" button that picks a free handle in the
+// browser. Without it the form still works: the server checks the handle on
+// submit, a full handle is accepted beside the suffix, and the button posts
+// to /auth/generate-handle.
 //
 import { RANDOM_HANDLE } from "../../accounts/handle-mode.js";
 
@@ -14,8 +16,26 @@ const SCRIPT = `(function () {
   var url = input && input.getAttribute("data-check-url");
   if (!input || !status || !url || !window.fetch || !window.AbortController) return;
   var randomButton = document.getElementById("random-handle");
+  var suffix = document.getElementById("handle-suffix");
+  var submit = document.getElementById("signup-submit");
+  // The page's own reason for a disabled Create button (no data server), a
+  // refusal of the current value, and a submission in flight each keep it
+  // disabled; nothing else does.
+  var locked = Boolean(submit && submit.disabled);
+  var blocked = false;
+  var inFlight = false;
   var timer = null;
   var pending = null;
+
+  function updateSubmit() {
+    if (submit) submit.disabled = locked || blocked || inFlight;
+  }
+
+  function updateSuffix() {
+    if (!suffix) return;
+    if (input.value.indexOf(".") === -1) suffix.removeAttribute("hidden");
+    else suffix.setAttribute("hidden", "");
+  }
   var LEADING = "${RANDOM_HANDLE.leadingCharacters}";
   var CHARACTERS = "${RANDOM_HANDLE.characters}";
   var MIN_LENGTH = ${RANDOM_HANDLE.minLength};
@@ -23,12 +43,15 @@ const SCRIPT = `(function () {
 
   function show(message, state) {
     status.textContent = message;
-    status.setAttribute("data-state", state || "");
-    if (state === "unavailable" || state === "invalid") {
+    // The state is a class, as on ePDS, so an ePDS stylesheet colours it too.
+    status.className = "status" + (state ? " " + state : "");
+    blocked = state === "unavailable" || state === "invalid";
+    if (blocked) {
       input.setAttribute("aria-invalid", "true");
     } else {
       input.removeAttribute("aria-invalid");
     }
+    updateSubmit();
   }
 
   function cancel() {
@@ -72,8 +95,8 @@ const SCRIPT = `(function () {
   }
 
   var MESSAGES = {
-    available: "Available.",
-    unavailable: "Not available.",
+    available: "✓ Available!",
+    unavailable: "✗ Not available.",
     invalid: "Use 3 to 18 letters, numbers or hyphens. A hyphen cannot start or end the name.",
     limited: "Too many checks. Wait a moment and try again.",
     unknown: "Could not check availability."
@@ -87,7 +110,8 @@ const SCRIPT = `(function () {
   input.addEventListener("input", function () {
     var value = input.value.trim().toLowerCase();
     cancel();
-    if (randomButton) randomButton.disabled = false;
+    updateSuffix();
+    if (randomButton && !inFlight) randomButton.disabled = false;
     if (!value) {
       show("", "");
       return;
@@ -122,6 +146,7 @@ const SCRIPT = `(function () {
     }
     var label = randomLabel();
     input.value = label;
+    updateSuffix();
     show("Checking…", "checking");
     check(label).then(function (result) {
       if (result === "aborted") return;
@@ -130,6 +155,22 @@ const SCRIPT = `(function () {
       report(result);
     });
   }
+
+  // The page's submit feedback disables every button after a submission; the
+  // Create button must not come back before the page does, and a page
+  // restored from the back-forward cache gets its own state back.
+  document.addEventListener("submit", function (event) {
+    if (event && event.defaultPrevented) return;
+    inFlight = true;
+    setTimeout(updateSubmit, 0);
+  });
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted) return;
+    inFlight = false;
+    // After the submit feedback has restored the buttons.
+    setTimeout(updateSubmit, 0);
+  });
+  updateSuffix();
 
   if (randomButton && window.crypto && window.crypto.getRandomValues) {
     randomButton.addEventListener("click", function (event) {

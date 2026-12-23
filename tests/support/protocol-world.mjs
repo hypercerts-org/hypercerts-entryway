@@ -28,7 +28,7 @@ export const password = "correct horse battery staple";
 export const asSession = (session) => ({
   authorization: bearer(session.accessJwt),
 });
-export const otpIn = (text) => text.match(/Use (\d{8}) to/)[1];
+export const otpIn = (text) => text.match(/\b\d{8}\b/)[0];
 export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
 
 /**

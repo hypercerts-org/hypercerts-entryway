@@ -5,12 +5,13 @@ import {
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
+import { enterSignInCode } from "../support/helpers/browser-oauth.mjs";
 import { createSharedEmailPair } from "./support/email-chooser-fixture.mjs";
 import { captureGallery } from "./support/visual-gallery.mjs";
 import { assertChooserStyle } from "./support/chooser-style.mjs";
 import {
   assertCenteredMonospace,
-  assertIdentityLayout,
+  assertChooserRowLayout,
 } from "./support/visual-layout.mjs";
 
 const config = JSON.parse(
@@ -21,10 +22,11 @@ const config = JSON.parse(
 );
 const runId = Date.now().toString(36);
 
-function selectionForm(page, did) {
-  return page
-    .locator('form[action="/account/select"]')
-    .filter({ has: page.locator(`input[name="did"][value="${did}"]`) });
+// The account console's switcher: one form, a row per linked account.
+function selectionRow(page, did) {
+  return page.locator(
+    `form[action="/account/select"] button[name="did"][value="${did}"]`,
+  );
 }
 
 function statusForm(page) {
@@ -36,14 +38,16 @@ function statusForm(page) {
 async function signInSharedEmail(page, email) {
   const since = Date.now();
   await page.goto(new URL("/login", config.issuer).href);
-  await page.getByLabel("Email address", { exact: true }).fill(email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const message = await waitForMailpitCode({ recipient: email, since });
-  await page.getByLabel("Sign-in code", { exact: true }).fill(message.code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  // Used with and without JavaScript, so the code is set without an input
+  // event and Verify submits it in both.
+  await enterSignInCode(page, message.code);
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
 }
 
 async function signInSelectedAccount(page, did, email) {
@@ -52,30 +56,31 @@ async function signInSelectedAccount(page, did, email) {
   ).toBeVisible();
   expect(new URL(page.url()).searchParams.get("did")).toBe(did);
   const since = Date.now();
-  await page.getByLabel("Email address", { exact: true }).fill(email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   const message = await waitForMailpitCode({ recipient: email, since });
   await page.getByLabel("Sign-in code", { exact: true }).fill(message.code);
-  await page.getByRole("button", { name: "Verify code" }).click();
   await expect(
     page.getByRole("heading", { name: "Choose an account" }),
   ).toBeVisible();
-  const verifiedChoice = page
-    .locator('form[action="/auth/select"]')
-    .filter({ has: page.locator(`input[name="did"][value="${did}"]`) });
+  const verifiedChoice = page.locator(
+    `form[action="/auth/select"] button[name="did"][value="${did}"]`,
+  );
   // Signing in for a selected DID offers only that account, not every binding.
-  await expect(page.locator('form[action="/auth/select"]')).toHaveCount(1);
+  await expect(
+    page.locator('form[action="/auth/select"] button[name="did"]'),
+  ).toHaveCount(1);
   await expect(verifiedChoice).toHaveCount(1);
-  await verifiedChoice.getByRole("button").click();
+  await verifiedChoice.click();
 }
 
 async function chooseAccount(page, did, email) {
-  const form = selectionForm(page, did);
-  await expect(form).toHaveCount(1);
-  await form.getByRole("button").click();
+  const row = selectionRow(page, did);
+  await expect(row).toHaveCount(1);
+  await row.click();
   await signInSelectedAccount(page, did, email);
   await expect(page.getByTestId("account-did")).toHaveText(did);
   expect(new URL(page.url()).searchParams.get("did")).toBe(did);
@@ -126,10 +131,8 @@ for (const which of ["first", "second"]) {
         expect(await page.content()).not.toContain(account.handle);
       }
       const since = Date.now();
-      await page
-        .getByLabel("Email address", { exact: true })
-        .fill(shared.email);
-      await page.getByRole("button", { name: "Send sign-in code" }).click();
+      await page.getByLabel("Email", { exact: true }).fill(shared.email);
+      await page.getByRole("button", { name: "Continue", exact: true }).click();
       for (const account of [shared.first, shared.second]) {
         expect(await page.content()).not.toContain(account.did);
         expect(await page.content()).not.toContain(account.handle);
@@ -138,7 +141,7 @@ for (const which of ["first", "second"]) {
         await captureGallery(page, {
           name: "standalone-code",
           description: "Shared pair standalone empty code entry",
-          heading: "Check your email",
+          heading: "Enter your code",
         });
       await assertCenteredMonospace(
         page.getByLabel("Sign-in code", { exact: true }),
@@ -153,12 +156,14 @@ for (const which of ["first", "second"]) {
       );
       await page.getByLabel("Sign-in code", { exact: true }).focus();
       await page.keyboard.press("Control+V");
-      await page.getByRole("button", { name: "Verify code" }).click();
-      const choices = page.locator('form[action="/auth/select"]');
+      await page.getByRole("button", { name: "Verify", exact: true }).click();
+      const choices = page.locator(
+        'form[action="/auth/select"] button[name="did"]',
+      );
       await expect(choices).toHaveCount(2);
       const selected = shared[which];
       const button = page.getByRole("button", {
-        name: `Continue with this account: ${selected.handle}, ${selected.did}`,
+        name: `Sign in as @${selected.handle}`,
       });
       await expect(button).toHaveCount(1);
       expect(
@@ -174,24 +179,14 @@ for (const which of ["first", "second"]) {
       expect(bounds.x + bounds.width).toBeLessThanOrEqual(
         page.viewportSize().width,
       );
-      await assertIdentityLayout(button, {
-        handle: selected.handle,
-        did: selected.did,
+      await assertChooserRowLayout(button, { handle: selected.handle });
+      // The handle names the row. The DID it stands for and an ordinary
+      // "active" status are not shown on sign-in; the account console shows
+      // them.
+      await expect(button.locator("small")).toBeHidden();
+      await expect(button).not.toContainText(selected.did, {
+        useInnerText: true,
       });
-      const didText = button.locator("small");
-      await expect(didText).toContainText(selected.did);
-      const didFits = await didText.evaluate((element) => {
-        const text = document.createRange();
-        text.selectNodeContents(element);
-        return (
-          [...text.getClientRects()].every(
-            (rect) =>
-              rect.left >= 0 &&
-              rect.right <= document.documentElement.clientWidth,
-          ) && element.scrollWidth <= element.clientWidth
-        );
-      });
-      expect(didFits).toBe(true);
       for (
         let tab = 0;
         tab < 20 &&
@@ -204,14 +199,13 @@ for (const which of ["first", "second"]) {
       await expect(button).toBeFocused();
       await assertChooserStyle(page, button, {
         foreground: "rgb(26, 19, 15)",
-        background: "rgb(247, 247, 247)",
         focus: "rgb(26, 19, 15)",
+        muted: "rgb(102, 102, 102)",
       });
       await captureGallery(page, {
         name: `standalone-chooser-${which}`,
         description: `Shared pair chooser with ${which} account focused`,
         heading: "Choose an account",
-        did: selected.did,
       });
       await page.keyboard.press("Enter");
       await page.waitForURL((url) => url.pathname === "/account");
@@ -471,11 +465,9 @@ test("an open app-password form stays bound to the account after a mailbox chang
     const stale = await context.newPage();
     await signInSharedEmail(stale, pair.email);
     await stale
-      .locator('form[action="/auth/select"]')
-      .filter({
-        has: stale.locator(`input[name="did"][value="${pair.first.did}"]`),
-      })
-      .getByRole("button")
+      .locator(
+        `form[action="/auth/select"] button[name="did"][value="${pair.first.did}"]`,
+      )
       .click();
     await openAccountView(stale, "Apps");
     await stale.getByRole("link", { name: "Create app password" }).click();
@@ -641,9 +633,7 @@ test("standalone chooser can restart with another email", async ({
     await expect(
       page.getByRole("heading", { name: "Choose an account" }),
     ).toBeVisible();
-    await page
-      .getByRole("button", { name: "Use another email address" })
-      .click();
+    await page.getByRole("button", { name: "Another account" }).click();
     await expect(
       page.getByRole("heading", { name: "Sign in", exact: true }),
     ).toBeVisible();
@@ -667,25 +657,26 @@ test("standalone invalid code can be retried", async ({ browser }) => {
     const page = await context.newPage();
     await page.goto(new URL("/login", config.issuer).href);
     const since = Date.now();
-    await page.getByLabel("Email address", { exact: true }).fill(shared.email);
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByLabel("Email", { exact: true }).fill(shared.email);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const message = await waitForMailpitCode({
       recipient: shared.email,
       since,
     });
     const wrong = message.code === "00000000" ? "11111111" : "00000000";
+    // Without JavaScript nothing submits by itself.
     await page.getByLabel("Sign-in code").fill(wrong);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText(
       "Invalid or expired code",
     );
     await captureGallery(page, {
       name: "standalone-invalid-code",
       description: "Shared pair invalid code with retry",
-      heading: "Check your email",
+      heading: "Enter your code",
     });
     await page.getByLabel("Sign-in code").fill(message.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     await expect(
       page.getByRole("heading", { name: "Choose an account" }),
     ).toBeVisible();

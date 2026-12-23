@@ -646,28 +646,30 @@ export async function acquireLoopbackOAuthSession({
       redirect_uri: loopbackRedirectUri,
     });
     await page.goto(authUrl.href);
-    await page.getByLabel("Email address").evaluate((input, value) => {
+    await page.getByLabel("Email", { exact: true }).evaluate((input, value) => {
       input.value = value;
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }, identity.email);
     const since = Date.now();
-    await page.getByRole("button", { name: "Send sign-in code" }).click();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     const mail = await waitForMailpitCode({
       recipient: identity.email,
       since,
       excludeIds: excludeMailIds,
       baseUrl: mailpitUrl,
     });
+    // Set without an input event, so only Verify submits the page.
     await page.getByLabel("Sign-in code").evaluate((input, value) => {
       input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
     }, mail.code);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     const consent = page.locator('form[action="/auth/consent"]').filter({
       has: page.locator(`input[name="did"][value="${identity.did}"]`),
     });
     await consent.waitFor({ timeout: 30_000 });
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     const redirected = await callback;
     const { session } = await client.callback(redirected.searchParams);
     assert.equal(session.sub, identity.did);

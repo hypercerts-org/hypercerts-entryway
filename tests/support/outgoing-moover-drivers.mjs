@@ -138,7 +138,13 @@ export async function signInThroughFork(page, { access, identity, step }) {
     identity.did,
   );
   step("await-consent-client-address-visible");
-  await page.getByText(clientMetadata, { exact: true }).first().waitFor();
+  await consent
+    .locator(ui.issuer.clientAddress.selector)
+    .filter({ hasText: clientMetadata })
+    .first()
+    .waitFor();
+  step("await-identity-access-acknowledged");
+  await consent.locator(ui.issuer.acknowledge.selector).check();
   step("await-allow-access-clicked");
   await locate(consent, ui.issuer.allowAccess).click();
   step("await-callback-returned-to-fork");

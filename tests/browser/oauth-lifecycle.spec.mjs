@@ -1,6 +1,10 @@
 import { openAccountView } from "./support/account-navigation.mjs";
 import { test, expect } from "@playwright/test";
-import { beginAuthorization, consentForm } from "./support/oauth-client.mjs";
+import {
+  beginAuthorization,
+  chooserRow,
+  consentForm,
+} from "./support/oauth-client.mjs";
 import {
   authorizeBrowserApp,
   browserUrl,
@@ -75,20 +79,17 @@ test("ending one account-settings session leaves its browser OAuth refresh usabl
     await otherPage
       .getByRole("button", { name: "Start another authorization" })
       .click();
+    // The handle names one fresh remembered account, so its consent page
+    // opens directly, with no chooser and no way to another account. This
+    // public client never skips consent.
     await expect(
-      otherPage.getByRole("heading", { name: "Sign in to authorize" }),
+      otherPage.getByRole("heading", { name: "Authorize", exact: true }),
     ).toBeVisible();
-    await expect(
-      otherPage.locator('form[action="/auth/consent"]').filter({
-        has: otherPage.locator(`input[name="did"][value="${identity.did}"]`),
-      }),
-    ).toBeVisible();
-    await otherPage
-      .locator('form[action="/auth/consent"]')
-      .filter({
-        has: otherPage.locator(`input[name="did"][value="${identity.did}"]`),
-      })
-      .getByRole("button", { name: "Allow access" })
+    await expect(otherPage.getByRole("button", { name: "Back" })).toHaveCount(
+      0,
+    );
+    await consentForm(otherPage, identity.did)
+      .getByRole("button", { name: "Authorize", exact: true })
       .click();
     await expect(otherPage.locator("#verified-did")).toHaveText(identity.did);
   } finally {
@@ -135,17 +136,13 @@ test("forgetting one owned OAuth device and signing out require new identity pro
     await page
       .getByRole("button", { name: "Start another authorization" })
       .click();
+    // The handle hint opens the remembered account's consent directly.
     await expect(
-      page.getByRole("heading", { name: "Sign in to authorize" }),
+      page.getByRole("heading", { name: "Authorize", exact: true }),
     ).toBeVisible();
-    const rememberedConsent = page
-      .locator('form[action="/auth/consent"]')
-      .filter({
-        has: page.locator(`input[name="did"][value="${identity.did}"]`),
-      });
-    await expect(rememberedConsent).toHaveCount(1);
-    await rememberedConsent
-      .getByRole("button", { name: "Allow access" })
+    await expect(consentForm(page, identity.did)).toBeVisible();
+    await consentForm(page, identity.did)
+      .getByRole("button", { name: "Authorize", exact: true })
       .click();
     await expect(page.locator("#verified-did")).toHaveText(identity.did);
 
@@ -291,7 +288,9 @@ test("revoking an OAuth grant blocks refresh while a previously issued access to
           ?.includes("grant_type=authorization_code") &&
         response.ok(),
     );
-    await approval.getByRole("button", { name: "Allow access" }).click();
+    await approval
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     const issued = await (await exchange).json();
     expect(issued.sub).toBe(identity.did);
     expect(
@@ -376,7 +375,7 @@ test("foreign-DID device removal is isolated; login_hint constrains public-clien
     // remembered session goes straight to consent without a new code.
     expect(parFields.get("login_hint")).toBe(bob.handle);
     await expect(
-      sharedPage.getByRole("heading", { name: "Sign in to authorize" }),
+      sharedPage.getByRole("heading", { name: "Authorize", exact: true }),
     ).toBeVisible();
     const aliceConsent = sharedPage
       .locator('form[action="/auth/consent"]')
@@ -396,23 +395,25 @@ test("foreign-DID device removal is isolated; login_hint constrains public-clien
         response.request().method() === "POST",
       { timeout: 15_000 },
     );
-    await bobConsent.getByRole("button", { name: "Allow access" }).click();
+    await bobConsent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     expect((await approval).status()).toBe(303);
     await expect(sharedPage.locator("#verified-did")).toHaveText(bob.did);
 
     // Forget Bob's membership on the shared device. Alice must remain a
     // remembered choice while Bob needs a new identity proof.
     await beginAuthorization(sharedPage, { prompt: "select_account" });
-    await expect(consentForm(sharedPage, alice.did)).toHaveCount(1);
-    await expect(consentForm(sharedPage, bob.did)).toHaveCount(1);
+    await expect(chooserRow(sharedPage, alice.did)).toHaveCount(1);
+    await expect(chooserRow(sharedPage, bob.did)).toHaveCount(1);
     await signInAccount(sharedPage, bob);
     await openAccountView(sharedPage, "Devices");
     expect(
       (await accountAction(sharedPage, "device-revoke", { deviceId })).status(),
     ).toBe(303);
     await beginAuthorization(sharedPage, { prompt: "select_account" });
-    await expect(consentForm(sharedPage, alice.did)).toHaveCount(1);
-    await expect(consentForm(sharedPage, bob.did)).toHaveCount(0);
+    await expect(chooserRow(sharedPage, alice.did)).toHaveCount(1);
+    await expect(chooserRow(sharedPage, bob.did)).toHaveCount(0);
   } finally {
     await shared.close();
     await creator.close();

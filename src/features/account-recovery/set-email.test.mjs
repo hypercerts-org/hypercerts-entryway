@@ -83,9 +83,12 @@ test("a wrong password, an app password and an unknown handle get the same page,
     const { send } = setEmailRoutes({ start: refusedLogin(message) });
     pages.push(await send("POST /recover/email/start", startBody));
   }
+  // Every page draws its own script nonce; nothing else may differ.
+  const sameButNonce = (res) =>
+    res.html.replaceAll(/<script nonce="[^"]+">/g, "<script>");
   for (const res of pages) {
     assert.equal(res.statusCode, 401);
-    assert.equal(res.html, pages[0].html);
+    assert.equal(sameButNonce(res), sameButNonce(pages[0]));
   }
   assert.match(pages[0].html, /Use your main password, not an app password\./);
   assert.match(pages[0].html, /value="dave\.example\.test"/);

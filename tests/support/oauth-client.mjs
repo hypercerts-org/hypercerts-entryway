@@ -81,10 +81,31 @@ export function createBrowser(world) {
       const otp = otpIn(await world.mailAfter(since, email));
       assert.equal((await send("/auth/verify", { ...form, otp })).status, 303);
     },
-    /** Approves the pushed request on its consent page; returns the callback. */
+    /**
+     * Approves the pushed request on its consent page; returns the callback.
+     * A remembered browser first sees the account chooser; choosing the
+     * account either continues to consent or, for a client that already holds
+     * the scope, returns straight to the client.
+     */
     async approve(clientId, requestUri) {
-      const page = await send(
+      let page = await send(
         `/oauth/authorize?${new URLSearchParams({ client_id: clientId, request_uri: requestUri })}`,
+      );
+      if (page.text.includes('action="/auth/remembered-login"')) {
+        const chosen = await send("/auth/remembered-login", {
+          flow: hidden(page.text, "flow"),
+          csrf: hidden(page.text, "csrf"),
+          did: hidden(page.text, "did"),
+        });
+        assert.equal(chosen.status, 303);
+        const next = new URL(chosen.headers.location, issuer);
+        if (next.origin !== new URL(issuer).origin) return next;
+        if (next.pathname !== "/oauth/authorize") return next;
+        page = await send(`${next.pathname}${next.search}`);
+      }
+      assert.ok(
+        page.text.includes('action="/auth/consent"'),
+        "no consent page",
       );
       const form = {
         flow: hidden(page.text, "flow"),

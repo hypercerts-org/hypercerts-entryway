@@ -161,20 +161,26 @@ async function fixture(t, { requestExpiresIn = 60_000, flow = {} } = {}) {
   return {
     db,
     stores,
+    flows,
     owner,
     newBrowser,
     flow: authFlow,
     queued,
     verified,
-    async post(path, { id = authFlow.id, as = owner, csrf: token } = {}) {
+    async post(
+      path,
+      { id = authFlow.id, as = owner, csrf: token, query, ...extra } = {},
+    ) {
       const res = respond();
       await handlers.get(path)(
         requestFrom(as.cookie, {
+          query,
           body: {
             flow: id,
             csrf: token ?? as.csrf,
             otp: "12345678",
             email: "owner@example.test",
+            ...extra,
           },
         }),
         res,
@@ -376,6 +382,38 @@ test("abort never redirects for a flow it cannot attribute to this browser", asy
   }
   assert.ok(await f.db.get("auth-flows", f.flow.id));
   assert.ok(await f.stores.readRequest(requestId));
+});
+
+test("abort with reason=cancelled returns access_denied 'The user declined access' and retires the flow", async (t) => {
+  const f = await fixture(t);
+
+  // The Cancel button sends the reason in the address, as its formaction does.
+  const res = await f.post("/auth/abort", { query: { reason: "cancelled" } });
+
+  assert.equal(res.statusCode, 303);
+  const location = redirectTo(res);
+  assert.equal(location.searchParams.get("error"), "access_denied");
+  assert.equal(
+    location.searchParams.get("error_description"),
+    "The user declined access",
+  );
+  assert.equal(location.searchParams.get("state"), parameters.state);
+  assert.equal(await f.db.get("auth-flows", f.flow.id), null);
+  assert.equal(await f.stores.readRequest(requestId), null);
+});
+
+test("abort with reason=cancelled on a sign-in without an authorization returns to /login", async (t) => {
+  const f = await fixture(t);
+  const standalone = await f.flows.newFlow({ deviceId: f.owner.deviceId }, {});
+
+  const res = await f.post("/auth/abort", {
+    id: standalone.id,
+    reason: "cancelled",
+  });
+
+  assert.equal(res.statusCode, 303);
+  assert.equal(res.redirectUrl, "/login");
+  assert.equal(await f.db.get("auth-flows", standalone.id), null);
 });
 
 test("abort that cannot remove the request logs a stable code and fails instead of telling the client it ended", async (t) => {

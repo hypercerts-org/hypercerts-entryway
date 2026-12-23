@@ -1,16 +1,18 @@
 import type { BrandTokens, TrustedBrandClientIds } from "./branding-types.js";
 
-/** The neutral Certified palette, used when no trusted client is selected. */
+/** The neutral Certified palette, used when no trusted client is selected.
+ * The sign-in values are ePDS's. End users see "Certified"; the id stays
+ * `entryway` for `data-brand` and operator tooling. */
 export const DEFAULT_BRAND: BrandTokens = {
   id: "entryway",
-  name: "Entryway",
-  page: "#e7e7e7",
-  surface: "#f7f7f7",
+  name: "Certified",
+  page: "#e8e8e8",
+  surface: "#f8f8f8",
   text: "#1a130f",
-  muted: "#666",
-  border: "#dedede",
+  muted: "#6b6b6b",
+  border: "#e5e5e5",
   accent: "#1a130f",
-  accentText: "#ffffff",
+  accentText: "#f8f8f8",
   focus: "#1a130f",
 };
 

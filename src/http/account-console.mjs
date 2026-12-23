@@ -94,6 +94,7 @@ export function createAccountConsole({
       fields: [{ name: "csrf", value: browser.csrf }],
       prompt:
         "More than one account is linked to this verified identity. Choose the account to manage.",
+      verb: "Manage",
     }).body;
   const authenticated = async (req, res) => {
     const session = await oauth.requireSession(req);

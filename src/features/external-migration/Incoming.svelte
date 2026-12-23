@@ -220,7 +220,7 @@
         checking your data.
       </strong>
       {summary.migrationMode === "staged"
-        ? "Entryway checks for missing referenced blobs. Your tool must compare the transferred records and blobs with the source."
+        ? "Certified checks for missing referenced blobs. Your tool must compare the transferred records and blobs with the source."
         : "This service does not check records or blobs, and later changes at the source may not be transferred."}
     </p>
     <form method="post" action="/incoming/activate">

@@ -16,10 +16,25 @@ export function consentForm(page, did) {
     .filter({ has: page.locator(`input[name="did"][value="${did}"]`) });
 }
 
-export function selectionForm(page, did) {
-  return page
-    .locator('form[action="/auth/select"]')
-    .filter({ has: page.locator(`input[name="did"][value="${did}"]`) });
+/** The chooser of the accounts linked to a verified email: one form. */
+export function selectionForm(page) {
+  return page.locator('form[action="/auth/select"]');
+}
+
+/** Every account row of that chooser, or the one that posts `did`. */
+export function selectionRows(page) {
+  return selectionForm(page).locator('button[name="did"]');
+}
+
+export function selectionRow(page, did) {
+  return selectionForm(page).locator(`button[name="did"][value="${did}"]`);
+}
+
+/** One account's row in the chooser of accounts this browser remembers. */
+export function chooserRow(page, did) {
+  return page.locator(
+    `form[action="/auth/remembered-login"] button[name="did"][value="${did}"]`,
+  );
 }
 
 /**
@@ -41,22 +56,24 @@ export async function beginAuthorization(
 
 export async function requestVisibleCode(page, email) {
   const since = Date.now();
-  await page.getByLabel("Email address").fill(email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByRole("button", { name: "Continue" }).click();
   await expect(
-    page.getByRole("heading", { name: "Check your email" }),
+    page.getByRole("heading", { name: "Enter your code" }),
   ).toBeVisible();
   return waitForMailpitCode({ recipient: email, since });
 }
 
+// Sets the code without an input event, so the page does not submit by
+// itself, then presses Verify. A page that auto-submits must not also click.
 export async function verifyVisibleCode(page, code) {
   await enterSignInCode(page, code);
-  await page.getByRole("button", { name: "Verify code" }).click();
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
 }
 
 export async function finishConsent(page, did) {
   await consentForm(page, did)
-    .getByRole("button", { name: "Allow access" })
+    .getByRole("button", { name: "Authorize", exact: true })
     .click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(did);
 }

@@ -235,7 +235,7 @@ export function mountSignupRoutes({
       const { title, body, policy } = await signupForm(flow, browser, {
         handle: generated,
       });
-      pageForFlow(res, title, body, flow, 200, policy);
+      return await pageForFlow(res, title, body, flow, 200, policy);
     }),
   );
   app.post(

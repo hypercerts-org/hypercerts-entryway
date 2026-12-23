@@ -88,7 +88,7 @@
 <div class="account-shell">
   <aside class="account-sidebar">
     <span class="hc-lockup" role="img" aria-label="Hypercerts"></span>
-    <strong class="account-brand">Entryway</strong>
+    <strong class="account-brand">Certified</strong>
     {@render navigation()}
     <div class="sidebar-footer">
       <p class="sidebar-account">
@@ -131,7 +131,7 @@
       <h1>{links.find((link) => link.view === view)?.label}</h1>
       <strong>
         <span class="hc-mark" role="img" aria-label="Hypercerts"></span>
-        Entryway
+        Certified
       </strong>
     </header>
     {#if view !== "home"}<p class="mobile-identity">
@@ -185,8 +185,8 @@
       <p>
         Your personal data server hosts your account repository at <strong>
           {pdsUrl}
-        </strong>. Entryway manages your sign-in and account settings. Connected
-        applications receive only the access you authorize.
+        </strong>. Certified manages your sign-in and account settings.
+        Connected applications receive only the access you authorize.
       </p>
     {:else}
       {@render content()}

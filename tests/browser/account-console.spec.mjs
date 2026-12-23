@@ -61,23 +61,20 @@ async function visibleCode(recipient, since) {
 }
 async function signIn(p, identity, create = false) {
   await p.goto(`${config.issuer}/login`);
-  await p.getByLabel("Email address", { exact: true }).fill(identity.email);
+  await p.getByLabel("Email", { exact: true }).fill(identity.email);
   const since = Date.now();
-  await p.getByRole("button", { name: "Send sign-in code" }).click();
+  await p.getByRole("button", { name: "Continue", exact: true }).click();
   const { code } = await waitForMailpitCode({
     recipient: identity.email,
     since,
   });
   await p.getByLabel("Sign-in code").fill(code);
-  await p.getByRole("button", { name: "Verify code" }).click();
   if (create) {
     await expect(
-      p.getByRole("heading", { name: "Create your account" }),
+      p.getByRole("heading", { name: "Choose your handle", exact: true }),
     ).toBeVisible();
     await p.getByLabel("Handle", { exact: true }).fill(identity.handle);
-    await p
-      .getByRole("button", { name: "Create account", exact: true })
-      .click();
+    await p.getByRole("button", { name: "Create", exact: true }).click();
   }
   await expect(
     p.getByRole("heading", { name: "Home", exact: true }),
@@ -419,7 +416,7 @@ test("individual application grant revocation prevents refresh through the offic
   await page.goto(
     `${config.clientUrl}/client/login?identifier=${encodeURIComponent(alice.handle)}`,
   );
-  await page.getByRole("button", { name: "Allow access" }).click();
+  await page.getByRole("button", { name: "Authorize", exact: true }).click();
   await expect(page.getByTestId("signed-in-did")).toHaveText(alice.did);
   const session = await (
     await page.request.get(`${config.clientUrl}/client/session?client=primary`)

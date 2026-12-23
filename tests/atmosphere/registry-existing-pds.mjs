@@ -795,9 +795,9 @@ async function enableHealthyHosts(issuer, auth) {
 
 async function enterOtp(page, email) {
   const since = Date.now();
-  await page.getByLabel("Email address", { exact: true }).fill(email);
-  await page.getByRole("button", { name: "Send sign-in code" }).click();
-  await page.getByRole("heading", { name: "Check your email" }).waitFor();
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("heading", { name: "Enter your code" }).waitFor();
   const { code } = await waitForMailpitCode({ recipient: email, since });
   await page
     .getByLabel("Sign-in code", { exact: true })
@@ -823,31 +823,30 @@ async function completeOAuthAndWrite({
     loginUrl.searchParams.set("client", "primary");
     await page.goto(loginUrl.href);
     await enterOtp(page, email);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
 
     if (multiChooserDids) {
       await page.getByRole("heading", { name: "Choose an account" }).waitFor();
-      const forms = page.locator('form[action="/auth/select"]');
-      assert.equal(await forms.count(), multiChooserDids.length);
+      const rows = page.locator(
+        'form[action="/auth/select"] button[name="did"]',
+      );
+      assert.equal(await rows.count(), multiChooserDids.length);
       for (const did of multiChooserDids) {
-        const option = forms.filter({
-          has: page.locator(`input[name="did"][value="${did}"]`),
-        });
-        assert.equal(await option.count(), 1);
+        assert.equal(
+          await rows.and(page.locator(`[value="${did}"]`)).count(),
+          1,
+        );
       }
-      await forms
-        .filter({
-          has: page.locator(`input[name="did"][value="${expectedDid}"]`),
-        })
-        .getByRole("button")
-        .click();
+      await rows.and(page.locator(`[value="${expectedDid}"]`)).click();
     }
 
     const consent = page.locator('form[action="/auth/consent"]').filter({
       has: page.locator(`input[name="did"][value="${expectedDid}"]`),
     });
     await consent.waitFor({ timeout: 20_000 });
-    await consent.getByRole("button", { name: "Allow access" }).click();
+    await consent
+      .getByRole("button", { name: "Authorize", exact: true })
+      .click();
     await page.getByTestId("signed-in-did").waitFor({ timeout: 20_000 });
     assert.equal(
       await page.getByTestId("signed-in-did").textContent(),
@@ -1141,15 +1140,14 @@ async function verifyBobAccountConsole({ browser, config, seed }) {
     const page = await context.newPage();
     await page.goto(new URL("/login", config.issuer).href);
     await enterOtp(page, bob1.email);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
 
     await page.getByRole("heading", { name: "Choose an account" }).waitFor();
-    const choices = page.locator('form[action="/auth/select"]');
+    const choices = page.locator(
+      'form[action="/auth/select"] button[name="did"]',
+    );
     assert.equal(await choices.count(), 2);
-    await choices
-      .filter({ has: page.locator(`input[name="did"][value="${bob1.did}"]`) })
-      .getByRole("button")
-      .click();
+    await choices.and(page.locator(`[value="${bob1.did}"]`)).click();
 
     await page.waitForURL((url) => url.pathname === "/account");
     assert.equal(await page.getByTestId("account-did").textContent(), bob1.did);
@@ -1163,25 +1161,23 @@ async function verifyBobAccountConsole({ browser, config, seed }) {
     );
 
     await page.goto(new URL("/account", config.issuer).href);
-    const switcher = page.locator('form[action="/account/select"]');
+    const switcher = page.locator(
+      'form[action="/account/select"] button[name="did"]',
+    );
     assert.equal(await switcher.count(), 2);
-    await switcher
-      .filter({ has: page.locator(`input[name="did"][value="${bob2.did}"]`) })
-      .getByRole("button")
-      .click();
+    await switcher.and(page.locator(`[value="${bob2.did}"]`)).click();
 
     await page.getByRole("heading", { name: "Sign in", exact: true }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get("did"), bob2.did);
     await enterOtp(page, bob2.email);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
 
     await page.getByRole("heading", { name: "Choose an account" }).waitFor();
-    const narrowChoices = page.locator('form[action="/auth/select"]');
+    const narrowChoices = page.locator(
+      'form[action="/auth/select"] button[name="did"]',
+    );
     assert.equal(await narrowChoices.count(), 1);
-    await narrowChoices
-      .filter({ has: page.locator(`input[name="did"][value="${bob2.did}"]`) })
-      .getByRole("button")
-      .click();
+    await narrowChoices.and(page.locator(`[value="${bob2.did}"]`)).click();
 
     await page.waitForURL((url) => url.pathname === "/account");
     assert.equal(new URL(page.url()).searchParams.get("did"), bob2.did);
@@ -1273,7 +1269,7 @@ async function verifyCarol({ browser, config, hostsMeta, seed }) {
     const page = await context.newPage();
     await page.goto(new URL("/login", config.issuer).href);
     await enterOtp(page, carol.email);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     // A verified deactivated account gets a notice whose link reaches settings.
     await page
       .getByText(
@@ -1302,7 +1298,7 @@ async function verifyCarol({ browser, config, hostsMeta, seed }) {
     await page.goto(oauthLogin.href);
     // OAuth authorization requires its own fresh email proof.
     await enterOtp(page, carol.email);
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     await page
       .getByText(
         "This account is deactivated. Open account settings to reactivate it.",
@@ -1341,7 +1337,7 @@ async function verifyDave({ browser, config, hostsMeta, seed }) {
         response.request().method() === "POST" &&
         new URL(response.url()).pathname === "/auth/verify",
     );
-    await page.getByRole("button", { name: "Verify code" }).click();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
     const verifyRes = await verifyPromise;
     assert.equal(
       verifyRes.status(),
@@ -1485,10 +1481,12 @@ async function verifyNewSignupPlacement({ browser, config }) {
     const page = await context.newPage();
     await page.goto(new URL("/login", config.issuer).href);
     await enterOtp(page, email);
-    await page.getByRole("button", { name: "Verify code" }).click();
-    await page.getByRole("heading", { name: "Create your account" }).waitFor();
+    await page.getByRole("button", { name: "Verify", exact: true }).click();
+    await page
+      .getByRole("heading", { name: "Choose your handle", exact: true })
+      .waitFor();
     await page.getByLabel("Handle", { exact: true }).fill(handle);
-    await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
     await page.getByRole("heading", { name: "Home" }).waitFor();
     const did = await page.getByTestId("account-did").textContent();
     assert.match(did, /^did:plc:/);

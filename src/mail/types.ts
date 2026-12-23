@@ -7,6 +7,8 @@ export interface MailMessage {
   text: string;
   html: string;
   fromName?: string;
+  /** Extra SMTP headers, none of which identifies the recipient. */
+  headers?: Record<string, string>;
 }
 
 export interface MailError extends Error {
@@ -14,6 +16,8 @@ export interface MailError extends Error {
 }
 
 export interface OtpEmailBranding {
+  /** A trusted client's name, for the sign-in code mail. */
+  appName?: string;
   subject?: string;
   text?: string;
   html?: string;

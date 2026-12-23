@@ -395,7 +395,7 @@ test("the UI contract names the two controls that are never pressed, and no driv
       issuer.allowAccess.name,
       wizard.reviewHeading.name,
     ],
-    ["Send sign-in code", "Verify code", "Allow access", "Sign the papers"],
+    ["Continue", "Verify", "Authorize", "Sign the papers"],
   );
 });
 
