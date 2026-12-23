@@ -482,3 +482,28 @@ test("an operator who meets a scheduled deletion the PDS confirmed changes nothi
     null,
   );
 });
+
+test("a local save failure after PDS confirmation is not reported as PdsDeletionPending", async () => {
+  const account = await newAccount();
+  const set = world.db.set;
+  world.db.set = (table, key, value, ...rest) => {
+    if (
+      table === "operations" &&
+      key === `delete:${account.did}` &&
+      value.phase === "complete"
+    )
+      throw new Error("local completion save failed");
+    return set.call(world.db, table, key, value, ...rest);
+  };
+  try {
+    const refused = await remove(account.did);
+    assert.notEqual(refused.error, "PdsDeletionPending");
+    assert.equal(refused.status, 500);
+  } finally {
+    world.db.set = set;
+  }
+  assert.equal(stockHas(account.did), false);
+  // Repeating the call finishes the acknowledged deletion without a second PDS call.
+  assert.equal((await remove(account.did)).status, 200);
+  assert.equal((await attemptsOf(account.did)).length, 1);
+});

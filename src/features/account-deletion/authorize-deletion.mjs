@@ -34,7 +34,7 @@ export function createDeletionAuthorization({
     return operationId;
   };
   /** Finishes the saved deletion, or the one `authorize` admits. */
-  const finishDeletion = async (did, authorize) => {
+  const finishDeletion = async (did, authorize, options) => {
     const authorization = await db.get("security:deletion-authorizations", did);
     if (!authorization) await authorize();
     else if (authorization.operationId !== ownership.currentClaim.operationId)
@@ -43,7 +43,7 @@ export function createDeletionAuthorization({
         409,
         "The saved deletion belongs to another operation",
       );
-    await accounts.deleteAccount(did);
+    await accounts.deleteAccount(did, options);
     // Production account deletion invokes this feature-owned finalizer in its
     // row/journal transaction. Keep cleanup idempotent for an already-deleted
     // account and the narrow account-authority test implementation.
@@ -114,15 +114,11 @@ export function createDeletionAuthorization({
       requireAdmin(actor);
       // Checked before admission so that a refusal adds no operation row.
       if (!(await operatorMayDelete(did))) return {};
-      let started = false;
       const authorize = async () => {
         // Taking over a pending operation that has no saved authorization means
         // a scheduled deletion had already started: it is joined as it is, so
         // the call ends no credential and adds no record.
-        if (ownership.currentClaim.resumed) {
-          started = true;
-          return;
-        }
+        if (ownership.currentClaim.resumed) return;
         await db.transact(async () => {
           if (!(await operatorMayDelete(did))) return;
           const operationId = await authorizeDeletion(did);
@@ -133,29 +129,28 @@ export function createDeletionAuthorization({
             at: new Date(),
           });
         });
-        started = true;
       };
-      try {
-        return await ownership.accountStep(
-          did,
-          { kind: "delete", request: {} },
-          () => finishDeletion(did, authorize),
-        );
-      } catch (error) {
-        // Entryway's own refusals say what to do. Once the deletion is
-        // authorized, any other failure is the PDS's and must not look like the
-        // operator's: a PDS that refuses the stored password answers 401.
-        if (
-          error instanceof DomainError ||
-          !(started || (await db.get("security:deletion-authorizations", did)))
-        )
-          throw error;
-        throw new HttpError(
-          503,
-          "PdsDeletionPending",
-          "The PDS has not confirmed the deletion",
-        );
-      }
+      return await ownership.accountStep(
+        did,
+        { kind: "delete", request: {} },
+        async () => {
+          // Re-check under the account lock even when joining an existing
+          // deletion, so a concurrent departure hold or migration still refuses.
+          if (!(await operatorMayDelete(did))) return {};
+          return await finishDeletion(did, authorize, {
+            // Once the deletion is authorized, a PDS failure must not look like
+            // the operator's credential error (a PDS refusing the stored
+            // password answers 401). Entryway refusals and local save errors
+            // propagate untouched.
+            mapPdsError: () =>
+              new HttpError(
+                503,
+                "PdsDeletionPending",
+                "The PDS has not confirmed the deletion",
+              ),
+          });
+        },
+      );
     },
   };
   operations.deleteAccount = serialized(operations.deleteAccount);

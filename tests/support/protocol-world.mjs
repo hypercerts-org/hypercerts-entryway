@@ -412,10 +412,11 @@ function createStockPds(directory) {
   return {
     accounts,
     violations,
-    failNext: (
-      method,
-      answer = { status: 503, body: { error: "UpstreamFailure" } },
-    ) => unavailable.set(method, answer),
+    failNext: (method, answer) =>
+      unavailable.set(
+        method,
+        answer ?? { status: 503, body: { error: "UpstreamFailure" } },
+      ),
     /** The next call takes effect, but the caller gets a 503. */
     loseReply: (method) => lostReply.add(method),
     async answer(request) {
