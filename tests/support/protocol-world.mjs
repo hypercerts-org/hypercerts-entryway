@@ -42,7 +42,15 @@ export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
 export async function createProtocolWorld({ conformance, configuration } = {}) {
   const closers = [];
   const closeAll = async () => {
-    for (const close of closers.reverse()) await close();
+    let firstError;
+    for (const close of closers.splice(0).reverse()) {
+      try {
+        await close();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
   };
   try {
     return await assembleWorld(
