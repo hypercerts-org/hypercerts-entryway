@@ -263,7 +263,9 @@ test("email-code sign-in of a pending account creates a session and shows the pe
   });
   const shown = await signInByEmail(page, config, destinationEmail);
   expect(shown.status).toBe(200);
+  expect(shown.heading).toBe("Migration in progress");
   await expect(page.getByText(pendingText)).toBeVisible();
+  await expect(page.locator('a[href="/incoming"]')).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Create account" }),
   ).toHaveCount(0);
@@ -346,7 +348,9 @@ test("OAuth sign-in of the pending account by DID succeeds and offers no consent
 }) => {
   // authorizeByDid also asserts that the browser is still at the issuer.
   expect(await authorizeByDid(client)).toBe(200);
+  await expect(client.locator("h1")).toHaveText("Migration in progress");
   await expect(client.getByText(pendingText)).toBeVisible();
+  await expect(client.locator('a[href="/incoming"]')).toBeVisible();
   await noConsent(client);
   expect((await sessionProbe(client, config)).status).toBe(200);
 });

@@ -388,6 +388,7 @@ test("the signup form never offers to retry or complete a pending arrival", asyn
   );
   assert.equal(title, "Migration in progress");
   assert.match(html, /unfinished incoming migration/);
+  assert.match(html, /href="\/incoming"/);
   assert.doesNotMatch(html, /Retry account setup|Create account|<form/);
 });
 
