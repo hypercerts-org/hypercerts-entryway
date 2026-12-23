@@ -63,9 +63,11 @@ export function mountPreviewRoutes({
       .catch(next);
   };
 
-  async function resolvePreviewBranding(
-    req: Request,
-  ): Promise<{ clientId: string; branding: ResolvedClientBranding }> {
+  async function resolvePreviewBranding(req: Request): Promise<{
+    clientId: string;
+    clientName?: string | undefined;
+    branding: ResolvedClientBranding;
+  }> {
     const clientId = queryString(req, "client_id");
     if (!clientId) return { clientId: "", branding: {} };
     const trusted = await isTrustedClient(clientId);
@@ -75,6 +77,7 @@ export function mountPreviewRoutes({
     });
     return {
       clientId,
+      clientName: metadata.client_name,
       branding: extractTrustedBranding(clientId, metadata, true),
     };
   }
@@ -245,13 +248,15 @@ export function mountPreviewRoutes({
 
   app.get("/preview/consent", requireEnabled, async (req, res, next) => {
     try {
-      const { clientId, branding } = await resolvePreviewBranding(req);
+      const { clientId, clientName, branding } =
+        await resolvePreviewBranding(req);
       const body = renderers.consent({
         flow: "preview-flow",
         csrf: "preview-csrf",
         did: "did:plc:previewaccount1234567890",
         handle: "alice.entryway.example",
-        clientName: clientId || "Preview Application",
+        clientId: clientId || "https://app.example.org/client-metadata.json",
+        clientName: clientName?.trim() ?? "",
         scopes: [
           {
             label: "AT Protocol account access",

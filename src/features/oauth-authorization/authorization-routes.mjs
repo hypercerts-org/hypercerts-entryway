@@ -345,7 +345,10 @@ export function mountAuthorizationRoutes({
               requestOwner: owner,
               initialEntry: true,
               clientId: result.client.id,
-              clientName: result.client.metadata.client_name,
+              client: {
+                trusted: result.client.isTrusted === true,
+                name: result.client.metadata.client_name,
+              },
               branding,
               ...(handleLoginUrl ? { handleLoginUrl } : {}),
               handleMode,

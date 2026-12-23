@@ -272,6 +272,8 @@ The following table describes the `OAUTH_TRUSTED_CLIENTS` environment variable. 
 | --- | --- |
 | `OAUTH_TRUSTED_CLIENTS` | Comma-separated `https` client metadata URLs; replaces the config-file list and primary-client default; `""` trusts no client |
 
+The consent page always shows the full client ID as the application's address, in its parsed ASCII form with the host emphasized. It shows the client's self-declared `client_name` only when the client is trusted, because any client can claim any name. A loopback client is described as an application on the user's device. The trust answer is stored with the sign-in flow when the authorization starts.
+
 Consent-skip rules differ between new signups and returning accounts:
 
 - **New signups.** A newly created account skips consent only when the client is trusted and its metadata document contains `"epds_skip_consent_on_signup": true`. Matching ePDS behavior, `prompt=consent` does not override this opt-in. If checking the skip or reading client metadata fails, Entryway shows consent instead. A failure while issuing the authorization code occurs after the sign-in is claimed, requiring the user to restart from the client. A skipped consent still records the granted scopes.

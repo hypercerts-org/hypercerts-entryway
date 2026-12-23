@@ -25,6 +25,7 @@ Execute and verify the OAuth flow in the following order.
    - Reopening the authorization URL after verification resumes at the consent, account chooser, or signup page without sending another code.
 
 4. **Verify consent, remembered-device expiry, hints, client trust, and silent sign-in.**
+   - **App identity:** The consent page always shows the client ID; it shows the client's own name only for a trusted client.
    - **Identity and request retention:** Complete the consent flow when required, and confirm the returned identity equals the intended DID while retaining the original OAuth request.
    - **Stale remembered devices:** A remembered device older than seven days lists its account as `"Sign in with an email code"` instead of one-click consent. Choosing it sends the code to the account's own email without prompting for an address, displays the address masked, and omits both the full address and its local part from the HTML. With a shared email, the chooser remains visible and is limited to the selected DID.
    - **Hint preservation and expired flows:** Both the OAuth `login_hint` and the selected-account hint must still match after restart. Restarting an expired authorization requires renewed proof, showing the sign-in page with a fresh per-flow code budget instead of automatically signing in a remembered hinted account.

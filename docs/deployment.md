@@ -98,7 +98,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `MAIL_SMTP_USER` | yes | no | `resend` | |
 | `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
 | `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. |
-| `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. |
+| `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. Only trusted clients show their own name on the consent page; others show only their address. |
 | `PRIVATE_NETWORK_CLIENT_METADATA_URL` | no | no | leave unset | One client metadata document that may resolve to a private address. Unset for public clients. Must be `https` with path `/oauth-client-metadata.json`. Does not make the client trusted. |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | `1000`–`600000`; `2 × interval + timeout < 45000`. |
 | `PDS_HEALTH_TIMEOUT_MS` | no | no | `3000` | `100`–`10000`. |

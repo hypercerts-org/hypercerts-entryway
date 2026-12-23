@@ -218,7 +218,7 @@ export function createBrowserFlow({
       requestRecordId: current.requestRecordId,
       requestOwner: current.requestOwner,
       clientId: current.clientId,
-      clientName: current.clientName,
+      client: current.client,
       branding: current.branding ?? null,
       handleLoginUrl: current.handleLoginUrl,
       handleMode: current.handleMode,

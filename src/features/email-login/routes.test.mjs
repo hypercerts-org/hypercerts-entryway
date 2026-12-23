@@ -560,7 +560,7 @@ async function verificationFixture(
     lastOtpSentAt: Date.now() - 10_000,
     requestUri: standalone ? undefined : "request",
     clientId: "client-id",
-    clientName: "Example Client",
+    client: { trusted: false, name: "Example Client" },
     parameters: {
       redirect_uri: "https://client.example.test/callback",
       scope: "atproto transition:generic",
@@ -857,12 +857,12 @@ test("another email starts a new flow while retaining the request and budgets", 
   for (const key of [
     "requestUri",
     "clientId",
-    "clientName",
     "otpRequestCount",
     "lastOtpSentAt",
   ])
     assert.equal(replacement[key], old[key]);
   assert.deepEqual(replacement.parameters, old.parameters);
+  assert.deepEqual(replacement.client, old.client);
   assert.equal(
     new Date(replacement.createdAt).getTime(),
     new Date(old.createdAt).getTime(),
