@@ -258,7 +258,14 @@ node tests/browser/support/visual-gallery.mjs \
    - `unit-tests` runs `npm run test:unit` (parallel SQLite/offline contracts) and `npm run test:incoming-reconciliation`.
    - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
    - `database-pg` runs PostgreSQL database contract domains in parallel against GitHub Actions service containers for PostgreSQL 18 (`postgres:18.7-trixie`), one job per domain.
-   - Live sandbox jobs (`browser-account`, `browser-oauth`, `migration`, `faults`, `process-crash`, `registry`, `registry-skew`, `rolling-restart`, `incoming-journey`, `incoming-failures`, and `profiles` — including `postgresql-profile`) reuse the built images and `aiab` binary, run in parallel, and register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. `profiles-assert` verifies the three deployment profile reports natively on Node.js 26. The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
+   - Live sandbox jobs reuse the built images and `aiab` binary and run in parallel. They register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. The jobs are:
+     - **Browser:** `browser-account` and `browser-oauth`.
+     - **Migration:** `migration`, `incoming-journey`, `incoming-failures` and `public-return`.
+     - **Registry:** `registry` and `registry-skew`.
+     - **Resilience:** `faults`, `process-crash` and `rolling-restart`.
+     - **Deployment profiles:** `profiles`, including `postgresql-profile`.
+   - `profiles-assert` verifies the three deployment profile reports natively on Node.js 26.
+   - The `image` job runs `tests/support/container-smoke.sh` (the sole live check outside AiaB).
    - `registry-skew` runs when a pull request touches the registry, keyring or verifier code or the rollout tests (`run_rollout` in `scripts/ci-changes.mjs`), and on every full run. `rolling-restart` runs under the same selector, which also fires when a pull request touches `ingress/`, the rolling-restart tests, or sign-in, OAuth and account code (`src/features/oauth-authorization/`, `src/oauth/`, `src/features/email-login/`, `src/accounts/`).
 4. `ci-gate` aggregates every downstream job so branch protection needs a single required check.
 

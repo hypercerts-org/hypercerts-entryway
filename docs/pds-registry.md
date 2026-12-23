@@ -397,6 +397,85 @@ An already-populated Bluesky reference PDS can join Entryway in place without mo
 - **Independent departures create departure holds.** Because imported accounts have no Entryway genesis custody baseline, a later independent departure records an `account_departure_holds` hold for operator reconciliation rather than automatic settlement.
 - **Existing ePDS conversion is separate.** Converting an existing ePDS deployment (its existing user database and custom settings) remains tracked separately (TECH-697).
 
+## Run a PDS behind Entryway
+
+These rules apply to every PDS associated with Entryway, whether it was empty or imported. Users and apps call the PDS, and the PDS forwards account methods to Entryway.
+
+The stock PDS (`@atproto/pds` 0.7.1) does not tell Entryway about changes made to its own copy of an account. Make account changes at Entryway.
+
+### Sign-in limits
+
+Entryway counts these limits per client address, over 10 minutes:
+
+- **`createSession`:** 60 requests.
+- **`requestPasswordReset`:** 30 requests.
+
+A PDS forwards the user's address in `X-Forwarded-For`. The shipped ingress replaces that header with the caller's address unless the caller is a trusted proxy.
+
+A PDS that is not trusted therefore counts as one client for all its users, and they can get `429 RateLimitExceeded` together. To avoid this, add the PDS's outbound address to `TRUSTED_PROXIES` on the ingress (see [Deploy on Railway](deployment.md#deploy-on-railway)).
+
+> **Caution:** `TRUSTED_PROXIES` also lets the PDS choose the address Entryway sees. List only your own PDSs.
+
+- **Railway:** the setting does not work where `CLIENT_IP_HEADERS=X-Real-IP`, as on Railway, because the PDS sends only `X-Forwarded-For`.
+- **OAuth apps:** these are unaffected, because users sign in at Entryway in their browser and not through the PDS.
+- **Evidence:** this behavior follows from the two configurations and was not observed on a running system.
+
+### Password reset on an imported PDS
+
+Tell users of an imported PDS to request password resets at Entryway. A PDS that still stores a user's email answers `requestPasswordReset` itself, with its own code. Entryway does not know that code and refuses it (`400 InvalidToken`).
+
+Accounts created behind Entryway store no email on the PDS and are not affected.
+
+### Account takedowns
+
+Take accounts down at Entryway, with Entryway's admin credentials, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
+
+A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
+
+### Account email and password changes
+
+Call both methods on Entryway, with Entryway's admin password:
+
+- **`com.atproto.admin.updateAccountEmail`** sets an unconfirmed address. It removes the password, app passwords, sessions and browser sign-in link.
+- **`com.atproto.admin.updateAccountPassword`** sets the password, ends all sessions and deletes app passwords.
+
+Through the PDS, both always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
+
+While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
+
+- **Backup email:** the user recovers through an existing backup email at `/recover`.
+- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
+
+### Invite codes
+
+Create invite codes at Entryway with `com.atproto.server.createInviteCode` and Entryway's admin password. Accounts can list their own codes with `com.atproto.server.getAccountInviteCodes`.
+
+Operators cannot list or disable codes. A leaked code can be stopped only in Entryway's database.
+
+Neither Entryway nor the PDS serves these methods; the PDS refuses them as managed by Entryway:
+
+- `createInviteCodes`
+- `admin.getInviteCodes`
+- `admin.disableInviteCodes`
+- `admin.disableAccountInvites`
+- `admin.enableAccountInvites`
+
+### Service authentication setting
+
+Keep `PDS_ENTRYWAY_REQUIRE_SERVICE_AUTH` off on the PDS. It is off by default, and the check of a new PDS does not detect it.
+
+When it is on, takedown, handle sync, deletion and sign-up fail because the PDS refuses these calls from Entryway:
+
+- **Calls with admin Basic credentials:** `updateSubjectStatus`, `getSubjectStatus`, `updateAccountHandle` and `deleteAccount`.
+- **Unauthenticated calls:** `reserveSigningKey` and `createAccount`.
+
+### Account deletion and handle changes
+
+Do not delete accounts or change handles on the PDS directly:
+
+- **`com.atproto.admin.deleteAccount`** on the PDS removes the account there and leaves it active at Entryway.
+- **`com.atproto.admin.updateAccountHandle`** on the PDS only records a change that the DID document already shows. It cannot start one; users change handles at Entryway.
+
 ## Activate a fresh registry authority
 
 Before activating a fresh, empty registry authority, stage, check, attest, and associate at least one stock PDS host (and complete any pending `existing-stock` account imports so every associated host reports `importState: "complete"` or `"none"`).
