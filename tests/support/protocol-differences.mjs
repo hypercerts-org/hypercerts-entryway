@@ -81,6 +81,13 @@ export const differentErrors = refusalTable({
     "AccountNotFound 404":
       "an unknown account is 404 AccountNotFound; a stock server answers 400 NotFound",
   },
+  "com.atproto.admin.deleteAccount": {
+    "AuthRequired 401": operatorCredential,
+    "AccountNotFound 404":
+      "an unknown account is 404 AccountNotFound; a stock server answers 200",
+    "PdsDeletionPending 503":
+      "the deletion is in force at Entryway while the PDS has not confirmed it yet",
+  },
   "com.atproto.temp.requestPhoneVerification": {
     "InvalidPhoneNumber 400": `a number that is not E.164 is refused; ${undeclared}`,
   },
