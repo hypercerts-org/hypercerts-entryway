@@ -191,6 +191,21 @@ test("IPv6 addresses of one /56 share one count", async (t) => {
   assert.equal((await push("2001:db8:1:0::1")).status, 201);
 });
 
+test("a public client shares its 50-request limit across one IPv6 /56", async () => {
+  const limits = await manager();
+  const clientId = "http://localhost";
+  for (let i = 0; i < 50; i++)
+    await limits.consume(
+      POLICY,
+      context(clientId, `2001:db8:0:${i.toString(16)}::1`),
+    );
+  await assert.rejects(
+    limits.consume(POLICY, context(clientId, "2001:db8:0:ff::99")),
+    { error: "rate_limit_exceeded" },
+  );
+  await limits.consume(POLICY, context(clientId, "2001:db8:1:0::1"));
+});
+
 test("the real provider mount refuses the 3001st request of an address before reading it", async (t) => {
   const { parEmpty } = await start(t);
   // An empty body is invalid, so it never reaches the provider's own limits:

@@ -113,6 +113,18 @@ const PUSHED_REQUEST_POLICY = "pushed-authorization-request";
  * pages, authorization pages) stays unlimited, as it is without this option.
  * A client ID has no maximum length, so counters are keyed by its digest.
  */
+/**
+ * Normalizes the trailing IP on space-delimited provider keys (such as
+ * `publicClientIpKey`, `"<client_id> <ip>"`) so IPv6 addresses share one /56
+ * budget, matching the per-address middleware.
+ */
+function normalizeRateLimitKey(key) {
+  const space = key.lastIndexOf(" ");
+  if (space === -1) return key;
+  const address = key.slice(space + 1);
+  return `${key.slice(0, space)} ${ipKeyGenerator(address)}`;
+}
+
 export function createOAuthRateLimits() {
   return {
     factory({ name, points, durationMs }) {
@@ -125,11 +137,13 @@ export function createOAuthRateLimits() {
       return {
         async consume(key) {
           const { totalHits, resetTime } = await hits.increment(
-            createHash("sha256").update(key).digest("base64url"),
+            createHash("sha256")
+              .update(normalizeRateLimitKey(key))
+              .digest("base64url"),
           );
           return {
             remainingPoints: points - totalHits,
-            msBeforeNext: resetTime.getTime() - Date.now(),
+            msBeforeNext: Math.max(0, resetTime.getTime() - Date.now()),
           };
         },
       };
