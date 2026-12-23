@@ -2,7 +2,7 @@
 # source is fetched and verified here and built unmodified; nothing of its tree
 # is vendored. The stages mirror upstream Dockerfiles/web-ui.Dockerfile. See
 # docs/reuse-assessment.md.
-FROM alpine:3.24 AS source
+FROM alpine:3.25 AS source
 RUN apk add --no-cache git
 ARG MOOVER_REPOSITORY=https://tangled.org/kandake.africa/pds-moover
 ARG MOOVER_COMMIT=25a54a75c1347728ff0a8b122aeadad1d6902bb4
