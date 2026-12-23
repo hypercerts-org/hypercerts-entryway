@@ -159,10 +159,12 @@ test("unprovable or malformed prev omits If-Match", async (t) => {
 
   await client.sendOperation(did, { ...update, prev: "" });
   await client.sendOperation(did, withoutPrev);
+  await client.sendOperation(did, { ...update, prev: 123 });
+  await client.sendOperation(did, { ...update, prev: { cid: "bafy" } });
 
-  assert.equal(requests.length, 2);
-  assert.equal("if-match" in requests[0].headers, false);
-  assert.equal("if-match" in requests[1].headers, false);
+  assert.equal(requests.length, 4);
+  for (const request of requests)
+    assert.equal("if-match" in request.headers, false);
 });
 
 test("412 is one PlcClientError with no retry", async (t) => {
