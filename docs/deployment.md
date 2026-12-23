@@ -97,7 +97,7 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `MAIL_SMTP_PORT` | yes | no | `465` | Implicit TLS only (`secure: true` for `tls`); port 587 STARTTLS fails handshake. |
 | `MAIL_SMTP_USER` | yes | no | `resend` | |
 | `MAIL_SMTP_PASSWORD` | yes | yes | the Resend API key | |
-| `MAIL_FROM` | yes | no | `Entryway <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. |
+| `MAIL_FROM` | yes | no | `Certified <login@example.org>` | Bare address or `Display Name <addr>` on the Resend-verified domain. A bare address is sent as `Certified`; a display name you set is kept. |
 | `OAUTH_TRUSTED_CLIENTS` | no | no | `https://app.example.org/client-metadata.json` | Comma-separated client metadata URLs. |
 | `PRIVATE_NETWORK_CLIENT_METADATA_URL` | no | no | leave unset | One client metadata document that may resolve to a private address. Unset for public clients. Must be `https` with path `/oauth-client-metadata.json`. Does not make the client trusted. |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | `1000`–`600000`; `2 × interval + timeout < 45000`. |
@@ -299,7 +299,7 @@ railway link --project <project> --environment <environment>
    railway variable set MAIL_SMTP_PORT=465 --service entryway --skip-deploys
    railway variable set MAIL_SMTP_USER=resend --service entryway --skip-deploys
    printf '%s' "$RESEND_API_KEY" | railway variable set MAIL_SMTP_PASSWORD --stdin --service entryway --skip-deploys
-   railway variable set MAIL_FROM='Entryway <login@example.org>' --service entryway --skip-deploys
+   railway variable set MAIL_FROM='Certified <login@example.org>' --service entryway --skip-deploys
    printf '%s' '{"fleet":"ops@example.org","hosts":{}}' | railway variable set PDS_HEALTH_CONTACTS --stdin --service entryway --skip-deploys
    railway redeploy --service entryway --yes
    ```
@@ -525,6 +525,16 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 - **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
 - **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
+
+## Sign-in settings after upgrading
+
+Three settings decide what people see when they sign in. None is an environment variable; set them on **Clients & Settings** (`/admin/clients`) or through `updateRuntimeSettings`, and each applies to the next request without a restart.
+
+- **Terms of service and privacy policy.** Under **Terms & Privacy Policy**, enter both `https` addresses (`termsOfServiceUrl` and `privacyPolicyUrl`; no user name, password, spaces or control characters; at most 2048 characters each). The email form then ends with "By signing in, you agree to Certified's Terms of Use and Privacy Policy", and both account choosers and the consent page offer both as short links. The code page, the handle page and notices carry none. With one address alone the setting is saved and the page says the line is hidden; nothing is shown until both are set. Leave a field blank to remove that link.
+- **Code length.** ePDS sends six-digit codes; Entryway's default is eight. To match ePDS, set **Code length** to 6 under **Sign-in Code Policy**. Codes already sent stay valid under the length they were issued with. The rules are in [Sign-in code policy](architecture.md#sign-in-code-policy).
+- **Sender name.** Sign-in mail is titled "Your Certified sign-in code" and shows the code alone near the top. A bare `MAIL_FROM` address is sent as `Certified <address>`; to use another name, set a display name in `MAIL_FROM`. An application's name becomes the sender only for a trusted client that supplies its own HTML email template. The Resend webhook compares the `MAIL_FROM` mailbox whatever the display name is.
+
+The sign-in screens of this release post to `/auth/remembered-login`, `/auth/another-account` and `/auth/choose` in ways the previous release refuses, so nodes of the two releases cannot serve side by side: see [Cut over for another reason](#cut-over-for-another-reason).
 
 ## Upgrade several nodes
 

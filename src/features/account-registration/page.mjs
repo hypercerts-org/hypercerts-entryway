@@ -13,46 +13,66 @@ import {
   createPendingArrivalGuard,
   pendingArrivalMessage,
 } from "../../accounts/pending-arrival.js";
-const signupState = (recoveryRequired, retry, assigned, unassigned) => {
+// `assigned` and `unassigned` are `random` mode; `requested` is a signup for
+// a handle or DID the client asked for, shown read-only.
+const signupState = (
+  recoveryRequired,
+  retry,
+  assigned,
+  unassigned,
+  requested,
+) => {
   if (recoveryRequired)
     return {
       intro:
         "Your account setup is saved and waiting for operator recovery. Contact the service operator; retrying alone cannot resolve an uncertain server request. Your saved identity will be preserved.",
       button: "Waiting for operator recovery",
+      busyLabel: "Waiting…",
     };
   if (retry)
     return {
       intro: "Your account setup is unfinished. Retry the saved handle.",
       button: "Retry account setup",
+      busyLabel: "Retrying…",
     };
   if (unassigned)
     return {
       intro:
         "Your email is verified. We could not pick a handle for you just now. Try again.",
       button: "Try again",
+      busyLabel: "Trying…",
     };
   if (assigned)
     return {
       intro: "Your email is verified. A handle was picked for you.",
       button: "Create account",
+      busyLabel: "Creating…",
+    };
+  if (requested)
+    return {
+      intro: "Your email is verified. Choose your handle.",
+      button: "Create account",
+      busyLabel: "Creating…",
     };
   return {
-    intro: "Your email is verified. Choose your handle.",
-    button: "Create account",
+    intro:
+      "Your handle is your public username. People can use it to find you across apps on the AT Protocol network.",
+    button: "Create",
+    busyLabel: "Creating…",
   };
 };
 
-/** The hint under the handle field, in the order the cases are decided. */
+/** The hint under the handle field, in the order the cases are decided.
+ * With a suffix, the explanation lives in "Learn more" instead. */
 function handleHint({ assigned, suffix, config, available, hostedDomain }) {
   if (assigned) return "This handle was assigned to you.";
-  if (suffix)
-    return `Enter a name and ${suffix} is added for you. A full handle containing a dot is used as typed.`;
   if (config.publicHandles) {
     const choices =
       available.join(", ") ||
       "all current handles are reserved; sign in to an existing account";
     return `Available public test handles: ${choices}.`;
   }
+  if (suffix) return "";
   return `Use a name ending in ${hostedDomain ? `.${hostedDomain}` : ".entryway.test"}.`;
 }
 
@@ -60,6 +80,7 @@ const departedReturnMessage =
   "This email belongs to an account that moved away from this service. You can bring that account back with an incoming migration; a new account cannot be created with this email.";
 
 const createTitle = "Create your account";
+const chooseTitle = "Choose your handle";
 
 export function createSignupForm({
   db,
@@ -169,11 +190,21 @@ export function createSignupForm({
     // Entryway places the account; an unfinished setup keeps its saved server.
     const serversUnavailable =
       !retry && !(await accounts.selectRegistrationPds());
-    const { intro, button } = signupState(
+    // The user chooses a handle only on a form they can type into; every
+    // other state (a saved setup, an assigned, requested or missing handle,
+    // a setup waiting for the operator) keeps the account page.
+    const choosing =
+      !recoveryRequired &&
+      !retry &&
+      !requestedHandle &&
+      assigned === undefined &&
+      !unassigned;
+    const { intro, button, busyLabel } = signupState(
       recoveryRequired,
       retry,
       assigned !== undefined,
       unassigned,
+      Boolean(requestedHandle),
     );
     // An editable hosted handle takes only the name; the server appends this
     // domain (see withHandleDomain in signup-routes.mjs).
@@ -205,6 +236,15 @@ export function createSignupForm({
       ...base,
       intro,
       button,
+      busyLabel,
+      learnMore: [
+        "A handle is the name other people see and type to find you. It becomes part of your account's address, like a website name, and you can change it later.",
+        ...(suffix
+          ? [
+              `Enter a name and ${suffix} is added for you. A name containing a dot is used as your full handle, as typed.`,
+            ]
+          : []),
+      ],
       disabled: recoveryRequired,
       handleMode: mode,
       ...(live
@@ -224,13 +264,14 @@ export function createSignupForm({
       serversUnavailable,
       invite,
     }).body;
-    return nonce
-      ? {
-          title: createTitle,
-          body: form + handlePickerScript(nonce),
-          policy: { scriptNonce: nonce, connectSelf: true },
-        }
-      : { title: createTitle, body: form };
+    return {
+      title: choosing ? chooseTitle : createTitle,
+      body: nonce ? form + handlePickerScript(nonce) : form,
+      policy: {
+        ...(nonce ? { scriptNonce: nonce, connectSelf: true } : {}),
+        ...(choosing ? { screen: "handle" } : {}),
+      },
+    };
   };
   return signupForm;
 }

@@ -8,7 +8,8 @@ import {
 } from "@atproto/oauth-provider/errors";
 import { page } from "../ui/html.mjs";
 import { hidden } from "../ui/forms.mjs";
-import { resolveBrand } from "../ui/experience.js";
+import { requestFailureEvent } from "../logging/request-event.js";
+import { resolveBrand, strictHttpSource } from "../ui/experience.js";
 import {
   extractTrustedBranding,
   isSafeHandleLoginUrl,
@@ -35,7 +36,7 @@ export class StaleDeviceSessionError extends Error {
 export class ChangedFlowIntentError extends Error {
   constructor(flow, browser) {
     super(
-      "This sign-in changed while the code was checked. Use the latest code sent to the email below.",
+      "This sign-in changed while the code was checked. Use the latest code we sent.",
     );
     this.flow = flow;
     this.browser = browser;
@@ -53,8 +54,6 @@ export class DeadRequestError extends InvalidRequestError {
   }
 }
 
-const SAFE_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)*(:\d+)?$/i;
-
 // The CSP form-action source for a redirect_uri, or undefined. A redirect_uri
 // that passes URI validation can still break CSP syntax (a wildcard host, or a
 // ";" that starts another directive), so only a strict source reaches the header.
@@ -65,10 +64,8 @@ function formActionSource(redirectUri) {
   } catch {
     return undefined;
   }
-  if (url.protocol === "https:" || url.protocol === "http:")
-    return SAFE_HOST.test(url.host)
-      ? `${url.protocol}//${url.host}`
-      : undefined;
+  const source = strictHttpSource(url);
+  if (source) return source;
   // A private-use scheme (RFC 8252: a reverse domain name, so it has a dot)
   // names no host, so the whole scheme is the source.
   return url.host === "" && url.protocol.includes(".")
@@ -105,6 +102,7 @@ export function createBrowserFlow({
   stores,
   clientMetadataResolver,
   isTrustedClient,
+  readTerms,
 }) {
   const origin = new URL(config.issuer).origin;
   const brandClients = {
@@ -134,18 +132,51 @@ export function createBrowserFlow({
       return null;
     }
   };
+  // A trusted client's logo for the top of the card. The renderer checks the
+  // URL (https, no credentials, a strict CSP source); an untrusted client, or
+  // one without a usable logo, keeps the Certified brandmark.
+  const trustedClientLogo = (flow) => {
+    const client = flow?.client;
+    return client?.trusted && typeof client.logoUri === "string"
+      ? { url: client.logoUri, alt: client.name?.trim() || flow.clientId }
+      : undefined;
+  };
   // `options` is chosen by the code that renders the page, never inferred from
   // the body: `scriptNonce` for a script that code appended, `formOrigins` for
-  // origins the page's forms may be redirected to, `connectSelf` for /auth/ping.
-  const pageForFlow = (
+  // origins the page's forms may be redirected to, `connectSelf` for /auth/ping,
+  // `screen` for the sign-in screen the page shows, `terms` (true) for a page
+  // that shows the deployment's terms of service and privacy policy, `logo`
+  // for a trusted client's logo. Only the email form and the `authorize`
+  // screens ask for the terms; the others never read the setting. A trusted
+  // client's logo comes from the flow, so it does not have to be passed.
+  // The page is sent synchronously unless the terms are asked for.
+  const pageForFlow = async (
     res,
     title,
     body,
     flow,
     status = 200,
-    { scriptNonce, formOrigins, connectSelf } = {},
-  ) =>
-    page(
+    { scriptNonce, formOrigins, connectSelf, screen, terms, logo } = {},
+  ) => {
+    let pageTerms;
+    if (terms === true && readTerms) {
+      try {
+        pageTerms = await readTerms();
+      } catch (error) {
+        // The line is optional: the page goes out without it, and the log
+        // carries only a stable code and the operation ID.
+        const { code, operationId } = requestFailureEvent(
+          500,
+          error,
+          res.locals?.operationId,
+        );
+        console.error(
+          JSON.stringify({ event: "terms.read-failed", code, operationId }),
+        );
+      }
+    }
+    const pageLogo = logo ?? trustedClientLogo(flow);
+    return page(
       res,
       title,
       body,
@@ -154,11 +185,15 @@ export function createBrowserFlow({
         ...clientFormPolicy(flow, formOrigins),
         ...(scriptNonce ? { scriptNonce } : {}),
         ...(connectSelf ? { connectSelf } : {}),
+        ...(screen ? { screen } : {}),
+        ...(pageTerms ? { terms: pageTerms } : {}),
+        ...(pageLogo ? { logo: pageLogo } : {}),
         ...(flow?.branding ?? {}),
         layout: flow?.requestUri ? "oauth" : "standalone",
       },
       resolveBrand(flow?.clientId, brandClients),
     );
+  };
   // The browser a request came from, without renewing, rotating or issuing its
   // device session as loadBrowser does, which a background heartbeat must not.
   // (The provider's cookie parsing still deletes a device whose cookie pair is
@@ -218,7 +253,15 @@ export function createBrowserFlow({
       requestRecordId: current.requestRecordId,
       requestOwner: current.requestOwner,
       clientId: current.clientId,
+      // Read by no page of this release, but by the consent page of the
+      // previous one, which shares the flow table during a cutover.
       clientName: current.clientName,
+      // The client's trust, name, logo and links, and the consent page's
+      // context, travel with the request through every replacement.
+      ...(current.client ? { client: current.client } : {}),
+      ...(current.consentContext
+        ? { consentContext: current.consentContext }
+        : {}),
       branding: current.branding ?? null,
       handleLoginUrl: current.handleLoginUrl,
       handleMode: current.handleMode,
@@ -339,13 +382,20 @@ export function createBrowserFlow({
   // Ends a sign-in without a result. An authorization flow returns to the
   // redirect_uri its pushed request already validated, as an access_denied
   // error (RFC 6749 section 4.1.2.1, with iss per RFC 9207); anything else
-  // gets a notice, because no validated destination exists.
-  const cleanExit = (res, flow) => {
+  // gets a notice, because no validated destination exists. A sign-in the user
+  // cancelled (`reason` "cancelled") tells the client so, and one without a
+  // client returns to the email form instead of a notice.
+  const cleanExit = async (res, flow, reason = "expired") => {
+    const cancelled = reason === "cancelled";
     if (flow?.requestUri && flow.parameters?.redirect_uri)
       return redirectAuthorizationError(
         res,
-        new AccessDeniedError(flow.parameters, "Sign-in session expired"),
+        new AccessDeniedError(
+          flow.parameters,
+          cancelled ? "The user declined access" : "Sign-in session expired",
+        ),
       );
+    if (cancelled) return res.redirect(303, "/login");
     return pageForFlow(
       res,
       "Session expired",
@@ -391,31 +441,38 @@ export function createBrowserFlow({
       await fn(req, res, next);
     } catch (err) {
       if (res.headersSent) return next(err);
-      if (err instanceof AuthorizationError)
-        return redirectAuthorizationError(res, err);
-      if (err instanceof DeadRequestError) return cleanExit(res, err.flow);
-      if (err instanceof ExpiredFlowError) {
-        const restart = err.flow.requestUri
-          ? { flow: err.flow.id, csrf: err.browser.csrf }
-          : undefined;
-        const message = restart
-          ? "Your sign-in expired. Restart it to continue the same verified application request."
-          : "Your sign-in expired. Start again to request a new code.";
-        return pageForFlow(
+      try {
+        if (err instanceof AuthorizationError)
+          return redirectAuthorizationError(res, err);
+        if (err instanceof DeadRequestError)
+          return await cleanExit(res, err.flow);
+        if (err instanceof ExpiredFlowError) {
+          const restart = err.flow.requestUri
+            ? { flow: err.flow.id, csrf: err.browser.csrf }
+            : undefined;
+          const message = restart
+            ? "Your sign-in expired. Restart it to continue the same verified application request."
+            : "Your sign-in expired. Start again to request a new code.";
+          return await pageForFlow(
+            res,
+            "Sign-in expired",
+            renderFlowError({ message, ...(restart ? { restart } : {}) }).body,
+            err.flow,
+            410,
+          );
+        }
+        page(
           res,
-          "Sign-in expired",
-          renderFlowError({ message, ...(restart ? { restart } : {}) }).body,
-          err.flow,
-          410,
+          "Unable to continue",
+          renderFlowError({ message: err.message }).body,
+          err.status >= 400 && err.status < 600 ? err.status : 400,
+          { layout: "standalone" },
         );
+      } catch (error) {
+        // Express ignores a handler's rejected promise, so a failure while
+        // rendering an error page must reach the error middleware itself.
+        return next(error);
       }
-      page(
-        res,
-        "Unable to continue",
-        renderFlowError({ message: err.message }).body,
-        err.status >= 400 && err.status < 600 ? err.status : 400,
-        { layout: "standalone" },
-      );
     }
   };
   const form = express.urlencoded({ extended: false, limit: "16kb" });

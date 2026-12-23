@@ -31,6 +31,14 @@ function isHealthNotice(entry: MailOutboxEntry): boolean {
   return entry.purpose === "pds-health" && entry.payload.kind === "admin";
 }
 
+/**
+ * A fresh reference per delivery, so a mail provider threads a resent code as
+ * its own conversation. It holds nothing about the recipient or the code.
+ */
+export function entityRefHeader(): Record<string, string> {
+  return { "X-Entity-Ref-ID": `<${randomUUID()}>` };
+}
+
 function messageFor(
   entry: MailOutboxEntry,
 ): Parameters<MailTransport["deliver"]>[0] {
@@ -43,25 +51,33 @@ function messageFor(
       text: payload.text,
       html: "",
     };
+  // Mail queued by an earlier release is delivered as it was written.
+  const headers = entityRefHeader();
   if (payload.kind === "proof")
-    return createOtpMessage(
+    return {
+      ...createOtpMessage(
+        entry.recipient,
+        proofCode(payload.token),
+        entry.purpose,
+        payload.token,
+      ),
+      headers,
+    };
+  return {
+    ...createOtpMessage(
       entry.recipient,
-      proofCode(payload.token),
+      payload.code,
       entry.purpose,
-      payload.token,
-    );
-  return createOtpMessage(
-    entry.recipient,
-    payload.code,
-    entry.purpose,
-    undefined,
-    {
-      ...(payload.subject ? { subject: payload.subject } : {}),
-      ...(payload.text ? { text: payload.text } : {}),
-      ...(payload.html ? { html: payload.html } : {}),
-      ...(payload.fromName ? { fromName: payload.fromName } : {}),
-    },
-  );
+      undefined,
+      {
+        ...(payload.subject ? { subject: payload.subject } : {}),
+        ...(payload.text ? { text: payload.text } : {}),
+        ...(payload.html ? { html: payload.html } : {}),
+        ...(payload.fromName ? { fromName: payload.fromName } : {}),
+      },
+    ),
+    headers,
+  };
 }
 
 function retryDelayFor(entry: MailOutboxEntry): number | undefined {
@@ -91,6 +107,7 @@ function createEntry(
       branding.html ||
       branding.text ||
       branding.fromName ||
+      branding.appName ||
       branding.isNewUser)
       ? {
           kind: "otp" as const,

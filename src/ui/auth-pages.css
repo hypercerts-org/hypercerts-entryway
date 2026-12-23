@@ -1,0 +1,1357 @@
+/*
+ * Sign-in shell: the `oauth` and `standalone` layouts that do not use the
+ * Hypercerts theme. The layout, sizes and class names follow ePDS's login and
+ * handle pages and the reference PDS OAuth UI, so a client's existing
+ * `branding.css` applies here too.
+ *
+ * Everything sits in one cascade layer, declared after the base and component
+ * layers, so it beats those whatever the specificity. An ePDS-style
+ * `branding.css` (`.container{...} h1{...}`) is unlayered and wins over it.
+ * The shell is always light unless the page sets `colorScheme`.
+ */
+@layer entryway-auth {
+  html,
+  body {
+    min-height: 100vh;
+    margin: 0;
+  }
+  body:has(> .page-wrap) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--page-bg, var(--page));
+    color: var(--text);
+    font-family:
+      -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+
+  .page-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    max-width: 497px;
+  }
+  .page-wrap:has(> main[data-screen="handle"]) {
+    max-width: max(420px, min(90vw, 600px));
+  }
+
+  /* The card. Sign-in is the default; handle and authorize follow. */
+  main.container {
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 64px 48px 40px;
+    overflow-wrap: anywhere;
+    text-align: center;
+    background: var(--card-bg, var(--surface));
+    border: 1px solid var(--card-border, var(--border));
+    border-radius: 20px;
+    box-shadow: 0 1px 2px #00000008;
+  }
+  main.container h1 {
+    margin: 0 0 40px;
+    font-family: inherit;
+    font-size: 32px;
+    font-weight: 500;
+    line-height: 38px;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  main.container .client-logo {
+    display: block;
+    width: 48px;
+    height: 48px;
+    margin: 0 auto 56px;
+  }
+  main.container .client-logo svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  main.container[data-screen="handle"] {
+    --accent: #0f1828;
+    --accent-text: #ffffff;
+    padding: 40px;
+    text-align: left;
+    background: #ffffff;
+    border: 0;
+    border-radius: 12px;
+    box-shadow: 0 2px 8px #00000014;
+  }
+  main.container[data-screen="handle"] h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.3;
+    letter-spacing: 0;
+    color: #111;
+  }
+  main.container[data-screen="handle"] :is(.btn-primary, .primary-action) {
+    min-height: 0;
+    padding: 12px;
+    border-radius: 8px;
+    font-size: 16px;
+  }
+  main.container[data-screen="handle"] .btn-secondary:not(.learn-more-trigger) {
+    width: 100%;
+    padding: 10px;
+    margin-top: 8px;
+    font-size: 15px;
+    color: #0f1828;
+    background: #ffffff;
+    border: 1px solid #0f1828;
+    border-radius: 8px;
+  }
+
+  main.container[data-screen="authorize"] {
+    max-width: 448px;
+    margin: 0 auto;
+    padding: 24px;
+    text-align: left;
+    background: var(--card, var(--card-bg, var(--surface)));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 1px 2px #00000008;
+  }
+  main.container[data-screen="authorize"]:has(> .account-chooser) {
+    max-width: 416px;
+  }
+  main.container[data-screen="authorize"] > h1,
+  main.container[data-screen="authorize"] > .subtitle {
+    text-align: center;
+  }
+  main.container[data-screen="authorize"] > h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: 0;
+    white-space: pre-line;
+    text-wrap: balance;
+  }
+  main.container[data-screen="authorize"] > .client-logo {
+    width: auto;
+    max-width: 128px;
+    height: 36px;
+    margin: 0 auto 24px;
+    object-fit: contain;
+  }
+  main.container[data-screen="authorize"] .btn-primary,
+  main.container[data-screen="authorize"]
+    .btn-secondary:not(.learn-more-trigger),
+  main.container[data-screen="authorize"] .btn-social {
+    min-height: 40px;
+    height: 40px;
+    padding: 0 10px;
+    border-radius: 10px;
+    font-size: 15px;
+  }
+
+  /* Text roles. */
+  .subtitle {
+    margin: 0 0 28px;
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--muted-foreground, var(--muted));
+    text-align: center;
+  }
+  .field {
+    margin-bottom: 24px;
+    text-align: left;
+  }
+  .field label {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 24px;
+    color: var(--text);
+  }
+  .field input {
+    width: 100%;
+    padding: 14px 20px;
+    font-size: 16px;
+    background: var(--input-bg, #ffffff);
+    border: 1px solid var(--input-border, var(--border));
+    border-radius: 8px;
+  }
+
+  /* Fields, as the components render them today. */
+  main.container label {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 24px;
+    color: var(--text);
+    text-align: left;
+  }
+  main.container form {
+    margin: 0 0 24px;
+    text-align: left;
+  }
+  main.container form:last-child {
+    margin-bottom: 0;
+  }
+  main.container form > :is(.btn-primary, .primary-action, .btn-social) {
+    margin-top: 24px;
+  }
+  main.container
+    input:not([type="hidden"], [type="checkbox"], [type="radio"], .oauth-code),
+  main.container select {
+    min-height: 48px;
+    padding: 14px 20px;
+    font-size: 16px;
+    font-family: inherit;
+    font-weight: 400;
+    color: var(--text);
+    background: var(--input-bg, #ffffff);
+    border: 1px solid var(--input-border, var(--border));
+    border-radius: 8px;
+  }
+  main.container :is(input, select, button, a):focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+  }
+  main.container :is(input, select):focus-visible {
+    outline: none;
+    border-color: var(--focus-border, var(--focus));
+  }
+  main.container > small {
+    display: none;
+  }
+  /* Defaults for plain text and links: any class rule of a screen wins. */
+  :where(main.container) p {
+    margin: 0 0 16px;
+  }
+  :where(main.container) a {
+    color: var(--accent);
+  }
+
+  /* Buttons. A pill for sign-in; every one of them is a full-width row. */
+  .btn-primary,
+  main.container .primary-action,
+  main.container button[type="submit"]:not([class]) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 48px;
+    margin: 0;
+    padding: 15px;
+    font-family: inherit;
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-decoration: none;
+    cursor: pointer;
+    background: var(--accent);
+    color: var(--accent-text);
+    border: 0;
+    border-radius: 9999px;
+    transition: opacity 0.15s;
+  }
+  main.container a.primary-action {
+    color: var(--accent-text);
+  }
+  .btn-primary:disabled,
+  main.container .primary-action:disabled,
+  main.container button[type="submit"]:not([class]):disabled,
+  .btn-secondary:disabled,
+  main.container .secondary-action:disabled,
+  .btn-social:disabled {
+    opacity: 0.7;
+    cursor: not-allowed;
+  }
+  .btn-secondary,
+  main.container .secondary-action {
+    display: inline-block;
+    min-height: 0;
+    margin: 0;
+    padding: 4px 0;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.5;
+    text-decoration: none;
+    cursor: pointer;
+    color: var(--muted-foreground, var(--muted));
+    background: none;
+    border: 0;
+    border-radius: 4px;
+  }
+  .btn-social,
+  main.container .atmosphere-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 46px;
+    margin: 0 0 8px;
+    padding: 13px 20px;
+    font-family: inherit;
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-decoration: none;
+    cursor: pointer;
+    color: #333;
+    background: #ffffff;
+    border: 1px solid var(--btn-secondary-border, var(--border));
+    border-radius: 9999px;
+    transition: background 0.15s;
+  }
+  main.container :is(.btn-primary, .primary-action):hover,
+  main.container :is(.btn-primary, .primary-action):active,
+  main.container button[type="submit"]:not([class]):hover,
+  main.container button[type="submit"]:not([class]):active {
+    opacity: 0.9;
+    filter: none;
+  }
+  main.container :is(.btn-secondary, .secondary-action):hover,
+  main.container :is(.btn-secondary, .secondary-action):active {
+    color: var(--text);
+  }
+  main.container :is(.btn-social, .atmosphere-toggle):hover {
+    background: #fafafa;
+    filter: none;
+  }
+  main.container :is(.btn-social, .atmosphere-toggle):active {
+    background: #f4f4f4;
+  }
+  main.container :is(button, a.button):active {
+    filter: none;
+  }
+  /* A button whose form was submitted: its busy label and a spinner. */
+  main.container :is(button, a.button)[aria-busy="true"] {
+    cursor: progress;
+  }
+  main.container :is(button, a.button)[aria-busy="true"]::before {
+    content: "";
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    margin-right: 0.5em;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -0.125em;
+    animation: btn-spin 0.7s linear infinite;
+  }
+  /* An account row is a grid of icon, text and arrow. A spinner before its
+     first item would push the account out of its columns, so the busy row
+     spins in place of the arrow instead. */
+  /* Written as a button selector so it outweighs the generic busy rule above. */
+  main.container button.account-row[aria-busy="true"]::before {
+    content: none;
+  }
+  main.container .account-row[aria-busy="true"] .account-row-chevron > svg {
+    visibility: hidden;
+  }
+  main.container .account-row[aria-busy="true"] .account-row-chevron::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 20px;
+    height: 20px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: btn-spin 0.7s linear infinite;
+  }
+  @keyframes btn-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    main.container :is(button, a.button)[aria-busy="true"]::before,
+    main.container .account-row[aria-busy="true"] .account-row-chevron::before {
+      animation-duration: 1.6s;
+    }
+  }
+
+  .divider,
+  main.container .auth-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 20px 0;
+    font-size: 13px;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .divider::before,
+  .divider::after,
+  main.container .auth-divider::before,
+  main.container .auth-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  main.container .auth-divider + form {
+    margin-bottom: 8px;
+  }
+
+  /* Code entry. */
+  .otp-boxes {
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+    margin-bottom: 24px;
+  }
+  .otp-box {
+    width: 48px;
+    height: 56px;
+    padding: 0;
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-size: 24px;
+    text-align: center;
+    color: var(--text);
+    background: var(--input-bg, #ffffff);
+    border: 1px solid var(--input-border, var(--border));
+    border-radius: 8px;
+  }
+  main.container .code-form {
+    margin-bottom: 0;
+  }
+  main.container input[autocomplete="one-time-code"]:not(.oauth-code) {
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-size: 24px;
+    text-align: center;
+    letter-spacing: 0.5em;
+  }
+  .code-form {
+    container-type: inline-size;
+  }
+  /* ePDS's 48px boxes, centered; narrower only where they would not fit. */
+  .otp-cells {
+    --otp-cell: min(
+      48px,
+      (100cqw - 10px * (var(--otp-length, 8) - 1)) / var(--otp-length, 8)
+    );
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(var(--otp-length, 8), var(--otp-cell));
+    gap: 10px;
+    width: fit-content;
+    margin-inline: auto;
+  }
+  .otp-cell {
+    display: grid;
+    place-items: center;
+    width: auto;
+    height: 56px;
+    background: var(--input-bg, #ffffff);
+    border: 1px solid var(--input-border, var(--border));
+    border-radius: 8px;
+  }
+  main.container .otp-cells .oauth-code {
+    /* Native inputs scroll to reveal the end caret. Half a cell of room at
+     each edge, plus the gap that follows the last character, keeps a full
+     code from scrolling out of its boxes. */
+    --otp-overhang: calc(var(--otp-cell) / 2);
+    position: absolute;
+    inset: 0 auto 0 calc(-1 * var(--otp-overhang));
+    width: calc(100% + 2 * var(--otp-overhang) + 10px);
+    height: 56px;
+    padding: 0 0 0 calc(var(--otp-cell) / 2 - 0.5ch + var(--otp-overhang));
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-size: 24px;
+    text-align: left;
+    letter-spacing: calc(var(--otp-cell) + 10px - 1ch);
+  }
+  main.container .code-form .primary-action {
+    margin-top: 24px;
+  }
+  .recovery-link,
+  main.container .recovery-link {
+    display: var(--recovery-link-display, block);
+    margin-top: 16px;
+    font-size: 13px;
+    text-align: center;
+    text-decoration: none;
+    color: var(--muted-foreground, var(--muted));
+  }
+
+  /* Handle entry (signup page). */
+  .handle-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    overflow: hidden;
+    background: #ffffff;
+    border: 1px solid var(--input-border, #ddd);
+    border-radius: 8px;
+  }
+  main.container .handle-row input {
+    flex: 1;
+    min-width: 120px;
+    padding: 10px 12px;
+    font-size: 16px;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+  }
+  .handle-suffix {
+    padding: 10px 12px;
+    overflow: hidden;
+    font-size: 15px;
+    color: #555;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    background: #f8f9fa;
+    border-left: 1px solid #ddd;
+  }
+  .status {
+    min-height: 20px;
+    margin-top: 6px;
+    font-size: 14px;
+    text-align: left;
+  }
+
+  /* Messages. */
+  .flash-msg {
+    padding: 12px;
+    margin: 12px 0;
+    font-size: 14px;
+    text-align: center;
+    border-radius: 10px;
+  }
+  .flash-msg.hidden {
+    display: none;
+  }
+  /* ePDS's red (#dc3545) and green (#28a745) are under 4.5:1 on these
+     backgrounds at 14px; these meet it. */
+  .flash-msg.error {
+    color: #b71c1c;
+    background: #fdf0f0;
+  }
+  .flash-msg.success {
+    color: #1e7e34;
+    background: #f0fff4;
+  }
+  main.container [role="alert"] {
+    margin: 0 0 16px;
+    font-size: 14px;
+    text-align: left;
+  }
+  /* An alert with nothing in it yet draws nothing, but stays announced. */
+  main.container [role="alert"]:empty {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  /*
+ * Email typo suggestion banner. Trusted client branding.css can theme it with
+ * --email-typo-bg, --email-typo-border and --email-typo-foreground.
+ */
+  .email-typo {
+    margin: 0 0 16px;
+    padding: 12px 14px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--email-typo-foreground, var(--text));
+    background: var(--email-typo-bg, var(--panel-bg));
+    border: 1px solid var(--email-typo-border, var(--border));
+    border-radius: 8px;
+  }
+  .email-typo[hidden],
+  .auth-divider[hidden],
+  main.container .atmosphere-toggle[hidden],
+  main.container form[hidden] {
+    display: none;
+  }
+  .email-typo p {
+    margin: 0 0 8px;
+  }
+  .email-typo-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .email-typo-actions button {
+    min-height: 36px;
+    padding: 4px 12px;
+    font: inherit;
+    font-size: 14px;
+    color: inherit;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+  }
+  .email-typo-actions button:focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+  }
+
+  /* Account chooser: one row per account, each a whole button. */
+  .chooser-prompt {
+    margin: 0 0 24px;
+    font-size: 16px;
+    text-align: center;
+    color: var(--muted-foreground, var(--muted));
+  }
+  main.container form.account-chooser {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin: 0;
+    text-align: left;
+  }
+  main.container .account-row {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 20px;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    min-height: 74px;
+    margin: 0;
+    padding: 12px 16px;
+    font: inherit;
+    font-weight: 400;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    background: color-mix(in srgb, var(--text) 2%, transparent);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  main.container .account-row:hover {
+    background: color-mix(in srgb, #ffffff 25%, transparent);
+    filter: none;
+  }
+  main.container .account-row:active {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    filter: none;
+  }
+  .account-row-media {
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    color: var(--muted-foreground, var(--muted));
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border: 1px solid var(--border);
+    border-radius: 50%;
+  }
+  main.container .account-row-media > [role="img"] {
+    display: none;
+  }
+  main.container .account-row-icon {
+    display: block;
+    width: 38px;
+    height: 38px;
+  }
+  main.container .account-row-media-disc {
+    display: grid;
+  }
+  main.container .account-row-media-disc + .account-choice-details strong {
+    font-weight: 500;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .account-row-text {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  main.container .account-row-text strong,
+  main.container .account-row-email {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  main.container .account-row-text strong {
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  main.container .account-row-handle::before {
+    content: "@";
+  }
+  main.container .account-row-text small,
+  main.container .account-row-email {
+    display: block;
+    font-size: 16px;
+    font-weight: 400;
+    line-height: 1.25;
+    color: var(--muted-foreground, var(--muted));
+  }
+  main.container .account-row-text .account-row-redundant {
+    display: none;
+  }
+  main.container .account-row-text small.account-row-status {
+    font-size: 14px;
+  }
+  .account-row-status::first-letter {
+    text-transform: uppercase;
+  }
+  main.container .account-row-note {
+    display: block;
+    font-size: 14px;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .account-row-chevron {
+    position: relative;
+    display: grid;
+    justify-self: end;
+    color: var(--muted-foreground, var(--muted));
+  }
+  main.container .chooser-cancel {
+    width: 100%;
+    margin-top: 8px;
+    color: var(--text);
+    background: var(--secondary, #ffffff);
+    border: 0;
+  }
+
+  /* "Learn more" at the bottom of a card. */
+  .learn-more {
+    margin-top: 24px;
+    text-align: center;
+  }
+  main.container .learn-more-trigger {
+    min-height: 0;
+    padding: 4px 8px;
+    color: var(--muted-foreground, var(--muted));
+    background: none;
+    border: 0;
+    border-radius: 4px;
+  }
+  .learn-more-popover {
+    width: min(360px, calc(100vw - 32px));
+    padding: 16px 20px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--text);
+    text-align: left;
+    background: var(--surface, #ffffff);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 8px 24px #0000002e;
+  }
+  .learn-more-popover:popover-open {
+    display: block;
+  }
+  .learn-more-popover h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .learn-more-popover p {
+    margin: 0 0 12px;
+  }
+  .learn-more-close {
+    display: block;
+    margin: 0 0 8px auto;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 14px;
+    color: var(--text);
+    cursor: pointer;
+    background: var(--page-bg, var(--page));
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+
+  /* Under the card. */
+  .terms {
+    margin-top: 24px;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--muted-foreground, var(--muted));
+    text-align: center;
+  }
+  .terms-link {
+    color: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .terms-link:hover {
+    color: var(--text);
+  }
+  .terms-link:focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  main.container .card-links {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px 16px;
+    margin: 24px 0 0;
+    font-size: 16px;
+    white-space: nowrap;
+  }
+  main.container .card-links a {
+    color: var(--muted-foreground, var(--muted));
+    text-decoration: none;
+  }
+  main.container .card-links a:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .powered-by {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 16px;
+    font-size: 13px;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .powered-by a {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: inherit;
+    text-decoration: none;
+  }
+  .powered-by svg {
+    display: block;
+    width: auto;
+    height: 14px;
+  }
+
+  @media (max-width: 480px) {
+    body:has(> .page-wrap) {
+      padding: 16px;
+    }
+    main.container {
+      padding: 40px 24px 32px;
+    }
+    main.container[data-screen="handle"] {
+      padding: 32px 24px;
+    }
+    main.container .handle-row input {
+      min-width: 100%;
+      border-bottom: 1px solid #ddd;
+    }
+    .handle-suffix {
+      width: 100%;
+      border-left: 0;
+    }
+  }
+
+  /*
+   * Handle picker (signup): the suffix inside the field, the status under it
+   * and the field's focus ring. Appended by the handle-picker unit; the rules
+   * above are the shared shell.
+   */
+  body:has(> .page-wrap > main[data-screen="handle"]) {
+    background: #f5f5f5;
+  }
+  main.container[data-screen="handle"] label {
+    margin-bottom: 6px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.2;
+    color: #333;
+  }
+  main.container[data-screen="handle"] .subtitle {
+    margin-bottom: 24px;
+    color: #666;
+    text-align: left;
+  }
+  main.container[data-screen="handle"] form > .btn-primary {
+    margin-top: 24px;
+  }
+  main.container[data-screen="handle"] .btn-secondary:not(.learn-more-trigger) {
+    margin: 4px 0 20px;
+  }
+  /* ePDS's field size: the shell's 48px minimum does not apply inside. */
+  main.container[data-screen="handle"] .handle-row input {
+    min-height: 0;
+    padding: 10px 12px;
+    line-height: normal;
+  }
+  main.container[data-screen="handle"] .handle-suffix {
+    line-height: normal;
+  }
+  /* ePDS's spacing around the status, which the shell's paragraph rule sets. */
+  main.container .status {
+    min-height: 20px;
+    margin: 6px 0 16px;
+  }
+  .handle-row:focus-within {
+    border-color: #0f1828;
+  }
+  /* A full handle replaces the suffix; without the script it stays. */
+  .handle-suffix[hidden] {
+    display: none;
+  }
+  /* ePDS's green (#28a745) is 3.1:1 on white; these meet 4.5:1. */
+  .status.checking,
+  .status.limited {
+    color: #6c757d;
+  }
+  .status.available {
+    color: #1e7e34;
+  }
+  .status.unavailable,
+  .status.invalid,
+  .status.unknown {
+    color: #b71c1c;
+  }
+  main.container .handle-hint {
+    display: block;
+    margin: 6px 0 16px;
+    font-size: 14px;
+    color: var(--muted-foreground, var(--muted));
+  }
+
+  /* ---- Sign-in and consent pages (email-login and oauth-authorization) ---- */
+  /* Rules for the classes these two features render. ePDS's own class names
+     keep their rules above; the ones below are theirs. */
+
+  /* Sign-in subtitle: "Continue to <application>". */
+  .sign-in-subtitle strong,
+  .code-subtitle strong {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* The Atmosphere button: its icon follows the mode the page script set. */
+  .btn-atproto .btn-atproto-email-icon {
+    display: none;
+  }
+  .btn-atproto.handle-mode .btn-atproto-icon {
+    display: none;
+  }
+  .btn-atproto.handle-mode .btn-atproto-email-icon {
+    display: block;
+  }
+
+  /* Code boxes: one native input over one drawn box per character. The
+     placeholders show the code's shape; the first is the input's own. Without
+     the script every placeholder goes once the code starts; with it, each box
+     keeps its own until filled, and only the box at the caret is marked. */
+  .code-boxes-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  main.container .code-boxes .oauth-code::placeholder {
+    color: #d4d4d4;
+    opacity: 1;
+  }
+  .otp-placeholder {
+    color: #d4d4d4;
+  }
+  main.container
+    .code-boxes:has(.oauth-code:not(:placeholder-shown))
+    .otp-placeholder {
+    visibility: hidden;
+  }
+  main.container
+    .code-boxes[data-enhanced]
+    .otp-cell:not([data-filled])
+    .otp-placeholder {
+    visibility: visible;
+  }
+  main.container .code-boxes .otp-cell[data-filled] .otp-placeholder {
+    visibility: hidden;
+  }
+  main.container .code-boxes[data-enhanced] .oauth-code:focus-visible {
+    outline: none;
+  }
+  /* Without the script only the box at the caret can be marked, so the input
+     itself shows the focus ring; the boxes keep their own border. */
+  main.container .code-boxes:not([data-enhanced]) .oauth-code:focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+    border-radius: 8px;
+  }
+  main.container .code-boxes[data-enhanced] .otp-cell[data-active] {
+    border-color: var(--focus-border, var(--focus));
+  }
+  main.container .code-form .flash-msg {
+    margin: 0 0 16px;
+    border: 0;
+    text-align: center;
+  }
+  .otp-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0 32px;
+    margin-top: 12px;
+  }
+  /* The expiry message and its form take a row of their own, so they never
+     push the two actions off center. */
+  .otp-actions > :is(#par-expired-message, #par-expired-form) {
+    flex-basis: 100%;
+  }
+  main.container .otp-actions form {
+    margin: 0;
+  }
+  main.container #par-expired-message:not(:empty) {
+    margin-top: 16px;
+  }
+  .otp-actions .btn-secondary {
+    white-space: nowrap;
+  }
+
+  /* Consent: the account, the application and its permissions. */
+  main.container .consent-subtitle {
+    margin: 0 0 24px;
+    font-size: 16px;
+  }
+  .consent-account {
+    display: block;
+    margin-top: 4px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  main.container .consent-form {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin: 0;
+  }
+  .permission-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .permission-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  /* Severity lives on the row's disc, tinted only when its level is raised. */
+  .permission-disc {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px var(--border);
+  }
+  .permission-disc[data-level="caution"] {
+    color: #b45309;
+    background: #d977061a;
+    box-shadow: 0 0 0 1px #d9770666;
+  }
+  .permission-disc[data-level="danger"] {
+    color: #dc2626;
+    background: #dc26261f;
+    box-shadow: 0 0 0 1px #dc262666;
+  }
+  .permission-butterfly {
+    display: block;
+    width: 18px;
+    height: 18px;
+  }
+  .permission-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    padding-top: 1px;
+  }
+  .permission-text:last-child {
+    margin-right: 12px;
+  }
+  main.container .permission-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1.375;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  main.container .permission-description {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.375;
+    color: var(--muted-foreground, var(--muted));
+    overflow-wrap: anywhere;
+  }
+  main.container .permission-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 4px 0 0;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.375;
+    color: #b45309;
+  }
+  main.container .permission-warning[data-level="danger"] {
+    color: #dc2626;
+  }
+  .permission-warning svg {
+    flex: none;
+    margin-top: 2px;
+  }
+  .permission-faded {
+    opacity: 0.5;
+  }
+  .permission-danger {
+    color: #dc2626;
+  }
+  .permission-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .permission-summary-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    font-size: 14px;
+    line-height: 1.375;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .permission-summary-label {
+    color: var(--text);
+  }
+  .permission-badge {
+    display: inline-flex;
+    padding: 1px 8px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.25;
+    color: var(--text);
+    background: var(--secondary, #ffffff);
+    border: 1px solid var(--border);
+    border-radius: 9999px;
+  }
+  .permission-badge[data-badge="none"] {
+    background: transparent;
+  }
+  /* The switch that turns the email permission off. */
+  .permission-switch {
+    position: relative;
+    flex: none;
+    width: 36px;
+    height: 20px;
+    min-height: 0;
+    margin: 8px 8px 8px 0;
+    padding: 0;
+    appearance: none;
+    cursor: pointer;
+    background: var(--border);
+    border: 0;
+    border-radius: 9999px;
+    transition: background 0.15s;
+  }
+  .permission-switch::before {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    background: #ffffff;
+    border-radius: 50%;
+    box-shadow: 0 1px 2px #0003;
+    transition: transform 0.15s;
+  }
+  .permission-switch:checked {
+    background: var(--accent);
+  }
+  .permission-switch:checked::before {
+    transform: translateX(16px);
+  }
+  .permission-switch:focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+  }
+  /* Details behind the question-mark button of a row. */
+  .permission-detail-trigger {
+    display: grid;
+    place-items: center;
+    flex: none;
+    align-self: center;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    padding: 0;
+    color: var(--muted-foreground, var(--muted));
+    background: none;
+    border: 0;
+    border-radius: 50%;
+    cursor: pointer;
+  }
+  main.container .permission-detail-trigger:hover {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    filter: none;
+  }
+  .permission-detail {
+    width: min(440px, calc(100vw - 32px));
+    max-height: min(80vh, 640px);
+    padding: 16px 20px;
+    overflow: auto;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--text);
+    text-align: left;
+    background: var(--surface, #ffffff);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 8px 24px #0000002e;
+  }
+  .permission-detail:popover-open {
+    display: block;
+  }
+  .permission-detail-close {
+    display: block;
+    margin: 0 0 8px auto;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 14px;
+    color: var(--text);
+    cursor: pointer;
+    background: var(--page-bg, var(--page));
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  main.container .permission-detail p {
+    margin: 0 0 12px;
+  }
+  .permission-detail pre {
+    margin: 0 0 12px;
+    padding: 8px;
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  main.container .permission-detail-did,
+  main.container .permission-space-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .permission-table {
+    width: 100%;
+    margin: 8px 0 12px;
+    font-size: 12px;
+    text-align: left;
+    border-collapse: collapse;
+  }
+  .permission-table th,
+  .permission-table td {
+    padding: 4px 8px 4px 0;
+    font-weight: 400;
+    vertical-align: top;
+  }
+  .permission-table th {
+    font-size: 13px;
+  }
+  .permission-table[data-checks] th:not(:first-child),
+  .permission-table[data-checks] td:not(:first-child) {
+    text-align: center;
+  }
+  .permission-check {
+    color: var(--text);
+  }
+  .permission-check svg {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .permission-spaces {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .permission-space {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 14px;
+    line-height: 1.375;
+  }
+  .permission-space-label {
+    font-size: 14px;
+  }
+  main.container .consent-acknowledge {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    margin: 0;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1.375;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .consent-acknowledge input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    min-height: 0;
+    margin: 1px 0 0;
+    padding: 0;
+    accent-color: var(--accent);
+  }
+  .consent-acknowledge input:focus-visible {
+    outline: 2px solid var(--focus-border, var(--focus));
+    outline-offset: 2px;
+  }
+  main.container .consent-terms {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.375;
+    color: var(--muted-foreground, var(--muted));
+  }
+  .consent-terms a {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .consent-buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  main.container .consent-buttons button {
+    width: 100%;
+    margin: 0;
+  }
+  main.container .consent-buttons .btn-secondary {
+    color: var(--text);
+    background: var(--secondary, #ffffff);
+    border: 0;
+  }
+  /* One row from the right on wide screens, "Authorize" last, as ePDS. */
+  @media (min-width: 640px) {
+    .consent-buttons {
+      flex-direction: row-reverse;
+    }
+    main.container .consent-buttons button {
+      width: auto;
+    }
+  }
+}

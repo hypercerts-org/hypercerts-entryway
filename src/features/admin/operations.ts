@@ -15,6 +15,11 @@ import {
   isReservedHandles,
 } from "../../accounts/reserved-handles.js";
 import { isOtpCharset, isOtpLength } from "../../accounts/otp-policy.js";
+import {
+  PRIVACY_POLICY_URL,
+  TERMS_OF_SERVICE_URL,
+  isLegalUrl,
+} from "../../accounts/legal-links.js";
 import type { RuntimeSettingsStore } from "../../database/runtime-settings.port.js";
 import type { PdsKeyRotationStore } from "../../database/pds-key-rotation.port.js";
 import { storeOnboardingKey } from "../../plc/onboarding-key.js";
@@ -826,6 +831,8 @@ const RUNTIME_SETTING_RULES: Record<string, (value: unknown) => boolean> = {
   otpCharset: isOtpCharset,
   [HANDLE_DOMAINS_SETTING]: isHandleDomains,
   [RESERVED_HANDLES_SETTING]: isReservedHandles,
+  [TERMS_OF_SERVICE_URL]: isLegalUrl,
+  [PRIVACY_POLICY_URL]: isLegalUrl,
 };
 
 export function createAdminOperations(deps: AdminOperationsDependencies) {

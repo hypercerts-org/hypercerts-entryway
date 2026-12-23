@@ -22,6 +22,8 @@
     reservedHandles?: string[];
     otpLength?: number;
     otpCharset?: "numeric" | "alphanumeric";
+    termsOfServiceUrl?: string;
+    privacyPolicyUrl?: string;
   }
 
   let {
@@ -39,7 +41,14 @@
     reservedHandles = [],
     otpLength = 8,
     otpCharset = "numeric",
+    termsOfServiceUrl = "",
+    privacyPolicyUrl = "",
   }: Props = $props();
+
+  // Sign-in pages show the terms line only when both links are set.
+  const legalLinksIncomplete = $derived(
+    Boolean(termsOfServiceUrl) !== Boolean(privacyPolicyUrl),
+  );
 
   const handleModeLabels: Record<HandleMode, string> = {
     picker: "Picker: the user types a handle",
@@ -310,6 +319,48 @@
     </label>
     <div class="admin-form-actions">
       <Button type="submit">Save Resend webhook</Button>
+    </div>
+  </form>
+</section>
+
+<section class="admin-card" aria-labelledby="legal-links-heading">
+  <h2 id="legal-links-heading">Terms &amp; Privacy Policy</h2>
+  <p class="muted">
+    Links to this deployment's terms of service and privacy policy. Sign-in
+    pages show a sentence with both links, and the consent page offers them,
+    only once both are set.
+  </p>
+  <p data-testid="legal-links-status">
+    Status:
+    <strong>
+      {termsOfServiceUrl && privacyPolicyUrl
+        ? "Shown on sign-in and consent pages"
+        : legalLinksIncomplete
+          ? "Hidden until both links are set"
+          : "Not set"}
+    </strong>
+  </p>
+  <form method="post" action="/admin/clients/legal-links" class="admin-form">
+    <input type="hidden" name="csrf" value={csrf} />
+    <label for="terms-of-service-url">Terms of service URL</label>
+    <Input
+      id="terms-of-service-url"
+      name="termsOfServiceUrl"
+      type="url"
+      value={termsOfServiceUrl}
+      placeholder="https://certified.app/terms"
+    />
+    <label for="privacy-policy-url">Privacy policy URL</label>
+    <Input
+      id="privacy-policy-url"
+      name="privacyPolicyUrl"
+      type="url"
+      value={privacyPolicyUrl}
+      placeholder="https://certified.app/privacy"
+    />
+    <p class="muted">Leave a field blank to remove that link.</p>
+    <div class="admin-form-actions">
+      <Button type="submit">Save terms links</Button>
     </div>
   </form>
 </section>

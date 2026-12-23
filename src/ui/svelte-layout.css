@@ -24,192 +24,9 @@
   --hc-status-danger-surface: var(--alert-bg);
   --hc-status-danger-line: var(--alert-border);
 }
-@media (prefers-color-scheme: dark) {
-  [data-hc-theme="certified"]:not([data-color-scheme="light"])
-    .auth-attribution
-    svg
-    path {
-    fill: var(--muted-foreground, var(--muted));
-  }
-}
-[data-hc-theme="certified"][data-color-scheme="dark"]
-  .auth-attribution
-  svg
-  path {
-  fill: var(--muted-foreground, var(--muted));
-}
-body {
+/* Sign-in pages set their own background (src/ui/auth-pages.css). */
+body:not(:has(> .page-wrap)) {
   background: var(--page);
-}
-body:has(> main[data-layout="oauth"]),
-body:has(> main[data-layout="standalone"]) {
-  min-height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-}
-main[data-layout="oauth"],
-main[data-layout="standalone"],
-main[data-layout="settings"] {
-  min-height: 0;
-  margin: 24px auto;
-  border: 1px solid var(--border);
-  border-radius: 20px;
-}
-main[data-layout="oauth"] {
-  width: min(497px, calc(100% - 50px));
-  padding: 40px 48px;
-}
-main[data-layout="standalone"] {
-  width: min(420px, calc(100% - 32px));
-}
-main[data-layout="settings"] {
-  width: min(640px, calc(100% - 32px));
-}
-main[data-layout="oauth"] > small,
-main[data-layout="standalone"] > small {
-  display: none;
-}
-main[data-layout="oauth"] > h1,
-main[data-layout="standalone"] > h1,
-main[data-layout="settings"] > h1 {
-  font-family: var(--hc-font-display);
-  font-weight: var(--hc-weight-display);
-}
-main[data-layout="oauth"] > h1,
-main[data-layout="standalone"] > h1 {
-  text-align: center;
-}
-main[data-layout="oauth"] > h1 {
-  font-size: 32px;
-}
-main[data-layout="standalone"] > h1 {
-  font-size: 24px;
-}
-.account-choice {
-  width: 100%;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-  text-align: left;
-  background: var(--hc-surface-panel);
-  color: var(--hc-text-ink);
-  border: 1px solid var(--hc-line-hairline);
-  border-radius: 10px;
-}
-.account-choice-details,
-.consent-identity-details {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.account-choice-details strong,
-.consent-identity-details strong {
-  display: block;
-  overflow-wrap: anywhere;
-}
-.account-choice small {
-  display: block;
-  overflow-wrap: anywhere;
-  font-weight: 400;
-}
-.account-choice:focus-visible {
-  outline: 3px solid var(--hc-focus-ring);
-  outline-offset: 3px;
-}
-.primary-action {
-  width: 100%;
-  justify-content: center;
-}
-a.primary-action {
-  text-decoration: none;
-}
-main[data-layout]:not([data-layout="oauth"])
-  input[autocomplete="one-time-code"] {
-  text-align: center;
-  font-family: monospace;
-}
-.code-form {
-  container-type: inline-size;
-}
-.otp-cells {
-  display: grid;
-  grid-template-columns: repeat(var(--otp-length, 8), minmax(0, 1fr));
-  gap: 4px;
-  position: relative;
-}
-.otp-cell {
-  height: 56px;
-  background: var(--input-bg);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-}
-.otp-cells .oauth-code {
-  /* Native inputs scroll to reveal the end caret; give it half a cell of
-     room at each edge without shifting the characters inside the cells. */
-  --otp-cell: calc(
-    (100cqw - 4px * (var(--otp-length, 8) - 1)) / var(--otp-length, 8)
-  );
-  --otp-overhang: calc(var(--otp-cell) / 2);
-  position: absolute;
-  inset: 0 auto 0 calc(-1 * var(--otp-overhang));
-  width: calc(100% + 2 * var(--otp-overhang));
-  height: 56px;
-  border: 0;
-  background: transparent;
-  font-family: monospace;
-  font-size: 20px;
-  text-align: left;
-  letter-spacing: calc(var(--otp-cell) + 4px - 1ch);
-  padding: 0 0 0 calc(var(--otp-cell) / 2 - 0.5ch + var(--otp-overhang));
-}
-.consent-identity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.consent-identity small,
-.scope-list code {
-  display: block;
-  overflow-wrap: anywhere;
-}
-.scope-list {
-  padding-left: 1.2em;
-}
-.consent-actions {
-  display: flex;
-  gap: 12px;
-}
-.consent-actions .primary-action {
-  width: auto;
-  flex: 1;
-}
-main[data-layout="settings"] > .account-header-action {
-  float: right;
-  margin-top: -4.5em;
-}
-main[data-layout="settings"] > .account-header-action button {
-  margin: 0;
-}
-@media (max-width: 480px) {
-  main[data-layout="settings"] > .account-header-action {
-    float: none;
-    margin: 0 0 1rem;
-  }
-  .consent-actions {
-    flex-direction: column;
-  }
-}
-
-.auth-brandmark {
-  display: flex;
-  justify-content: center;
-  margin: 24px 0 48px;
-}
-.auth-brandmark svg {
-  width: 48px;
-  height: 48px;
 }
 .auth-attribution {
   display: flex;
@@ -224,170 +41,100 @@ main[data-layout="settings"] > .account-header-action button {
   width: 76px;
   height: auto;
 }
-
-.remembered-account {
+@media (prefers-color-scheme: dark) {
+  [data-hc-theme="certified"]:not([data-color-scheme="light"])
+    .auth-attribution
+    svg
+    path {
+    fill: var(--muted-foreground, var(--muted));
+  }
+}
+[data-hc-theme="certified"][data-color-scheme="dark"]
+  .auth-attribution
+  svg
+  path {
+  fill: var(--muted-foreground, var(--muted));
+}
+body:has(> main[data-layout="standalone"]:not(.container)) {
+  min-height: 100dvh;
   display: flex;
+  flex-direction: column;
+  justify-content: center;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
 }
-.remembered-account small {
-  display: block;
-  overflow-wrap: anywhere;
+/* Signed-in account screens: the Hypercerts-themed "standalone" and
+   "settings" cards. Sign-in cards live in src/ui/auth-pages.css. */
+main[data-layout="standalone"]:not(.container),
+main[data-layout="settings"] {
+  min-height: 0;
+  margin: 24px auto;
+  border: 1px solid var(--border);
+  border-radius: 20px;
 }
-.remembered-account form {
-  margin-left: auto;
+main[data-layout="standalone"]:not(.container) {
+  width: min(420px, calc(100% - 32px));
 }
-
-main[data-layout="oauth"]:has(.account-choice) {
-  padding: 16px;
+main[data-layout="settings"] {
+  width: min(640px, calc(100% - 32px));
 }
-main[data-layout="oauth"]:has(.account-choice) .auth-brandmark {
+main[data-layout="standalone"]:not(.container) > small {
   display: none;
 }
-main[data-layout="oauth"]:has(.account-choice) > h1 {
-  font-size: 20px;
+main[data-layout="standalone"]:not(.container) > h1,
+main[data-layout="settings"] > h1 {
+  font-family: var(--hc-font-display);
+  font-weight: var(--hc-weight-display);
 }
-.another-email-choice {
-  display: flex;
-  justify-content: space-between;
+main[data-layout="standalone"]:not(.container) > h1 {
+  font-size: 24px;
+  text-align: center;
 }
 @media (max-width: 600px) {
-  main[data-layout="standalone"],
+  main[data-layout="standalone"]:not(.container),
   main[data-layout="settings"] {
     padding: 32px 24px;
   }
-  main[data-layout="oauth"] {
-    padding: 40px 48px;
-  }
-  main[data-layout="oauth"]:has(.account-choice) {
-    padding: 16px;
-  }
 }
-
-/* Keep consent compact while leaving the requester and each permission legible. */
-main[data-layout="oauth"]:has(.consent-identity) {
-  width: min(384px, calc(100% - 50px));
-  padding: 20px 16px;
-}
-main[data-layout="oauth"]:has(.consent-identity) > .auth-brandmark {
-  display: none;
-}
-main[data-layout="oauth"]:has(.consent-identity) > h1 {
-  margin: 0 0 20px;
-  font-size: 20px;
-}
-.consent-identity {
-  margin-bottom: 16px;
-}
-.scope-list {
+:root:not(:has(.page-wrap)) .account-choice {
+  width: 100%;
   display: grid;
-  gap: 14px;
-  padding: 0;
-  list-style: none;
-}
-.scope-label {
-  display: block;
-  margin-bottom: 4px;
-}
-.scope-detail + .scope-detail {
-  margin-top: 8px;
-}
-.scope-detail p {
-  margin: 0;
-}
-.scope-detail code {
-  margin-top: 3px;
-  color: var(--muted);
-  font-size: 0.85em;
-}
-.consent-actions,
-.consent-account-actions {
-  margin-top: 20px;
-}
-.consent-actions button,
-.consent-account-actions button {
-  justify-content: center;
-  margin-top: 0;
-}
-.consent-account-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.consent-account-actions form {
-  margin: 0;
-}
-@media (max-width: 600px) {
-  main[data-layout="oauth"]:has(.consent-identity) {
-    padding: 20px 16px;
-  }
-  .consent-account-actions {
-    flex-direction: column;
-  }
-  .consent-account-actions button {
-    width: 100%;
-  }
-}
-
-/* Keep the account sign-out reachable beside the heading on narrow screens. */
-main[data-layout="settings"]:has(> .account-header-action) > h1 {
-  padding-right: 90px;
-  overflow-wrap: anywhere;
-}
-@media (max-width: 480px) {
-  main[data-layout="settings"] > .account-header-action {
-    float: right;
-    margin: -4.5em 0 0;
-  }
-  main[data-layout="settings"] > .account-header-action button {
-    min-height: 36px;
-    padding: 6px 10px;
-  }
-}
-.code-actions form {
-  margin-bottom: 0;
-}
-.code-actions .secondary-action {
-  min-height: 40px;
-  margin-top: 8px;
-  padding: 8px 10px;
-}
-.code-actions .muted {
-  margin: 6px 0;
-  font-size: 14px;
-}
-.code-actions label {
-  margin-top: 10px;
-}
-
-/* Atmosphere hand-off: an "or" divider and a secondary toggle under the email
-   form. Only page-level custom properties are used, so a trusted client's
-   branding applies. */
-.auth-divider[hidden],
-.atmosphere-toggle[hidden],
-form[hidden] {
-  display: none;
-}
-.auth-divider {
-  display: flex;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  margin: 20px 0;
-  color: var(--muted-foreground, var(--muted));
-  font-size: 14px;
+  text-align: left;
+  background: var(--hc-surface-panel);
+  color: var(--hc-text-ink);
+  border: 1px solid var(--hc-line-hairline);
+  border-radius: 10px;
 }
-.auth-divider::before,
-.auth-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--border);
+:root:not(:has(.page-wrap)) .account-choice-details {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.atmosphere-toggle {
+:root:not(:has(.page-wrap)) .account-choice-details strong {
+  display: block;
+  overflow-wrap: anywhere;
+}
+:root:not(:has(.page-wrap)) .account-choice small {
+  display: block;
+  overflow-wrap: anywhere;
+  font-weight: 400;
+}
+:root:not(:has(.page-wrap)) .account-choice:focus-visible {
+  outline: 3px solid var(--hc-focus-ring);
+  outline-offset: 3px;
+}
+/* Account console rows. Sign-in rows are styled in src/ui/auth-pages.css. */
+:root:not(:has(.page-wrap)) .account-row-icon,
+:root:not(:has(.page-wrap)) .account-row-media-disc {
+  display: none;
+}
+:root:not(:has(.page-wrap)) .primary-action {
   width: 100%;
   justify-content: center;
-  min-height: 44px;
+}
+:root:not(:has(.page-wrap)) a.primary-action {
+  text-decoration: none;
 }
 
 /* Account console: persistent desktop navigation and a native mobile menu. */
@@ -710,21 +457,11 @@ main[data-layout="account"] .account-main > :not(header) {
   }
 }
 
-.handle-field {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
-}
-.handle-field {
-  flex-wrap: wrap;
-}
-.handle-field input {
-  flex: 1 1 10rem;
-  min-width: 0;
-}
-.handle-field #handle-suffix {
-  overflow-wrap: anywhere;
-  color: var(--muted);
+:root:not(:has(.page-wrap))
+  main[data-layout]:not([data-layout="oauth"])
+  input[autocomplete="one-time-code"] {
+  text-align: center;
+  font-family: monospace;
 }
 .notice-links {
   list-style: none;
@@ -1108,7 +845,7 @@ main[data-layout="account"] .account-main > :not(header) {
     background-image: url("/hypercerts/favicon-dark.svg");
   }
 }
-main[data-layout="standalone"] > .hc-lockup {
+main[data-layout="standalone"]:not(.container) > .hc-lockup {
   margin: 0 auto 24px;
 }
 main[data-layout="settings"] > .hc-lockup {
@@ -1136,47 +873,4 @@ main[data-layout="settings"] > .hc-lockup {
 }
 [data-hc-theme="hypercerts"] .mobile-menu-panel {
   box-shadow: none;
-}
-
-/*
- * Email typo suggestion banner (login email form). Trusted client branding.css
- * can theme it with --email-typo-bg, --email-typo-border and
- * --email-typo-foreground; each falls back to the page palette, so light and
- * dark schemes follow the surrounding page unless a client overrides them.
- */
-.email-typo {
-  margin: 0 0 16px;
-  padding: 12px 14px;
-  border: 1px solid var(--email-typo-border, var(--border));
-  border-radius: 8px;
-  background: var(--email-typo-bg, var(--panel-bg));
-  color: var(--email-typo-foreground, var(--text));
-  font-size: 14px;
-  line-height: 1.5;
-}
-.email-typo[hidden] {
-  display: none;
-}
-.email-typo p {
-  margin: 0 0 8px;
-}
-.email-typo-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.email-typo-actions button {
-  min-height: 36px;
-  padding: 4px 12px;
-  border: 1px solid currentColor;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 14px;
-  cursor: pointer;
-}
-.email-typo-actions button:focus-visible {
-  outline: 2px solid var(--focus-border, var(--focus));
-  outline-offset: 2px;
 }
