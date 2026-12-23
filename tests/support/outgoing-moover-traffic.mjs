@@ -218,6 +218,32 @@ function rejectionFacts(status, read, body) {
   };
 }
 
+function tokenGrantFacts(body, did) {
+  const tokenSub = typeof body?.sub === "string" ? body.sub : null;
+  const spacesGranted =
+    typeof body?.scope === "string" &&
+    body.scope.split(" ").includes(spacesScope);
+  const accessToken =
+    typeof body?.access_token === "string" ? body.access_token : "";
+  const issuedSourceHash = tokenDigest(accessToken);
+  const issuedApprovedSourceHash =
+    issuedSourceHash && tokenSub === did && spacesGranted
+      ? issuedSourceHash
+      : "";
+  return {
+    tokenSub,
+    spacesGranted,
+    issuedSourceHash,
+    issuedApprovedSourceHash,
+  };
+}
+
+function sessionFacts(body) {
+  return typeof body?.did === "string" && typeof body?.handle === "string"
+    ? { did: body.did, handle: body.handle }
+    : null;
+}
+
 function classifyArrivalPayload(
   { status, rejected, tokenGrant, sessionRead, spacesListed, targetAccount },
   read,
@@ -232,27 +258,20 @@ function classifyArrivalPayload(
   if (rejected) facts.rejection = rejectionFacts(status, read, body);
   let issuedSourceHash = "";
   let issuedApprovedSourceHash = "";
-  let issuedDestinationHash = "";
   if (tokenGrant) {
-    facts.tokenSub = typeof body?.sub === "string" ? body.sub : null;
-    facts.spacesGranted =
-      typeof body?.scope === "string" &&
-      body.scope.split(" ").includes(spacesScope);
-    if (typeof body?.access_token === "string" && body.access_token) {
-      issuedSourceHash = tokenDigest(body.access_token);
-      if (facts.tokenSub === did && facts.spacesGranted)
-        issuedApprovedSourceHash = issuedSourceHash;
-    }
+    const grant = tokenGrantFacts(body, did);
+    facts.tokenSub = grant.tokenSub;
+    facts.spacesGranted = grant.spacesGranted;
+    issuedSourceHash = grant.issuedSourceHash;
+    issuedApprovedSourceHash = grant.issuedApprovedSourceHash;
   }
-  if (sessionRead)
-    facts.session =
-      typeof body?.did === "string" && typeof body?.handle === "string"
-        ? { did: body.did, handle: body.handle }
-        : null;
+  if (sessionRead) facts.session = sessionFacts(body);
   if (spacesListed)
     facts.noSpaces = Array.isArray(body?.spaces) && body.spaces.length === 0;
-  if (targetAccount && typeof body?.accessJwt === "string" && body.accessJwt)
-    issuedDestinationHash = tokenDigest(body.accessJwt);
+  const issuedDestinationHash =
+    targetAccount && typeof body?.accessJwt === "string"
+      ? tokenDigest(body.accessJwt)
+      : "";
   const { scheme, tokenHash } = credentials(read.authorization);
   return {
     facts,
