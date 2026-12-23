@@ -1,4 +1,5 @@
 import { fail } from "../accounts/input.mjs";
+import { htmlToPlainText, looksLikeHtml } from "./html-text.js";
 
 export async function createAdminMessage({ mail }) {
   const sendEmail = async (
@@ -20,10 +21,17 @@ export async function createAdminMessage({ mail }) {
       /[\r\n\0]/.test(subject)
     )
       fail("InvalidRequest", "Provide a bounded email subject");
+    // Like the stock PDS, HTML content is the HTML part with a text copy.
+    // Content without markup stays plain text, line breaks and all.
+    const html = looksLikeHtml(content);
+    const text = html ? htmlToPlainText(content) : content;
+    if (!text.trim())
+      fail("InvalidRequest", "Provide email content with readable text");
     const sent = await mail.sendAdmin({
       email: row.email,
       subject,
-      text: content,
+      text,
+      ...(html ? { html: content } : {}),
     });
     return { sent };
   };

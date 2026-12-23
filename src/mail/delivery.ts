@@ -41,7 +41,7 @@ function messageFor(
       purpose: entry.purpose,
       subject: payload.subject,
       text: payload.text,
-      html: "",
+      html: payload.html ?? "",
     };
   if (payload.kind === "proof")
     return createOtpMessage(
@@ -257,17 +257,19 @@ export function createMailFeature({
       email,
       subject,
       text,
+      html,
     }: {
       email: string;
       subject: string;
       text: string;
+      html?: string;
     }) {
       const now = currentTime();
       const entry: MailOutboxEntry = {
         id: randomUUID(),
         recipient: validateMailAddress(email),
         purpose: "admin",
-        payload: { kind: "admin", subject, text },
+        payload: { kind: "admin", subject, text, ...(html ? { html } : {}) },
         createdAt: now,
         expiresAt: now + CODE_LIFETIME_MS,
         attemptCount: 0,

@@ -34,7 +34,12 @@ function toEntry(row: StoredRow<"mail_outbox">): MailOutboxEntry {
   else if (row.message_kind === "proof" && row.proof_token)
     payload = { kind: "proof", token: row.proof_token };
   else if (row.message_kind === "admin" && row.subject && row.text)
-    payload = { kind: "admin", subject: row.subject, text: row.text };
+    payload = {
+      kind: "admin",
+      subject: row.subject,
+      text: row.text,
+      ...(row.html ? { html: row.html } : {}),
+    };
   else throw new Error("InvalidMailPayload");
   return {
     id: row.id,
@@ -224,7 +229,9 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
                 ? (entry.payload.text ?? null)
                 : null,
           html:
-            entry.payload.kind === "otp" ? (entry.payload.html ?? null) : null,
+            entry.payload.kind === "otp" || entry.payload.kind === "admin"
+              ? (entry.payload.html ?? null)
+              : null,
           from_name:
             entry.payload.kind === "otp"
               ? (entry.payload.fromName ?? null)
@@ -318,6 +325,8 @@ export function createMailOutbox(db: DatabaseExecutor): MailOutboxTransactor {
             code: null,
             subject: null,
             text: null,
+            html: null,
+            from_name: null,
             proof_token: null,
             last_error_code: null,
             ...released,

@@ -8,7 +8,7 @@ export type MailPayload =
       fromName?: string;
     }
   | { kind: "proof"; token: string }
-  | { kind: "admin"; subject: string; text: string };
+  | { kind: "admin"; subject: string; text: string; html?: string };
 export type OutboxState =
   "queued" | "sending" | "delivered" | "failed" | "expired";
 

@@ -93,13 +93,9 @@ export function createAccountSettingsSecurity({
     { email, token, emailAuthFactor },
     { exposeChallengeId = false } = {},
   ) => {
+    if (emailAuthFactor !== undefined)
+      throw fail(400, "InvalidRequest", "Email second factor is not supported");
     const row = await principal(actor);
-    if (emailAuthFactor === false)
-      throw fail(
-        400,
-        "InvalidRequest",
-        "Email authentication cannot be disabled for an email-based account",
-      );
     assertLegacyMainScope(actor);
     const allowTokenlessUnconfirmed = isEligibleTokenlessUnconfirmed(
       row,
