@@ -23,6 +23,7 @@ export const databaseDomains = {
     "mail-ownership",
     "shared-authentication",
     "src/features/account-takedown/set-takedown.test.mjs",
+    "src/features/account-deletion/schedule-deletion.test.mjs",
   ],
   protocol: [
     "oauth-stores",

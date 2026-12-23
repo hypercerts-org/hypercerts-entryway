@@ -22,6 +22,7 @@ import {
   renderAppPasswordForm,
 } from "#entryway-ssr/connected-apps";
 import { createDeletionActions } from "./features/account-deletion/actions.mjs";
+import { DELETION_DELAYS } from "./features/account-deletion/schedule-deletion.mjs";
 import { renderLifecyclePanel } from "#entryway-ssr/account-deletion";
 import { createMigrationActions } from "./features/pds-migration/actions.mjs";
 import { renderMigrationPanel } from "#entryway-ssr/pds-migration";
@@ -34,7 +35,8 @@ export function mountAccountUi(context) {
     renderRecentLogin,
     renderAccountError,
   });
-  const dependencies = { ...context, console };
+  const revokeApps = (did) => revokeAppAccess(context, did);
+  const dependencies = { ...context, console, revokeApps };
   mountAccountSettingsPage({
     ...dependencies,
     loadConnections: (req, did, view) =>
@@ -67,8 +69,13 @@ export function mountAccountUi(context) {
       renderHandleForm({ csrf, did: accountContext.did, handle: a.handle })
         .body,
     renderLifecycle: ({ csrf, a, accountContext }) =>
-      renderLifecyclePanel({ csrf, did: accountContext.did, status: a.status })
-        .body,
+      renderLifecyclePanel({
+        csrf,
+        did: accountContext.did,
+        status: a.status,
+        deleteAfter: a.deleteAfter,
+        delays: DELETION_DELAYS,
+      }).body,
     renderMigration: ({
       csrf,
       accountContext,
@@ -82,23 +89,17 @@ export function mountAccountUi(context) {
         recoveryRequired,
       }).body,
   });
-  console.mountActions(
-    createAccountSettingsActions({
-      ...dependencies,
-      revokeApps: (did) => revokeAppAccess(context, did),
-    }),
-    {
-      "backup-request": "&view=account#recovery",
-      "backup-confirm": "&view=account#recovery",
-      "backup-remove": "&view=account#recovery",
-      "email-request": "&view=account#identity",
-      "email-update": "&view=account#identity",
-      "email-confirm": "&view=account#identity",
-      "password-set": "&view=account#passwords",
-      "password-remove": "&view=account#passwords",
-      status: "&view=account#lifecycle",
-    },
-  );
+  console.mountActions(createAccountSettingsActions(dependencies), {
+    "backup-request": "&view=account#recovery",
+    "backup-confirm": "&view=account#recovery",
+    "backup-remove": "&view=account#recovery",
+    "email-request": "&view=account#identity",
+    "email-update": "&view=account#identity",
+    "email-confirm": "&view=account#identity",
+    "password-set": "&view=account#passwords",
+    "password-remove": "&view=account#passwords",
+    status: "&view=account#lifecycle",
+  });
   console.mountActions(createConnectedAppsActions(dependencies), {
     revoke: "&view=apps#applications",
     "grant-revoke": "&view=apps#applications",
@@ -113,6 +114,8 @@ export function mountAccountUi(context) {
   console.mountActions(createDeletionActions(dependencies), {
     delete: "&view=account#lifecycle",
     "delete-confirm": "&view=account#lifecycle",
+    "delete-later": "&view=account#lifecycle",
+    "delete-later-confirm": "&view=account#lifecycle",
   });
   console.mountActions(createMigrationActions(dependencies), {
     "migration-confirm": "&view=account#migration",

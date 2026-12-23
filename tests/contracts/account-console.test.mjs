@@ -32,6 +32,8 @@ const exemptActions = [
   "email-confirm",
   "delete",
   "delete-confirm",
+  "delete-later",
+  "delete-later-confirm",
   "handle",
 ];
 // Actions that ask a stale session to confirm.

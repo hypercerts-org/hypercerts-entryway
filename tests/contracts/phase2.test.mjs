@@ -728,6 +728,25 @@ integration(
   "standard deactivation, reactivation and challenge-confirmed deletion call stock PDS admin lifecycle",
   async () => {
     const a = await signup("lifecycle");
+    // Neither Entryway nor a PDS in front of it schedules a deletion for a
+    // token; the account stays active and no date is saved.
+    const deleteAfter = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    for (const origin of [config.issuer, a.pds.url]) {
+      const refused = await call(
+        "server.deactivateAccount",
+        { deleteAfter },
+        bearer(a),
+        { origin, status: 400 },
+      );
+      assert.equal(refused.error, "InvalidRequest");
+      if (origin === config.issuer)
+        assert.ok(refused.message.includes(new URL("/account", origin).href));
+    }
+    const stored = JSON.parse(
+      db.prepare("SELECT data FROM accounts WHERE did=?").get(a.did).data,
+    );
+    assert.equal(stored.status, "active");
+    assert.equal(stored.deleteAfter, undefined);
     await call("server.deactivateAccount", {}, bearer(a), {
       origin: a.pds.url,
     });

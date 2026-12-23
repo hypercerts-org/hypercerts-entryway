@@ -47,8 +47,14 @@ export function createStatusChange({
           subject: { $type: "com.atproto.admin.defs#repoRef", did },
           deactivated: { applied: status === "deactivated" },
         });
+        // Only reactivation cancels a scheduled deletion; deactivating again
+        // without a date keeps it. An active row never carries a date worth
+        // keeping, so deactivating it starts without one.
+        const keptDate =
+          row.status === "deactivated" ? row.deleteAfter : undefined;
         row.status = status;
-        row.deleteAfter = status === "deactivated" ? deleteAfter : undefined;
+        row.deleteAfter =
+          status === "deactivated" ? (deleteAfter ?? keptDate) : undefined;
         await db.transact(async () => {
           await save(row);
           await journal({ ...op, phase: "complete" });

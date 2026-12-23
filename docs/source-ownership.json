@@ -107,12 +107,27 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/features/account-deletion/actions.test.mjs",
+      "owner": "account-deletion",
+      "kind": "co-located contract test"
+    },
+    {
       "path": "src/features/account-deletion/delete-account.mjs",
       "owner": "account-deletion",
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
       "path": "src/features/account-deletion/delete-account.test.mjs",
+      "owner": "account-deletion",
+      "kind": "co-located contract test"
+    },
+    {
+      "path": "src/features/account-deletion/schedule-deletion.mjs",
+      "owner": "account-deletion",
+      "kind": "preserved/extracted MJS; checkJs remains false"
+    },
+    {
+      "path": "src/features/account-deletion/schedule-deletion.test.mjs",
       "owner": "account-deletion",
       "kind": "co-located contract test"
     },

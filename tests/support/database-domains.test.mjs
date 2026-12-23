@@ -23,6 +23,7 @@ test("database domains partition the complete database contract suite", () => {
         "src/features/email-login/routes.test.mjs",
         "src/features/account-settings/operation-recovery-routes.test.mjs",
         "src/features/account-takedown/set-takedown.test.mjs",
+        "src/features/account-deletion/schedule-deletion.test.mjs",
       ]);
   const shards = Object.keys(databaseDomains).flatMap(databaseFiles);
   assert.equal(new Set(shards).size, shards.length);
