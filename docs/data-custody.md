@@ -283,6 +283,7 @@ What a taken-down account can do at Entryway:
 | `createSession` with an app password | Refused like a wrong password |
 | `refreshSession` | 401 `AccountTakedown`, or `ExpiredToken` for a revoked family |
 | App passwords, handle change, email change, recovery by backup email, managed move, activation | Refused, 401 `AccountTakedown` |
+| Deletion by an operator | Allowed |
 | Requesting or confirming deletion | Refused. A scheduled deletion that has not started waits until the takedown is reversed. A deletion already confirmed, or one that has started, finishes. |
 | Password reset by email | Allowed, as on the PDS, so the user can still open the limited takendown session, for example to export the repository |
 | `requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount` | Allowed |
@@ -293,6 +294,34 @@ What a taken-down account can do at Entryway:
 | PLC key rotation after an import | Continues, so that signing a move away works |
 
 The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
+
+## Account deletion by an operator
+
+Call `com.atproto.admin.deleteAccount` **at Entryway**, with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). **Never call it on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
+
+Deletion cannot be undone and asks for no confirmation. A takedown can be undone. There is no button in the admin console, because a page would let every listed administrator delete accounts permanently.
+
+| Account | Answer |
+| --- | --- |
+| Active or deactivated, with or without a takedown or a scheduled deletion | 200 `{}` |
+| Already deleted (a repeat) | 200 `{}`, with no second call to the PDS and no second audit record |
+| Deleted directly on the PDS but still active here | 200 `{}`; this repairs the difference. A PDS with S3 blob storage answers an error for a missing account instead, so the answer is 503 `PdsDeletionPending`; approve recovery with `observe`, which finds the account gone and finishes the deletion. |
+| Unknown DID, or one that has departed (its old copy stays) | 404 `AccountNotFound` |
+| Unfinished move or incoming arrival | 409 `MigrationPending` |
+| Account not set up yet | 409 `AccountUnavailable` |
+| Unresolved departure hold | 409 `DepartureHeld` |
+| Another operation on the account is pending or running | 409 `OperationPending` |
+| The PDS failed or did not answer | 503 `PdsDeletionPending` |
+| The same call again before recovery | 409 `OperationRecoveryRequired` |
+| Missing or wrong credential, including a PDS admin password or a service token | 401 `AuthRequired` |
+| `did` missing or malformed | 400 `InvalidRequest` |
+
+A refusal changes nothing. An account with an unresolved departure hold is refused because the copy at Entryway may be the only complete one; no tool clears a hold yet, so such an account can only be taken down, or deleted by its owner. If a DID may already have moved away, first run `org.hypercerts.entryway.admin.reconcile` with that `did`: a verified departure then answers 404 and the old copy is kept.
+
+- **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. Backup and pending email addresses are released. The same holds when users delete their own account.
+- **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
+- **Recovery.** Deletion is the same operation as the user's own, so it uses the same recovery; see [Supported operator recovery](shared-operations.md#supported-operator-recovery). If the status answers `no-uncertain-attempt`, no request reached the PDS: repeat the call, or wait for the worker, which finishes any authorized deletion every 30 seconds.
+- **Audit record.** `security:events`, type `admin-delete`, with the DID, the operation ID and the time. It names no person, because the password is shared. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
 
 ## Migration and whole-PDS joining
 

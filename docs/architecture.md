@@ -78,7 +78,7 @@ Every application instance runs the same vertical features. Each feature owns it
 | `email-login` | Email proof, login flow, and browser-session ending |
 | `account-registration` | Reservation and provisioning, signup proof, invitations, and signup page |
 | `account-settings` | Email, backup, and password changes, status, and account summary |
-| `account-deletion` | Deletion proof and durable PDS deletion completion |
+| `account-deletion` | Deletion proof, operator deletion and durable PDS deletion completion |
 | `handle-change` | Hosted-handle validation, PLC publication, and PDS callback |
 | `account-recovery` | Backup proof, replacement email recovery, and setting an unconfirmed email with the main password |
 | `oauth-authorization` | Provider configuration, authorization and consent, and scope references |
