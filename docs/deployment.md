@@ -523,7 +523,7 @@ Keep `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=20` or higher: it is in seconds, `SHUT
 
 - **A node restarted in place (the same container) behind the shipped ingress fails no request while another node is ready.** It answers `/_readyz` with 503 `draining` as soon as its database probe returns (at most `DATABASE_PROBE_TIMEOUT_MS`) and keeps serving for `SHUTDOWN_WITHDRAWAL_MS`, so the ingress withdraws it before it closes. See [What clients see](#what-clients-see) for the other faults.
 - **Flows continue on another node.** Sign-in codes, pending authorizations, refresh tokens and browser sessions live in the database, so a flow started on one node continues on another or on its replacement.
-- **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`.
+- **Pending authorizations still expire.** An authorization expires five minutes after its last activity. An open email-code page renews it every 60 seconds while visible, up to the 15-minute sign-in limit; once it has expired the page offers "Start over", which returns the user to the client with `error=access_denied`. That return works for 24 hours after the request expired.
 - **A killed node can fail a request.** A node stopped by `SIGKILL` or a crash can fail the request it was serving.
 
 ## Upgrade several nodes
@@ -730,7 +730,7 @@ Run these checks once after the first deployment:
      ```
 
      Confirm `X-Forwarded-For` still reports your public address and never `198.51.100.7` or `198.51.100.8`.
-   - If the probe reports an edge or CGNAT address (such as `100.64.0.x` on Railway), the platform proxy sits outside Caddy's `private_ranges` and all clients share that proxy's per-IP request budgets until trusted:
+   - If the probe reports an edge or CGNAT address (such as `100.64.0.x` on Railway), the platform proxy sits outside Caddy's `private_ranges` and all clients share that proxy's per-IP request budgets (including the 50 sign-in starts per 5 minutes of each public app) until trusted:
      - **On Railway:** both proxy hops rotate across addresses (so a `/32` fails) and Railway publishes no proxy CIDR list. Set `TRUSTED_PROXIES=100.64.0.0/10` and `CLIENT_IP_HEADERS=X-Real-IP` on `ingress-probe` and repeat the preceding three probes across several requests:
 
        ```sh
