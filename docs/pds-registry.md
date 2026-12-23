@@ -443,8 +443,8 @@ Through the PDS, both always fail with `401 AuthRequired`. The PDS forwards your
 
 While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
 
-- **Backup email:** the user recovers through an existing backup email (`/recovery`).
-- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then signs in with `com.atproto.server.createSession` and confirms the address (`requestEmailConfirmation` and `confirmEmail`).
+- **Backup email:** the user recovers through an existing backup email at `/recover`.
+- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
 
 ### Invite codes
 
