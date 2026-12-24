@@ -24,6 +24,9 @@ function fixture({
   takenCreations = 0,
   // A stored random handle under an earlier domain.
   assignedHandle,
+  // How many creations fail because the handle's domain is no longer hosted,
+  // and how many because the handle is no longer valid.
+  unhostedCreations = 0,
   invalidCreations = 0,
   selectedPds = "placed",
   handleDomains = ["entryway.example.test"],
@@ -76,7 +79,12 @@ function fixture({
       },
       async create(input) {
         created.push({ ...input });
-        if (created.length <= invalidCreations)
+        if (created.length <= unhostedCreations)
+          throw Object.assign(
+            new Error("This service does not host that handle domain"),
+            { error: "UnsupportedDomain", status: 400 },
+          );
+        if (created.length <= unhostedCreations + invalidCreations)
           throw Object.assign(new Error("Invalid handle"), {
             error: "InvalidHandle",
             status: 400,
@@ -347,6 +355,10 @@ test("the availability check answers truthfully and generically", async () => {
         throw Object.assign(new Error("Invalid handle"), {
           error: "InvalidHandle",
         });
+      if (handle.endsWith(".unhosted.example.test"))
+        throw Object.assign(new Error("not hosted"), {
+          error: "UnsupportedDomain",
+        });
     },
   });
 
@@ -363,6 +375,15 @@ test("the availability check answers truthfully and generically", async () => {
   });
   const invalid = await f.check({ flow: "flow", handle: "ab" });
   assert.deepEqual(invalid.res.jsonBody, {
+    available: false,
+    reason: "invalid",
+  });
+  // A domain the operator removed after the page was drawn.
+  const unhosted = await f.check({
+    flow: "flow",
+    handle: "karma.unhosted.example.test",
+  });
+  assert.deepEqual(unhosted.res.jsonBody, {
     available: false,
     reason: "invalid",
   });
@@ -710,6 +731,28 @@ test("the availability check uses the domain its page displayed and refuses a re
 });
 
 test("a random handle under a removed domain is replaced and shown before anything is created under it", async () => {
+  const stale = "abcdefghijkl.removed.example.test";
+  const f = fixture({
+    handleMode: "random",
+    assignedHandle: stale,
+    unhostedCreations: 1,
+  });
+
+  await f.submit();
+
+  assert.deepEqual(
+    f.created.map(({ handle }) => handle),
+    [stale],
+  );
+  assert.deepEqual(f.authenticatedCalls, []);
+  assert.deepEqual(
+    f.pages.map(({ status }) => status),
+    [400],
+  );
+  assert.match(f.storedHandle, ASSIGNED);
+});
+
+test("a random handle the service now calls invalid is replaced and shown before anything is created under it", async () => {
   const stale = "abcdefghijkl.removed.example.test";
   const f = fixture({
     handleMode: "random",

@@ -408,7 +408,15 @@ export function isDpopNonceChallenge(response) {
 
 export function isRevokedOAuthRefusal(response) {
   if (isDpopNonceChallenge(response)) return false;
-  return response?.status === 401 && errorName(response) === "InvalidToken";
+  const wwwAuthenticate = response?.headers?.get?.("www-authenticate") ?? "";
+  // Entryway answers a revoked DPoP token as a stock PDS does: the OAuth name
+  // and a DPoP challenge naming the same error.
+  return (
+    response?.status === 401 &&
+    errorName(response) === "invalid_token" &&
+    /^DPoP\b/.test(wwwAuthenticate) &&
+    /\berror="invalid_token"/.test(wwwAuthenticate)
+  );
 }
 
 export function isDepartedDeletionRefusal(status, name) {

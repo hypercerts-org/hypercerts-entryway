@@ -4,6 +4,7 @@ import {
   asSession,
   bearer,
   createProtocolWorld,
+  otpIn,
   password,
   tokenIn,
 } from "../support/protocol-world.mjs";
@@ -628,4 +629,115 @@ test("each route the PDS forwards to refuses what the stock PDS refuses", async 
       status: 401,
       error: "AuthRequired",
     });
+});
+
+test("app password refusals keep the stock names", async () => {
+  const { succeeds, refused, signUp, signIn } = world;
+  const main = await signIn(await signUp("app-names"));
+  const create = (name) =>
+    refused("com.atproto.server.createAppPassword", {
+      ...asSession(main),
+      body: { name },
+    });
+
+  await succeeds("com.atproto.server.createAppPassword", {
+    ...asSession(main),
+    body: { name: "app-0" },
+  });
+  assert.deepEqual(await create("app-0"), {
+    status: 400,
+    error: "AppPasswordAlreadyExists",
+  });
+
+  for (let index = 1; index < 50; index += 1)
+    await succeeds("com.atproto.server.createAppPassword", {
+      ...asSession(main),
+      body: { name: `app-${index}` },
+    });
+  assert.deepEqual(await create("app-over-the-limit"), {
+    status: 400,
+    error: "AppPasswordLimit",
+  });
+});
+
+test("a second-factor token at sign-in is refused by name", async () => {
+  const { refused, signUp } = world;
+  const account = await signUp("factor-name");
+  assert.deepEqual(
+    await refused("com.atproto.server.createSession", {
+      body: {
+        identifier: account.email,
+        password,
+        authFactorToken: "123456",
+      },
+    }),
+    { status: 400, error: "AuthFactorTokenUnsupported" },
+  );
+});
+
+test("a PDS refusal of a PLC operation reaches the caller with its name", async () => {
+  const { refused, signUp, signIn, stock } = world;
+  const main = await signIn(await signUp("kem-name"));
+  stock.failNext("com.atproto.identity.submitPlcOperation", {
+    status: 400,
+    body: { error: "IncorrectKemKey", message: "Incorrect KEM key" },
+  });
+  assert.deepEqual(
+    await refused("com.atproto.identity.submitPlcOperation", {
+      ...asSession(main),
+      body: { operation: {} },
+    }),
+    { status: 400, error: "IncorrectKemKey" },
+  );
+});
+
+test("a handle on a domain this service does not host is UnsupportedDomain", async () => {
+  const { refused, succeeds, mailAfter } = world;
+  const email = "unhosted@example.com";
+  const since = world.mails.length;
+  await succeeds("org.hypercerts.entryway.signup.requestCode", {
+    body: { email },
+  });
+  assert.deepEqual(
+    await refused("com.atproto.server.createAccount", {
+      body: {
+        email,
+        handle: "unhosted.elsewhere.test",
+        password,
+        verificationCode: otpIn(await mailAfter(since, email)),
+      },
+    }),
+    { status: 400, error: "UnsupportedDomain" },
+  );
+});
+
+test("request body failures use stock names and never echo the body", async () => {
+  const { request } = world;
+  const post = (body, contentType = "application/json") =>
+    request("/xrpc/com.atproto.server.createSession", {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body,
+    });
+  const answer = async (response) => ({
+    status: response.status,
+    error: JSON.parse(response.text).error,
+  });
+
+  const marker = "secret-marker-7f3a";
+  const malformed = await post(`{"identifier": "${marker}", oops`);
+  assert.deepEqual(await answer(malformed), {
+    status: 400,
+    error: "InvalidRequest",
+  });
+  assert.ok(!malformed.text.includes(marker), malformed.text);
+
+  assert.deepEqual(
+    await answer(await post(JSON.stringify({ pad: "x".repeat(70_000) }))),
+    { status: 413, error: "PayloadTooLarge" },
+  );
+  assert.deepEqual(
+    await answer(await post("{}", "application/json; charset=iso-8859-1")),
+    { status: 415, error: "UnsupportedMediaType" },
+  );
 });

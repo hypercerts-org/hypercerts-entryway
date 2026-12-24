@@ -18,6 +18,7 @@ import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
 import { createAccountMigration } from "./features/pds-migration/move-between-pds.mjs";
 import { requestFailureEvent } from "./logging/request-event.js";
+import { bodyParserFailure } from "./http/body-parser-failure.js";
 import {
   instanceStatus,
   operatorStatusAuthorized,
@@ -548,7 +549,8 @@ export async function createApp({
     res.status(404).json({ error: "NotFound", message: "Unknown endpoint" }),
   );
   // eslint-disable-next-line no-unused-vars -- Express requires four-argument error middleware.
-  app.use((error, req, res, _next) => {
+  app.use((thrown, req, res, _next) => {
+    const error = bodyParserFailure(thrown);
     // Avoid logging requests, credentials, codes, email addresses, or token bodies.
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);

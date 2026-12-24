@@ -1415,6 +1415,19 @@ test("the bootstrap app has no drain routes, and its show carries no drain", asy
   assert.deepEqual(await f.db.read("pds_host_drain_items"), []);
 });
 
+test("an oversized registry request is PayloadTooLarge in the bootstrap and the serving app", async (t) => {
+  const f = await servingApp(t);
+  const serving = await f.activate();
+  const admin = f.basic(f.config.adminPassword);
+  for (const server of [f.bootstrap, serving]) {
+    const refused = await post(server, drainPath(), admin, {
+      pad: "x".repeat(70_000),
+    });
+    assert.equal(refused.status, 413);
+    assert.equal(json(refused).error, "PayloadTooLarge");
+  }
+});
+
 test("lifecycle drain stops new placements and starts no run", async (t) => {
   const f = await servingApp(t);
   const admin = f.basic(f.config.adminPassword);
