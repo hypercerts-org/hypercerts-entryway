@@ -15,13 +15,22 @@ const json = (body, status = 200) =>
 /** `documents` maps a DID to the PDS origin that its document names, and
  * `namedBy` maps a PDS origin to the authorization server that the PDS names.
  * `pages` maps an authorization server to the origin of its sign-in page, when
- * that is another one. `beforeToken` runs before each token is issued. */
+ * that is another one. `beforeToken` runs before each token is issued.
+ * `requested` lists the origins of all requests. */
 export function createSignInNetwork({ plcUrl }) {
   const documents = new Map();
   const namedBy = new Map();
   const pages = new Map();
   const revoked = [];
-  const network = { documents, namedBy, pages, revoked, beforeToken: null };
+  const requested = [];
+  const network = {
+    documents,
+    namedBy,
+    pages,
+    revoked,
+    requested,
+    beforeToken: null,
+  };
   // By `request_uri`: what was asked at an authorization server.
   const requests = new Map();
 
@@ -43,6 +52,7 @@ export function createSignInNetwork({ plcUrl }) {
   });
   const answer = async (request) => {
     const url = new URL(request.url);
+    requested.push(url.origin);
     if (url.origin === new URL(plcUrl).origin) {
       const did = decodeURIComponent(url.pathname.slice(1));
       return new Response(
