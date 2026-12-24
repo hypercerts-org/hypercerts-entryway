@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Request, Response } from "express";
 import { HandleResolver } from "@atproto/identity";
 import {
+  AtprotoHandleResolverNode,
   NodeOAuthClient,
   requestLocalLock,
   type NodeSavedSession,
@@ -159,7 +160,9 @@ function setHttpCookie(
 
 /** The stored token sets as one sign-in sees them. The client keeps one for each
  * DID, so another sign-in as the DID can replace this one's at any time. From the
- * moment it has its own, this sign-in reads and deletes no other. */
+ * moment it has its own, this sign-in reads no other. It can delete one that is
+ * stored between the two steps of `del`: that sign-in keeps its own as well, and
+ * only the next one does not revoke it. */
 function signInTokenStore(stored: AdminOAuthKvStore<NodeSavedSession>) {
   let own: NodeSavedSession | undefined;
   return {
@@ -200,6 +203,21 @@ export function createAdminOAuthAdapter(options: {
     token_endpoint_auth_method: "none" as const,
     dpop_bound_access_tokens: true,
   };
+  // One for all clients, because each has its own connections.
+  const clientHandleResolver = handleResolver
+    ? {
+        resolve: async (handle: string) => {
+          const resolved = await handleResolver.resolve(handle);
+          if (
+            resolved &&
+            (resolved.startsWith("did:plc:") || resolved.startsWith("did:web:"))
+          ) {
+            return resolved as `did:plc:${string}` | `did:web:${string}`;
+          }
+          return null;
+        },
+      }
+    : new AtprotoHandleResolverNode(fetchImpl ? { fetch: fetchImpl } : {});
   const storedTokens = adminStore.oauthSessionStore<NodeSavedSession>();
   const clientWith = (sessionStore: AdminOAuthKvStore<NodeSavedSession>) =>
     new NodeOAuthClient({
@@ -210,23 +228,7 @@ export function createAdminOAuthAdapter(options: {
       ...(config.plcUrl ? { plcDirectoryUrl: config.plcUrl } : {}),
       allowHttp: isHttp,
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
-      ...(handleResolver
-        ? {
-            handleResolver: {
-              resolve: async (handle: string) => {
-                const resolved = await handleResolver.resolve(handle);
-                if (
-                  resolved &&
-                  (resolved.startsWith("did:plc:") ||
-                    resolved.startsWith("did:web:"))
-                ) {
-                  return resolved as `did:plc:${string}` | `did:web:${string}`;
-                }
-                return null;
-              },
-            },
-          }
-        : {}),
+      handleResolver: clientHandleResolver,
     });
   const client = clientWith(storedTokens);
   return {
@@ -387,16 +389,22 @@ export function createAdminAuth(options: {
       }
       const { digest: parsedDigest, handle: claimedHandle } =
         parseCallbackState(result.state);
+      // Without a request to the server, which may be one that is refused. Tokens
+      // that cannot be deleted now expire in the store.
+      const discardTokens = () =>
+        result.session.discard().catch(() => undefined);
       if (
         !expectedFlowId ||
         !parsedDigest ||
         !equalSecret(digestFlowId(expectedFlowId), parsedDigest)
-      )
+      ) {
+        await discardTokens();
         throw new HttpError(
           400,
           "InvalidOAuthState",
           "Sign-in state expired or did not match this browser. Try signing in again.",
         );
+      }
       const { did, issuer, pdsUrl } = result.session;
       let session: AdminSession;
       try {
@@ -409,9 +417,7 @@ export function createAdminAuth(options: {
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         if (reason === "AdminSignInElsewhere") {
-          // The refused server gets no request. Tokens that cannot be deleted
-          // now expire in the store.
-          await result.session.discard().catch(() => undefined);
+          await discardTokens();
           throw signInElsewhere();
         }
         await signOutUnauthorizedSession(result.session);
