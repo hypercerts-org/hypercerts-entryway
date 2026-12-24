@@ -2415,8 +2415,10 @@ export async function createAccountMigration({
   };
   /** Refuses an account whose blobs a move cannot copy: too many, or one that
    * the source lists and does not hand out. The move itself would find that
-   * only after it has deactivated the account, and could not go on. */
-  const assertMovableBlobs = async (row) => {
+   * only after it has deactivated the account, and could not go on. With
+   * `isCounted` the refusal says how many blobs there are, for a person who then
+   * looks for them; without it the first one ends the check. */
+  const assertMovableBlobs = async (row, { isCounted }) => {
     const { source, expectedBlobs } = await assertBlobCount(row);
     if (expectedBlobs === 0) return;
     const { did } = row;
@@ -2424,20 +2426,26 @@ export async function createAccountMigration({
     let listed = 0;
     let takenDown = 0;
     let missing = 0;
+    const isDecided = () => !isCounted && takenDown + missing > 0;
+    const pinned = await contentTakedown.target(source).catch(() => {
+      throw uncheckedAccount();
+    });
     const inspect = async () => {
       for await (const cid of cids) {
+        if (isDecided()) return;
         listed += 1;
         if (listed > maxBlobs) throw uncheckedAccount();
-        const status = await contentTakedown.read(source, { did, cid });
+        const status = await contentTakedown.read(pinned, { did, cid });
         if (status === null) missing += 1;
         else if (status.takedown.applied) takenDown += 1;
+        if (isDecided()) return;
       }
     };
     // The first that fails ends the list for the others.
     const inspected = await Promise.allSettled(
       Array.from({ length: BLOB_STATUS_READS }, inspect),
     );
-    if (inspected.some(({ status }) => status === "rejected"))
+    if (!isDecided() && inspected.some(({ status }) => status === "rejected"))
       throw uncheckedAccount();
     if (takenDown + missing > 0)
       throw error(
@@ -2703,7 +2711,8 @@ export async function createAccountMigration({
       const request = { did, sourcePdsId, targetPdsId, transferId };
       const early = await planMove(request, drainRefusal);
       if (early.complete) return drainResult(early.complete);
-      if (early.admit) await assertMovableBlobs(early.admit);
+      if (early.admit)
+        await assertMovableBlobs(early.admit, { isCounted: false });
       return drainResult(
         await performMove(request, drainRefusal, async () => {
           // The run must still admit this move.
@@ -2767,7 +2776,7 @@ export async function createAccountMigration({
       if (early.admit) {
         await assertEligibleTarget(targetPdsId);
         await assertMovableIdentity(did);
-        await assertMovableBlobs(early.admit);
+        await assertMovableBlobs(early.admit, { isCounted: true });
       }
       try {
         return moveView(

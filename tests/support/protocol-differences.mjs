@@ -149,6 +149,7 @@ export const differentErrors = refusalTable({
       "space.getRecord",
       "space.listBlobs",
       "space.listRecords",
+      "space.listRepoOps",
     ].map((name) => [
       `com.atproto.${name}`,
       { "AuthRequired 401": publicRead },

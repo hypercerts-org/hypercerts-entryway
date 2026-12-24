@@ -478,6 +478,25 @@ test("refused grants count as refused keys, and are not verified over the limit"
   assert.equal(lines.length, 60);
 });
 
+test("a request that the limit of the PDS stops does not use up its Invocation", async (t) => {
+  const { holder } = await newGrant();
+  const query = { did: one.did };
+  const authorization = await holder.authorize({
+    command: commandOf(INFO),
+    input: query,
+  });
+  const send = () => world.call(INFO, { query, authorization });
+  for (let sent = 0; sent < 600; sent += 50)
+    await Promise.all(
+      Array.from({ length: 50 }, () => ask(holder, UPDATE, { body: {} })),
+    );
+  t.after(forgetRequests);
+  assert.equal((await send()).status, 429);
+  await forgetRequests();
+  assert.deepEqual(outcomeOf(await send()), DONE);
+  assert.deepEqual(outcomeOf(await send()), REFUSED);
+});
+
 test("a refusal says one thing to the caller, and to the log nothing of the token", async (t) => {
   const written = [];
   for (const level of ["log", "info", "warn", "error"])

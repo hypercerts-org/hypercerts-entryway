@@ -144,8 +144,6 @@ When another server is named for an account that only Entryway may sign in, the 
 
 If none of them applies, ask whoever runs the PDS why it names another server.
 
-The code `AdminSignInReplaced` means that two sign-ins to the same account ran at the same time. Try again. If it was not you both times, ask whoever runs the account's PDS.
-
 Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
 
 A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of a DID at once, take away every role it has: remove it as an administrator and from every operator group. An administrator who is also a PDS operator and is only removed as an administrator stays signed in as an operator. Giving a role again does not bring ended sessions back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
@@ -173,7 +171,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 | Preset | Commands | Methods now | Later releases add |
 | --- | --- | --- | --- |
-| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` for accounts, records and blobs, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and the fourteen methods under [Read repositories](#read-repositories) | None known yet |
+| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` for accounts, records and blobs, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and the fifteen methods under [Read repositories](#read-repositories) | None known yet |
 | `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown of accounts, records and blobs, and deactivation of accounts), `com.atproto.admin.getSubjectStatus` | None known yet |
 | `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions` | None known yet |
 | `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode` and `createInviteCodes`, whose codes are bound to the key's PDS, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites` | None known yet |
@@ -194,7 +192,14 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
 | `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. Or the account has a role in the console and the key may not make this change to it, which the message says. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
-| `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected. [Reading repositories](#read-repositories) has a limit of its own |
+| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+
+**Limits.** They count all keys of one PDS together, whoever made them, and each process counts for itself. One request too many gets `429 RateLimitExceeded` with `Retry-After`, and nothing is changed:
+
+- **600 requests a minute** for one PDS, with any method that takes a key.
+- **20 requests at the same time** that call the PDS: account details, the status of a record or a blob, takedowns, deactivation, handle changes and deletion. A request keeps its place until the PDS has answered, also when the client has gone.
+
+[Reading repositories](#read-repositories) has limits of its own as well. `ADMIN_PASSWORD` is not limited, apart from those of the repository reads.
 
 **Read accounts.** `getAccountInfo`, `getAccountInfos` (up to 100 `dids`) and `searchAccounts` answer from Entryway's data and from the PDS of each account:
 
@@ -222,7 +227,7 @@ What a key changes counts as a change by an operator: it leaves the person's bro
 Entryway passes these reads on to the PDS of the account, with `ADMIN_PASSWORD` for every PDS or with a key that allows `read` for its own. They work for every account that is on a PDS, also one that is taken down or deactivated:
 
 - **`com.atproto.sync`**, with the account in `did`: `getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, and the deprecated `getCheckout` and `getHead`.
-- **`com.atproto.space`**, with the account in `repo`: `getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs` and `listRecords`.
+- **`com.atproto.space`**, with the account in `repo`: `getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` and `listRepoOps`.
 
 ```sh
 curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -o repo.car \
@@ -245,7 +250,7 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 | `400 RepoNotFound` | The account does not exist, is deleted, has departed or is not set up yet; a key learns this of its own PDS only. Or the PDS has no such repository, for a Space also when the account wrote nothing in it |
 | `400` with another name of the method's lexicon, such as `BlobNotFound` | The PDS answered with that name |
 | `400 InvalidRequest` | A parameter is missing, repeated or not valid, or the PDS refused the request without a name of the lexicon, for example because it does not have the content |
-| `429 RateLimitExceeded` | Too many reads at Entryway in a minute or open at the same time, or the PDS answered `429`. `Retry-After`, when it is there, says when to try again; the time that a PDS names is passed on, up to one hour |
+| `429 RateLimitExceeded` | Too many reads at Entryway in a minute or open at the same time, or [too many requests](#delegated-admin-keys) with the keys of the PDS, or the PDS answered `429`. `Retry-After`, when it is there, says when to try again; the time that a PDS names is passed on, up to one hour |
 | `409 AccountUnavailable` | Entryway cannot use its saved connection to the PDS of the account |
 | `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on, such as a redirect, compressed content, or one that does not say where it ends, so that a broken connection would look like the end |
 | `503 UpstreamUnavailable` | The PDS cannot be reached or failed |

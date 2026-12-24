@@ -56,6 +56,9 @@ export function createGrantAuthentication({
   return async (
     container: string,
     request: { command: string; input: unknown },
+    /** Called with the live grant before anything is stored for the request.
+     * Throws to stop it, and the Invocation can then be sent again. */
+    admit: (key: AdminKey) => Promise<void>,
   ): Promise<GrantOutcome> => {
     if (rootDid === undefined)
       return { refused: { code: "ucan_unconfigured" } };
@@ -73,14 +76,16 @@ export function createGrantAuthentication({
       const exceeded = EXCEEDED[reason];
       const key =
         exceeded && rootCid ? await adminKeys.readGrant(rootCid) : null;
-      return key && exceeded
-        ? { key, exceeded }
-        : { refused: { code: reason, ...(rootCid ? { rootCid } : {}) } };
+      if (!key || !exceeded)
+        return { refused: { code: reason, ...(rootCid ? { rootCid } : {}) } };
+      await admit(key);
+      return { key, exceeded };
     }
     const { rootCid, invocationCid } = verified;
     const key = await adminKeys.readGrant(rootCid);
     if (!key || !isGrantOf(key, verified))
       return { refused: { code: "ucan_grant", rootCid } };
+    await admit(key);
     // Before anything is done for the request, so a failure uses it up as well.
     if (!(await recordOnce(invocationCid, INVOCATION_REPLAY_MS)))
       return { refused: { code: "ucan_replay", rootCid } };

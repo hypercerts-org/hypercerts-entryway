@@ -2,9 +2,9 @@
 "hypercerts-entryway": minor
 ---
 
-PDS operators can now manage the accounts on their PDSes, also where another note says that an operator can only read. On an account's page, or with the matching methods under `org.hypercerts.entryway.admin.*`, an operator can take the account down, deactivate or reactivate it, end its sessions, change its email, send it mail, delete it and authorize the recovery of an uncertain request to one of their PDSes. An operator who holds both PDSes can also move an account between them. Setting a password works through `updateAccountPassword` only; the console has no form for it. On the **Invites** page, or with the three invite methods, an operator creates, lists and disables codes for their PDSes.
+PDS operators can now manage the accounts on their PDSes. On an account's page, or with the matching methods under `org.hypercerts.entryway.admin.*`, an operator can take the account down, deactivate or reactivate it, end its sessions, change its email, send it mail, delete it and authorize the recovery of an uncertain request to one of their PDSes. An operator who holds both PDSes can also move an account between them. Setting a password works through `updateAccountPassword` only; the console has no form for it. On the **Invites** page, or with the three invite methods, an operator creates, lists and disables codes for their PDSes.
 
-**Every member of an operator group that has a PDS gets these rights with the upgrade.** Check the members and the PDSes of your groups on **Operator Groups** first. As at any PDS, someone who can set an account's email or password can sign in as that account. Each change stores an audit record with the operator's DID and the role `pds-operator`.
+As at any PDS, someone who can set an account's email or password can sign in as that account. Each change stores an audit record with the operator's DID and the role `pds-operator`.
 
 **An operator cannot take over or delete an account that has a role in the console.** Setting the email or the password of a fleet administrator or a PDS operator, and deleting the account, answers `403` to an operator, also for the operator's own account. A member of an operator group counts as well, also while the group has no PDS. A fleet administrator can still do it. An operator can still take such an account down or deactivate it; a fleet administrator can reverse that. Keep one administrator whose account is on no PDS of an operator, or `ADMIN_PASSWORD`.
 
@@ -21,4 +21,4 @@ What needs a fleet administrator, and why, is in [Roles](https://github.com/hype
 
 The sign-up form again shows the invite code that a failed sign-up left behind as fixed when the code is valid for any PDS, because a different code is refused then. A code for one PDS can still be replaced.
 
-Nodes can be upgraded one at a time. While a node of the previous release still serves, it refuses an operator's changes, and it can finish an operator's move and then also end the person's browser sign-in. Let operators move accounts once every node is upgraded.
+This release is a coordinated cutover, because operator groups add tables that a node of the previous release refuses. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).

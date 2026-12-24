@@ -2,7 +2,7 @@
 "hypercerts-entryway": minor
 ---
 
-Administrators can create, list and disable invite codes on the new **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. Until now a code could only be created, one at a time, with `com.atproto.server.createInviteCode`. That method is unchanged.
+Administrators can create, list and disable invite codes on the new **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. Until now a code could only be created, one at a time, with `com.atproto.server.createInviteCode`. With `ADMIN_PASSWORD` that method works as before, but it refuses an account whose invites an administrator has disabled.
 
 A code can be bound to one PDS. A sign-up with a bound code is placed on that PDS, ahead of the default placement, and the code is refused for every other PDS. It does not make a PDS accept accounts: while the PDS is disabled, draining or unhealthy, the sign-up is refused. An account that arrives from another server keeps the destination it was prepared for, and a code bound to another PDS is refused.
 

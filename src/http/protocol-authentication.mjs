@@ -25,6 +25,7 @@ import {
   isGatewayMethod,
 } from "./admin-gateway-commands.js";
 import { createGrantAuthentication } from "./admin-grants.js";
+import { createGatewayLimits } from "./gateway-limits.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
 const directoryUnavailable = () =>
@@ -141,7 +142,7 @@ const REFUSED_KEY_WINDOW_MS = 15 * 60_000;
  * from it is refused before it is looked up. Any other credential passes. The
  * limiter of the library counts a request while it is open, so parallel
  * requests with a good key would reach the limit. */
-function createRefusedKeyLimit() {
+function createRefusedKeyLimit(gatewayLimits) {
   const refusals = new MemoryStore();
   refusals.init({ windowMs: REFUSED_KEY_WINDOW_MS });
   const limit = async (req, res, next) => {
@@ -158,7 +159,11 @@ function createRefusedKeyLimit() {
       ),
     );
   };
-  limit.resetKey = (address) => refusals.resetKey(address);
+  // Like a limiter of the library. It forgets an address, or a PDS.
+  limit.resetKey = async (key) => {
+    await refusals.resetKey(key);
+    await gatewayLimits.resetHost(key);
+  };
   return { limit, count: (address) => refusals.increment(address) };
 }
 
@@ -485,7 +490,8 @@ export async function createProtocolRouting({
     triggerOpportunisticDeparture(account, method);
     return account;
   };
-  const refusedKeys = createRefusedKeyLimit();
+  const gatewayLimits = createGatewayLimits();
+  const refusedKeys = createRefusedKeyLimit(gatewayLimits);
   const mountXrpc = (nsid, verb, fn) => {
     const limits = isGatewayMethod(nsid) ? [refusedKeys.limit] : [];
     app[verb](`/xrpc/${nsid}`, ...limits, async (req, res, next) => {
@@ -599,23 +605,32 @@ export async function createProtocolRouting({
   /** The valid key that was supplied, and by what the request exceeds it, or
    * null. */
   const authenticateKey = async (req, supplied, nsid) => {
+    // Every request with a delegated credential passes here, before anything
+    // that it asks for.
+    const admit = async (key) => {
+      req.adminKey = key;
+      await gatewayLimits.countRequest(key.hostId, req.res);
+    };
     if (supplied.container === undefined) {
       const key = await adminKeys.authenticate(
         supplied.id,
         adminKeyDigest(supplied),
       );
-      return (
-        key && {
-          key,
-          exceeded: covers(key.capabilities, commandOf(nsid)) ? null : "method",
-        }
-      );
+      if (!key) return null;
+      await admit(key);
+      return {
+        key,
+        exceeded: covers(key.capabilities, commandOf(nsid)) ? null : "method",
+      };
     }
-    const outcome = await authenticateGrant(supplied.container, {
-      command: commandOf(nsid),
-      input: signedInput(req),
-    });
+    const outcome = await authenticateGrant(
+      supplied.container,
+      { command: commandOf(nsid), input: signedInput(req) },
+      admit,
+    );
     if (!outcome.refused) return outcome;
+    // One that was used before was admitted, and is refused as any other.
+    req.adminKey = undefined;
     const { operationId } = req.res.locals;
     console.info(
       JSON.stringify({
@@ -638,7 +653,6 @@ export async function createProtocolRouting({
       return null;
     }
     const { key, exceeded } = authenticated;
-    req.adminKey = key;
     const assertCovers = () => {
       if (exceeded)
         throw new HttpError(
@@ -699,6 +713,8 @@ export async function createProtocolRouting({
       /** Refuses a key for an account elsewhere, and for one that does not
        * exist, before anything is said about it. */
       assertHost,
+      whileCallingPds: (work) =>
+        gatewayLimits.whileCallingPds(key.hostId, req.res, work),
     };
   };
   /** Who calls a stock administrator method that a delegated key may reach: the
@@ -717,6 +733,7 @@ export async function createProtocolRouting({
       authority: { actor: principal.admin },
       actorFor: (did) => ({ ...principal, did }),
       assertHost() {},
+      whileCallingPds: (work) => work(),
     };
   };
   /** The same keys and the same limit for a method that the admin feature

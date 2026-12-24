@@ -390,6 +390,14 @@ test("the repository reads pass on what the PDS sends, which its lexicon describ
       { ...inSpace, excludeValues: true },
       { records: [{ ...record, cid }] },
     ],
+    "space.listRepoOps": [
+      { ...inSpace, since: rev, limit: 1 },
+      {
+        ops: [{ rev, ...record, cid, prev: null, value: {} }],
+        cursor: `${rev}/0`,
+        ...commit({ $bytes: "AP+ACg0" }),
+      },
+    ],
   };
   const { answer } = world.stock;
   t.after(() => {
@@ -401,7 +409,10 @@ test("the repository reads pass on what the PDS sends, which its lexicon describ
     const nsid = `com.atproto.${name}`;
     protocol.assertValidXrpcParams(nsid, query);
     // The lexicon describes bytes, and JSON has a text for them.
-    protocol.assertValidXrpcOutput(nsid, body.commit ? commit(bytes) : body);
+    protocol.assertValidXrpcOutput(
+      nsid,
+      body.commit ? { ...body, ...commit(bytes) } : body,
+    );
     world.stock.answer = async () => ({ body, type });
     const { status, headers, text } = await world.request(
       `/xrpc/${nsid}?${new URLSearchParams(query)}`,

@@ -15,13 +15,22 @@ const json = (body, status = 200) =>
 /** `documents` maps a DID to the PDS origin that its document names, and
  * `namedBy` maps a PDS origin to the authorization server that the PDS names.
  * `pages` maps an authorization server to the origin of its sign-in page, when
- * that is another one. `beforeToken` runs before each token is issued. */
+ * that is another one. `beforeToken` runs before each token is issued.
+ * `requested` lists the origins of all requests. */
 export function createSignInNetwork({ plcUrl }) {
   const documents = new Map();
   const namedBy = new Map();
   const pages = new Map();
   const revoked = [];
-  const network = { documents, namedBy, pages, revoked, beforeToken: null };
+  const requested = [];
+  const network = {
+    documents,
+    namedBy,
+    pages,
+    revoked,
+    requested,
+    beforeToken: null,
+  };
   // By `request_uri`: what was asked at an authorization server.
   const requests = new Map();
 
@@ -43,6 +52,7 @@ export function createSignInNetwork({ plcUrl }) {
   });
   const answer = async (request) => {
     const url = new URL(request.url);
+    requested.push(url.origin);
     if (url.origin === new URL(plcUrl).origin) {
       const did = decodeURIComponent(url.pathname.slice(1));
       return new Response(
@@ -101,7 +111,8 @@ export function createSignInNetwork({ plcUrl }) {
 
 /** Signs the DID in to the console, from the form to the callback. The code is
  * the DID itself, so the server at which the sign-in ends answers for it. With
- * a `handle`, that is typed into the form instead, and leads to the DID.
+ * a `handle`, that is typed into the form instead, and leads to the DID. With
+ * `sameBrowser` false, the callback comes without the cookies of the form.
  * Answers with what the callback answered and the cookies that were left. */
 export async function signInToConsole({
   network,
@@ -109,6 +120,7 @@ export async function signInToConsole({
   adminStore,
   did,
   handle,
+  sameBrowser = true,
 }) {
   const auth = createAdminAuth({
     config,
@@ -124,6 +136,7 @@ export async function signInToConsole({
     clearCookie: (name) => cookies.delete(name),
   };
   const { redirectUrl } = await auth.beginLogin(handle ?? did, res);
+  if (!sameBrowser) cookies.clear();
   const { issuer, state } = network.requestOf(redirectUrl);
   const query = new URLSearchParams({ code: did, state, iss: issuer });
   const outcome = await auth.completeCallback(

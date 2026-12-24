@@ -106,11 +106,13 @@ export function mountAccountTakedownXrpc({
     if (deactivated !== undefined)
       throw invalid("Only an account can be deactivated");
     assertTakedown(takedown);
-    return contentTakedown.set(owned, {
-      applied: takedown.applied,
-      ref: takedown.ref,
-      ...caller.authority,
-    });
+    return caller.whileCallingPds(() =>
+      contentTakedown.set(owned, {
+        applied: takedown.applied,
+        ref: takedown.ref,
+        ...caller.authority,
+      }),
+    );
   };
   route("post", "admin.updateSubjectStatus", async (req) => {
     const caller = await adminCaller(
@@ -122,30 +124,34 @@ export function mountAccountTakedownXrpc({
     const { subject, takedown, deactivated } = parseAccountStatusUpdate(
       req.body,
     );
-    const answer = { subject };
-    if (takedown !== undefined)
-      answer.takedown = await applySubjectTakedown(
-        accountTakedown,
-        caller.authority,
-        subject.did,
-        takedown,
-        deactivated !== undefined,
-      );
-    if (deactivated !== undefined)
-      await applySubjectDeactivation(
-        security,
-        caller.actorFor(subject.did),
-        subject.did,
-        deactivated,
-        Boolean(answer.takedown),
-      );
-    return answer;
+    return caller.whileCallingPds(async () => {
+      const answer = { subject };
+      if (takedown !== undefined)
+        answer.takedown = await applySubjectTakedown(
+          accountTakedown,
+          caller.authority,
+          subject.did,
+          takedown,
+          deactivated !== undefined,
+        );
+      if (deactivated !== undefined)
+        await applySubjectDeactivation(
+          security,
+          caller.actorFor(subject.did),
+          subject.did,
+          deactivated,
+          Boolean(answer.takedown),
+        );
+      return answer;
+    });
   });
   route("get", "admin.getSubjectStatus", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
     if (req.query.uri || req.query.blob) {
       const owned = await parseContentName(req.query);
-      return contentTakedown.status(owned, caller.assertHost);
+      return caller.whileCallingPds(() =>
+        contentTakedown.status(owned, caller.assertHost),
+      );
     }
     const subject = repoSubject(req.query.did);
     const status = await accountTakedown.status(subject.did, caller.assertHost);

@@ -44,13 +44,13 @@ export const invalidAdminResponse = (method: string): DomainError =>
  * copies an upstream failure's status, code and message into an `HttpError`
  * without the response validation a success reply gets, so an operator-run PDS
  * could place private text there. The upstream status class alone picks one of
- * two fixed errors that carry no upstream text: a 5xx is a source outage
+ * two fixed errors that carry no upstream text: a 5xx or a 429 passes by itself
  * (`UpstreamUnavailable`, retryable) and any other status is an account
  * problem (`AccountUnavailable`). Transport failures that are not
  * `HttpError`s pass through unchanged. */
 export function adminReadFailure(error: unknown, method: string): unknown {
   if (!(error instanceof HttpError)) return error;
-  if (error.status >= 500)
+  if (error.status >= 500 || error.status === 429)
     return new DomainError(
       "UpstreamUnavailable",
       503,
