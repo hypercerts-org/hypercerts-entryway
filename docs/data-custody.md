@@ -261,7 +261,7 @@ The DID of an imported account can still list the PLC rotation key of its PDS, b
 
 ### Delegated grants
 
-An admin grant to a `did:key` (UCAN 1.0) has no secret. Entryway signs its root with the UCAN root signing key, the holder can delegate less to other keys without asking Entryway, and each request carries the whole chain and an Invocation that the caller signed. **The stored grant is the authority**, and the signatures only show who may use it. Entryway checks both on every request.
+An [admin key for a `did:key`](pds-registry.md#keys-for-a-didkey-ucan) (UCAN 1.0) has no secret. Entryway signs its root with the UCAN root signing key, the holder can delegate less to other keys without asking Entryway, and each request carries the whole chain and an Invocation that the caller signed. **The stored grant is the authority**, and the signatures only show who may use it. Entryway checks both on every request.
 
 | Threat | What stops it |
 | --- | --- |

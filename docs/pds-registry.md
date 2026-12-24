@@ -50,7 +50,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
 | Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
-| Delegated admin keys | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey` |
+| Delegated admin keys | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey`, `getAdminKeyService` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Operator groups | `/admin/operators`, `/admin/operators/<groupId>` | `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds`, `revokeOperatorGroupPds` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
@@ -73,7 +73,7 @@ An operator can do with the accounts of their PDSes what the administrator of a 
 | Move an account, or cancel a move that has not started, when they hold both PDSes | `/admin/accounts/<did>` | `moveAccount`, `cancelAccountMove` |
 | Authorize the recovery of an uncertain request to one of their PDSes | `/admin/accounts/<did>` | `authorizeAccountRecovery` |
 | Create, list and disable invite codes for one of their PDSes | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
-| Create, list and revoke [admin keys](#delegated-admin-keys) for one of their PDSes | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey` |
+| Create, list and revoke [admin keys](#delegated-admin-keys) for one of their PDSes | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey`, `getAdminKeyService` |
 
 An operator can set an email address or a password and then sign in as the account, as the administrator of any PDS can. The [audit record](deployment.md#observe) names the operator.
 
@@ -165,7 +165,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
   https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.createAdminKey
 ```
 
-- **Format.** `ewk1.<id>.<secret>`. The `id` is public: lists, audit records and log lines name the key by it. The whole text is the credential.
+- **Format.** `ewk1.<id>.<secret>`, unless the key is made [for a `did:key`](#keys-for-a-didkey-ucan). The `id` is public: lists, audit records and log lines name the key by it. The whole text is the credential.
 - **Expiry.** Required, and at most 366 days ahead.
 - **Capabilities.** Choose a `preset`, or give `capabilities` as a list of commands. A command covers those below it.
 
@@ -181,7 +181,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 **`read` covers the full contents of the PDS.** That is the whole repository, every blob and the contents of every Space of each account on the PDS, also of accounts that are taken down or deactivated, and also what is not public. `full` includes it. Give such a key only to someone whom you would let read the storage of the PDS. For a key that reads accounts and no content, give the commands `/atproto/admin/read/get-subject-status`, `/atproto/admin/read/get-account-info`, `/atproto/admin/read/get-account-infos` and `/atproto/admin/read/search-accounts` in `capabilities`.
 
-For a key that gets no further method, give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The methods under [Read repositories](#read-repositories) have `sync` or `space` before their name: `/atproto/admin/read/sync/get-repo`, or `/atproto/admin/read/space` for all that read Spaces. A method itself can still learn more, as the two status methods did with records and blobs.
+For a key that gets no further method, tick single methods in the form, at most 20, or give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The methods under [Read repositories](#read-repositories) have `sync` or `space` before their name: `/atproto/admin/read/sync/get-repo`, or `/atproto/admin/read/space` for all that read Spaces. A method itself can still learn more, as the two status methods did with records and blobs.
 
 **Use a key.** Point the tool at **Entryway's URL, not the PDS's**, with the user name `admin` and the key as the password. The PDS does not know the key and answers `401`.
 
@@ -253,9 +253,53 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 
 The [log line of each read](deployment.md#observe) names who read. What the answer holds, and what a browser is told about it, is in [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator).
 
+#### Keys for a `did:key` (UCAN)
+
+A tool that can sign needs no secret. Name its public key as the **Delegate key** in the form, or in `audienceDid` of `createAdminKey`, and Entryway signs a grant to it: a [UCAN 1.0](https://github.com/ucan-wg/spec) root Delegation. The holder signs each request, and can give other keys less than it has without asking Entryway. This needs [`ADMIN_UCAN_SIGNING_KEY`](deployment.md#service-settings); without it `createAdminKey` answers `409 ConfigurationRequired`, and the form has no such field.
+
+- **What you get.** `createAdminKey` answers with `keys` and `delegations`. A Delegation has one command, so a preset or a list with several commands makes several keys, each with its own Delegation and each revoked on its own. Each counts towards the 100 keys of the PDS. `delegations` is shown once and is not stored. It is no secret, but it names the PDS and the operator group.
+- **What it can do.** The same as a key with a secret and the same commands, under the same rules, with the same answers, limits and records. `keyId` in records and log lines is the CID of the root Delegation, also for a request of somebody whom the holder delegated to.
+- **What the holder needs to know.** `getAdminKeyService` answers with `did`, the subject (`sub`) of every token, and `commands`, the command of each method.
+
+**Send a request.** Put `Authorization: Bearer <container>` on it, with a [UCAN Container](https://github.com/ucan-wg/container) (`ctn-v1`) of one Invocation and exactly the Delegations that it names. After `Bearer` comes `C` and base64url without padding, or `B` and base64 with padding, or `P` or `O` for the same with gzip. The Invocation (`ucan/inv@1.0.0`) has:
+
+| Field | Value |
+| --- | --- |
+| `iss` | The `did:key` that signs it: the `aud` of the last Delegation |
+| `sub` | `did` of `getAdminKeyService`. Leave out `aud` |
+| `cmd` | The whole command of the method, such as `/atproto/admin/read/get-account-info` |
+| `args` | `{"uri":"entryway:pds:<hostId>","input":…}` and nothing else |
+| `prf` | The CIDs of the Delegations, from the root on |
+| `nonce` | At least 12 random bytes |
+| `exp` | At most 300 seconds ahead. `iat` is optional |
+
+- **`input`** repeats the request. For a `POST` it is the JSON body, and `{}` without one; the URL has no query then. For a `GET` it is a map of the query parameters as text. `dids` and `cids` can be repeated and are a list then; any other parameter is there once, and none is empty.
+- **Once.** Entryway accepts an Invocation once, on all nodes together. It is used up when the request fails as well, so sign a new one for each try.
+- **Keys and signatures.** `did:key` with Ed25519, P-256 or secp256k1. All tokens are canonical DAG-CBOR, and ECDSA signatures have a low S.
+
+**Delegate less.** The holder signs a Delegation (`ucan/dlg@1.0.0`) from its key to another one, with the same `sub`, and passes it on with the root. `cmd` is that of the link before it or one below it. `exp` is required, and `nbf` is optional. `pol` is a list of statements about `args`, and those of all links must hold. This one limits a key to one account:
+
+```json
+[["==", ".input.did", "did:plc:..."]]
+```
+
+Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another form, such as a handle in `updateAccountEmail`, or several in a list.
+
+**Entryway refuses what it does not interpret**, where the specification allows more:
+
+- Any other operator, selector, field, algorithm or DID method; `meta` and `cause` in an Invocation; the command `/`; `null` for `sub` or `exp`; a `\` in a pattern that is not before `*`; Delegations in the container that the Invocation does not name.
+- A statement about a value that is not in the request, also under `not` and `!=`. The specification takes a missing value for `null` there.
+- More than 5 Delegations, 64 statements in all of them, or 12 KiB for the whole container as it is sent. Node.js takes 16 KiB for all headers together and answers `431` above that. `args` repeats the body, so a long mail or a long list of codes does not fit: use a key with a secret for those.
+- A body with a value that DAG-CBOR cannot repeat: a fraction, a whole number beyond 2^53 − 1, `-0`, a text with an unpaired surrogate or with a byte order mark at its start, and an object with the name `__proto__`, or with both `/` and `bytes`.
+
+| Answer | Meaning |
+| --- | --- |
+| `401 AuthRequired` | A token is not valid, expired, used before or not for this request, or the grant is revoked, expired or not known. The answer does not say which; the [log](deployment.md#observe) does |
+| `403 Forbidden` | The grant is good, but a link does not allow the method or the request. Or as for a key with a secret |
+
 #### End a key
 
-Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
+Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. For a key that was made for a `did:key`, that ends everything that was delegated from it as well. Entryway cannot end a single further delegation, so holders should give those a short life. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
 
 | Change | Keys that end |
 | --- | --- |

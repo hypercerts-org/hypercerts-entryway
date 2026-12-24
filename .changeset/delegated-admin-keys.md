@@ -12,7 +12,7 @@ Administrators can create **admin keys** for one PDS, so a script or a stock adm
   - `invite`: `com.atproto.server.createInviteCode` and `createInviteCodes`, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites`.
 
   Any other account answers `403`. So does setting the email or the password of an account that has a role in the admin console, and deleting it, whoever made the key. A key opens no page and no other `org.hypercerts.entryway.*` method.
-- **A key grows with later releases.** Every preset, not only `full`, also covers what later releases add below its commands. For a key without that, give the whole command of each method in `capabilities`, such as `/atproto/admin/account/write/send-email`.
+- **A key grows with later releases.** Every preset, not only `full`, also covers what later releases add below its commands. For a key without that, tick single methods in the form, or give the whole command of each method in `capabilities`, such as `/atproto/admin/account/write/send-email`.
 - **Expiry.** Required, and at most 366 days ahead.
 - **Revocation.** A key can be revoked at any time. It also ends for good when its operator group loses the PDS or is deleted, when the operator who made it leaves the group, when the fleet administrator who made it is removed, and when the PDS is retired.
 - **What stays.** Invite codes, passwords and addresses that were set with a key stay when the key ends. The **Invites** page and `listInviteCodes` show the id of the key that created a code (`createdByKeyId`).
