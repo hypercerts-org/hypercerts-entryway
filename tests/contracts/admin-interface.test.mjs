@@ -19,6 +19,7 @@ import express from "express";
 import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
+import { createAdminKeyStore } from "../../dist/src/database/drizzle/admin-keys.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
@@ -270,6 +271,7 @@ async function createAdminHarness(
     ...(invites ? { invites } : {}),
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
+    adminKeys: createAdminKeyStore(db),
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
@@ -6193,6 +6195,7 @@ const operatorRoutes = [
   "GET /xrpc/org.hypercerts.entryway.admin.listPdsHostStatuses",
   "GET /xrpc/org.hypercerts.entryway.admin.getPdsHostStatus",
   "GET /xrpc/org.hypercerts.entryway.admin.listInviteCodes",
+  "GET /xrpc/org.hypercerts.entryway.admin.listAdminKeys",
 ];
 const operatorChanges = [
   "POST /admin/accounts/takedown",
@@ -6206,6 +6209,8 @@ const operatorChanges = [
   "POST /admin/accounts/recovery",
   "POST /admin/invites/create",
   "POST /admin/invites/disable",
+  "POST /admin/pds/:hostId/keys/create",
+  "POST /admin/pds/:hostId/keys/revoke",
   "POST /xrpc/org.hypercerts.entryway.admin.setAccountTakedown",
   "POST /xrpc/org.hypercerts.entryway.admin.updateAccountEmail",
   "POST /xrpc/org.hypercerts.entryway.admin.updateAccountPassword",
@@ -6218,6 +6223,8 @@ const operatorChanges = [
   "POST /xrpc/org.hypercerts.entryway.admin.authorizeAccountRecovery",
   "POST /xrpc/org.hypercerts.entryway.admin.createInviteCodes",
   "POST /xrpc/org.hypercerts.entryway.admin.disableInviteCodes",
+  "POST /xrpc/org.hypercerts.entryway.admin.createAdminKey",
+  "POST /xrpc/org.hypercerts.entryway.admin.revokeAdminKey",
 ];
 
 /** Every route that is mounted, as `GET /path`. */
@@ -6352,6 +6359,7 @@ test("an operator is refused on every mounted route that is not opened to operat
   const query = {
     getAccount: `?did=${did}`,
     getPdsHostStatus: "?hostId=pds-a",
+    listAdminKeys: "?hostId=pds-a",
   };
   for (const route of operatorRoutes) {
     const pattern = route.split(" ")[1];
@@ -6729,7 +6737,7 @@ test("an operator's pages offer no form and no link that would be refused, and n
   );
   const [incident] = await h.db.read("pds_health_incidents");
   const [reads, changes] = [operatorRoutes, operatorChanges].map((routes) =>
-    routes.map((route) => route.split(" ")[1]),
+    routes.map((route) => route.split(" ")[1].replace(":hostId", "pds-a")),
   );
   const offered = new Set();
   const visited = new Set();
@@ -6763,6 +6771,7 @@ test("an operator's pages offer no form and no link that would be refused, and n
     assert.ok(offered.has(`/admin/accounts/${action}`), action);
   assert.ok(offered.has("/admin/accounts/delete"));
   assert.ok(offered.has("/admin/invites/create"));
+  assert.ok(offered.has("/admin/pds/pds-a/keys/create"));
   assert.ok(!offered.has("/admin/accounts/move"));
 
   const page = (await operator.read("/admin/pds/pds-a")).html;
@@ -7062,6 +7071,23 @@ test("an operator works with the invite codes of the granted PDS and learns of n
   const byAdministrator = (
     await call("createInviteCodes", { useCount: 1, hostId: "pds-a" }, asSession)
   ).body.codes[0].codes[0];
+  // The key that made a code is named to whoever may list the code.
+  await h.db.set("entryway:invites", byAdministrator, {
+    ...(await h.db.get("entryway:invites", byAdministrator)),
+    createdByKeyId: "a-key-id",
+  });
+  const [listedCode] = (
+    await operator.call("listInviteCodes")
+  ).body.codes.filter(({ code }) => code === byAdministrator);
+  assert.deepEqual(
+    [listedCode.createdByDid, listedCode.createdByKeyId],
+    [null, "a-key-id"],
+  );
+  const invitesPage = (await operator.read("/admin/invites")).html;
+  assert.equal(
+    invitesPage.match(/with the admin key <code>a-key-id<\/code>/g).length,
+    1,
+  );
   const creators = ({ codes }) =>
     Object.fromEntries(
       codes.map(({ code, createdByDid }) => [code, createdByDid]),
@@ -7402,4 +7428,402 @@ test("a PDS operator with no bindable PDS sees no invite create form", async (t)
   assert.equal(status, 200);
   assert.match(html, /data-testid="invites-no-bindable-pds"/);
   assert.doesNotMatch(html, /data-testid="invites-create"/);
+});
+
+const KEY_TEXT = /ewk1\.[\w-]{22}\.[\w-]{43}/g;
+const inAnHour = () => Date.now() + 60 * 60_000;
+
+test("an admin key is given once, by its creation, and never listed", async (t) => {
+  const h = await operatorHarness(t);
+  const { asPassword, asSession, call } = await xrpcCallers(h);
+  const asOperator = {
+    cookie: cookieHeader(h.operator.jar),
+    "x-admin-csrf": h.operator.csrf,
+  };
+  const digests = async () =>
+    (await h.db.read("delegated_admin_keys")).map((row) => row.secret_hash);
+  const made = [];
+  for (const [credentials, createdByDid, groupId] of [
+    [asPassword, null, null],
+    [asSession, SEED_DID, null],
+    [asOperator, SECOND_DID, h.groupId],
+  ]) {
+    const request = {
+      hostId: "pds-a",
+      label: `  Tool ${made.length} `,
+      expiresAt: inAnHour(),
+      ...(made.length
+        ? { preset: "moderation" }
+        : { capabilities: ["/atproto/admin/read", "/atproto/admin/read"] }),
+    };
+    const response = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.createAdminKey`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", ...credentials },
+        body: JSON.stringify(request),
+      },
+    );
+    const { key, secret } = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(secret.match(KEY_TEXT)[0], secret);
+    assert.equal(secret.split(".")[1], key.id);
+    assert.deepEqual(key, {
+      id: key.id,
+      label: `Tool ${made.length}`,
+      hostId: "pds-a",
+      groupId,
+      createdByDid,
+      capabilities: made.length
+        ? [
+            "/atproto/admin/moderation",
+            "/atproto/admin/read/get-subject-status",
+          ]
+        : ["/atproto/admin/read"],
+      createdAt: key.createdAt,
+      expiresAt: request.expiresAt,
+      lastUsedAt: null,
+      revokedAt: null,
+      revokedByDid: null,
+    });
+    made.push({ key, secret });
+  }
+  const secrets = [
+    ...made.map(({ secret }) => secret.split(".")[2]),
+    ...(await digests()),
+  ];
+  const assertNoSecret = (text) => {
+    for (const secret of secrets) assert.ok(!text.includes(secret));
+  };
+  for (const [credentials, isOperator] of [
+    [asPassword, false],
+    [asSession, false],
+    [asOperator, true],
+  ]) {
+    const { status, body } = await call(
+      "listAdminKeys?hostId=pds-a",
+      undefined,
+      credentials,
+    );
+    assert.equal(status, 200);
+    assertNoSecret(JSON.stringify(body));
+    const expected = made.map(({ key }) =>
+      isOperator && key.createdByDid !== SECOND_DID
+        ? { ...key, createdByDid: null }
+        : key,
+    );
+    assert.deepEqual(
+      new Map(body.keys.map((key) => [key.id, key])),
+      new Map(expected.map((key) => [key.id, key])),
+    );
+  }
+  assertNoSecret(await h.page("/admin/pds/pds-a"));
+  const { html } = await h.operator.read("/admin/pds/pds-a");
+  assertNoSecret(html);
+  assert.ok(!html.includes(SEED_DID));
+  assert.match(html, /Tool 0/);
+
+  // The operator ends a key of an administrator, who is told by whom.
+  const [{ key: first }, { key: second }] = made;
+  const ended = await call("revokeAdminKey", { keyId: first.id }, asOperator);
+  assert.equal(ended.body.key.revokedByDid, SECOND_DID);
+  const byAdmin = await call("revokeAdminKey", { keyId: second.id }, asSession);
+  assert.equal(byAdmin.body.key.revokedByDid, SEED_DID);
+  const { body: seen } = await h.operator.call("listAdminKeys?hostId=pds-a");
+  const revokers = new Map(
+    seen.keys.map(({ id, revokedByDid }) => [id, revokedByDid]),
+  );
+  assert.deepEqual(
+    [revokers.get(first.id), revokers.get(second.id)],
+    [SECOND_DID, null],
+  );
+});
+
+test("an operator makes, sees and ends keys of the granted PDS only, and learns of no other", async (t) => {
+  const h = await operatorHarness(t);
+  const request = { label: "Tool", preset: "read", expiresAt: inAnHour() };
+  const { key } = await h.xrpc("createAdminKey", {
+    ...request,
+    hostId: "pds-b",
+  });
+  const stored = () => h.db.read("delegated_admin_keys");
+  const before = await stored();
+  const refusal = {
+    status: 403,
+    body: {
+      error: "Forbidden",
+      message: "That PDS is not one you administer",
+    },
+  };
+  for (const hostId of ["pds-b", "pds-z"]) {
+    assert.deepEqual(
+      await h.operator.call("createAdminKey", { ...request, hostId }),
+      refusal,
+    );
+    assert.deepEqual(
+      await h.operator.call(`listAdminKeys?hostId=${hostId}`),
+      refusal,
+    );
+  }
+  for (const keyId of [key.id, "A".repeat(22)]) {
+    assert.deepEqual(
+      await h.operator.call("revokeAdminKey", { keyId }),
+      refusal,
+    );
+    const page = await h.operator.open("/admin/pds/pds-a/keys/revoke", {
+      method: "POST",
+      body: new URLSearchParams({ csrf: h.operator.csrf, keyId }),
+    });
+    assert.equal(page.status, 403);
+  }
+  assert.deepEqual(await stored(), before);
+});
+
+test("the admin key methods need a credential and refuse malformed input", async (t) => {
+  const h = await operatorHarness(t);
+  const { asPassword, asSession, call } = await xrpcCallers(h);
+  await h.stage("pds-c");
+  const valid = {
+    hostId: "pds-a",
+    label: "Tool",
+    preset: "read",
+    expiresAt: inAnHour(),
+  };
+  const { body: made } = await call("createAdminKey", valid, asPassword);
+  const before = await h.db.read("delegated_admin_keys");
+  for (const [name, body] of [
+    ["createAdminKey", valid],
+    ["revokeAdminKey", { keyId: made.key.id }],
+  ]) {
+    const { cookie } = asSession;
+    const withoutToken = await call(name, body, { cookie });
+    assert.equal(withoutToken.body.error, "InvalidCsrf", name);
+    assert.equal((await call(name, body, {})).status, 401, name);
+  }
+  assert.equal(
+    (await call("listAdminKeys?hostId=pds-a", undefined, {})).status,
+    401,
+  );
+  const { preset: _preset, ...withoutPreset } = valid;
+  const day = 24 * 60 * 60_000;
+  for (const [name, body, status = 400, error = "InvalidRequest"] of [
+    ["createAdminKey", withoutPreset],
+    ["createAdminKey", { ...valid, scope: "all" }],
+    ["createAdminKey", { ...valid, capabilities: ["/atproto/admin/read"] }],
+    ["createAdminKey", { ...valid, preset: "toString" }],
+    ["createAdminKey", { ...valid, label: " " }],
+    ["createAdminKey", { ...valid, label: "a\nb" }],
+    ["createAdminKey", { ...valid, label: "x".repeat(129) }],
+    ["createAdminKey", { ...valid, expiresAt: Date.now() - 1 }],
+    ["createAdminKey", { ...valid, expiresAt: Date.now() + 367 * day }],
+    ["createAdminKey", { ...valid, expiresAt: "tomorrow" }],
+    ...[
+      [],
+      "/atproto/admin/read",
+      ["/"],
+      ["/atproto"],
+      ["/atproto/admin/"],
+      ["/atproto/admin/rea"],
+      ["/atproto/admin/read", "/other"],
+      Array(21).fill("/atproto/admin/read"),
+    ].map((capabilities) => [
+      "createAdminKey",
+      { ...withoutPreset, capabilities },
+    ]),
+    ["createAdminKey", { ...valid, hostId: "pds-z" }, 404, "NotFound"],
+    // It is staged only.
+    ["createAdminKey", { ...valid, hostId: "pds-c" }, 409, "OperationConflict"],
+    ["listAdminKeys?hostId=pds-z", undefined, 404, "NotFound"],
+    ["listAdminKeys?hostId=../x", undefined],
+    ["revokeAdminKey", {}],
+    ["revokeAdminKey", { keyId: made.secret }],
+    ["revokeAdminKey", { keyId: "A".repeat(22) }, 404, "NotFound"],
+  ]) {
+    const refused = await call(name, body, asPassword);
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [status, error],
+      `${name} ${JSON.stringify(body)}`,
+    );
+    assert.ok(!refused.body.message.includes(made.secret));
+  }
+  assert.deepEqual(await h.db.read("delegated_admin_keys"), before);
+});
+
+test("the PDS page shows a new key once, in the answer to its form, and ends keys", async (t) => {
+  const h = await operatorHarness(t);
+  const pdsUrl = "/admin/pds/pds-a";
+  const expiresOn = new Date(Date.now() + 48 * 60 * 60_000)
+    .toISOString()
+    .slice(0, 10);
+  const { csrf } = await xrpcCallers(h);
+  const asAdministrator = (path, init = {}) =>
+    fetch(`${h.origin}${path}`, {
+      redirect: "manual",
+      ...init,
+      headers: { cookie: cookieHeader(h.jar) },
+    });
+  for (const [open, token, did] of [
+    [asAdministrator, csrf, SEED_DID],
+    [h.operator.open, h.operator.csrf, SECOND_DID],
+  ]) {
+    const post = (action, fields) =>
+      open(`${pdsUrl}/keys/${action}`, {
+        method: "POST",
+        body: new URLSearchParams({ csrf: token, ...fields }),
+      });
+    const label = `Tool of ${did}`;
+    const created = await post("create", {
+      label,
+      preset: "invite",
+      expiresOn,
+    });
+    const html = await created.text();
+    assert.equal(created.status, 200);
+    assert.equal(created.headers.get("location"), null);
+    assert.equal(created.headers.get("cache-control"), "no-store");
+    const shown = html.match(KEY_TEXT);
+    assert.equal(shown.length, 1);
+    assert.match(html, /Copy it now; it is not shown again\./);
+    const id = shown[0].split(".")[1];
+    const [row] = (await h.db.read("delegated_admin_keys")).filter(
+      (key) => key.id === id,
+    );
+    assert.deepEqual(
+      [row.label, row.created_by_did, row.expires_at, row.capabilities],
+      [label, did, Date.parse(expiresOn), '["/atproto/admin/invite"]'],
+    );
+
+    const again = await (await open(pdsUrl)).text();
+    assert.doesNotMatch(again, KEY_TEXT);
+    assert.doesNotMatch(again, /not shown again/);
+    assert.ok(!again.includes(shown[0].split(".")[2]));
+    const rowOf = (page) =>
+      page.split(`data-testid="admin-key-${id}"`)[1].split("</tr>")[0];
+    assert.match(rowOf(again), /keys\/revoke/);
+
+    const refused = await post("create", {
+      label: "Another",
+      preset: "invite",
+      expiresOn: "2001-01-01",
+    });
+    const { searchParams } = new URL(refused.headers.get("location"), h.origin);
+    assert.match(searchParams.get("error"), /^Provide when the key expires/);
+
+    const revoked = await post("revoke", { keyId: id });
+    assert.equal(revoked.status, 303);
+    assert.doesNotMatch(revoked.headers.get("location"), KEY_TEXT);
+    const after = rowOf(await (await open(pdsUrl)).text());
+    assert.match(after, /revoked/);
+    assert.doesNotMatch(after, /<form/);
+  }
+});
+
+test("a PDS that can have no more keys, or none, says why", async (t) => {
+  const h = await operatorHarness(t);
+  const { asPassword, csrf, call } = await xrpcCallers(h);
+  const request = {
+    hostId: "pds-a",
+    label: "Tool",
+    preset: "read",
+    expiresAt: inAnHour(),
+  };
+  await h.db.insert(
+    "delegated_admin_keys",
+    Array.from({ length: 100 }, (_, index) => ({
+      id: `key-${index}`,
+      label: "a tool",
+      host_id: "pds-a",
+      capabilities: "[]",
+      secret_hash: "digest",
+      created_at: 1,
+      expires_at: request.expiresAt,
+    })),
+  );
+  const full = {
+    status: 409,
+    body: {
+      error: "OperationConflict",
+      message:
+        "This PDS has 100 usable admin keys, the most it can have. Revoke one that is not needed, then create the key",
+    },
+  };
+  assert.deepEqual(await call("createAdminKey", request, asPassword), full);
+  assert.deepEqual(await h.operator.call("createAdminKey", request), full);
+  const form = await h.post("/admin/pds/pds-a/keys/create", {
+    csrf,
+    label: "Tool",
+    preset: "read",
+    expiresOn: new Date(Date.now() + 48 * 60 * 60_000)
+      .toISOString()
+      .slice(0, 10),
+  });
+  assert.equal(form.searchParams.get("error"), full.body.message);
+
+  await h.stage("pds-c");
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: h.groupId,
+    hostId: "pds-c",
+  });
+  const staged = { ...request, hostId: "pds-c" };
+  const unfit = {
+    status: 409,
+    body: {
+      error: "OperationConflict",
+      message: "Admin keys need a PDS that is associated and not retired",
+    },
+  };
+  assert.deepEqual(await call("createAdminKey", staged, asPassword), unfit);
+  assert.deepEqual(await h.operator.call("createAdminKey", staged), unfit);
+  assert.equal((await h.db.read("delegated_admin_keys")).length, 100);
+});
+
+test("a key whose page cannot be shown is reported as created, without its secret", async (t) => {
+  const h = await operatorHarness(t, { operationIds: true });
+  const { csrf } = await xrpcCallers(h);
+  const { read } = h.db;
+  h.db.read = (table, ...rest) => {
+    // The page lists the keys; the creation reads none.
+    if (table === "delegated_admin_keys")
+      throw Object.assign(new Error("busy"), {
+        status: 503,
+        error: "AuthorityBusy",
+      });
+    return read.call(h.db, table, ...rest);
+  };
+  t.after(() => {
+    h.db.read = read;
+  });
+  const lines = [];
+  for (const level of ["info", "error"])
+    t.mock.method(console, level, (line) => lines.push(JSON.parse(line)));
+  const response = await fetch(`${h.origin}/admin/pds/pds-a/keys/create`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { cookie: cookieHeader(h.jar) },
+    body: new URLSearchParams({
+      csrf,
+      label: "Tool",
+      preset: "read",
+      expiresOn: new Date(Date.now() + 48 * 60 * 60_000)
+        .toISOString()
+        .slice(0, 10),
+    }),
+  });
+  const html = await response.text();
+  h.db.read = read;
+  assert.equal(response.status, 200, html);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const [stored, ...more] = await h.db.read("delegated_admin_keys");
+  assert.deepEqual(more, []);
+  assert.equal(stored.revoked_at, null);
+  assert.ok(html.includes(stored.id));
+  assert.match(html, /was created, but Entryway could not show it/);
+  assert.match(html, /Its secret cannot be shown again\. Revoke this key/);
+  assert.match(html, /href="\/admin\/pds\/pds-a"/);
+  assert.doesNotMatch(html, KEY_TEXT);
+  const [action] = lines.filter(({ event }) => event === "admin.action");
+  assert.equal(action.outcome, "ok");
+  assert.ok(lines.some(({ code }) => code === "AuthorityBusy"));
 });

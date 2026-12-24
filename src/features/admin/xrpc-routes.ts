@@ -352,7 +352,9 @@ export function mountAdminXrpcRoutes(options: {
   procedure("addAdmin", (body, principal) =>
     operations.addAdmin(body, principal.did),
   );
-  procedure("removeAdmin", (body) => operations.removeAdmin(body));
+  procedure("removeAdmin", (body, principal) =>
+    operations.removeAdmin(body, principal.did),
+  );
   query("resolveHandle", (req) =>
     operations.resolveAtprotoHandle(req.query.handle),
   );
@@ -368,20 +370,33 @@ export function mountAdminXrpcRoutes(options: {
   procedure("updateOperatorGroup", (body) =>
     operations.updateOperatorGroup(body),
   );
-  procedure("deleteOperatorGroup", (body) =>
-    operations.deleteOperatorGroup(body),
+  procedure("deleteOperatorGroup", (body, principal) =>
+    operations.deleteOperatorGroup(body, principal.did),
   );
   procedure("addOperatorGroupMember", (body, principal) =>
     operations.addOperatorGroupMember(body, principal.did),
   );
-  procedure("removeOperatorGroupMember", (body) =>
-    operations.removeOperatorGroupMember(body),
+  procedure("removeOperatorGroupMember", (body, principal) =>
+    operations.removeOperatorGroupMember(body, principal.did),
   );
   procedure("grantOperatorGroupPds", (body, principal) =>
     operations.grantOperatorGroupPds(body, principal.did),
   );
-  procedure("revokeOperatorGroupPds", (body) =>
-    operations.revokeOperatorGroupPds(body),
+  procedure("revokeOperatorGroupPds", (body, principal) =>
+    operations.revokeOperatorGroupPds(body, principal.did),
+  );
+
+  // Delegated admin keys
+  accountAction("createAdminKey", (body, caller) =>
+    operations.createAdminKey(body, caller),
+  );
+  query(
+    "listAdminKeys",
+    (req, principal) => operations.listAdminKeys(req.query.hostId, principal),
+    OPEN_TO_OPERATORS,
+  );
+  accountAction("revokeAdminKey", (body, caller) =>
+    operations.revokeAdminKey(body, caller),
   );
 
   // Trusted OAuth clients & runtime settings

@@ -116,7 +116,7 @@ test("deleting a group deletes its members and grants and no others", async (t) 
     await store.addMember(id, ALICE, ADMIN);
     await store.grantHost(id, "pds-a", ADMIN);
   }
-  await store.remove(gone.id);
+  await store.remove(gone.id, ADMIN);
   for (const table of ["operator_group_members", "operator_group_pds_grants"])
     assert.deepEqual(
       (await db.read(table)).map((row) => row.group_id),
@@ -135,17 +135,17 @@ test("a write that cannot apply is refused with its own code", async (t) => {
   const before = await store.read(id);
   for (const [write, message] of [
     [() => store.addMember(id, ALICE, null), "OperatorGroupMemberExists"],
-    [() => store.removeMember(id, BOB), "OperatorGroupMemberNotFound"],
+    [() => store.removeMember(id, BOB, ADMIN), "OperatorGroupMemberNotFound"],
     [() => store.grantHost(id, "pds-a", null), "OperatorGroupGrantExists"],
-    [() => store.revokeHost(id, "pds-b"), "OperatorGroupGrantNotFound"],
+    [() => store.revokeHost(id, "pds-b", ADMIN), "OperatorGroupGrantNotFound"],
     [() => store.grantHost(id, "pds-unknown", ADMIN), "NotFound"],
     ...[
       (group) => store.update(group, { name: "new", description: null }),
-      (group) => store.remove(group),
+      (group) => store.remove(group, ADMIN),
       (group) => store.addMember(group, BOB, ADMIN),
-      (group) => store.removeMember(group, ALICE),
+      (group) => store.removeMember(group, ALICE, ADMIN),
       (group) => store.grantHost(group, "pds-b", ADMIN),
-      (group) => store.revokeHost(group, "pds-a"),
+      (group) => store.revokeHost(group, "pds-a", ADMIN),
     ].map((unknown) => [() => unknown(UNKNOWN_GROUP), "OperatorGroupNotFound"]),
   ])
     await assert.rejects(write, { message }, String(write));
@@ -175,7 +175,7 @@ test("an operator's hosts are those of all its groups, as the caller's transacti
   let inside;
   await assert.rejects(
     db.transact(async () => {
-      await store.revokeHost(one.id, "pds-a");
+      await store.revokeHost(one.id, "pds-a", ADMIN);
       inside = await hostsOf(ALICE);
       throw new Error("rolled back");
     }),
@@ -185,12 +185,12 @@ test("an operator's hosts are those of all its groups, as the caller's transacti
   assert.deepEqual(await hostsOf(ALICE), ["pds-a", "pds-b", "pds-c"]);
   assert.deepEqual(await db.snapshot(() => hostsOf(BOB)), ["pds-b", "pds-c"]);
 
-  await store.removeMember(two.id, ALICE);
+  await store.removeMember(two.id, ALICE, ADMIN);
   assert.deepEqual(await hostsOf(ALICE), ["pds-a", "pds-b"]);
-  await store.revokeHost(one.id, "pds-a");
-  await store.revokeHost(one.id, "pds-b");
+  await store.revokeHost(one.id, "pds-a", ADMIN);
+  await store.revokeHost(one.id, "pds-b", ADMIN);
   assert.deepEqual(await hostsOf(ALICE), []);
   assert.deepEqual(await hostsOf(BOB), ["pds-b", "pds-c"]);
-  await store.remove(two.id);
+  await store.remove(two.id, ADMIN);
   assert.deepEqual(await hostsOf(BOB), []);
 });

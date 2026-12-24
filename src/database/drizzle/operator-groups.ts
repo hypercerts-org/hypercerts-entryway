@@ -6,6 +6,7 @@ import type {
   OperatorGroupDetail,
   OperatorGroupStore,
 } from "../operator-groups.port.js";
+import { revokeAdminKeys } from "./admin-keys.js";
 import { endRolelessSessions, operatorHostIds } from "./admin-scope.js";
 
 /** The kind of constraint a statement violated. Drizzle wraps the driver's
@@ -56,6 +57,7 @@ export function createOperatorGroupStore(
   const members = db.tables.operator_group_members;
   const grants = db.tables.operator_group_pds_grants;
   const sessions = db.tables.admin_sessions;
+  const keys = db.tables.delegated_admin_keys;
 
   const readRow = async (id: string) =>
     (
@@ -150,10 +152,11 @@ export function createOperatorGroupStore(
         }),
       ),
 
-    remove: (id) =>
+    remove: (id, actorDid) =>
       db.transact(async () => {
         if (!(await db.remove("operator_groups", eq(groups.id, id))))
           throw new Error("OperatorGroupNotFound");
+        await revokeAdminKeys(db, eq(keys.group_id, id), actorDid);
       }),
 
     addMember: (id, did, actorDid) =>
@@ -174,15 +177,21 @@ export function createOperatorGroupStore(
           }),
       ),
 
-    removeMember: (id, did) =>
+    removeMember: (id, did, actorDid) =>
       db.transact(async () => {
         const removed = await db.remove(
           "operator_group_members",
           and(eq(members.group_id, id), eq(members.did, did))!,
         );
-        if (removed) return;
-        await requireGroup(id);
-        throw new Error("OperatorGroupMemberNotFound");
+        if (!removed) {
+          await requireGroup(id);
+          throw new Error("OperatorGroupMemberNotFound");
+        }
+        await revokeAdminKeys(
+          db,
+          and(eq(keys.group_id, id), eq(keys.created_by_did, did))!,
+          actorDid,
+        );
       }),
 
     grantHost: (id, hostId, actorDid) =>
@@ -208,15 +217,21 @@ export function createOperatorGroupStore(
         }),
       ),
 
-    revokeHost: (id, hostId) =>
+    revokeHost: (id, hostId, actorDid) =>
       db.transact(async () => {
         const removed = await db.remove(
           "operator_group_pds_grants",
           and(eq(grants.group_id, id), eq(grants.host_id, hostId))!,
         );
-        if (removed) return;
-        await requireGroup(id);
-        throw new Error("OperatorGroupGrantNotFound");
+        if (!removed) {
+          await requireGroup(id);
+          throw new Error("OperatorGroupGrantNotFound");
+        }
+        await revokeAdminKeys(
+          db,
+          and(eq(keys.group_id, id), eq(keys.host_id, hostId))!,
+          actorDid,
+        );
       }),
 
     resolveOperatorHostIds: (did) => operatorHostIds(db, did),

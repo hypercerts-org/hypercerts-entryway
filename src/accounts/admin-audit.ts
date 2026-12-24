@@ -1,12 +1,15 @@
 import { HttpError } from "../http/http-error.mjs";
 
 /** Who changed an account as an operator, and the record that says so. */
-export type AdminRole = "fleet-admin" | "pds-operator";
+export type AdminRole = "fleet-admin" | "pds-operator" | "delegated-key";
 
 export interface AdminActor {
-  /** Null for the shared administrator password, which names no person. */
+  /** Null for the shared administrator password, which names no person. For a
+   * delegated key, who created it. */
   readonly did: string | null;
   readonly role: AdminRole;
+  /** The public id of a delegated key. */
+  readonly keyId?: string;
 }
 
 export const fleetAdmin = (did: string | null): AdminActor => ({
@@ -23,7 +26,7 @@ const OUT_OF_SCOPE = {
   attempt: "This request was not sent to a PDS you administer",
 };
 
-/** The refusal of a PDS operator. It never says whether what was named exists. */
+/** The refusal of a PDS operator or a delegated key. It never says whether what was named exists. */
 export const outOfScope = (subject: keyof typeof OUT_OF_SCOPE): HttpError =>
   new HttpError(403, "Forbidden", OUT_OF_SCOPE[subject]);
 
@@ -39,7 +42,7 @@ export type AuthorizeHosts = (
 /** On whose behalf a change is made. */
 export interface AdminAuthority {
   readonly actor: AdminActor;
-  /** Present for a PDS operator only, like the two below. */
+  /** Present for a PDS operator or a delegated key only, like the two below. */
   readonly authorizeHosts?: AuthorizeHosts;
   /** The hosts that the operator administers now, on the caller's transaction.
    * Undefined for one who has become a fleet administrator. */
@@ -69,6 +72,7 @@ export interface AdminAuditEvent {
   did: string;
   actorDid: string | null;
   actorRole: AdminRole;
+  keyId?: string;
   at: Date;
 }
 
@@ -86,6 +90,7 @@ export function adminAuditEvent<D extends object = object>(
     did,
     actorDid: actor.did,
     actorRole: actor.role,
+    ...(actor.keyId === undefined ? {} : { keyId: actor.keyId }),
     at: new Date(),
   };
 }

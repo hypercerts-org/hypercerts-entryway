@@ -187,7 +187,10 @@ test("a bound code admits onto its host only, and the refusal is that of an unkn
   const listed = (await invites.listInviteCodes({})).codes.find(
     ({ code }) => code === old,
   );
-  assert.deepEqual([listed.hostId, listed.createdByDid], [null, null]);
+  assert.deepEqual(
+    [listed.hostId, listed.createdByDid, listed.createdByKeyId],
+    [null, null, null],
+  );
 });
 
 test("a reservation made with a bound code is not reused for another host", async (t) => {

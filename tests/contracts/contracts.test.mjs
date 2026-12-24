@@ -896,3 +896,98 @@ integration(
     }
   },
 );
+
+integration(
+  "a delegated admin key works for its PDS only, until it is revoked",
+  async () => {
+    const basic = (password) =>
+      `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+    const call = async (origin, password, method, { body, did } = {}) => {
+      const url = new URL(endpoint(origin, method));
+      if (did) url.searchParams.set("did", did);
+      const response = await fetch(url, {
+        method: body ? "POST" : "GET",
+        headers: {
+          authorization: basic(password),
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body && JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const asAdministrator = async (method, body) => {
+      const answer = await call(
+        config.issuer,
+        config.adminPassword,
+        `org.hypercerts.entryway.admin.${method}`,
+        { body },
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    // Accounts of the browser tests, and not the one of the tests above.
+    const { accounts } = await asAdministrator("listAccounts?limit=100");
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [here, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    assert.ok(here && elsewhere, "Run browser tests first");
+
+    const { key, secret } = await asAdministrator("createAdminKey", {
+      hostId: here.hostId,
+      label: "Live contract",
+      preset: "moderation",
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    const setTakedown = ({ did }, applied) =>
+      call(config.issuer, secret, "com.atproto.admin.updateSubjectStatus", {
+        body: {
+          subject: { $type: "com.atproto.admin.defs#repoRef", did },
+          takedown: { applied },
+        },
+      });
+    const host = config.pds.find(({ id }) => id === here.hostId);
+    const statusAtPds = async () => {
+      const { status, body } = await call(
+        host.url,
+        host.adminPassword,
+        "com.atproto.admin.getSubjectStatus",
+        { did: here.did },
+      );
+      assert.equal(status, 200);
+      return body.takedown.applied;
+    };
+    try {
+      assert.equal(await statusAtPds(), false);
+      const taken = await setTakedown(here, true);
+      assert.equal(taken.status, 200, taken.body.message);
+      assert.equal(await statusAtPds(), true);
+
+      const refused = await setTakedown(elsewhere, true);
+      assert.deepEqual(
+        [refused.status, refused.body.error],
+        [403, "Forbidden"],
+      );
+      // The PDS itself knows no key.
+      const direct = await call(
+        host.url,
+        secret,
+        "com.atproto.admin.getSubjectStatus",
+        { did: here.did },
+      );
+      assert.equal(direct.status, 401);
+      assert.equal((await setTakedown(here, false)).status, 200);
+      assert.equal(await statusAtPds(), false);
+    } finally {
+      await asAdministrator("revokeAdminKey", { keyId: key.id });
+    }
+    const ended = await setTakedown(here, true);
+    assert.deepEqual([ended.status, ended.body.error], [401, "AuthRequired"]);
+    assert.equal(await statusAtPds(), false);
+  },
+);

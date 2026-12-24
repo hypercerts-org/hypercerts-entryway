@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
+import { revokeAdminKeys } from "./admin-keys.js";
 import {
   hasPdsPolicyEvidence,
   replaySavedHost,
@@ -248,6 +249,13 @@ export function createPdsLifecycle(
           )!,
         );
         if (changed !== 1) throw new Error("PdsLifecycleConflict");
+        // The transition does not know who asked for it.
+        if (next === "retired")
+          await revokeAdminKeys(
+            db,
+            eq(db.tables.delegated_admin_keys.host_id, hostId),
+            null,
+          );
         const result = await readHost(hostId);
         await db.insert("pds_host_lifecycle_events", {
           id: randomUUID(),

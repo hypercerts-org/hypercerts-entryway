@@ -24,6 +24,8 @@ import {
 } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
+import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import { createProtocolWorld } from "../support/protocol-world.mjs";
 
 async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
@@ -114,7 +116,7 @@ async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const app = Object.fromEntries(
     ["get", "post", "all"].map((method) => [
       method,
-      (path, handler) => routes.set(`${method}:${path}`, handler),
+      (path, ...handlers) => routes.set(`${method}:${path}`, handlers.at(-1)),
     ]),
   );
   const adminCalls = [];
@@ -855,4 +857,91 @@ test("an OAuth token of a taken-down account is refused", async (t) => {
   f.alice.takedownRef = "case-1";
   await assert.rejects(f.deactivate(), { status: 401, error: "InvalidToken" });
   assert.deepEqual(f.statusChanges, []);
+});
+
+// The only routes that take a delegated admin key.
+const keyRoutes = [
+  "POST /xrpc/com.atproto.admin.updateSubjectStatus",
+  "GET /xrpc/com.atproto.admin.getSubjectStatus",
+  "POST /xrpc/com.atproto.admin.updateAccountEmail",
+  "POST /xrpc/com.atproto.admin.updateAccountPassword",
+  "POST /xrpc/com.atproto.admin.sendEmail",
+  "POST /xrpc/com.atproto.admin.deleteAccount",
+  "POST /xrpc/com.atproto.server.createInviteCode",
+];
+
+test("a delegated admin key opens its own methods and no other mounted route", async (t) => {
+  const world = await createProtocolWorld();
+  t.after(() => world.close());
+  const as = (secret) => ({
+    authorization: `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`,
+  });
+  const { secret } = await world.succeeds(
+    "org.hypercerts.entryway.admin.createAdminKey",
+    {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "a tool",
+        preset: "full",
+        expiresAt: Date.now() + 60 * 60_000,
+      },
+    },
+  );
+  const routes = world.app._router.stack.flatMap(({ route }) =>
+    route
+      ? [route.path]
+          .flat()
+          .flatMap((path) =>
+            Object.keys(route.methods).map((method) => [
+              method === "_all" ? "POST" : method.toUpperCase(),
+              String(path).replace(/:\w+/g, "pds1"),
+            ]),
+          )
+      : [],
+  );
+  const mounted = routes.map((route) => route.join(" "));
+  for (const route of keyRoutes) assert.ok(mounted.includes(route), route);
+
+  /** What the route says to a caller, without what differs by request. */
+  const visit = async ([method, path], authorization) => {
+    const { status, text, headers } = await world.request(path, {
+      method,
+      headers: {
+        ...(authorization ? as(authorization) : {}),
+        ...(method === "POST" ? { "content-type": "application/json" } : {}),
+      },
+      body: method === "POST" ? "{}" : undefined,
+    });
+    const isJson = /json/.test(headers["content-type"] ?? "");
+    const { error, message } = isJson && text ? (JSON.parse(text) ?? {}) : {};
+    return { status, error, message, location: headers.location };
+  };
+  const passwordRoutes = [];
+  for (const [index, route] of routes.entries()) {
+    const name = mounted[index];
+    const unknown = await visit(route, newAdminKey().key);
+    const known = await visit(route, secret);
+    const password = await visit(route, world.config.adminPassword);
+    if (keyRoutes.includes(name)) {
+      // The empty request is refused for what it lacks, and not for who asks.
+      assert.equal(unknown.status, 401, name);
+      assert.ok([400, 403].includes(known.status), `${name} ${known.status}`);
+      assert.ok(![401, 403].includes(password.status), name);
+      continue;
+    }
+    assert.deepEqual(known, unknown, name);
+    if (unknown.status === 401 && password.status !== 401) {
+      passwordRoutes.push(name);
+      assert.equal(known.status, 401, name);
+    }
+  }
+  // The walk saw the password at work on every kind of route that takes it.
+  const takesPassword = mounted.filter(
+    (name) =>
+      / \/(_operations|_ready$|admin\/pds-registry)/.test(name) ||
+      / \/xrpc\/org\.hypercerts\.entryway\.admin\./.test(name),
+  );
+  assert.ok(takesPassword.length > 80, `${takesPassword.length} routes`);
+  assert.deepEqual(passwordRoutes.sort(), takesPassword.sort());
 });

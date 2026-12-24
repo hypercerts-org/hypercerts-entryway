@@ -32,14 +32,20 @@ export interface OperatorGroupStore {
     id: string,
     input: { name: string; description: string | null },
   ): Promise<OperatorGroupDetail>;
-  /** Removes its members and grants with it. */
-  remove(id: string): Promise<void>;
+  /** Removes its members and grants with it, and revokes its admin keys. */
+  remove(id: string, actorDid: string | null): Promise<void>;
   /** Ends the stored console sessions of a DID that had no role. */
   addMember(id: string, did: string, actorDid: string | null): Promise<void>;
-  removeMember(id: string, did: string): Promise<void>;
+  /** Revokes the admin keys that the member made in the group. */
+  removeMember(id: string, did: string, actorDid: string | null): Promise<void>;
   /** Ends the stored console sessions of the members that had no role. */
   grantHost(id: string, hostId: string, actorDid: string | null): Promise<void>;
-  revokeHost(id: string, hostId: string): Promise<void>;
+  /** Revokes the group's admin keys for the host. */
+  revokeHost(
+    id: string,
+    hostId: string,
+    actorDid: string | null,
+  ): Promise<void>;
   /** The distinct hosts granted to the DID through any group. Joins the
    * caller's transaction or snapshot when there is one. */
   resolveOperatorHostIds(did: string): Promise<string[]>;

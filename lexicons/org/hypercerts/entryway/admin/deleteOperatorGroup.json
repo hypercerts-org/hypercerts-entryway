@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Delete an operator group with its member list and host grants.",
+      "description": "Delete an operator group with its member list and host grants. Revokes every admin key made under the group.",
       "input": {
         "encoding": "application/json",
         "schema": {

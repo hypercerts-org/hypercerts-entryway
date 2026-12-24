@@ -62,6 +62,19 @@ import type {
 } from "../../pds/import-account-infos.js";
 import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
 import type { OperatorGroupStore } from "../../database/operator-groups.port.js";
+import {
+  adminKeyDigest,
+  newAdminKey,
+} from "../../database/admin-key-digest.js";
+import type {
+  AdminKey,
+  AdminKeyStore,
+} from "../../database/admin-keys.port.js";
+import {
+  KEY_PRESETS,
+  isGrantable,
+  isKeyPreset,
+} from "../../http/admin-gateway-commands.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -79,6 +92,7 @@ import type {
   AdminHealthSummary,
   AdminIncidentSummary,
   AdminInvites,
+  AdminKeyView,
   AdminPdsHostStatus,
   VerifierPolicyAction,
 } from "./types.js";
@@ -102,6 +116,7 @@ const RELEASE_NOTE =
 
 const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
+const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_IMPORT_BATCH_SIZE = 50;
 
@@ -329,6 +344,14 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
         "That PDS is not granted to the group",
       ],
     ],
+    ["PdsNotAdministered", [403, "Forbidden", outOfScope("pds").message]],
+    ["AdminKeyNotFound", [404, "NotFound", "Unknown admin key"]],
+    ...respondWith(409, "OperationConflict", {
+      AdminKeyHostUnfit:
+        "Admin keys need a PDS that is associated and not retired",
+      AdminKeyLimitReached:
+        "This PDS has 100 usable admin keys, the most it can have. Revoke one that is not needed, then create the key",
+    }),
     [
       "AuthorityPhaseImportPending",
       [
@@ -649,6 +672,75 @@ function parseGroupItem(body: unknown, key: "did" | "hostId") {
   if (!hasExactKeys(body, ["groupId", key]))
     throw invalid(`Provide groupId and ${key}, and nothing else`);
   return { groupId: requireGroupId(body.groupId), item: body[key] };
+}
+
+export const MAX_KEY_LABEL = 128;
+export const MAX_KEY_DAYS = 366;
+const MAX_KEY_COMMANDS = 20;
+const DAY_MS = 24 * 60 * 60_000;
+
+function parseKeyCapabilities({
+  preset,
+  capabilities,
+}: Record<string, unknown>): string[] {
+  if (typeof preset === "string" && capabilities === undefined) {
+    if (!isKeyPreset(preset))
+      throw invalid(
+        `Provide one of these presets: ${Object.keys(KEY_PRESETS).join(", ")}`,
+      );
+    return [...KEY_PRESETS[preset]];
+  }
+  if (
+    preset !== undefined ||
+    !Array.isArray(capabilities) ||
+    capabilities.length < 1 ||
+    capabilities.length > MAX_KEY_COMMANDS ||
+    !capabilities.every(
+      (command) => typeof command === "string" && isGrantable(command),
+    )
+  )
+    throw invalid(
+      "Provide either a preset, or capabilities as a list of 1 to 20 commands that cover a method",
+    );
+  return [...new Set(capabilities as string[])];
+}
+
+function parseKeyLabel(value: unknown): string {
+  const label = typeof value === "string" ? value.trim() : "";
+  if (!label || label.length > MAX_KEY_LABEL || /\p{Cc}/u.test(label))
+    throw invalid(
+      "Provide a label of 1 to 128 characters without control characters",
+    );
+  return label;
+}
+
+function parseKeyExpiry(value: unknown): number {
+  const now = Date.now();
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) <= now ||
+    (value as number) > now + MAX_KEY_DAYS * DAY_MS
+  )
+    throw invalid(
+      "Provide when the key expires: in the future, and at most 366 days ahead",
+    );
+  return value as number;
+}
+
+/** A key as the caller may see it. Who the other administrators are, and their
+ * groups, is not a PDS operator's to know. */
+function adminKeyView(
+  { audienceDid: _audienceDid, ...key }: AdminKey,
+  { did, role }: AdminCaller,
+): AdminKeyView {
+  if (role === "fleet-admin") return key;
+  const isOwn = key.createdByDid === did;
+  return {
+    ...key,
+    groupId: isOwn ? key.groupId : null,
+    createdByDid: isOwn ? did : null,
+    revokedByDid: key.revokedByDid === did ? did : null,
+  };
 }
 
 /** Whether a code can be bound to the host. A disabled or draining host may
@@ -1111,6 +1203,7 @@ export interface AdminOperationsDependencies {
   ) => Promise<ExternalAttempt | null>;
   adminStore: AdminStore;
   operatorGroups: OperatorGroupStore;
+  adminKeys: AdminKeyStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
   keyRotation?: PdsKeyRotationStore;
@@ -1238,6 +1331,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     config,
     adminStore,
     operatorGroups,
+    adminKeys,
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
@@ -2747,14 +2841,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return { admin, resolvedHandle };
     },
 
-    async removeAdmin(body: unknown) {
+    async removeAdmin(body: unknown, actorDid: string | null) {
       if (
         !hasExactKeys(body, ["did"]) ||
         typeof body.did !== "string" ||
         !isValidDid(body.did.trim())
       )
         throw invalid("Provide a valid DID");
-      return adminStore.removeAdmin(body.did.trim());
+      return adminStore.removeAdmin(body.did.trim(), actorDid);
     },
 
     async resolveAtprotoHandle(rawHandle: unknown) {
@@ -2794,10 +2888,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
-    async deleteOperatorGroup(body: unknown) {
+    async deleteOperatorGroup(body: unknown, actorDid: string | null) {
       if (!hasExactKeys(body, ["groupId"]))
         throw invalid("Provide groupId, and nothing else");
-      await operatorGroups.remove(requireGroupId(body.groupId));
+      await operatorGroups.remove(requireGroupId(body.groupId), actorDid);
       return {};
     },
 
@@ -2811,9 +2905,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return member;
     },
 
-    async removeOperatorGroupMember(body: unknown) {
+    async removeOperatorGroupMember(body: unknown, actorDid: string | null) {
       const { groupId, item } = parseGroupItem(body, "did");
-      await operatorGroups.removeMember(groupId, requireDid(item));
+      await operatorGroups.removeMember(groupId, requireDid(item), actorDid);
       return {};
     },
 
@@ -2823,10 +2917,62 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return {};
     },
 
-    async revokeOperatorGroupPds(body: unknown) {
+    async revokeOperatorGroupPds(body: unknown, actorDid: string | null) {
       const { groupId, item } = parseGroupItem(body, "hostId");
-      await operatorGroups.revokeHost(groupId, assertHostId(item));
+      await operatorGroups.revokeHost(groupId, assertHostId(item), actorDid);
       return {};
+    },
+
+    /** `secret` is the whole key, and leaves Entryway here only. */
+    async createAdminKey(
+      body: unknown,
+      caller: AdminCaller,
+    ): Promise<{ key: AdminKeyView; secret: string }> {
+      // An ignored key would hide that the request asked for less.
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(
+          body,
+          ["hostId", "label", "expiresAt"],
+          ["preset", "capabilities"],
+        )
+      )
+        throw invalid(
+          "Provide hostId, label, expiresAt and either preset or capabilities, and nothing else",
+        );
+      const hostId = assertHostId(body.hostId);
+      assertAdministers(caller, hostId);
+      const input = {
+        hostId,
+        label: parseKeyLabel(body.label),
+        capabilities: parseKeyCapabilities(body),
+        expiresAt: parseKeyExpiry(body.expiresAt),
+      };
+      const created = newAdminKey();
+      const key = await adminKeys.create(
+        { ...input, id: created.id, secretDigest: adminKeyDigest(created) },
+        caller.did,
+      );
+      return { key: adminKeyView(key, caller), secret: created.key };
+    },
+
+    async listAdminKeys(rawHostId: unknown, caller: AdminCaller) {
+      const hostId = assertHostId(rawHostId);
+      assertAdministers(caller, hostId);
+      if (!(await registry.readHost(hostId))) throw new Error("NotFound");
+      const listed = await adminKeys.listForHost(hostId);
+      return { keys: listed.map((key) => adminKeyView(key, caller)) };
+    },
+
+    async revokeAdminKey(body: unknown, caller: AdminCaller) {
+      if (
+        !hasExactKeys(body, ["keyId"]) ||
+        typeof body.keyId !== "string" ||
+        !KEY_ID_PATTERN.test(body.keyId)
+      )
+        throw invalid("Provide a valid keyId, and nothing else");
+      const key = await adminKeys.revoke(body.keyId, caller.did);
+      return { key: adminKeyView(key, caller) };
     },
 
     async listTrustedClients() {

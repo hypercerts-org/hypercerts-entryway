@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Remove an administrator. The last remaining administrator cannot be removed.",
+      "description": "Remove an administrator. Revokes the admin keys that they made as a fleet administrator. The last remaining administrator cannot be removed.",
       "input": {
         "encoding": "application/json",
         "schema": {

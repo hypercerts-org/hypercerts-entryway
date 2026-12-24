@@ -5,7 +5,7 @@ export function mountAccountDeletionXrpc({
   security,
   route,
   authenticatedRoute,
-  admin,
+  adminCaller,
 }) {
   authenticatedRoute(
     "post",
@@ -16,9 +16,11 @@ export function mountAccountDeletionXrpc({
     security.deleteAccount(req.body),
   );
   route("post", "admin.deleteAccount", async (req) => {
-    const actor = await admin(req);
+    const caller = await adminCaller(req, "com.atproto.admin.deleteAccount");
     if (typeof req.body.did !== "string" || !isValidDid(req.body.did))
       throw new HttpError(400, "InvalidRequest", "Provide a valid DID");
-    return await security.adminDeleteAccount(actor, { did: req.body.did });
+    return await security.adminDeleteAccount(caller.actorFor(req.body.did), {
+      did: req.body.did,
+    });
   });
 }
