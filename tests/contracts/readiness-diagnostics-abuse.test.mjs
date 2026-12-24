@@ -597,6 +597,15 @@ test("/_operations/pending, /_operations/status, and /_operations/account-diagno
 
 test("shared DB-backed Basic admin auth guard locks out brute force across admin endpoints without counting valid calls", async (t) => {
   const f = await createFullTestApp(t);
+  // 35 unauthenticated requests (no Authorization header) stay 401 and do not
+  // consume Basic password brute-force budget.
+  for (let i = 0; i < 35; i++) {
+    const missing = await f.call("/admin/pds-registry/hosts", {
+      method: "POST",
+      body: {},
+    });
+    assert.equal(missing.status, 401);
+  }
   // 35 valid requests must never trigger a lockout.
   for (let i = 0; i < 35; i++) {
     const ok = await f.call("/_operations/pending", {
@@ -628,6 +637,25 @@ test("shared DB-backed Basic admin auth guard locks out brute force across admin
     headers: f.adminHeader(),
   });
   assert.equal(lockedOps.status, 429);
+  // Missing-Authorization probes on /_ready neither consume ready-auth-ip
+  // budget nor return 429 after ready-auth-ip is locked out.
+  for (let i = 0; i < 65; i++) {
+    const missingReady = await f.call("/_ready");
+    assert.equal(missingReady.status, 401);
+  }
+  const okReady = await f.call("/_ready", { headers: f.adminHeader() });
+  assert.equal(okReady.status, 200);
+  for (let i = 0; i < 60; i++) {
+    const badReady = await f.call("/_ready", {
+      headers: f.adminHeader("wrong-password"),
+    });
+    assert.equal(badReady.status, 401);
+  }
+  const lockedReady = await f.call("/_ready", { headers: f.adminHeader() });
+  assert.equal(lockedReady.status, 429);
+  assert.ok(Number(lockedReady.headers.get("retry-after")) >= 1);
+  const missingWhileLocked = await f.call("/_ready");
+  assert.equal(missingWhileLocked.status, 401);
 });
 
 test("unauthenticated server.deleteAccount refuses invalid token before revealing account existence, takedown, or spending victim password budget", async (t) => {

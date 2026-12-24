@@ -4,6 +4,7 @@ import {
   type OperationOwnership,
 } from "../../accounts/operation-ownership.js";
 import type { AuthorityDatabase } from "../../database/connection.js";
+import { canonicalBasic } from "../../http/authorization-scheme.js";
 import {
   operatorStatusAuthorized,
   type AdminAuthFailureGuard,
@@ -33,17 +34,17 @@ export function mountOperationRecoveryRoutes({
   adminAuthGuard?: AdminAuthFailureGuard;
 }): void {
   const requireOperator = async (req: Request): Promise<void> => {
-    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
-    if (
-      !operatorStatusAuthorized(req.get("authorization"), config.adminPassword)
-    ) {
+    const supplied = canonicalBasic(req.get("authorization"));
+    if (supplied) {
+      if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
+      if (operatorStatusAuthorized(supplied, config.adminPassword)) return;
       if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
-      throw new HttpError(
-        401,
-        "AuthenticationRequired",
-        "Entryway administrator authentication required",
-      );
     }
+    throw new HttpError(
+      401,
+      "AuthenticationRequired",
+      "Entryway administrator authentication required",
+    );
   };
   const guarded =
     (

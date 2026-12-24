@@ -974,9 +974,16 @@ test("a delegated admin key opens its own methods and no other mounted route", a
   const passwordRoutes = [];
   for (const [index, route] of routes.entries()) {
     const name = mounted[index];
-    const unknown = await visit(route, as(newAdminKey().key));
-    const known = await visit(route, as(secret));
-    const password = await visit(route, as(world.config.adminPassword));
+    // Isolate each route's Basic probes to its own address so the 80+ route
+    // walk does not trip the shared per-IP Basic auth failure lockout.
+    const routeIp = `198.51.${Math.floor(index / 250)}.${(index % 250) + 1}`;
+    const unknown = await visit(route, as(newAdminKey().key), routeIp);
+    const known = await visit(route, as(secret), routeIp);
+    const password = await visit(
+      route,
+      as(world.config.adminPassword),
+      routeIp,
+    );
     const signed = await visit(route, await signedFor(route), "192.0.2.1");
     if (keyRoutes.has(name)) {
       // The empty request is refused for what it lacks, and not for who asks.

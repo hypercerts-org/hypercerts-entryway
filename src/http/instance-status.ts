@@ -126,6 +126,11 @@ export async function gateOperatorReadyRequest(
     probeTimeoutMs: number;
   },
 ): Promise<{ authorized: true; dbOk: boolean } | { authorized: false }> {
+  const supplied = canonicalBasic(req.get("authorization"));
+  if (!supplied) {
+    res.sendStatus(401);
+    return { authorized: false };
+  }
   const dbOk = await options.db
     .probe(options.probeTimeoutMs)
     .catch(() => false);
@@ -140,9 +145,7 @@ export async function gateOperatorReadyRequest(
     }
     throw error;
   }
-  if (
-    !operatorStatusAuthorized(req.get("authorization"), options.adminPassword)
-  ) {
+  if (!operatorStatusAuthorized(supplied, options.adminPassword)) {
     await options.readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
     res.sendStatus(401);
     return { authorized: false };

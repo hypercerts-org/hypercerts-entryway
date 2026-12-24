@@ -23,6 +23,8 @@ import { newScriptNonce } from "../../ui/page-script.js";
 const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
+const OTP_REQUEST_IP_LIMIT = 150;
+const OTP_VERIFY_IP_LIMIT = 240;
 const LIMIT_WINDOW = 600_000;
 const OTP_VERIFY_HOURLY_FAILURE_LIMIT = 15;
 const OTP_VERIFY_HOURLY_WINDOW_MS = 3_600_000;
@@ -419,7 +421,10 @@ export function mountEmailLogin({
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
-      await ipRateLimit(`otp-request-ip:${normalizeClientIp(req.ip)}`, 30);
+      await ipRateLimit(
+        `otp-request-ip:${normalizeClientIp(req.ip)}`,
+        OTP_REQUEST_IP_LIMIT,
+      );
       await sendCode(res, flow, browser, req.body.email ?? "");
     }),
   );
@@ -462,7 +467,10 @@ export function mountEmailLogin({
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
-      await ipRateLimit(`otp-request-ip:${normalizeClientIp(req.ip)}`, 30);
+      await ipRateLimit(
+        `otp-request-ip:${normalizeClientIp(req.ip)}`,
+        OTP_REQUEST_IP_LIMIT,
+      );
       await sendCode(res, flow, browser, undefined, { resent: true });
     }),
   );
@@ -474,7 +482,10 @@ export function mountEmailLogin({
         const { flow, browser } = await getFlow(req, res);
         if (!flow.email)
           throw new InvalidRequestError("Request a sign-in code first");
-        await ipRateLimit(`otp-verify-ip:${normalizeClientIp(req.ip)}`, 60);
+        await ipRateLimit(
+          `otp-verify-ip:${normalizeClientIp(req.ip)}`,
+          OTP_VERIFY_IP_LIMIT,
+        );
         const now = Date.now();
         const hourBucket = Math.floor(now / OTP_VERIFY_HOURLY_WINDOW_MS);
         const failureKey = `otp-failed/${flow.email}/${hourBucket}`;

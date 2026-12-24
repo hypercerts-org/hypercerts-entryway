@@ -43,9 +43,9 @@ const request = async (
   return { status: response.status, body: data };
 };
 
-const ready = async (node) => {
+const ready = async (node, expectedStatus = 200) => {
   const response = await request(node, "/_ready");
-  assert.equal(response.status, 200);
+  assert.equal(response.status, expectedStatus);
   return response.body;
 };
 const withoutIdentity = ({ digest: _digest, authority: _authority, ...rest }) =>
@@ -215,10 +215,15 @@ if (phase === "activation-stale") {
   const views = {};
   for (const node of nodes) {
     await expectStale(node);
-    const body = await ready(node);
+    const body = await ready(node, 503);
+    assert.equal(body.status, "unavailable");
+    assert.equal(body.reason, "bootstrap-inactive");
     assert.equal(body.fingerprint.authority, "bootstrap");
     assert.deepEqual(body.authorityPhase, servingPhase);
     assert.deepEqual(Object.keys(body), [
+      "status",
+      "reason",
+      "dependencies",
       "instance",
       "fingerprint",
       "authorityPhase",
@@ -257,7 +262,9 @@ if (phase === "activation-stale") {
   assert.equal(a.status, "ready");
   assert.notEqual(a.instance.instanceId, state.stale.a);
   await expectStale("bootstrap-b");
-  const b = await ready("bootstrap-b");
+  const b = await ready("bootstrap-b", 503);
+  assert.equal(b.status, "unavailable");
+  assert.equal(b.reason, "bootstrap-inactive");
   assert.equal(b.fingerprint.authority, "bootstrap");
   assert.equal(b.authorityPhase.phase, "registry-serving");
   assert.equal(b.instance.instanceId, state.stale.b);

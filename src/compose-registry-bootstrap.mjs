@@ -200,19 +200,21 @@ export function createRegistryBootstrap({
     return next(error);
   });
   const admin = async (req) => {
-    await adminAuthGuard.assertAllowed(req);
-    const basicCredentials = Buffer.from(
-      `admin:${config.adminPassword}`,
-    ).toString("base64");
-    const expected = `Basic ${basicCredentials}`;
-    if (!equalSecret(canonicalBasic(req.headers.authorization), expected)) {
+    const supplied = canonicalBasic(req.headers.authorization);
+    if (supplied) {
+      await adminAuthGuard.assertAllowed(req);
+      const basicCredentials = Buffer.from(
+        `admin:${config.adminPassword}`,
+      ).toString("base64");
+      const expected = `Basic ${basicCredentials}`;
+      if (equalSecret(supplied, expected)) return;
       await adminAuthGuard.recordFailure(req);
-      throw new HttpError(
-        401,
-        "AuthRequired",
-        "Administrator credentials required",
-      );
     }
+    throw new HttpError(
+      401,
+      "AuthRequired",
+      "Administrator credentials required",
+    );
   };
   const registry = createPdsRegistry(db, registryKeyring, () =>
     pdsPublicTrust(config),
