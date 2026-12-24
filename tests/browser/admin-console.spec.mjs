@@ -390,6 +390,47 @@ test("a code for one PDS places its account there until it is disabled", async (
   expect((await signUp(code)).error).toBe("InvalidInviteCode");
 });
 
+test("an operator group keeps its member and its PDS until they are removed", async () => {
+  const [{ id: hostId }] = config.pds;
+  const { did } = accounts.one;
+  const name = `Operators ${run}`;
+  await page.goto(consoleUrl("/admin"));
+  await page.getByRole("link", { name: "Operator Groups" }).first().click();
+  const create = page.getByTestId("operator-group-create");
+  await create.getByLabel("Name").fill(name);
+  await create.getByRole("button", { name: "Create group" }).click();
+  await notice("Group created.");
+  await expect(page.getByText("Members cannot sign in yet.")).toBeVisible();
+  const groupUrl = new URL(page.url()).pathname;
+
+  await page.getByLabel("AT Protocol handle or DID").fill(did);
+  await page.getByRole("button", { name: "Add member" }).click();
+  await expect(page.getByTestId("operator-member-preview")).toContainText(did);
+  await page.getByRole("button", { name: "Confirm & add member" }).click();
+  await notice("Member added.");
+  const grant = page.getByTestId("operator-grant-add");
+  await grant.getByLabel("PDS").selectOption(hostId);
+  await grant.getByRole("button", { name: "Grant" }).click();
+  await notice("PDS granted to the group.");
+
+  await page.goto(consoleUrl(groupUrl));
+  const member = page.getByTestId(`operator-member-${did}`);
+  const granted = page.getByTestId(`operator-grant-${hostId}`);
+  await expect(member).toContainText(did);
+  await expect(granted).toContainText(`by ${admin.did}`);
+  await granted.getByRole("button", { name: `Revoke ${hostId}` }).click();
+  await notice("PDS grant revoked.");
+  await expect(granted).toHaveCount(0);
+  await expect(member).toHaveCount(1);
+
+  await page.getByLabel(`Delete the group ${name}`).check();
+  await page.getByRole("button", { name: "Delete group" }).click();
+  await notice("Group deleted.");
+  await expect(page.getByRole("link", { name })).toHaveCount(0);
+  const gone = await page.goto(consoleUrl(groupUrl));
+  expect(gone.status()).toBe(404);
+});
+
 test("a deleted account is gone from its PDS and cannot sign in", async () => {
   const { two } = accounts;
   expect((await createSession(config, two)).status).toBe(200);

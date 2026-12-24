@@ -1330,6 +1330,51 @@ export const admin_oauth_store = table(
   ],
 );
 
+/** A named set of operators. A group binds its members to its PDS hosts. */
+export const operator_groups = table(
+  "operator_groups",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    description: text("description"),
+    created_by_did: text("created_by_did"),
+    created_at: count("created_at").notNull(),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("operator_groups_name_ci").on(sql`lower(${t.name})`)],
+);
+
+export const operator_group_members = table(
+  "operator_group_members",
+  {
+    group_id: text("group_id")
+      .notNull()
+      .references(() => operator_groups.id, { onDelete: "cascade" }),
+    did: text("did").notNull(),
+    added_by_did: text("added_by_did"),
+    created_at: count("created_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.group_id, t.did] }),
+    index("operator_group_members_did").on(t.did),
+  ],
+);
+
+export const operator_group_pds_grants = table(
+  "operator_group_pds_grants",
+  {
+    group_id: text("group_id")
+      .notNull()
+      .references(() => operator_groups.id, { onDelete: "cascade" }),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    granted_by_did: text("granted_by_did"),
+    created_at: count("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.group_id, t.host_id] })],
+);
+
 export const trusted_clients = table("trusted_clients", {
   client_id: text("client_id").primaryKey(),
   added_by_did: text("added_by_did"),

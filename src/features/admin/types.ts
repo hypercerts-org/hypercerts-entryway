@@ -24,6 +24,10 @@ export type {
   AccountAttention,
   AccountDirectoryItem as AdminAccountListItem,
 } from "../../database/account-directory.port.js";
+export type {
+  OperatorGroupDetail,
+  OperatorGroupSummary,
+} from "../../database/operator-groups.port.js";
 
 export interface AdminAccountCredentialCounts {
   devices: number;

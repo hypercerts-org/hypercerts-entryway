@@ -13,6 +13,8 @@ import {
   renderClientsSettingsPage,
   renderFleetOverview,
   renderInvitesPage,
+  renderOperatorGroupDetail,
+  renderOperatorGroupsPage,
   renderPdsDetail,
   renderPdsStageForm,
 } from "#entryway-ssr/admin";
@@ -53,6 +55,8 @@ import { page } from "../../ui/html.mjs";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import type { createAdminAuth } from "./auth.js";
 import {
+  MAX_GROUP_DESCRIPTION,
+  MAX_GROUP_NAME,
   accountConfirmation,
   mapAdminHttpError,
   type createAdminOperations,
@@ -151,6 +155,14 @@ function hostParam(req: Request): string {
   return typeof raw === "string" ? raw : "";
 }
 
+function groupParam(req: Request): string {
+  const raw = req.params.groupId;
+  return typeof raw === "string" ? raw : "";
+}
+
+const groupPath = (groupId: string) =>
+  `/admin/operators/${encodeURIComponent(groupId)}`;
+
 export function mountAdminPages(options: {
   app: Express;
   auth: AdminAuth;
@@ -232,7 +244,13 @@ export function mountAdminPages(options: {
       title: string;
       heading: string;
       section:
-        "fleet" | "accounts" | "invites" | "authority" | "clients" | "admins";
+        | "fleet"
+        | "accounts"
+        | "invites"
+        | "authority"
+        | "clients"
+        | "admins"
+        | "operators";
       content: string;
       backHref?: string;
       backLabel?: string;
@@ -1438,6 +1456,178 @@ export function mountAdminPages(options: {
       },
     ),
   );
+
+  // --- Operator groups ---
+  // A name or a description is never part of a notice, which is a URL.
+  const groupLimits = {
+    maxName: MAX_GROUP_NAME,
+    maxDescription: MAX_GROUP_DESCRIPTION,
+  };
+
+  app.get(
+    "/admin/operators",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res, session) => {
+      const { groups } = await operations.listOperatorGroups();
+      const content = renderOperatorGroupsPage({
+        csrf: session.csrf,
+        groups,
+        limits: groupLimits,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Operator Groups · Admin",
+        heading: "Operator Groups",
+        section: "operators",
+        content,
+      });
+    }),
+  );
+
+  const renderGroup = async (
+    req: Request,
+    res: Response,
+    session: AdminSession,
+    memberPreview: { did: string; handle: string | null } | null = null,
+  ) => {
+    const { group } = await operations.getOperatorGroup(groupParam(req));
+    const granted = new Set(group.hosts.map((host) => host.hostId));
+    const content = renderOperatorGroupDetail({
+      csrf: session.csrf,
+      group,
+      grantableHostIds: (await operations.listHostIds()).filter(
+        (hostId) => !granted.has(hostId),
+      ),
+      memberPreview,
+      limits: groupLimits,
+    }).body;
+    await renderShell(req, res, session, {
+      title: `${group.name} · Admin`,
+      heading: group.name,
+      section: "operators",
+      backHref: "/admin/operators",
+      backLabel: "Operator Groups",
+      content,
+    });
+  };
+
+  app.get(
+    "/admin/operators/:groupId",
+    adminPageRateLimit,
+    requireAdminPage((req, res, session) => renderGroup(req, res, session)),
+  );
+
+  app.post(
+    "/admin/operators/create",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/operators",
+      async (_req, res, session, body) => {
+        const { group } = await operations.createOperatorGroup(
+          {
+            name: stringField(body, "name"),
+            description: stringField(body, "description"),
+          },
+          session.did,
+        );
+        redirectWithFlash(res, groupPath(group.id), "notice", "Group created.");
+      },
+    ),
+  );
+
+  const groupPost = (
+    action: string,
+    handler: Parameters<typeof requireAdminPost>[1],
+  ) =>
+    app.post(
+      `/admin/operators/:groupId/${action}`,
+      adminPageRateLimit,
+      formParser,
+      requireAdminPost((req) => groupPath(groupParam(req)), handler),
+    );
+
+  groupPost("update", async (req, _res, _session, body) => {
+    await operations.updateOperatorGroup({
+      groupId: groupParam(req),
+      name: stringField(body, "name"),
+      description: stringField(body, "description"),
+    });
+    return "Group changed.";
+  });
+
+  groupPost("delete", async (req, res, _session, body) => {
+    const groupId = groupParam(req);
+    if (stringField(body, "target") !== groupId)
+      throw new HttpError(
+        400,
+        "InvalidRequest",
+        "Check the box that names the group to confirm.",
+      );
+    await operations.deleteOperatorGroup({ groupId });
+    redirectWithFlash(res, "/admin/operators", "notice", "Group deleted.");
+  });
+
+  app.post(
+    "/admin/operators/:groupId/members/resolve",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPage(async (req, res, session) => {
+      const body = (
+        req.body && typeof req.body === "object" ? req.body : {}
+      ) as Record<string, unknown>;
+      auth.assertSessionCsrf(session, body.csrf);
+      const identifier = stringField(body, "identifier");
+      let preview: { did: string; handle: string | null };
+      try {
+        if (!identifier.startsWith("did:"))
+          preview = await operations.resolveAtprotoHandle(identifier);
+        else if (isValidDid(identifier))
+          preview = { did: identifier, handle: null };
+        else throw new HttpError(400, "InvalidRequest", "Provide a valid DID");
+      } catch (error) {
+        logRejection(res, error);
+        return redirectWithFlash(
+          res,
+          groupPath(groupParam(req)),
+          "error",
+          errorText(error),
+        );
+      }
+      await renderGroup(req, res, session, preview);
+    }),
+  );
+
+  groupPost("members/add", async (req, _res, session, body) => {
+    await operations.addOperatorGroupMember(
+      { groupId: groupParam(req), did: stringField(body, "did") },
+      session.did,
+    );
+    return "Member added.";
+  });
+
+  groupPost("members/remove", async (req, _res, _session, body) => {
+    await operations.removeOperatorGroupMember({
+      groupId: groupParam(req),
+      did: stringField(body, "did"),
+    });
+    return "Member removed.";
+  });
+
+  groupPost("grants/add", async (req, _res, session, body) => {
+    await operations.grantOperatorGroupPds(
+      { groupId: groupParam(req), hostId: stringField(body, "hostId") },
+      session.did,
+    );
+    return "PDS granted to the group.";
+  });
+
+  groupPost("grants/remove", async (req, _res, _session, body) => {
+    await operations.revokeOperatorGroupPds({
+      groupId: groupParam(req),
+      hostId: stringField(body, "hostId"),
+    });
+    return "PDS grant revoked.";
+  });
 
   // Trusted OAuth clients & runtime settings
   app.get(

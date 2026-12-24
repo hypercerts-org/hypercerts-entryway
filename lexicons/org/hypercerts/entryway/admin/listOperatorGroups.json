@@ -1,0 +1,26 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listOperatorGroups",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List every operator group by name, with the number of its members and hosts.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groups"],
+          "properties": {
+            "groups": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#operatorGroupSummary"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
