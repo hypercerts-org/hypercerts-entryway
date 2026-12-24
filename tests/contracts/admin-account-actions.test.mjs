@@ -1841,7 +1841,7 @@ const revoking = [
   "deletion",
 ];
 
-/** The changes above that a delegated key makes through a stock method. */
+/** The same changes as a delegated key makes them. */
 const byKey = {
   takedown: (did) => [
     "com.atproto.admin.updateSubjectStatus",
@@ -1860,6 +1860,7 @@ const byKey = {
     { account, email },
   ],
   deletion: (did) => ["com.atproto.admin.deleteAccount", { did }],
+  "session revocation": (did) => [`${ADMIN}revokeAccountSessions`, { did }],
 };
 
 test("a change by an operator or a key ends all that belongs to the account and leaves the browser sign-in, which a fleet administrator's ends", async (t) => {
@@ -2266,8 +2267,12 @@ test("no credential of an account ends the person's browser sign-in or changes a
         const authorization = basic(await newKey(HERE));
         return () => ({ authorization });
       },
-      // Its own methods need a body that names the account.
-      accepts: ["com.atproto.server.reserveSigningKey"],
+      // Its own methods need a body that names the account, but for the one
+      // that then disables no code, as at a stock PDS.
+      accepts: [
+        "com.atproto.admin.disableInviteCodes",
+        "com.atproto.server.reserveSigningKey",
+      ],
     },
   };
   for (const [name, { credential, accepts }] of Object.entries(credentials))

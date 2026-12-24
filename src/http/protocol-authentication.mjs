@@ -566,31 +566,29 @@ export async function createProtocolRouting({
       admin: SHARED_PASSWORD_ACTOR,
     };
   };
-  /** Who calls a stock administrator method that a delegated key may reach: the
-   * shared password, for every PDS, or a key whose capabilities cover the
-   * method, for its own PDS only. Nothing tells why a key is refused. */
-  const adminCaller = async (req, nsid) => {
+  /** The valid delegated key in the request, for its own PDS only, or null.
+   * `assertCovers` comes before anything that it does. */
+  const keyCaller = async (req) => {
     const supplied = suppliedAdminKey(req);
-    const address = supplied && refusedKeyAddress(req);
-    const key =
-      supplied &&
-      (await adminKeys.authenticate(supplied.id, adminKeyDigest(supplied)));
-    if (supplied && !key) await refusedKeys.count(address);
+    if (!supplied) return null;
+    const address = refusedKeyAddress(req);
+    const key = await adminKeys.authenticate(
+      supplied.id,
+      adminKeyDigest(supplied),
+    );
     if (!key) {
-      const principal = await admin(req);
-      return {
-        hostId: null,
-        actorFor: (did) => ({ ...principal, did }),
-        assertHost() {},
-      };
+      await refusedKeys.count(address);
+      return null;
     }
     req.adminKey = key;
-    if (!covers(key.capabilities, commandOf(nsid)))
-      throw new HttpError(
-        403,
-        "Forbidden",
-        "This key does not allow that method",
-      );
+    const assertCovers = (nsid) => {
+      if (!covers(key.capabilities, commandOf(nsid)))
+        throw new HttpError(
+          403,
+          "Forbidden",
+          "This key does not allow that method",
+        );
+    };
     // On the transaction it is called in, where the key can be revoked since.
     const assertUsable = async () => {
       try {
@@ -603,6 +601,11 @@ export async function createProtocolRouting({
     };
     const assertHost = (hostId, subject = "account") => {
       if (hostId !== key.hostId) throw outOfScope(subject);
+    };
+    const actor = {
+      did: key.createdByDid,
+      role: "delegated-key",
+      keyId: key.id,
     };
     const authority = {
       hostScoped: true,
@@ -617,21 +620,49 @@ export async function createProtocolRouting({
     };
     return {
       hostId: key.hostId,
+      hostIds: [key.hostId],
+      assertCovers,
+      authority: { actor, ...authority },
       actorFor: (did) => ({
         did,
         kind: "admin",
         authenticatedAt: new Date(),
-        admin: {
-          did: key.createdByDid,
-          role: "delegated-key",
-          keyId: key.id,
-        },
+        admin: actor,
         ...authority,
       }),
       /** Refuses a key for an account elsewhere, and for one that does not
        * exist, before anything is said about it. */
       assertHost,
     };
+  };
+  /** Who calls a stock administrator method that a delegated key may reach: the
+   * shared password, for every PDS, or a key whose capabilities cover the
+   * method. Nothing tells why a key is refused. */
+  const adminCaller = async (req, nsid) => {
+    const caller = await keyCaller(req);
+    if (caller) {
+      caller.assertCovers(nsid);
+      return caller;
+    }
+    const principal = await admin(req);
+    return {
+      hostId: null,
+      hostIds: undefined,
+      actorFor: (did) => ({ ...principal, did }),
+      assertHost() {},
+    };
+  };
+  /** The same keys and the same limit for a method that the admin feature
+   * mounts. */
+  const adminKeyAccess = {
+    limit: refusedKeys.limit,
+    /** Null when the request holds something other than a key. */
+    async authenticate(req) {
+      if (!suppliedAdminKey(req)) return null;
+      const caller = await keyCaller(req);
+      if (!caller) throw administratorRequired();
+      return caller;
+    },
   };
   return {
     authenticate,
@@ -641,5 +672,6 @@ export async function createProtocolRouting({
     migrationPrincipal,
     admin,
     adminCaller,
+    adminKeyAccess,
   };
 }

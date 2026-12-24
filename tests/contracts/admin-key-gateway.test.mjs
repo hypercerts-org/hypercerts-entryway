@@ -7,7 +7,11 @@ import { createAdminKeyStore } from "../../dist/src/database/drizzle/admin-keys.
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createChangeProbes } from "../support/change-probes.mjs";
-import { createProtocolWorld } from "../support/protocol-world.mjs";
+import {
+  bearer,
+  createProtocolWorld,
+  password as userPassword,
+} from "../support/protocol-world.mjs";
 
 // Delegated admin keys on the stock methods of the real application. What the
 // store decides is in `admin-keys.test.mjs`, and that no other route takes a
@@ -120,14 +124,20 @@ const accountRow = async (did) =>
       where: eq(world.db.tables.accounts.did, did),
     })
   )[0];
+/** A name that an account can take, one for each DID. */
+const nextHandle = (did) => `next${did.slice(-10)}.example.test`;
+const invitesDisabled = async (did) =>
+  Boolean(await world.db.get("entryway:invites-disabled", did));
 const codesOf = async (did) =>
   (await world.db.list("entryway:invites"))
     .map(({ value }) => value)
     .filter(({ forAccount }) => forAccount === did);
 
-/** Every stock method that takes a key, as a request about an account. `isDone`
- * tells whether the request took effect. `by` are the presets besides `full`
- * that allow it. */
+/** Every method that takes a key and names one account, as a request about an
+ * account. `isDone` tells whether the request took effect. `by` are the presets
+ * besides `full` that allow it. `prepare` makes a new account fit for it.
+ * `unknown` is what the shared password is told of an account that does not
+ * exist, if not `AccountNotFound`. The other methods have tests of their own. */
 const requests = {
   "status read": {
     about: (did) => ({
@@ -215,6 +225,77 @@ const requests = {
     isDone: async ({ did }) =>
       (await codesOf(did)).map(({ hostId }) => hostId).join() === HERE,
   },
+  "invite codes": {
+    about: (did) => ({
+      nsid: "com.atproto.server.createInviteCodes",
+      body: { codeCount: 2, useCount: 1, forAccounts: ["admin", did] },
+    }),
+    by: ["invite"],
+    isDone: async ({ did }) =>
+      (await codesOf(did)).map(({ hostId }) => hostId).join() ===
+      [HERE, HERE].join(),
+  },
+  "invites disabled": {
+    about: (account) => ({
+      nsid: "com.atproto.admin.disableAccountInvites",
+      body: { account, note: "a note" },
+    }),
+    by: ["invite"],
+    record: "admin-invites-disabled",
+    isDone: ({ did }) => invitesDisabled(did),
+  },
+  "invites enabled": {
+    about: (account) => ({
+      nsid: "com.atproto.admin.enableAccountInvites",
+      body: { account },
+    }),
+    by: ["invite"],
+    record: "admin-invites-enabled",
+    prepare: ({ did }) =>
+      world.succeeds("com.atproto.admin.disableAccountInvites", {
+        ...world.asAdmin(),
+        body: { account: did },
+      }),
+    isDone: async ({ did }) => !(await invitesDisabled(did)),
+  },
+  "account details": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.getAccountInfo",
+      query: { did },
+    }),
+    by: ["read"],
+    unknown: "NotFound",
+  },
+  "handle change": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.updateAccountHandle",
+      body: { did, handle: nextHandle(did) },
+    }),
+    by: ["account-write"],
+    record: "admin-handle-change",
+    isDone: async ({ did }) =>
+      (await accountRow(did)).handle === nextHandle(did) &&
+      world.stock.accounts.get(did).handle === nextHandle(did) &&
+      world.directory.get(did).at(-1).alsoKnownAs[0] ===
+        `at://${nextHandle(did)}`,
+  },
+  "session revocation": {
+    about: (did) => ({ nsid: `${ADMIN}revokeAccountSessions`, body: { did } }),
+    by: ["account-write"],
+    record: "admin-sessions-revoked",
+    isDone: async ({ accessJwt }) =>
+      (
+        await world.call("com.atproto.server.getSession", {
+          authorization: bearer(accessJwt),
+        })
+      ).status !== 200,
+  },
+};
+/** A new account that the request can change. */
+const accountFor = async ({ prepare }) => {
+  const account = await newAccount();
+  await prepare?.(account);
+  return account;
 };
 const changes = Object.entries(requests).filter(([, { isDone }]) => isDone);
 /** Two accounts cannot have the address that the email change sets. */
@@ -232,9 +313,20 @@ test("a key does each thing to an account of its PDS, and the record names the k
     [null, await newKey()],
     [operator.did, await newKeyOf(operator.did)],
   ])
-    for (const [name, { about, isDone, record }] of Object.entries(requests))
+    for (const [name, request] of Object.entries(requests))
       await t.test(`${name}, key of ${creator ?? "the password"}`, async () => {
-        const account = await newAccount();
+        const { about, isDone, record } = request;
+        const account = await accountFor(request);
+        const recorded = async () =>
+          (await auditOf(account.did)).map(
+            ({ type, actorDid, actorRole, keyId }) => ({
+              type,
+              actorDid,
+              actorRole,
+              keyId,
+            }),
+          );
+        const prepared = await recorded();
         const answer = await ask(key.secret, about(account.did));
         assert.equal(answer.status, 200, JSON.stringify(answer.body));
         if (isDone) assert.ok(await isDone(account));
@@ -243,15 +335,10 @@ test("a key does each thing to an account of its PDS, and the record names the k
           actorRole: "delegated-key",
           keyId: key.id,
         };
-        const records = (await auditOf(account.did)).map(
-          ({ type, actorDid, actorRole, keyId }) => ({
-            type,
-            actorDid,
-            actorRole,
-            keyId,
-          }),
-        );
-        assert.deepEqual(records, record ? [{ type: record, ...by }] : []);
+        assert.deepEqual(await recorded(), [
+          ...prepared,
+          ...(record ? [{ type: record, ...by }] : []),
+        ]);
         if (name === "invite code") {
           const [code] = await codesOf(account.did);
           assert.deepEqual(
@@ -273,9 +360,10 @@ test("a key does each thing to an account of its PDS, and the record names the k
 
 test("an account elsewhere and an unknown one get one refusal from a key, and nothing changes", async (t) => {
   const key = await newKey();
-  for (const [name, { about }] of Object.entries(requests))
+  for (const [name, request] of Object.entries(requests))
     await t.test(name, async (sub) => {
-      const { did, handle } = await newAccount();
+      const { about, unknown: missing = "AccountNotFound" } = request;
+      const { did, handle } = await accountFor(request);
       await place(did, ELSEWHERE);
       const calls = watchPds(sub);
       const before = await everything();
@@ -287,7 +375,7 @@ test("an account elsewhere and an unknown one get one refusal from a key, and no
       assert.deepEqual(await everything(), before);
       // The shared password still learns that the account does not exist.
       const unknown = await ask(world.config.adminPassword, about(UNKNOWN));
-      assert.equal(unknown.body.error, "AccountNotFound");
+      assert.equal(unknown.body.error, missing);
       assert.deepEqual(await everything(), before);
     });
 });
@@ -311,15 +399,16 @@ test("a key is refused for each method that its capabilities do not cover", asyn
     await t.test(preset, async () => {
       const { secret } = await newKey({ preset });
       const allowed = [];
-      for (const [name, { about, by }] of Object.entries(requests)) {
-        const account = await newAccount();
+      for (const [name, request] of Object.entries(requests)) {
+        const { about, by } = request;
+        const account = await accountFor(request);
         const before = await everything();
         const answer = await ask(secret, about(account.did));
         if (by.includes(preset)) {
           assert.equal(answer.status, 200, name);
           allowed.push(name);
           if (name === "email change") await releaseAddress(account.did);
-          const { did } = await newAccount();
+          const { did } = await accountFor(request);
           await place(did, ELSEWHERE);
           const untouched = await everything();
           assert.deepEqual(await ask(secret, about(did)), NOT_YOURS, name);
@@ -396,12 +485,20 @@ const losses = {
     refusal: NOT_YOURS,
   }),
 };
-const admitted = ["deactivation", "email change", "password set", "deletion"];
+const admitted = [
+  "deactivation",
+  "email change",
+  "password set",
+  "deletion",
+  "handle change",
+  "session revocation",
+];
 for (const [loss, prepare] of Object.entries(losses))
   test(`${loss} stops a key at its next request, and during one before the change is made`, async (t) => {
-    for (const [name, { about, isDone, record }] of changes)
+    for (const [name, request] of changes)
       await t.test(name, async (sub) => {
-        const account = await newAccount();
+        const { about, isDone, record } = request;
+        const account = await accountFor(request);
         const { did } = account;
         const calls = watchPds(sub);
         const before = await everything();
@@ -423,7 +520,10 @@ for (const [loss, prepare] of Object.entries(losses))
             },
             () => ask(key.secret, about(did)),
           );
-          if (answer === undefined || made) break;
+          if (answer === undefined || made) {
+            await keys.revoke(key.id, null);
+            break;
+          }
           assert.deepEqual(answer, refusal, `before transaction ${position}`);
           assert.deepEqual(await ask(key.secret, about(did)), refusal);
           await restore?.();
@@ -626,4 +726,679 @@ test("a move that takes the account elsewhere keeps its takedown from a key", as
   assert.deepEqual(await everything(), before);
   await run("cancelAccountMove", { did, transferId });
   assert.equal((await ask(secret, about(did))).status, 200);
+});
+
+const asked = (password, nsid, query) => ask(password, { nsid, query });
+const INFO = "com.atproto.admin.getAccountInfo";
+const INFOS = "com.atproto.admin.getAccountInfos";
+const SEARCH = "com.atproto.admin.searchAccounts";
+const succeeds = async (password, nsid, query) => {
+  const { status, body } = await asked(password, nsid, query);
+  assert.equal(status, 200, JSON.stringify(body));
+  return body;
+};
+const confirmEmail = (did, emailVerified) => {
+  const table = world.db.tables.accounts;
+  return world.db.transact(async () => {
+    const { data } = await accountRow(did);
+    await world.db.update(
+      "accounts",
+      { data: JSON.stringify({ ...JSON.parse(data), emailVerified }) },
+      eq(table.did, did),
+    );
+  });
+};
+/** Creates a code with the shared password. */
+const newCode = async (body) =>
+  (await run("createInviteCodes", { useCount: 5, ...body })).codes[0].codes[0];
+const useCode = async (code, usedBy) => {
+  const invite = await world.db.get("entryway:invites", code);
+  await world.db.set("entryway:invites", code, {
+    ...invite,
+    uses: [...invite.uses, { usedBy, usedAt: new Date().toISOString() }],
+  });
+};
+
+test("the details of an account come from who owns each: the address and codes from Entryway, the times from the PDS", async () => {
+  const { did, email, handle } = await newAccount();
+  const own = await newCode({ forAccounts: [did], hostId: HERE });
+  const invitation = await newCode({ hostId: HERE });
+  await useCode(invitation, did);
+  const { secret } = await newKey({ preset: "read" });
+  const indexedAt = "2026-01-01T00:00:00.000Z";
+  const { invites, invitedBy, ...info } = await succeeds(secret, INFO, { did });
+  assert.deepEqual(info, {
+    did,
+    handle,
+    email,
+    emailConfirmed: true,
+    emailConfirmedAt: indexedAt,
+    indexedAt,
+    invitesDisabled: false,
+  });
+  assert.deepEqual(
+    invites.map(({ code }) => code),
+    [own],
+  );
+  assert.equal(invitedBy.code, invitation);
+  assert.deepEqual(Object.keys(invites[0]).sort(), [
+    "available",
+    "code",
+    "createdAt",
+    "createdBy",
+    "disabled",
+    "forAccount",
+    "uses",
+  ]);
+
+  // The PDS has a time of its own, which counts for the same address only.
+  const stored = world.stock.accounts.get(did);
+  const emailConfirmedAt = "2025-05-05T00:00:00.000Z";
+  Object.assign(stored, { email: email.toUpperCase(), emailConfirmedAt });
+  const imported = await succeeds(secret, INFO, { did });
+  assert.equal(imported.emailConfirmedAt, emailConfirmedAt);
+  assert.equal(imported.email, email);
+  stored.email = "former@example.com";
+  const changed = await succeeds(secret, INFO, { did });
+  assert.deepEqual(
+    [changed.email, changed.emailConfirmedAt],
+    [email, indexedAt],
+  );
+
+  await confirmEmail(did, false);
+  stored.email = email;
+  stored.active = false;
+  const unconfirmed = await succeeds(secret, INFO, { did });
+  assert.equal(unconfirmed.emailConfirmed, false);
+  assert.ok(!Object.hasOwn(unconfirmed, "emailConfirmedAt"));
+  assert.equal(unconfirmed.deactivatedAt, "2026-01-02T00:00:00.000Z");
+});
+
+test("a key is told only of the codes of its PDS, and the password of every one", async () => {
+  const { did } = await newAccount();
+  const { did: sibling } = await newAccount();
+  const own = await newCode({ forAccounts: [did], hostId: HERE });
+  // Both still admit accounts elsewhere, and name one that is there.
+  const unbound = await newCode({ forAccounts: [did] });
+  const invitation = await newCode({});
+  for (const code of [unbound, invitation]) await useCode(code, sibling);
+  await useCode(invitation, did);
+  await place(sibling, ELSEWHERE);
+
+  const { secret } = await newKey({ preset: "read" });
+  const seen = await succeeds(secret, INFO, { did });
+  assert.deepEqual(
+    seen.invites.map(({ code }) => code),
+    [own],
+  );
+  assert.ok(!Object.hasOwn(seen, "invitedBy"));
+  for (const hidden of [sibling, unbound, invitation])
+    assert.ok(!JSON.stringify(seen).includes(hidden));
+  const whole = await succeeds(world.config.adminPassword, INFO, { did });
+  assert.deepEqual(
+    whole.invites.map(({ code }) => code).sort(),
+    [own, unbound].sort(),
+  );
+  assert.equal(whole.invitedBy.code, invitation);
+});
+
+test("an account that is not public, or that its PDS does not have, has no details", async () => {
+  const { secret } = await newKey({ preset: "read" });
+  const missing = {
+    status: 400,
+    body: { error: "NotFound", message: "Account not found" },
+  };
+  const table = world.db.tables.accounts;
+  for (const status of ["provisioning", "departed", "deleted", "active"]) {
+    const { did } = await newAccount();
+    await world.db.update("accounts", { status }, eq(table.did, did));
+    if (status === "active") world.stock.accounts.delete(did);
+    for (const password of [secret, world.config.adminPassword]) {
+      assert.deepEqual(await asked(password, INFO, { did }), missing, status);
+      assert.deepEqual(
+        await succeeds(password, INFOS, [["dids", did]]),
+        { infos: [] },
+        status,
+      );
+    }
+  }
+  for (const did of ["", "not a did", "alice.example.test"])
+    assert.equal(
+      (await asked(secret, INFO, { did })).body.error,
+      "InvalidRequest",
+    );
+});
+
+test("many accounts at once: the password reads every PDS, and a key gets those of its own without a word on the others", async (t) => {
+  const here = [await newAccount(), await newAccount()];
+  const elsewhere = await newAccount();
+  await place(elsewhere.did, ELSEWHERE);
+  const dids = [...here, elsewhere].map(({ did }) => did);
+  const query = [...dids, dids[0], UNKNOWN].map((did) => ["dids", did]);
+  const didsIn = ({ infos }) => infos.map(({ did }) => did).sort();
+  const calls = watchPds(t);
+  const { secret } = await newKey({ preset: "read" });
+  const own = await succeeds(secret, INFOS, query);
+  assert.deepEqual(didsIn(own), dids.slice(0, 2).sort());
+  assert.deepEqual(Object.keys(own), ["infos"]);
+  assert.deepEqual(calls, [INFOS]);
+  assert.deepEqual(
+    didsIn(await succeeds(world.config.adminPassword, INFOS, query)),
+    dids.toSorted(),
+  );
+  assert.deepEqual(calls, [INFOS, INFOS, INFOS]);
+
+  const many = (count) =>
+    Array.from({ length: count }, (_, index) => [
+      "dids",
+      `did:plc:many${String(index).padStart(20, "a")}`,
+    ]);
+  assert.deepEqual(
+    await succeeds(secret, INFOS, [["dids", dids[0]], ...many(99)]),
+    { infos: [own.infos.find(({ did }) => did === dids[0])] },
+  );
+  for (const refused of [many(101), [], [["dids", "not a did"]]]) {
+    const { status, body } = await asked(secret, INFOS, refused);
+    assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+  }
+});
+
+test("a key searches the accounts of its PDS only, page by page", async () => {
+  const { secret } = await newKey({ preset: "read" });
+  const found = [];
+  for (let index = 0; index < 5; index += 1) found.push(await newAccount());
+  const elsewhere = await newAccount();
+  await place(elsewhere.did, ELSEWHERE);
+  const didsIn = ({ accounts }) => accounts.map(({ did }) => did);
+  const search = (query, password = secret) =>
+    succeeds(password, SEARCH, query);
+
+  assert.deepEqual(didsIn(await search({ email: found[0].email })), [
+    found[0].did,
+  ]);
+  assert.deepEqual(await search({ email: elsewhere.email }), { accounts: [] });
+  assert.deepEqual(
+    didsIn(
+      await search({ email: elsewhere.email }, world.config.adminPassword),
+    ),
+    [elsewhere.did],
+  );
+  const start = elsewhere.email.split("@")[0];
+  assert.deepEqual(await search({ email: start }), { accounts: [] });
+  assert.ok(
+    didsIn(await search({ email: found[4].email.split("@")[0] })).includes(
+      found[4].did,
+    ),
+  );
+
+  // Two that stay out of the answer, one of them at the end of a page.
+  await world.db.update(
+    "accounts",
+    { status: "departed" },
+    eq(world.db.tables.accounts.did, found[3].did),
+  );
+  world.stock.accounts.delete(found[1].did);
+  const newestFirst = [found[4], found[2], found[0]].map(({ did }) => did);
+  const readAll = async (password) => {
+    const seen = [];
+    let cursor;
+    do {
+      const page = await search(
+        { email: "keyed", limit: "2", ...(cursor ? { cursor } : {}) },
+        password,
+      );
+      seen.push(...didsIn(page));
+      ({ cursor } = page);
+      if (cursor)
+        assert.match(cursor, password === secret ? /^did:plc:/ : /^\d+$/);
+    } while (cursor);
+    assert.equal(new Set(seen).size, seen.length);
+    return seen;
+  };
+  const own = await readAll(secret);
+  assert.deepEqual(own.slice(0, 3), newestFirst);
+  assert.ok(!own.includes(elsewhere.did));
+  assert.ok(
+    (await readAll(world.config.adminPassword)).includes(elsewhere.did),
+  );
+
+  for (const [query, message] of [
+    [{ email: "" }, /email address/],
+    [{ email: "a b" }, /email address/],
+    [{ limit: "101" }, /limit/],
+    [{ cursor: "1" }, /cursor/],
+    // It would tell that the account is there.
+    [{ cursor: elsewhere.did }, /list changed/],
+    [{ cursor: UNKNOWN }, /list changed/],
+  ]) {
+    const { status, body } = await asked(secret, SEARCH, query);
+    assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+    assert.match(body.message, message);
+  }
+});
+
+test("details are whole or none: a PDS that fails is named by no text of its own", async (t) => {
+  const { did } = await newAccount();
+  const { secret } = await newKey({ preset: "read" });
+  const reads = [
+    [INFO, { did }],
+    [INFOS, [["dids", did]]],
+    [SEARCH, { limit: "1" }],
+  ];
+  const marker = "private text of the PDS";
+  const { answer } = world.stock;
+  t.after(() => {
+    world.stock.answer = answer;
+  });
+  const failures = {
+    "an outage": [
+      async () => ({ status: 503, body: { error: marker, message: marker } }),
+      { status: 503, error: "UpstreamUnavailable" },
+    ],
+    "no connection": [
+      async () => {
+        throw new Error(marker);
+      },
+      { status: 503, error: "UpstreamUnavailable" },
+    ],
+    "a refusal": [
+      async () => ({ status: 401, body: { error: marker, message: marker } }),
+      { status: 502, error: "AccountUnavailable" },
+    ],
+    "an answer without a time": [
+      async () => ({ body: { infos: [{ did, handle: marker }] } }),
+      { status: 502, error: "AccountUnavailable" },
+    ],
+  };
+  for (const [name, [reply, expected]] of Object.entries(failures)) {
+    world.stock.answer = reply;
+    for (const [nsid, query] of reads) {
+      const { status, body } = await asked(secret, nsid, query);
+      assert.deepEqual({ status, error: body.error }, expected, name);
+      assert.ok(!JSON.stringify(body).includes(marker), name);
+    }
+  }
+  // One PDS of two: no answer that looks complete.
+  world.stock.answer = answer;
+  const other = await newAccount();
+  await place(other.did, ELSEWHERE);
+  world.stock.answer = async (request) =>
+    request.host === ELSEWHERE
+      ? { status: 503, body: { error: marker } }
+      : answer(request);
+  const partial = await asked(world.config.adminPassword, INFOS, [
+    ["dids", did],
+    ["dids", other.did],
+  ]);
+  assert.equal(partial.status, 503);
+});
+
+test("the methods that name no single account take only a key that covers them", async (t) => {
+  const { did, email } = await newAccount();
+  /** Each method as a request, with the presets that allow it and what its
+   * answer must hold. */
+  const methods = {
+    getAccountInfos: {
+      request: () => ({ nsid: INFOS, query: [["dids", did]] }),
+      by: ["full", "read"],
+      isDone: ({ infos }) => infos[0].did === did,
+    },
+    searchAccounts: {
+      request: () => ({ nsid: SEARCH, query: { email } }),
+      by: ["full", "read"],
+      isDone: ({ accounts }) => accounts[0].did === did,
+    },
+    getInviteCodes: {
+      request: () => ({
+        nsid: "com.atproto.admin.getInviteCodes",
+        query: { limit: "500" },
+      }),
+      by: ["full", "invite"],
+      isDone: ({ codes }, own) => codes.some(({ code }) => code === own),
+    },
+    disableInviteCodes: {
+      request: (code) => ({
+        nsid: "com.atproto.admin.disableInviteCodes",
+        body: { codes: [code] },
+      }),
+      by: ["full", "invite"],
+      isDone: async (_answer, code) =>
+        (await world.db.get("entryway:invites", code)).disabled,
+    },
+  };
+  for (const preset of [
+    "full",
+    "read",
+    "account-write",
+    "moderation",
+    "invite",
+  ])
+    await t.test(preset, async () => {
+      const { id, secret } = await newKey({ preset });
+      for (const [name, { request, by, isDone }] of Object.entries(methods)) {
+        const code = await newCode({ hostId: HERE });
+        const before = await everything();
+        const answer = await ask(secret, request(code));
+        if (by.includes(preset)) {
+          assert.equal(answer.status, 200, name);
+          assert.ok(await isDone(answer.body, code), name);
+          continue;
+        }
+        assert.deepEqual(answer, NOT_ALLOWED, name);
+        assert.deepEqual(await everything(), before, name);
+      }
+      await keys.revoke(id, null);
+    });
+});
+
+test("a key that is revoked before the codes are disabled leaves them usable", async () => {
+  const code = await newCode({ hostId: HERE });
+  const stored = () => world.db.get("entryway:invites", code);
+  const before = await stored();
+  assert.equal(before.disabled, false);
+  let refusals = 0;
+  for (let position = 1; ; position += 1) {
+    const { id, secret } = await newKey({ preset: "invite" });
+    const revoke = () => keys.revoke(id, null);
+    const answer = await interrupted(position, revoke, () =>
+      ask(secret, {
+        nsid: "com.atproto.admin.disableInviteCodes",
+        body: { codes: [code] },
+      }),
+    );
+    if (answer === undefined) {
+      await revoke();
+      break;
+    }
+    assert.deepEqual(answer, REFUSED, `before transaction ${position}`);
+    assert.deepEqual(await stored(), before);
+    refusals += 1;
+  }
+  // Before the use of the key was written, and before the change.
+  assert.equal(refusals, 2);
+  // The last request, which nothing interrupted, made the change.
+  assert.equal((await stored()).disabled, true);
+});
+
+const setInvites = (password, name, account, note) =>
+  ask(password, {
+    nsid: `com.atproto.admin.${name}AccountInvites`,
+    body: { account, note },
+  });
+
+test("each change of whether an account gets codes is recorded with its note, and a repeat that changes nothing is not", async (t) => {
+  const key = await newKey({ preset: "invite" });
+  for (const [who, password, by] of [
+    [
+      "a key",
+      key.secret,
+      { actorDid: null, actorRole: "delegated-key", keyId: key.id },
+    ],
+    [
+      "the password",
+      world.config.adminPassword,
+      { actorDid: null, actorRole: "fleet-admin" },
+    ],
+  ])
+    await t.test(who, async () => {
+      const { did } = await newAccount();
+      const noted = async () =>
+        (await world.db.get("entryway:invites-disabled", did))?.note;
+      const change = async (name, note) =>
+        assert.deepEqual(await setInvites(password, name, did, note), {
+          status: 200,
+          body: {},
+        });
+      const recordOf = (type, note) => ({ type, did, ...by, note });
+      await change("enable", "nothing to enable");
+      assert.deepEqual(await auditOf(did), []);
+
+      const disabled = recordOf("admin-invites-disabled", "Sold its codes");
+      await change("disable", "Sold its codes");
+      await change("disable", "Sold its codes");
+      await change("disable");
+      assert.deepEqual(await auditOf(did), [disabled]);
+      assert.equal(await noted(), "Sold its codes");
+
+      const enabled = recordOf("admin-invites-enabled", "Settled");
+      await change("enable", "Settled");
+      await change("enable", "Settled");
+      assert.deepEqual(await auditOf(did), [disabled, enabled]);
+      assert.equal(await noted(), undefined);
+
+      // Another note is a change.
+      await change("disable");
+      await change("disable", "Sold them again");
+      assert.equal(await noted(), "Sold them again");
+      const notes = (await auditOf(did))
+        .filter(({ type }) => type === "admin-invites-disabled")
+        .map(({ note }) => String(note));
+      assert.deepEqual(notes.sort(), [
+        "Sold its codes",
+        "Sold them again",
+        "null",
+      ]);
+    });
+});
+
+test("the invites of an account that is gone can be enabled, which removes the entry, but not disabled", async (t) => {
+  const { secret } = await newKey({ preset: "invite" });
+  const table = world.db.tables.accounts;
+  for (const status of ["deleted", "departed"])
+    for (const [who, password] of [
+      ["a key", secret],
+      ["the password", world.config.adminPassword],
+    ])
+      await t.test(`${status}, ${who}`, async () => {
+        const { did } = await newAccount();
+        const change = (name, by = password) => setInvites(by, name, did);
+        assert.equal((await change("disable")).status, 200);
+        await world.db.update("accounts", { status }, eq(table.did, did));
+        const before = await everything();
+        const refused = await change("disable");
+        assert.deepEqual(
+          [refused.status, refused.body.error],
+          [404, "AccountNotFound"],
+        );
+        await place(did, ELSEWHERE);
+        for (const name of ["disable", "enable"])
+          assert.deepEqual(await change(name, secret), NOT_YOURS);
+        await place(did, HERE);
+        assert.deepEqual(await everything(), before);
+
+        assert.deepEqual(await change("enable"), { status: 200, body: {} });
+        assert.equal(await invitesDisabled(did), false);
+        assert.deepEqual(
+          (await auditOf(did)).map(({ type }) => type),
+          ["admin-invites-disabled", "admin-invites-enabled"],
+        );
+      });
+});
+
+test("a key that ends the sessions of an account keeps its passwords, and opens no other method of the console", async () => {
+  const { did, ...session } = await newAccount();
+  const app = await world.succeeds("com.atproto.server.createAppPassword", {
+    authorization: bearer(session.accessJwt),
+    body: { name: "an app" },
+  });
+  const signIn = (password) =>
+    world.call("com.atproto.server.createSession", {
+      body: { identifier: did, password },
+    });
+  const byApp = (await signIn(app.password)).body;
+  const { secret } = await newKey({ preset: "account-write" });
+  const answer = await ask(secret, requests["session revocation"].about(did));
+  assert.deepEqual(answer, { status: 200, body: {} });
+  for (const { refreshJwt } of [session, byApp])
+    assert.notEqual(
+      (
+        await world.call("com.atproto.server.refreshSession", {
+          method: "POST",
+          authorization: bearer(refreshJwt),
+        })
+      ).status,
+      200,
+    );
+  for (const password of [userPassword, app.password])
+    assert.equal((await signIn(password)).status, 200);
+
+  for (const [name, body] of [
+    ["setAccountTakedown", { did, applied: true }],
+    ["createAdminKey", { hostId: HERE }],
+    ["createInviteCodes", { useCount: 1, hostId: HERE }],
+  ])
+    assert.equal(
+      (await ask(secret, { nsid: `${ADMIN}${name}`, body })).status,
+      401,
+      name,
+    );
+  const listed = await ask(secret, { nsid: `${ADMIN}listAccounts` });
+  assert.equal(listed.status, 401);
+
+  // A console session in the browser decides, whatever else the request holds.
+  const browser = await admins.createSession({ did: FLEET });
+  const { status, body } = await world.call(`${ADMIN}revokeAccountSessions`, {
+    headers: { cookie: `entryway_admin_session=${browser.id}` },
+    authorization: basic(secret),
+    body: { did },
+  });
+  assert.deepEqual([status, body.error], [403, "InvalidCsrf"]);
+});
+
+test("a handle that a key gives obeys the owner's rules, and a taken-down account keeps its own", async (t) => {
+  const { did, handle } = await newAccount();
+  const { handle: taken } = await newAccount();
+  const { secret } = await newKey({ preset: "account-write" });
+  const nsid = "com.atproto.admin.updateAccountHandle";
+  const change = (password, next) =>
+    ask(password, { nsid, body: { did, handle: next } });
+  const calls = watchPds(t);
+  const before = await everything();
+  const operations = world.directory.get(did).length;
+  for (const password of [secret, world.config.adminPassword])
+    for (const [next, status, error] of [
+      ["admin.example.test", 409, "HandleNotAvailable"],
+      [taken, 409, "HandleNotAvailable"],
+      ["ab.example.test", 400, "InvalidHandle"],
+      ["two.labels.example.test", 400, "InvalidHandle"],
+      ["name.local", 400, "InvalidHandle"],
+      [7, 400, "InvalidHandle"],
+    ]) {
+      const answer = await change(password, next);
+      assert.deepEqual([answer.status, answer.body.error], [status, error]);
+    }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await everything(), before);
+
+  // A domain that does not name the account, as the owner is told.
+  const refused = await change(secret, "not-proven.own-domain.test");
+  assert.deepEqual(
+    [refused.status, refused.body.error],
+    [400, "InvalidRequest"],
+  );
+  assert.match(refused.body.message, /_atproto\.not-proven/);
+
+  await run("setAccountTakedown", { did, applied: true });
+  for (const password of [secret, world.config.adminPassword]) {
+    const answer = await change(password, nextHandle(did));
+    assert.deepEqual(
+      [answer.status, answer.body.error],
+      [409, "AccountUnavailable"],
+    );
+  }
+  assert.equal((await accountRow(did)).handle, handle);
+  assert.equal(world.directory.get(did).length, operations);
+  assert.deepEqual(
+    (await auditOf(did)).map(({ type }) => type),
+    ["admin-takedown"],
+  );
+});
+
+test("a PDS that refuses an own domain chooses neither the name nor the text of the answer", async () => {
+  const { secret } = await newKey({ preset: "account-write" });
+  const marker = "private text of the PDS";
+  for (const password of [secret, world.config.adminPassword]) {
+    const { did, handle } = await newAccount();
+    const domain = `${handle.split(".")[0]}.own-domain.test`;
+    world.domains.records.set(domain, did);
+    const operations = world.directory.get(did).length;
+    for (const [status, error] of [
+      [400, "InvalidRequest"],
+      [409, "AccountUnavailable"],
+    ])
+      // The second is a name that Entryway gives advice for.
+      for (const chosen of [marker, "OperationRecoveryRequired"]) {
+        world.stock.failNext("com.atproto.admin.updateAccountHandle", {
+          status,
+          body: { error: chosen, message: marker },
+        });
+        assert.deepEqual(
+          await ask(password, {
+            nsid: "com.atproto.admin.updateAccountHandle",
+            body: { did, handle: domain },
+          }),
+          {
+            status,
+            body: {
+              error,
+              message:
+                "The data server refused this handle. Nothing was changed.",
+            },
+          },
+        );
+      }
+    assert.equal((await accountRow(did)).handle, handle);
+    assert.equal(world.directory.get(did).length, operations);
+    assert.deepEqual(await auditOf(did), []);
+  }
+});
+
+test("a handle change that the PDS does not confirm is told as saved, and the repeat finishes it", async () => {
+  const { did, handle: previousHandle } = await newAccount();
+  const { id: keyId, secret } = await newKey({ preset: "account-write" });
+  const { about, isDone } = requests["handle change"];
+  // The text of a refused PDS password must not read as a refused key.
+  world.stock.failNext("com.atproto.admin.updateAccountHandle", {
+    status: 401,
+    body: { error: "AuthRequired", message: "private text of the PDS" },
+  });
+  const unfinished = await ask(secret, about(did));
+  assert.equal(unfinished.status, 409);
+  assert.equal(unfinished.body.error, "OperationRecoveryRequired");
+  assert.match(unfinished.body.message, /^The change is saved/);
+  assert.equal((await accountRow(did)).handle, nextHandle(did));
+
+  const { attempts } = await world.succeeds(`${ADMIN}getAccount`, {
+    ...world.asAdmin(),
+    query: { did },
+  });
+  const [attempt] = attempts;
+  await run("authorizeAccountRecovery", {
+    did,
+    resource: attempt.resource,
+    operationId: attempt.operationId,
+    externalAttemptId: attempt.externalAttemptId,
+    executionAttemptId: attempt.executionAttemptId,
+    target: attempt.target,
+    dispatcherIsolationReference: "test/isolated",
+    upstreamDrainReference: "test/drained",
+    action: "retry-if-safe",
+  });
+  assert.equal((await ask(secret, about(did))).status, 200);
+  assert.ok(await isDone({ did }));
+  assert.deepEqual(
+    (await auditOf(did)).filter(({ type }) => type === "admin-handle-change"),
+    [
+      {
+        type: "admin-handle-change",
+        did,
+        actorDid: null,
+        actorRole: "delegated-key",
+        keyId,
+        operationId: attempt.operationId,
+        previousHandle,
+        handle: nextHandle(did),
+      },
+    ],
+  );
 });

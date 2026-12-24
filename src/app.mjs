@@ -3,6 +3,7 @@ import { createPdsDrainStore } from "./database/drizzle/pds-drain.js";
 import { createPdsRetention } from "./database/drizzle/pds-retention.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
+import { createAccountInfo } from "./features/account-settings/account-info.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
@@ -33,6 +34,7 @@ import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { createKeyRotator } from "./features/pds-registry/rotate-keys.js";
 import { isTakenDown } from "./accounts/takedown.js";
 import { createAccountTakedown } from "./features/account-takedown/set-takedown.js";
+import { createAccountInfoClient } from "./pds/account-info.js";
 import { createTakedownClient } from "./pds/account-takedown.js";
 import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
@@ -420,7 +422,8 @@ export async function createApp({
     otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
   });
   const adminKeys = createAdminKeyStore(db);
-  const { admin } = await mountXrpc({
+  const accountDirectory = createAccountDirectory(db);
+  const { admin, adminKeyAccess } = await mountXrpc({
     app,
     incoming,
     db,
@@ -433,6 +436,15 @@ export async function createApp({
     protocolOperations,
     migration,
     accountTakedown,
+    accountInfo: createAccountInfo({
+      accounts,
+      accountDirectory,
+      readAccountInfos: createAccountInfoClient({
+        placement: accounts.placement,
+        registryVerifier: accounts.registryVerifier,
+      }),
+      readInviteFacts: protocolOperations.readInviteFacts,
+    }),
     adminKeys,
     reconcile,
   });
@@ -452,6 +464,7 @@ export async function createApp({
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
     adminKeys,
+    adminKeyAccess,
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),
@@ -479,7 +492,7 @@ export async function createApp({
       pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
     invites: createAdminInvites({ db, protocolOperations }),
-    accountDirectory: createAccountDirectory(db),
+    accountDirectory,
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([
         oauth.stores.listDeviceAccounts({ did }),

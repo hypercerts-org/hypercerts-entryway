@@ -46,12 +46,12 @@
   const base = $derived(`/admin/pds/${encodeURIComponent(hostId)}/keys`);
 
   const presets: Record<KeyPreset, string> = {
-    read: "Read the status of accounts; later also account details and repositories",
+    read: "Read and search accounts with their emails and invite codes; later also repositories",
     moderation:
       "Take down, deactivate and reactivate accounts; later also records and blobs",
     "account-write":
-      "Change emails and passwords, send mail and delete accounts; later also handles and sessions",
-    invite: "Create invite codes; later also list and disable them",
+      "Change emails, passwords and handles, end sessions, send mail and delete accounts",
+    invite: "Create, list and disable invite codes",
     full: "All of these, and all that later releases add",
   };
 

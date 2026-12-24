@@ -342,3 +342,63 @@ test("a DID without Entryway's PLC rotation key refuses the handle change with a
     null,
   );
 });
+
+test("an administrator's change obeys the owner's rules and cannot name an account that is taken down or gone", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  let signatures = 0;
+  const sign = f.accounts.plcSigner.signHandleUpdate;
+  f.accounts.plcSigner.signHandleUpdate = async (...args) => {
+    signatures++;
+    return sign.apply(f.accounts.plcSigner, args);
+  };
+  const admin = {
+    actor: { did: null, role: "fleet-admin" },
+    authorize: async () => {},
+  };
+  const change = (handle, did = account.did) =>
+    f.accounts.updateHandle(did, handle, { admin });
+  const before = f.calls.length;
+  for (const [handle, expected] of [
+    ["admin.entryway.atmosbox.test", { error: "HandleNotAvailable" }],
+    ["ab.entryway.atmosbox.test", { error: "InvalidHandle" }],
+    ["a.b.entryway.atmosbox.test", { error: "InvalidHandle" }],
+    [undefined, { error: "InvalidHandle" }],
+    ["alice.other.test", { error: "InvalidRequest" }],
+  ]) {
+    const refusals = [];
+    for (const request of [
+      () => f.accounts.updateHandle(account.did, handle),
+      () => change(handle),
+    ])
+      await assert.rejects(request(), (error) => {
+        refusals.push([error.status, error.error, error.message]);
+        return error.error === expected.error;
+      });
+    assert.deepEqual(refusals[1], refusals[0]);
+  }
+  const next = "renamed.entryway.atmosbox.test";
+  await f.accounts.storage.setTakedown(account.did, "case-1", false);
+  await assert.rejects(change(next), {
+    status: 409,
+    error: "AccountUnavailable",
+    message: "Reverse the takedown before changing the handle",
+  });
+  await f.accounts.storage.setTakedown(account.did, null, false);
+  await assert.rejects(change(next, "did:plc:nobodynobodynobodynobody"), {
+    status: 404,
+    error: "AccountNotFound",
+  });
+  assert.equal(signatures, 0);
+  assert.equal(f.calls.length, before);
+  assert.deepEqual(await f.db.list("security:events"), []);
+
+  // A takedown between the start of the change and its signature.
+  f.accounts.plcSigner.signHandleUpdate = async (...args) => {
+    await f.accounts.storage.setTakedown(account.did, "case-2", false);
+    return sign.apply(f.accounts.plcSigner, args);
+  };
+  await assert.rejects(change(next), { error: "AccountUnavailable" });
+  assert.equal(await f.accounts.storage.getHandleClaim(next), null);
+  assert.equal((await f.accounts.get(account.did)).handle, alice.handle);
+});

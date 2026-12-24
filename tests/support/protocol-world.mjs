@@ -368,6 +368,16 @@ function createStockPds(directory, domains) {
       violations.push(`${what} ${nsid}: ${error.message}`);
     }
   };
+  // Behind an Entryway a PDS holds no address, unless the account was imported:
+  // a test sets `email` and `emailConfirmedAt` for that.
+  const accountView = ({ did, handle, email, emailConfirmedAt, active }) => ({
+    did,
+    handle,
+    indexedAt: "2026-01-01T00:00:00.000Z",
+    email,
+    emailConfirmedAt,
+    deactivatedAt: active ? undefined : "2026-01-02T00:00:00.000Z",
+  });
   async function reply({ host, method, query, headers, body }) {
     const account = (did) => accounts.get(did);
     switch (method) {
@@ -454,17 +464,17 @@ function createStockPds(directory, domains) {
             status: 400,
             body: { error: "NotFound", message: "Account not found" },
           };
+        return { body: accountView(row) };
+      }
+      case "com.atproto.admin.getAccountInfos":
         return {
           body: {
-            did: row.did,
-            handle: row.handle,
-            indexedAt: "2026-01-01T00:00:00.000Z",
-            ...(row.active
-              ? {}
-              : { deactivatedAt: "2026-01-02T00:00:00.000Z" }),
+            infos: query
+              .getAll("dids")
+              .flatMap((did) => account(did) ?? [])
+              .map(accountView),
           },
         };
-      }
       case "com.atproto.server.checkAccountStatus":
         return {
           body: {

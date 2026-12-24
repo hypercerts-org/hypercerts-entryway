@@ -32,5 +32,6 @@ export async function mountXrpc(services) {
   mountOauthAuthorizationXrpc({ ...services, ...routing });
   mountMailXrpc({ ...services, ...routing });
   mountAccountTakedownXrpc({ ...services, ...routing });
-  return { authenticate: routing.authenticate, admin: routing.admin };
+  const { authenticate, admin, adminKeyAccess } = routing;
+  return { authenticate, admin, adminKeyAccess };
 }

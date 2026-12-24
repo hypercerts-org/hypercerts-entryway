@@ -74,6 +74,8 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
     switch (search.by) {
       case "did":
         return eq(accounts.did, search.did);
+      case "dids":
+        return inArray(accounts.did, [...search.dids]);
       case "didPrefix":
         return startsWith(sql`${accounts.did}`, search.prefix);
       case "email":

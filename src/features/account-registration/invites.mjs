@@ -1,16 +1,26 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
-import { SHARED_PASSWORD_ACTOR } from "../../accounts/admin-audit.js";
+import {
+  adminAuditEvent,
+  SHARED_PASSWORD_ACTOR,
+} from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
 
 const INVITES = "entryway:invites";
 const RESERVATIONS = "entryway:invite-reservations";
+/** Has an entry for each account that may not be given new codes. */
+const DISABLED_ACCOUNTS = "entryway:invites-disabled";
 const MAX_USES = 1000;
 const MAX_CODES_PER_ACCOUNT = 100;
 const MAX_ACCOUNTS = 100;
 const MAX_CODES_PER_CALL = 1000;
 const MAX_LIST_PAGE = 500;
 const CURSOR_PATTERN = /^\d{1,15}_[0-9a-f]{64}$/;
+/** What each order of the list counts, highest first. */
+const RANKS = {
+  recent: ({ createdAt }) => Date.parse(createdAt),
+  usage: ({ uses }) => uses.length,
+};
 
 const integerBetween = (value, low, high) =>
   Number.isInteger(value) && value >= low && value <= high;
@@ -69,42 +79,58 @@ const adminInvite = (invite) => ({
   createdByKeyId: invite.createdByKeyId ?? null,
 });
 
+/** What a caller of the stock administrator methods sees. */
+const gatewayInvite = (invite) => ({
+  ...stockInvite(invite),
+  hostId: invite.hostId ?? null,
+});
+
 /** The place of a code in the list. It becomes a cursor, which travels in
  * URLs, so it holds a digest and never the code. */
-const invitePosition = ({ code, createdAt }) => ({
-  createdAt: Date.parse(createdAt),
-  digest: createHash("sha256").update(code).digest("hex"),
+const invitePosition = (invite, rankOf) => ({
+  rank: rankOf(invite),
+  digest: createHash("sha256").update(invite.code).digest("hex"),
 });
 
 /** Without a list, every code; with one, only the codes bound to its hosts. */
 const isBoundTo = (hostIds, invite) =>
   hostIds === undefined || hostIds.includes(invite.hostId);
 
-const newestFirst = (a, b) =>
-  b.createdAt - a.createdAt ||
-  (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0);
+const highestFirst = (a, b) =>
+  b.rank - a.rank || (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0);
 
 function parseInviteCursor(cursor) {
   if (typeof cursor !== "string" || !CURSOR_PATTERN.test(cursor))
     fail("InvalidRequest", "Provide the cursor of an earlier page");
-  const [createdAt, digest] = cursor.split("_");
-  return { createdAt: Number(createdAt), digest };
+  const [rank, digest] = cursor.split("_");
+  return { rank: Number(rank), digest };
 }
 
 export async function createInvites({ db, config, accounts }) {
-  const assertInviteOwner = async (forAccount, hostId) => {
-    if (forAccount === "admin") return;
-    const target = await accounts.get(forAccount);
+  const assertInviteOwner = (owner, hostId) => {
     if (
-      !target ||
-      ["deleted", "departed"].includes(target.status) ||
-      (hostId !== null && target.pdsId !== hostId)
+      !owner ||
+      ["deleted", "departed"].includes(owner.status) ||
+      (hostId !== null && owner.pdsId !== hostId)
     )
       fail("AccountNotFound", "Account not found");
   };
+  /** The row of each named account but `admin`. It may be missing. */
+  const readOwners = async (forAccounts) => {
+    const owners = new Map();
+    for (const name of new Set(forAccounts))
+      if (name !== "admin") owners.set(name, await accounts.get(name));
+    return owners;
+  };
+  const assertMayReceiveCodes = async (owners) => {
+    const dids = [...owners.values()].map(({ did }) => did);
+    if ((await db.getMany(DISABLED_ACCOUNTS, dids)).length)
+      fail("InvalidRequest", "Invites are disabled for this account");
+  };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
    * `authorizeHosts` is given for a PDS operator or a delegated key, who must
-   * administer it. */
+   * administer it. With `authorizeOwners` it is asked about the accounts as
+   * well, so that one elsewhere is refused as an unknown one is. */
   const createInviteCodes = async ({
     codeCount = 1,
     useCount,
@@ -112,6 +138,7 @@ export async function createInvites({ db, config, accounts }) {
     hostId = null,
     actor,
     authorizeHosts,
+    authorizeOwners = false,
   }) => {
     if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
@@ -126,11 +153,15 @@ export async function createInvites({ db, config, accounts }) {
       fail("InvalidRequest", "One request can create at most 1000 codes");
     return await db.transact(async () => {
       await authorizeHosts?.([hostId ?? undefined], "pds");
+      const owners = await readOwners(forAccounts);
+      if (authorizeOwners && owners.size)
+        await authorizeHosts?.([...owners.values()].map((row) => row?.pdsId));
+      for (const owner of owners.values()) assertInviteOwner(owner, hostId);
+      await assertMayReceiveCodes(owners);
       const createdAt = new Date().toISOString();
       const codes = [];
       const entries = [];
       for (const account of forAccounts) {
-        await assertInviteOwner(account, hostId);
         const created = Array.from({ length: codeCount }, () => {
           const code = `spike-${randomBytes(12).toString("hex")}`;
           entries.push({
@@ -161,24 +192,84 @@ export async function createInvites({ db, config, accounts }) {
       return { codes };
     });
   };
-  /** The stock method. A delegated key gives its `hostId` and is refused for an
-   * account elsewhere as for an unknown one. */
+  /** The stock method for one code. */
   const createInviteCode = async (
     { useCount, forAccount = "admin" },
     { actor = SHARED_PASSWORD_ACTOR, authorizeHosts, hostId = null } = {},
-  ) =>
-    await db.transact(async () => {
-      if (forAccount !== "admin")
-        await authorizeHosts?.([(await accounts.get(forAccount))?.pdsId]);
-      const { codes } = await createInviteCodes({
-        useCount,
-        forAccounts: [forAccount],
-        hostId,
-        actor,
-        authorizeHosts,
-      });
-      return { code: codes[0].codes[0] };
+  ) => {
+    const { codes } = await createInviteCodes({
+      useCount,
+      forAccounts: [forAccount],
+      hostId,
+      actor,
+      authorizeHosts,
+      authorizeOwners: true,
     });
+    return { code: codes[0].codes[0] };
+  };
+  /** Whether administrators can give the account new codes. Its existing codes
+   * are not touched. Each change is recorded with its note; a repeat changes
+   * something only when it brings another note. */
+  const setAccountInvitesDisabled = async ({
+    did,
+    disabled,
+    note,
+    actor,
+    authorizeHosts,
+  }) =>
+    await db.transact(async () => {
+      const row = await accounts.get(did);
+      await authorizeHosts?.([row?.pdsId]);
+      // The entry of an account that is gone can still be removed: an earlier
+      // release associates and retires no PDS while there is one.
+      if (!row || (disabled && ["deleted", "departed"].includes(row.status)))
+        fail("AccountNotFound", "Account not found", 404);
+      const entry = await db.get(DISABLED_ACCOUNTS, did);
+      const isChange = disabled
+        ? !entry || (note !== undefined && note !== entry.note)
+        : Boolean(entry);
+      if (!isChange) return {};
+      if (disabled)
+        await db.set(DISABLED_ACCOUNTS, did, {
+          disabled,
+          note: note ?? null,
+          at: new Date().toISOString(),
+          actorDid: actor.did,
+          actorRole: actor.role,
+          ...(actor.keyId === undefined ? {} : { keyId: actor.keyId }),
+        });
+      else await db.delete(DISABLED_ACCOUNTS, did);
+      await db.set(
+        "security:events",
+        randomUUID(),
+        adminAuditEvent(
+          disabled ? "admin-invites-disabled" : "admin-invites-enabled",
+          did,
+          actor,
+          { note: note ?? null },
+        ),
+      );
+      return {};
+    });
+  /** For each account its codes, the code it signed up with, and whether it can
+   * be given new ones. With `hostIds`, only codes bound to those hosts: any
+   * other can still admit accounts elsewhere. */
+  const readInviteFacts = async (dids, { hostIds } = {}) => {
+    const facts = new Map(
+      dids.map((did) => [did, { invites: [], invitesDisabled: false }]),
+    );
+    for (const { value } of await db.list(INVITES)) {
+      if (!isBoundTo(hostIds, value)) continue;
+      facts.get(value.forAccount)?.invites.push(stockInvite(value));
+      for (const { usedBy } of value.uses) {
+        const user = facts.get(usedBy);
+        if (user) user.invitedBy = stockInvite(value);
+      }
+    }
+    for (const { key } of await db.getMany(DISABLED_ACCOUNTS, dids))
+      facts.get(key).invitesDisabled = true;
+    return facts;
+  };
   const getAccountInviteCodes = async (row, { includeUsed = true } = {}) => ({
     codes: (await db.list(INVITES))
       .map(({ value }) => value)
@@ -190,28 +281,39 @@ export async function createInvites({ db, config, accounts }) {
       )
       .map(stockInvite),
   });
-  /** Newest first. With `hostIds`, only the codes bound to those hosts. */
-  const listInviteCodes = async ({ hostIds, limit = 100, cursor }) => {
+  const pageOfInvites = async (
+    { hostIds, limit = 100, cursor, sort = "recent" },
+    viewOf,
+  ) => {
+    if (!Object.hasOwn(RANKS, sort))
+      fail("InvalidRequest", "Sort by recent or usage");
     if (!integerBetween(limit, 1, MAX_LIST_PAGE))
       fail("InvalidRequest", "Provide a limit from 1 to 500");
     const after = cursor === undefined ? null : parseInviteCursor(cursor);
     const found = (await db.list(INVITES))
-      .map(({ value }) => ({ value, position: invitePosition(value) }))
+      .map(({ value }) => ({
+        value,
+        position: invitePosition(value, RANKS[sort]),
+      }))
       .filter(
         ({ value, position }) =>
           isBoundTo(hostIds, value) &&
-          (after === null || newestFirst(after, position) < 0),
+          (after === null || highestFirst(after, position) < 0),
       )
-      .sort((a, b) => newestFirst(a.position, b.position));
+      .sort((a, b) => highestFirst(a.position, b.position));
     const page = found.slice(0, limit);
     const last = page.at(-1)?.position;
     return {
-      codes: page.map(({ value }) => adminInvite(value)),
+      codes: page.map(({ value }) => viewOf(value)),
       ...(found.length > limit
-        ? { cursor: `${last.createdAt}_${last.digest}` }
+        ? { cursor: `${last.rank}_${last.digest}` }
         : {}),
     };
   };
+  /** Newest first. With `hostIds`, only the codes bound to those hosts. */
+  const listInviteCodes = async (query) => pageOfInvites(query, adminInvite);
+  /** The stock method, where `sort` can also be `usage`: most used first. */
+  const getInviteCodes = async (query) => pageOfInvites(query, gatewayInvite);
   /** Stops the listed codes and every code of the listed accounts. A code that
    * does not exist, or is not bound to one of the given `hostIds`, is passed
    * over without a word, so the answer does not tell whether it exists. */
@@ -246,6 +348,9 @@ export async function createInvites({ db, config, accounts }) {
               disabled: true,
               disabledByDid: actor.did,
               disabledByRole: actor.role,
+              ...(actor.keyId === undefined
+                ? {}
+                : { disabledByKeyId: actor.keyId }),
               disabledAt,
             },
           })),
@@ -418,7 +523,10 @@ export async function createInvites({ db, config, accounts }) {
     createInviteCode,
     createInviteCodes,
     listInviteCodes,
+    getInviteCodes,
     disableInviteCodes,
+    setAccountInvitesDisabled,
+    readInviteFacts,
     getAccountInviteCodes,
     reserveInvite,
     completeInvite,
