@@ -11,6 +11,16 @@ const SEED_DID = "did:plc:seedadmin123456789012345";
 const SECOND_DID = "did:plc:secondadmin1234567890123";
 const OTHER_DID = "did:plc:notanadmin12345678901234";
 
+/** A session of the DID, which Entryway signed in. Who else can do so is in
+ * `admin-sign-in.test.mjs`. */
+const signIn = (store, did, handle) =>
+  store.createSession({
+    did,
+    handle,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -78,14 +88,11 @@ test("admin sessions require active admin membership and revoke on admin removal
   await store.addAdmin(SECOND_DID, SEED_DID);
 
   await assert.rejects(
-    () => store.createSession({ did: OTHER_DID, handle: "other.test" }),
+    () => signIn(store, OTHER_DID, "other.test"),
     /AdminNotAuthorized/,
   );
 
-  const session = await store.createSession({
-    did: SEED_DID,
-    handle: "seed.test",
-  });
+  const session = await signIn(store, SEED_DID, "seed.test");
   assert.equal(session.did, SEED_DID);
   assert.equal(session.handle, "seed.test");
   assert.ok(session.csrf.length >= 32);
@@ -98,7 +105,7 @@ test("admin sessions require active admin membership and revoke on admin removal
   assert.equal(await store.readSession(session.id), null);
 
   // Logout deletes the session cleanly.
-  const secondSession = await store.createSession({ did: SECOND_DID });
+  const secondSession = await signIn(store, SECOND_DID);
   await store.deleteSession(secondSession.id);
   assert.equal(await store.readSession(secondSession.id), null);
 });

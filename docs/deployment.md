@@ -10,7 +10,7 @@ Prerequisites depend on whether you are running a local Docker verification cont
 
 ### Common requirements
 
-- An AT Protocol DID to set as `ADMIN_SEED_DID` so you can sign into `/admin` with your AT Protocol handle.
+- An AT Protocol DID to set as `ADMIN_SEED_DID` so you can sign into `/admin` with your AT Protocol handle. Its account must not be on a PDS that you are about to connect: such an account can sign in only after the authority is activated.
 - Docker to build the image and run containers locally (add `--context rootless` to every `docker` command when using rootless Docker).
 - Entryway and every PDS need outbound DNS, including TXT records, and HTTPS to the public internet to accept handles on users' own domains.
 
@@ -362,7 +362,7 @@ railway link --project <project> --environment <environment>
 
 Set `ADMIN_SEED_DID` to your AT Protocol DID before starting Entryway. On first boot, Entryway adds that DID to the `admins` table once. After you add another administrator at `/admin/admins`, you can remove the seed DID and it stays removed across restarts.
 
-Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Login works with handles on any external PDS, even during `bootstrap` phase. For scripts and automation, call `/xrpc/org.hypercerts.entryway.admin.*` with `Authorization: Basic admin:<ADMIN_PASSWORD>`.
+Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Login works with handles on any external PDS, even during `bootstrap` phase. An account on a PDS of this Entryway signs in through Entryway only, so it has to wait until account routes start in step 6; see [Who can sign in to the console](pds-registry.md#who-can-sign-in-to-the-console). For scripts and automation, call `/xrpc/org.hypercerts.entryway.admin.*` with `Authorization: Basic admin:<ADMIN_PASSWORD>`.
 
 1. **Check the phase.** Open **Authority and Keyring** (`/admin/authority`) and confirm the phase is `bootstrap` (generation `1`).
 

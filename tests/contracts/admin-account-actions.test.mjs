@@ -25,7 +25,11 @@ before(async () => {
   world = await createProtocolWorld();
   const store = createAdminStore(world.db);
   await store.addAdmin(ADMINISTRATOR, null);
-  session = await store.createSession({ did: ADMINISTRATOR });
+  session = await store.createSession({
+    did: ADMINISTRATOR,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
 });
 after(async () => {
   await world?.close();

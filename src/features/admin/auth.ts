@@ -27,16 +27,28 @@ export interface AdminPrincipal {
   session: AdminSession | null;
 }
 
+/** Who signed in, as the OAuth client verified it. */
+export interface AdminOAuthSession {
+  did: string;
+  /** The authorization server that issued the token. */
+  issuer: string;
+  /** The PDS that the DID document names. */
+  pdsUrl: string;
+  signOut?: () => Promise<void>;
+}
+
+export interface AdminOAuthResult {
+  session: AdminOAuthSession;
+  state: string | null;
+}
+
 export interface AdminOAuthAdapter {
   clientMetadata: Record<string, unknown>;
   authorize(
     input: string,
     options?: { scope?: string; state?: string },
   ): Promise<URL>;
-  callback(params: URLSearchParams): Promise<{
-    session: { did: string; signOut?: () => Promise<void> };
-    state: string | null;
-  }>;
+  callback(params: URLSearchParams): Promise<AdminOAuthResult>;
 }
 
 export interface AdminHandleLookup {
@@ -74,9 +86,16 @@ function parseCallbackState(rawState: string | null): {
   }
 }
 
-async function signOutUnauthorizedSession(session: {
-  signOut?: () => Promise<void>;
-}): Promise<void> {
+const signInElsewhere = () =>
+  new HttpError(
+    403,
+    "AdminSignInElsewhere",
+    "This account belongs to a PDS of this Entryway, so only Entryway can sign it in here. Another sign-in server was named for it, so you were not signed in.",
+  );
+
+async function signOutUnauthorizedSession(
+  session: Pick<AdminOAuthSession, "signOut">,
+): Promise<void> {
   if (typeof session.signOut !== "function") return;
   try {
     await session.signOut();
@@ -187,7 +206,26 @@ export function createAdminOAuthAdapter(options: {
   return {
     clientMetadata,
     authorize: (input, opts) => client.authorize(input, opts),
-    callback: (params) => client.callback(params),
+    async callback(params) {
+      const { session, state } = await client.callback(params);
+      // From the metadata that the client read at the issuer itself, and used
+      // to get the token.
+      const { issuer } = session.serverMetadata;
+      // The client stores the token set by DID, so another sign-in as the DID
+      // can have replaced it. Then its PDS is not the one verified for this
+      // sign-in.
+      const { iss, aud } = await session.getTokenInfo(false);
+      if (iss !== issuer) throw new Error("AdminSignInReplaced");
+      return {
+        session: {
+          did: session.did,
+          issuer,
+          pdsUrl: aud,
+          signOut: () => session.signOut(),
+        },
+        state,
+      };
+    },
   };
 }
 
@@ -199,6 +237,7 @@ export function createAdminAuth(options: {
   fetchImpl?: typeof fetch;
 }) {
   const { config, adminStore, fetchImpl } = options;
+  const issuerOrigin = new URL(config.issuer).origin;
   const defaultResolver = new HandleResolver();
   const handleLookup: AdminHandleLookup = options.handleResolver ?? {
     resolve: (handle: string) => defaultResolver.resolve(handle),
@@ -287,6 +326,16 @@ export function createAdminAuth(options: {
           "Could not find or reach the account's sign-in service. Check the handle or DID, and that its PDS is reachable.",
         );
       }
+      // Keeps the person from typing a code into the page of another server.
+      // The callback decides who is signed in, so a handle that does not
+      // resolve here is no reason to stop.
+      if (redirectUrl.origin !== issuerOrigin) {
+        const did = isValidDid(normalized)
+          ? normalized
+          : await handleLookup.resolve(normalized).catch(() => undefined);
+        if (did && (await adminStore.holdsAccount(did)))
+          throw signInElsewhere();
+      }
       setHttpCookie(res, ADMIN_FLOW_COOKIE, flowId, config, 15 * 60);
       return { redirectUrl };
     },
@@ -311,10 +360,7 @@ export function createAdminAuth(options: {
           "InvalidOAuthCallback",
           "Sign-in was cancelled or incomplete",
         );
-      let result: {
-        session: { did: string; signOut?: () => Promise<void> };
-        state: string | null;
-      };
+      let result: AdminOAuthResult;
       try {
         result = await oauth.callback(params);
       } catch {
@@ -336,16 +382,22 @@ export function createAdminAuth(options: {
           "InvalidOAuthState",
           "Sign-in state expired or did not match this browser. Try signing in again.",
         );
-      const did = result.session.did;
-      const allowed = await adminStore.isAdmin(did);
-      if (!allowed) {
+      const { did, issuer, pdsUrl } = result.session;
+      let session: AdminSession;
+      try {
+        session = await adminStore.createSession({
+          did,
+          handle: claimedHandle,
+          byEntryway: issuer === issuerOrigin,
+          pdsUrl,
+        });
+      } catch (error) {
         await signOutUnauthorizedSession(result.session);
-        return { authorized: false, did, handle: claimedHandle };
+        const reason = error instanceof Error ? error.message : "";
+        if (reason === "AdminNotAuthorized")
+          return { authorized: false, did, handle: claimedHandle };
+        throw reason === "AdminSignInElsewhere" ? signInElsewhere() : error;
       }
-      const session = await adminStore.createSession({
-        did,
-        handle: claimedHandle,
-      });
       setHttpCookie(
         res,
         ADMIN_SESSION_COOKIE,

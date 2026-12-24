@@ -55,7 +55,11 @@ export async function openAdminConsole(browser, config, { did }) {
   const db = await openDatabase({ backend: "sqlite", path: databasePath });
   let session;
   try {
-    session = await createAdminStore(db).createSession({ did });
+    session = await createAdminStore(db).createSession({
+      did,
+      byEntryway: true,
+      pdsUrl: config.issuer,
+    });
   } finally {
     await db.close();
   }
