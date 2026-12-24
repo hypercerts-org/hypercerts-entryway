@@ -164,7 +164,7 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 - **`emailConfirmed`** is added to the stock fields and says whether the address is confirmed. `emailConfirmedAt` is present only when it is. Entryway does not keep the time, so it is the PDS's when the PDS has the same address, and otherwise the same as `indexedAt`.
 - **`indexedAt` and `deactivatedAt`** are the PDS's. An account that the PDS does not have is left out, and so is one that is not set up yet, has departed or is deleted. `getAccountInfo` answers `400 NotFound` for it.
 - **`invites` and `invitedBy`** name for a key only codes that are bound to its PDS. Other codes of the account can still admit accounts to other PDSes.
-- **`searchAccounts`** takes in `email` a whole address or the start of one, such as `alice@example`; without `email` it lists all accounts. Follow `cursor` until it is missing: a page can hold fewer accounts than `limit`, also none. The address travels in the URL, so a proxy in front of Entryway that logs request URLs records it.
+- **`searchAccounts`** takes in `email` the start of an address, such as `alice@example`. A whole address also finds every longer one that starts with it: `alice@example.co` finds `alice@example.com`, so compare the `email` of each account in the answer. Without `email` it lists all accounts. Follow `cursor` until it is missing: a page can hold fewer accounts than `limit`, also none. The address travels in the URL, so a proxy in front of Entryway that logs request URLs records it.
 - **A PDS that cannot be read** fails the whole request, with `503 UpstreamUnavailable` or, when the PDS refuses or its answer is not valid, `502 AccountUnavailable`. With `ADMIN_PASSWORD` one request can need several PDSes, and one of them is enough to fail it.
 
 **Take down records and blobs.** `updateSubjectStatus` and `getSubjectStatus` take the stock subjects. Name a record by its `at://` URI with the DID of the account, not the handle, and a blob by `did` and `cid`:
@@ -230,23 +230,27 @@ An operator's key belongs to one group. If the operator has the PDS through seve
 - **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, also of records and blobs, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles). A changed handle stays too: for each `admin-handle-change`, the old handle in `previousHandle` was free at once and another account can have taken it; the same section says how to give it back.
 - **Records and blobs.** Each `admin-content-takedown` with the `id` of the key as `keyId` names what was taken down or restored, and `applied` says which. Reverse the ones that you do not want.
 - **Content.** What was read with a key cannot be called back. The log lines `admin.read_proxy` with the `keyId` say how many reads there were, of which kind and from which PDS, but not of which accounts.
-- **Invite codes.** Codes that were made with the key still admit accounts. The **Invites** page and `listInviteCodes` name the key of each code, in `createdByKeyId`; everyone who may list the code sees it. Disable these codes on the page one by one, or all of them with this script, which needs `jq`:
+- **Invite codes.** Codes that were made with the key still admit accounts. The **Invites** page and `listInviteCodes` name the key of each code, in `createdByKeyId`; everyone who may list the code sees it. Disable these codes on the page one by one, or all of them with this script, which needs `jq`. It prints `Finished` when it has read every page. Without that line, a request or `jq` failed and codes of the key can still be usable; run it again:
 
   ```sh
-  key_id='<id of the key>' host_id=pds1 cursor=
-  api=https://entryway.example.org/xrpc/org.hypercerts.entryway.admin
-  while :; do
-    page=$(curl -fsS -u "admin:$ADMIN_PASSWORD" -G "$api.listInviteCodes" \
-      -d limit=500 -d "hostId=$host_id" -d "cursor=$cursor") || break
-    codes=$(printf '%s' "$page" | jq -c --arg id "$key_id" \
-      '{codes: [.codes[] | select(.createdByKeyId == $id and (.disabled | not)).code]}')
-    if [ "$codes" != '{"codes":[]}' ]; then
-      printf '%s' "$codes" | curl -fsS -u "admin:$ADMIN_PASSWORD" \
-        -H "Content-Type: application/json" -d @- "$api.disableInviteCodes" || break
-    fi
-    cursor=$(printf '%s' "$page" | jq -r '.cursor // empty')
-    [ -n "$cursor" ] || break
-  done
+  (
+    set -e
+    key_id='<id of the key>' host_id=pds1 cursor=
+    api=https://entryway.example.org/xrpc/org.hypercerts.entryway.admin
+    while :; do
+      page=$(curl -fsS -u "admin:$ADMIN_PASSWORD" -G "$api.listInviteCodes" \
+        -d limit=500 -d "hostId=$host_id" -d "cursor=$cursor")
+      codes=$(printf '%s' "$page" | jq -c --arg id "$key_id" \
+        '{codes: [.codes[] | select(.createdByKeyId == $id and (.disabled | not)).code]}')
+      if [ "$codes" != '{"codes":[]}' ]; then
+        printf '%s' "$codes" | curl -fsS -u "admin:$ADMIN_PASSWORD" \
+          -H "Content-Type: application/json" -d @- "$api.disableInviteCodes"
+      fi
+      cursor=$(printf '%s' "$page" | jq -r '.cursor // empty')
+      [ -n "$cursor" ] || break
+    done
+    echo Finished
+  )
   ```
 
   The accounts that already used a code stay. The list names them.
