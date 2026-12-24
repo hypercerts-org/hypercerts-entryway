@@ -15,6 +15,10 @@ const MAX_USES = 1000;
 const MAX_CODES_PER_ACCOUNT = 100;
 const MAX_ACCOUNTS = 100;
 const MAX_CODES_PER_CALL = 1000;
+/** How many codes bound to one PDS may be there that nobody has used, when a
+ * caller limited to that PDS adds some. Disabled ones count: every reader of
+ * codes still reads their rows. */
+const MAX_UNUSED_CODES_PER_HOST = 10_000;
 const MAX_LIST_PAGE = 500;
 const CURSOR_PATTERN = /^\d{1,15}_[0-9a-f]{64}$/;
 /** What each order of the list counts, highest first. */
@@ -128,6 +132,16 @@ export async function createInvites({ db, config, accounts }) {
     if ((await db.getMany(DISABLED_ACCOUNTS, dids)).length)
       fail("InvalidRequest", "Invites are disabled for this account");
   };
+  const assertRoomForCodes = async (hostId, added) => {
+    const bound = await db.listWhereField(INVITES, ["hostId"], hostId);
+    const unused = bound.filter(({ value }) => !value.uses.length).length;
+    if (unused + added > MAX_UNUSED_CODES_PER_HOST)
+      fail(
+        "OperationConflict",
+        `A PDS can have ${MAX_UNUSED_CODES_PER_HOST} invite codes that nobody has used, disabled ones included, and this request goes beyond that. Hand out the codes that exist, or ask a fleet administrator, who can create more`,
+        409,
+      );
+  };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
    * `authority` is the actor, with the checks of a host-scoped one, who must
    * administer that host. `assertOwnerHost` is asked about the host of each
@@ -168,6 +182,8 @@ export async function createInvites({ db, config, accounts }) {
       for (const owner of owners.values()) assertOwnerHost?.(owner?.pdsId);
       for (const owner of owners.values()) assertInviteOwner(owner, hostId);
       await assertMayReceiveCodes(owners);
+      if (authorizeHosts)
+        await assertRoomForCodes(hostId, codeCount * forAccounts.length);
       const createdAt = new Date().toISOString();
       const codes = [];
       const entries = [];

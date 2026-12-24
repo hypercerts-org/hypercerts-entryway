@@ -139,9 +139,10 @@ const administratorRequired = () =>
 const REFUSED_KEYS = 60;
 const REFUSED_KEY_WINDOW_MS = 15 * 60_000;
 
-/** Counts the keys that were refused (401), by client address, for a window
- * from the first of them. While an address has reached the limit, every key
- * from it is refused before it is looked up. Any other credential passes. The
+/** Counts the keys that were refused (401), and the requests above the limit of
+ * a PDS, by client address, for a window from the first of them. While an
+ * address has reached the limit, every key from it is refused before it is
+ * looked up. Any other credential passes. The
  * limiter of the library counts a request while it is open, so parallel
  * requests with a good key would reach the limit. */
 function createRefusedKeyLimit(gatewayLimits) {
@@ -621,12 +622,18 @@ export async function createProtocolRouting({
   });
   /** The valid key that was supplied, and by what the request exceeds it, or
    * why there is none. `input` is what the method must answer from. */
-  const authenticateKey = async (req, supplied, nsid) => {
+  const authenticateKey = async (req, supplied, nsid, address) => {
     // Every request with a delegated credential passes here, before anything
-    // that it asks for.
+    // that it asks for. One above the limit counts as a refused key: whoever
+    // goes on is stopped before the next key is looked up or verified.
     const admit = async (key) => {
       req.adminKey = key;
-      await gatewayLimits.countRequest(key.hostId, req.res);
+      try {
+        await gatewayLimits.countRequest(key.hostId, req.res);
+      } catch (error) {
+        await refusedKeys.count(address);
+        throw error;
+      }
     };
     if (supplied.container === undefined) {
       const key = await adminKeys.authenticate(
@@ -670,6 +677,7 @@ export async function createProtocolRouting({
       req,
       supplied,
       nsid,
+      address,
     );
     if (refused) {
       if (!isForeignGrant(refused, supplied)) await refusedKeys.count(address);

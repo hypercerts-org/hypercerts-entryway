@@ -192,14 +192,14 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
 | `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. Or the account has a role in the console and the key may not make this change to it, which the message says. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
-| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests; one with a UCAN grant for another signing key of Entryway, sent without gzip, is not counted. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key, or with `429` because of the [600 requests a minute](#delegated-admin-keys) of a PDS. Each process counts for itself, and only the refused requests; one with a UCAN grant for another signing key of Entryway, sent without gzip, is not counted. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
 
 **Limits.** They count all keys of one PDS together, whoever made them, and each process counts for itself. One request too many gets `429 RateLimitExceeded` with `Retry-After`, and nothing is changed:
 
-- **600 requests a minute** for one PDS, with any method that takes a key.
+- **600 requests a minute** for one PDS, with any method that takes a key. A request above that also counts as one with a refused key: after 60 of them within 15 minutes, every key from the client address is refused, also a key for another PDS. So wait for `Retry-After` before you go on.
 - **20 requests at the same time** that call the PDS: account details, the status of a record or a blob, takedowns, deactivation, handle changes and deletion. A request keeps its place until the PDS has answered, also when the client has gone.
 
-[Reading repositories](#read-repositories) has limits of its own as well. `ADMIN_PASSWORD` is not limited, apart from those of the repository reads.
+[Reading repositories](#read-repositories) has limits of its own as well, and so have [invite codes](#invite-codes): 10,000 unused ones for one PDS. `ADMIN_PASSWORD` is not limited, apart from those of the repository reads.
 
 **Read accounts.** `getAccountInfo`, `getAccountInfos` (up to 100 `dids`) and `searchAccounts` answer from Entryway's data and from the PDS of each account:
 
@@ -279,7 +279,7 @@ A tool that can sign needs no secret. Name its public key as the **Delegate key*
 | `exp` | At most 300 seconds ahead. `iat` is optional |
 
 - **`input`** repeats the request. For a `POST` it is the JSON body, and `{}` without one; the URL has no query then. For a `GET` it is a map of the query parameters as text. `dids` and `cids` can be repeated and are a list then; any other parameter is there once, and none is empty.
-- **Only what the method uses.** With a grant, the input holds no field that the method does not act on, at any level: otherwise a policy could hold for a field that changes nothing. So a request is refused with a field that is not in the lexicon, with `comment` in `sendEmail`, with `ref` in `takedown` unless `applied` is `true`, with `ref` in `deactivated`, with `recordUri` in the subject of a blob, and with `uri` next to `did` or `blob` in `getSubjectStatus`. A key with a secret can send them, and as in the stock PDS they have no effect.
+- **Only what the method uses.** With a grant, the input holds no field that the method does not act on, at any level: otherwise a policy could hold for a field that changes nothing. So a request is refused with a field that is not in the lexicon, with `comment` in `sendEmail`, with `ref` in `takedown` unless `applied` is `true`, with `ref` in `deactivated`, with `recordUri` in the subject of a blob, and with `uri` next to `did` or `blob` in `getSubjectStatus`. A key with a secret can send them, and as in the stock PDS they have no effect. The one exception is `senderDid` in `sendEmail`: it must be there and has no effect, so a statement about it limits nothing.
 - **Once.** Entryway accepts an Invocation once, on all nodes together. It is used up also when the change that it asks for is refused or fails, so sign a new one for each try.
 
 **Exact format.** Entryway takes Delegation 1.0.0, Invocation 1.0.0, Container 0.1.0 and Varsig 1, in one spelling of each:
@@ -306,6 +306,8 @@ A tool that can sign needs no secret. Name its public key as the **Delegate key*
   "pol": [["==", ".input.did", "did:plc:..."]]
 }
 ```
+
+A policy must cover every field that can name a target, or compare the whole `.input` with `==`: with a statement about `accounts` alone, `disableInviteCodes` still takes any `codes`.
 
 Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. A name in a selector has only letters, digits and `_`, and does not start with a digit, so `.input.subject.$type` is refused. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another form, such as a handle in `updateAccountEmail`, or several in a list.
 
@@ -1066,7 +1068,9 @@ A [PDS operator](#roles) creates, sees and disables only codes that are bound to
 
 A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator, and a bound code also to the operators of its PDS. An operator sees who created a code only when it was the operator. A code that was made with a [delegated admin key](#delegated-admin-keys) names the id of that key to all of them. The list keeps the DIDs of the accounts that used a code, also after an account has moved to another PDS or left Entryway. Entryway writes no code into a URL or a log line.
 
-- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
+- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses.
+- **At most 10,000 unused codes for one PDS.** A PDS operator, and a [delegated admin key](#delegated-admin-keys) whoever made it, cannot bring a PDS above 10,000 bound codes that nobody has used. Disabled codes count, because they stay stored, and codes of others for the PDS count too. The request is refused with `409 OperationConflict` and creates nothing. There is room again when codes are used. A fleet administrator in the console and `ADMIN_PASSWORD` are not limited.
+- **Owner.** A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
 - **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
 - **A bound code does not open its PDS.** While that PDS is disabled, draining, unhealthy or retired, the sign-up is refused with `PdsLifecycleIneligible`. An unused code does not block the retirement of its PDS.
 - **Arrivals.** An account that [arrives from another server](incoming-migration.md) has its destination chosen before it presents a code. A bound code only restricts it: the code is refused when the destination is another PDS.

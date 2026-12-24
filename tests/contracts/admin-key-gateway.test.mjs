@@ -1039,6 +1039,44 @@ test("600 requests a minute are taken for one PDS from all of its keys together,
     assert.equal((await ask(password, about(named))).status, 200);
 });
 
+test("an address that goes on above the limit of a PDS is stopped before its key is looked up", async (t) => {
+  await forgetRequests();
+  t.after(forgetRequests);
+  const { did } = await newAccount();
+  const { about } = requests["status read"];
+  const { secret } = await newKey();
+  const { secret: grant } = await newGrant();
+  const elsewhere = await newKey({ hostId: ELSEWHERE });
+  const send = (count, credential) =>
+    Promise.all(
+      Array.from({ length: count }, () => ask(credential, about(did))),
+    );
+  for (let sent = 0; sent < 600; sent += 50) await send(50, secret);
+  const overLimit = [...(await send(30, secret)), ...(await send(30, grant))];
+  for (const { status, body } of overLimit) {
+    assert.equal(status, 429);
+    assert.match(body.message, /^Too many requests with delegated/);
+  }
+  const { read } = world.db;
+  t.after(() => {
+    world.db.read = read;
+  });
+  let lookups = 0;
+  world.db.read = (table, ...rest) => {
+    if (table === "delegated_admin_keys") lookups += 1;
+    return read.call(world.db, table, ...rest);
+  };
+  for (const credential of [secret, grant, elsewhere.secret])
+    assert.deepEqual(await ask(credential, about(did)), {
+      status: 429,
+      body: {
+        error: "RateLimitExceeded",
+        message: "Too many refused admin keys; try again later",
+      },
+    });
+  assert.equal(lookups, 0);
+});
+
 test("20 requests with the keys of one PDS wait for it at the same time, and each that ends makes room", async (t) => {
   await forgetRequests();
   const account = await newAccount();
