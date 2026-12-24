@@ -165,20 +165,41 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
     };
   };
 
+  // Written out for an empty list, which must match nothing.
+  const onHosts = (hostIds: readonly string[] | undefined): SQL | undefined => {
+    if (hostIds === undefined) return undefined;
+    return hostIds.length ? inArray(accounts.pds_id, [...hostIds]) : sql`1 = 0`;
+  };
+
   return {
     list: ({
       limit,
       before,
+      beforeDid,
       hostId,
+      hostIds,
       status,
       attention,
       emailConfirmed,
       search,
     }) =>
       db.snapshot(async () => {
+        if (hostIds?.length === 0) return { accounts: [], next: null };
+        let position = before;
+        if (beforeDid !== undefined) {
+          const [last] = await db.read("accounts", {
+            where: and(eq(accounts.did, beforeDid), onHosts(hostIds)),
+            limit: 1,
+          });
+          if (!last) throw new Error("AccountCursorNotFound");
+          position = last.sequence;
+        }
         const rows = await db.read("accounts", {
           where: and(
-            before === undefined ? undefined : lt(accounts.sequence, before),
+            position === undefined
+              ? undefined
+              : lt(accounts.sequence, position),
+            onHosts(hostIds),
             hostId === undefined ? undefined : eq(accounts.pds_id, hostId),
             status === undefined ? undefined : eq(accounts.status, status),
             attention === undefined ? undefined : needs(attention),
@@ -208,10 +229,10 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
         };
       }),
 
-    read: (did) =>
+    read: (did, { hostIds } = {}) =>
       db.snapshot(async () => {
         const [row] = await db.read("accounts", {
-          where: eq(accounts.did, did),
+          where: and(eq(accounts.did, did), onHosts(hostIds)),
           limit: 1,
         });
         if (!row) return null;
@@ -223,6 +244,7 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
           where: and(
             sql`${emailKey} = lower(${row.email})`,
             ne(accounts.did, did),
+            onHosts(hostIds),
           ),
           orderBy: [asc(accounts.sequence)],
           limit: SHARED_EMAIL_LIMIT + 1,

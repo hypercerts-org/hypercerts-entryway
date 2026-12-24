@@ -10,6 +10,8 @@
 
   interface Props {
     csrf: string;
+    /** True for a reader who may change nothing. */
+    readOnly: boolean;
     account: AdminAccountDetail;
     /** What to type to confirm a change: the handle, or the DID without one. */
     confirmation: string;
@@ -19,18 +21,26 @@
     newTransferId: string;
   }
 
-  let { csrf, account, confirmation, actionsAvailable, newTransferId }: Props =
-    $props();
+  let {
+    csrf,
+    readOnly,
+    account,
+    confirmation,
+    actionsAvailable,
+    newTransferId,
+  }: Props = $props();
+
+  const canAct = $derived(actionsAvailable && !readOnly);
 
   // A taken-down account can be released in any state.
   const isSetUp = $derived(["active", "deactivated"].includes(account.status));
   const canTakeDown = $derived(!account.takedown.applied && isSetUp);
-  const canDelete = $derived(actionsAvailable && isSetUp);
+  const canDelete = $derived(canAct && isSetUp);
   const canReceiveMail = $derived(
     !["deleted", "departed"].includes(account.status),
   );
   const canMove = $derived(
-    actionsAvailable &&
+    canAct &&
       account.status === "active" &&
       !account.takedown.applied &&
       !account.departureHold &&
@@ -172,11 +182,13 @@
 >
   <h2 id="account-sessions-heading">Sessions and connected apps</h2>
   <dl>
-    <dt>Browser sessions</dt>
-    <dd>
-      {account.browserSessions}. Shared by every account of this sign-in
-      identity.
-    </dd>
+    {#if account.browserSessions !== undefined}
+      <dt>Browser sessions</dt>
+      <dd>
+        {account.browserSessions}. Shared by every account of this sign-in
+        identity.
+      </dd>
+    {/if}
     {#if account.credentials}
       <dt>Remembered devices</dt>
       <dd>{account.credentials.devices}</dd>
@@ -195,7 +207,7 @@
       Devices, connected apps and app passwords: not available on this node.
     </p>
   {/if}
-  {#if actionsAvailable && isSetUp}
+  {#if canAct && isSetUp}
     <h3>Revoke all sessions</h3>
     <p class="muted">
       This ends the OAuth sessions and grants, the remembered devices, the
@@ -215,7 +227,7 @@
   {/if}
 </section>
 
-{#if actionsAvailable && isSetUp}
+{#if canAct && isSetUp}
   <section
     class="admin-card"
     aria-labelledby="account-status-heading"
@@ -315,9 +327,9 @@
           started{/if}
       </dd>
       <dt>From</dt>
-      <dd>{account.move.sourceHostId}</dd>
+      <dd>{account.move.sourceHostId ?? "another PDS"}</dd>
       <dt>To</dt>
-      <dd>{account.move.targetHostId}</dd>
+      <dd>{account.move.targetHostId ?? "another PDS"}</dd>
       <dt>Authorized by</dt>
       <dd>{MOVE_AUTHORITIES[account.move.authorizedBy]}</dd>
       <dt>Last error</dt>
@@ -331,7 +343,7 @@
       <dt>Updated</dt>
       <dd>{formatTime(account.move.updatedAt)}</dd>
     </dl>
-    {#if actionsAvailable && isMoveUnfinished && account.move.authorizedBy === "admin"}
+    {#if canAct && isMoveUnfinished && account.move.authorizedBy === "admin"}
       <p class="muted">
         Only a move that has not started can be cancelled. Entryway keeps trying
         to finish any other one. When a request below has an uncertain outcome,
@@ -357,12 +369,18 @@
     <p>An operation on this account is unfinished.</p>
   {/if}
   <h3>External attempts with an uncertain outcome</h3>
+  {#if account.attemptsHidden}
+    <p data-testid="account-attempts-hidden">
+      An unfinished request on this account is not shown here. Ask a fleet
+      administrator.
+    </p>
+  {/if}
   {#if !account.attempts}
     <p class="muted" data-testid="account-attempts-unavailable">
       Not available on this node.
     </p>
   {:else if account.attempts.length === 0}
-    <p class="muted">None</p>
+    {#if !account.attemptsHidden}<p class="muted">None</p>{/if}
   {:else}
     {#each account.attempts as attempt (attempt.externalAttemptId)}
       <dl data-testid="account-attempt">
@@ -385,7 +403,7 @@
       </dl>
       {#if attempt.authorization?.action === "retry-if-safe"}
         <p>Recovery is authorized. Retry the saved operation.</p>
-      {:else if actionsAvailable}
+      {:else if canAct}
         <h4>Authorize recovery</h4>
         <p class="muted">
           First make sure that the process that sent this request can no longer
@@ -526,7 +544,7 @@
   </section>
 {/if}
 
-{#if actionsAvailable && isSetUp}
+{#if canAct && isSetUp}
   <section
     class="admin-card"
     aria-labelledby="account-email-heading"
@@ -560,7 +578,7 @@
   </section>
 {/if}
 
-{#if actionsAvailable && canReceiveMail}
+{#if canAct && canReceiveMail}
   <section
     class="admin-card"
     aria-labelledby="account-mail-heading"
@@ -628,7 +646,9 @@
     </p>
   {/if}
 
-  {#if !actionsAvailable}
+  {#if readOnly}
+    <!-- The state above is all there is to show. -->
+  {:else if !actionsAvailable}
     <p class="muted">
       Takedowns and other account actions are available after the authority is
       activated.

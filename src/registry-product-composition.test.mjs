@@ -10,6 +10,7 @@ import { openDatabase } from "../dist/src/database/connection.js";
 import { testDatabaseConfiguration } from "../tests/support/database-fixture.mjs";
 import { parsePdsRegistryKeyring } from "../dist/src/database/pds-registry-crypto.js";
 import { createLifecycle } from "../dist/src/http/lifecycle.js";
+import { testLifecycleConfiguration } from "../tests/support/lifecycle-fixture.mjs";
 import { registryXrpc } from "../dist/src/pds/client.mjs";
 import {
   createRegistryBootstrap,
@@ -75,7 +76,7 @@ test("registry product assembly requires serving and discovers associated hosts"
   t.after(() => db.close());
   const lifecycle = createLifecycle({
     probe: db.probe,
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
   const keyring = parsePdsRegistryKeyring({

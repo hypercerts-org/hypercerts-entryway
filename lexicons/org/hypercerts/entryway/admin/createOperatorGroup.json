@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create an operator group without members or hosts. A group grants no access in this release.",
+      "description": "Create an operator group without members or hosts. While it has a host, its members can sign in to /admin and read that host and its accounts.",
       "input": {
         "encoding": "application/json",
         "schema": {

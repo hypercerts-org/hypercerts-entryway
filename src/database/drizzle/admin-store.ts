@@ -5,9 +5,11 @@ import type { DatabaseExecutor } from "../executor.js";
 import type {
   AdminOAuthKvStore,
   AdminRecord,
+  AdminScope,
   AdminSession,
   AdminStore,
 } from "../admin-store.port.js";
+import { readAdminScope } from "./admin-scope.js";
 
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60_000;
 const DEFAULT_OAUTH_STATE_TTL_MS = 15 * 60_000;
@@ -39,21 +41,36 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
     createdAt: row.created_at,
   });
 
-  const toAdminSession = (row: {
-    id: string;
-    did: string;
-    handle: string | null;
-    csrf: string;
-    created_at: number;
-    expires_at: number;
-  }): AdminSession => ({
+  const toAdminSession = (
+    row: {
+      id: string;
+      did: string;
+      handle: string | null;
+      csrf: string;
+      created_at: number;
+      expires_at: number;
+    },
+    scope: AdminScope,
+  ): AdminSession => ({
     id: row.id,
     did: row.did,
     handle: row.handle,
     csrf: row.csrf,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
+    scope,
   });
+
+  /** Inserts the administrator. No earlier session of the DID gets the role:
+   * neither one that outlived a removal nor one of an operator. */
+  const promote = async (row: {
+    did: string;
+    added_by_did: string | null;
+    created_at: number;
+  }) => {
+    await db.remove("admin_sessions", eq(sessionsTable.did, row.did));
+    await db.insert("admins", row);
+  };
 
   function makeOAuthStore<T>(
     kind: "state" | "session",
@@ -120,7 +137,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
         const now = await db.databaseTime();
         let didSeed = false;
         if (existing.length === 0) {
-          await db.insert("admins", {
+          await promote({
             did: normalized,
             added_by_did: null,
             created_at: now,
@@ -143,13 +160,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       return rows.map(toAdminRecord);
     },
 
-    async isAdmin(did: string): Promise<boolean> {
-      if (typeof did !== "string" || !isValidDid(did)) return false;
-      const [row] = await db.read("admins", {
-        where: eq(adminsTable.did, did),
-      });
-      return Boolean(row);
-    },
+    scopeOf: (did) => readAdminScope(db, did),
 
     async addAdmin(
       did: string,
@@ -168,7 +179,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
           added_by_did: actor,
           created_at: now,
         };
-        await db.insert("admins", row);
+        await promote(row);
         return toAdminRecord(row);
       });
     },
@@ -183,7 +194,6 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
           throw new Error("AdminNotFound");
         if (rows.length <= 1) throw new Error("LastAdminCannotBeRemoved");
         await db.remove("admins", eq(adminsTable.did, normalized));
-        await db.remove("admin_sessions", eq(sessionsTable.did, normalized));
         return { removed: true, remaining: rows.length - 1 };
       });
     },
@@ -198,10 +208,8 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000)
         throw new Error("InvalidAdminSessionTtl");
       return db.transact(async () => {
-        const [adminRow] = await db.read("admins", {
-          where: eq(adminsTable.did, normalized),
-        });
-        if (!adminRow) throw new Error("AdminNotAuthorized");
+        const scope = await readAdminScope(db, normalized);
+        if (!scope) throw new Error("AdminNotAuthorized");
         const now = await db.databaseTime();
         await db.remove("admin_sessions", lte(sessionsTable.expires_at, now));
         const row = {
@@ -216,11 +224,13 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
           expires_at: now + ttlMs,
         };
         await db.insert("admin_sessions", row);
-        return toAdminSession(row);
+        return toAdminSession(row, scope);
       });
     },
 
-    async readSession(sessionId: string): Promise<AdminSession | null> {
+    async readSession(
+      sessionId: string,
+    ): Promise<AdminSession | "no-role" | null> {
       if (
         typeof sessionId !== "string" ||
         !/^[A-Za-z0-9_-]{32,128}$/.test(sessionId)
@@ -236,14 +246,12 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
           await db.remove("admin_sessions", eq(sessionsTable.id, sessionId));
           return null;
         }
-        const [adminRow] = await db.read("admins", {
-          where: eq(adminsTable.did, row.did),
-        });
-        if (!adminRow) {
+        const scope = await readAdminScope(db, row.did);
+        if (!scope) {
           await db.remove("admin_sessions", eq(sessionsTable.id, sessionId));
-          return null;
+          return "no-role";
         }
-        return toAdminSession(row);
+        return toAdminSession(row, scope);
       });
     },
 

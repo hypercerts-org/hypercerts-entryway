@@ -39,6 +39,10 @@
         {
           "name": "HandleNotFound",
           "description": "No account was found for the handle."
+        },
+        {
+          "name": "HandleResolutionFailed",
+          "description": "The handle could not be looked up now. Answered with status 502; try again later."
         }
       ]
     }

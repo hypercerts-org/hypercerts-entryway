@@ -15,7 +15,9 @@ import {
   renderInvitesPage,
   renderOperatorGroupDetail,
   renderOperatorGroupsPage,
+  renderOperatorOverview,
   renderPdsDetail,
+  renderPdsOperatorView,
   renderPdsStageForm,
 } from "#entryway-ssr/admin";
 import {
@@ -53,7 +55,14 @@ import { requestFailureEvent } from "../../logging/request-event.js";
 import { DEFAULT_BRAND } from "../../ui/experience.js";
 import { page } from "../../ui/html.mjs";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
-import type { createAdminAuth } from "./auth.js";
+import {
+  NO_ROLE_MESSAGE,
+  OPEN_TO_OPERATORS,
+  admits,
+  assertRole,
+  type AdminRouteOptions,
+  type createAdminAuth,
+} from "./auth.js";
 import {
   MAX_GROUP_DESCRIPTION,
   MAX_GROUP_NAME,
@@ -62,6 +71,7 @@ import {
   type createAdminOperations,
 } from "./operations.js";
 import type { AdminFlashMessage } from "./types.js";
+import { logAdminAction } from "./xrpc-routes.js";
 
 /** Admin screens are the operator's, so they keep the operator's name for the
  * service in their titles and footers while pages for end users say Certified. */
@@ -86,6 +96,10 @@ const OUTBOUND_CHECK_HELP: Partial<Record<PdsCheckReason, string>> = {
 
 type AdminAuth = ReturnType<typeof createAdminAuth>;
 type AdminOperations = ReturnType<typeof createAdminOperations>;
+
+/** What the start page is called: an operator sees a part of the fleet. */
+const homeLabel = ({ scope }: AdminSession): string =>
+  scope.role === "fleet-admin" ? "PDS Fleet" : "Your PDSes";
 
 function redirectWithFlash(
   res: Response,
@@ -262,6 +276,8 @@ export function mountAdminPages(options: {
     const flash = opts.flash !== undefined ? opts.flash : readFlash(req);
     const nonce = flash?.kind === "error" ? newScriptNonce() : null;
     const html = renderAdminShell({
+      role: session.scope.role,
+      homeLabel: homeLabel(session),
       section: opts.section,
       heading: opts.heading,
       phase: phaseInfo.phase,
@@ -270,7 +286,7 @@ export function mountAdminPages(options: {
       csrf: session.csrf,
       flash,
       backHref: opts.backHref ?? null,
-      backLabel: opts.backLabel ?? "PDS Fleet",
+      backLabel: opts.backLabel ?? homeLabel(session),
       content: opts.content,
     }).body;
     return page(
@@ -293,33 +309,67 @@ export function mountAdminPages(options: {
     };
   };
 
+  /** The session of the request, or null when the request was answered: with
+   * the sign-in page, or with why a session ended. */
+  const requireSession = async (
+    req: Request,
+    res: Response,
+  ): Promise<AdminSession | null> => {
+    const session = await auth.readBrowserSession(req);
+    if (session === "no-role") {
+      await auth.logout(req, res);
+      renderStandalone(
+        res,
+        "Signed out",
+        `<p role="alert">${NO_ROLE_MESSAGE}.</p><p><a class="button primary-action" href="/admin/login">Sign in again</a></p>`,
+        403,
+      );
+      return null;
+    }
+    if (!session) res.redirect(303, "/admin/login");
+    return session;
+  };
+
+  const renderError = (
+    req: Request,
+    res: Response,
+    session: AdminSession,
+    error: unknown,
+  ) => {
+    const mapped = mapAdminHttpError(error);
+    const status = mapped instanceof HttpError ? mapped.status : 500;
+    const message =
+      status < 500
+        ? errorText(mapped)
+        : "An unexpected error occurred while loading the admin view.";
+    return renderShell(req, res, session, {
+      title: "Admin error",
+      heading: "Error",
+      section: "fleet",
+      content: `<p role="alert">${message}</p><p><a href="/admin">Back to ${homeLabel(session)}</a></p>`,
+      status,
+      flash: null,
+    });
+  };
+
+  const fleetOnly = "This section is for fleet administrators";
+
   const requireAdminPage = (
     handler: (
       req: Request,
       res: Response,
       session: AdminSession,
     ) => Promise<unknown>,
+    options: AdminRouteOptions = {},
   ) => {
     return asyncRoute(async (req, res) => {
-      const session = await auth.readBrowserSession(req);
-      if (!session) return res.redirect(303, "/admin/login");
+      const session = await requireSession(req, res);
+      if (!session) return;
       try {
+        assertRole(options, session.scope, fleetOnly);
         await handler(req, res, session);
       } catch (error) {
-        const mapped = mapAdminHttpError(error);
-        const status = mapped instanceof HttpError ? mapped.status : 500;
-        const message =
-          status < 500
-            ? errorText(mapped)
-            : "An unexpected error occurred while loading the admin view.";
-        await renderShell(req, res, session, {
-          title: "Admin error",
-          heading: "Error",
-          section: "fleet",
-          content: `<p role="alert">${message}</p><p><a href="/admin">Back to PDS Fleet</a></p>`,
-          status,
-          flash: null,
-        });
+        await renderError(req, res, session, error);
       }
     });
   };
@@ -332,16 +382,22 @@ export function mountAdminPages(options: {
       session: AdminSession,
       body: Record<string, unknown>,
     ) => Promise<string | void>,
+    options: AdminRouteOptions = {},
   ) => {
     return asyncRoute(async (req, res) => {
-      const session = await auth.readBrowserSession(req);
-      if (!session) return res.redirect(303, "/admin/login");
+      const session = await requireSession(req, res);
+      if (!session) return;
       const body = (
         req.body && typeof req.body === "object" ? req.body : {}
       ) as Record<string, unknown>;
+      const actor = { did: session.did, role: session.scope.role };
+      const { path } = req.route as { path: string };
       try {
-        auth.assertSessionCsrf(session, body.csrf);
-        const notice = await handler(req, res, session, body);
+        const notice = await logAdminAction(res, actor, path, async () => {
+          assertRole(options, session.scope, fleetOnly);
+          auth.assertSessionCsrf(session, body.csrf);
+          return handler(req, res, session, body);
+        });
         if (!res.headersSent) {
           redirectWithFlash(
             res,
@@ -352,6 +408,9 @@ export function mountAdminPages(options: {
         }
       } catch (error) {
         logRejection(res, error);
+        // The page to return to is closed to this role as well.
+        if (!admits(options, session.scope))
+          return renderError(req, res, session, error);
         if (!res.headersSent) {
           redirectWithFlash(
             res,
@@ -370,7 +429,8 @@ export function mountAdminPages(options: {
     adminLoginRateLimit,
     asyncRoute(async (req, res) => {
       const existing = await auth.readBrowserSession(req);
-      if (existing) return res.redirect(303, "/admin");
+      if (existing === "no-role") await auth.logout(req, res);
+      else if (existing) return res.redirect(303, "/admin");
       const csrf = auth.ensureLoginCsrf(req, res);
       const phaseInfo = await currentPhase();
       const error =
@@ -467,7 +527,7 @@ export function mountAdminPages(options: {
       const body = (
         req.body && typeof req.body === "object" ? req.body : {}
       ) as Record<string, unknown>;
-      if (session) {
+      if (session && session !== "no-role") {
         try {
           auth.assertSessionCsrf(session, body.csrf);
         } catch {
@@ -484,6 +544,15 @@ export function mountAdminPages(options: {
     "/admin",
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
+      if (session.scope.role === "pds-operator")
+        return renderShell(req, res, session, {
+          title: "Your PDSes · Admin",
+          heading: "Your PDSes",
+          section: "fleet",
+          content: renderOperatorOverview(
+            await operations.listPdsHostStatuses(session.scope),
+          ).body,
+        });
       const [phaseInfo, { hosts }] = await Promise.all([
         currentPhase(),
         operations.listPdsHosts(),
@@ -500,7 +569,7 @@ export function mountAdminPages(options: {
         section: "fleet",
         content,
       });
-    }),
+    }, OPEN_TO_OPERATORS),
   );
 
   app.get(
@@ -563,6 +632,16 @@ export function mountAdminPages(options: {
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
       const hostId = hostParam(req);
+      if (session.scope.role === "pds-operator")
+        return renderShell(req, res, session, {
+          title: `${hostId} · Admin`,
+          heading: hostId,
+          section: "fleet",
+          backHref: "/admin",
+          content: renderPdsOperatorView(
+            await operations.getPdsHostStatus(hostId, session.scope),
+          ).body,
+        });
       const [detail, { hosts }, phaseInfo, { settings }] = await Promise.all([
         operations.getPdsHost(hostId),
         operations.listPdsHosts(),
@@ -614,7 +693,7 @@ export function mountAdminPages(options: {
         backHref: "/admin",
         content,
       });
-    }),
+    }, OPEN_TO_OPERATORS),
   );
 
   const hostRedirect = (req: Request) =>
@@ -1025,21 +1104,17 @@ export function mountAdminPages(options: {
       try {
         const { q, hostId, status, attention, emailConfirmed, cursor } =
           req.query;
-        listed = await operations.listAccounts({
-          q,
-          hostId,
-          status,
-          attention,
-          emailConfirmed,
-          cursor,
-        });
+        listed = await operations.listAccounts(
+          { q, hostId, status, attention, emailConfirmed, cursor },
+          session.scope,
+        );
       } catch (error) {
         const mapped = mapAdminHttpError(error);
         if (!(mapped instanceof HttpError) || mapped.status !== 400)
           throw error;
         refusal = mapped.message;
       }
-      const hostIds = await operations.listHostIds();
+      const hostIds = await operations.listHostIds(session.scope);
       if (filters.hostId && !hostIds.includes(filters.hostId))
         hostIds.push(filters.hostId);
       const next = new URLSearchParams(
@@ -1062,16 +1137,20 @@ export function mountAdminPages(options: {
         content,
         status: refusal === null ? 200 : 400,
       });
-    }),
+    }, OPEN_TO_OPERATORS),
   );
 
   app.get(
     "/admin/accounts/:did",
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
-      const account = await operations.getAccount(req.params.did);
+      const account = await operations.getAccount(
+        req.params.did,
+        session.scope,
+      );
       const content = renderAccountDetail({
         csrf: session.csrf,
+        readOnly: session.scope.role === "pds-operator",
         account,
         confirmation: accountConfirmation(account),
         actionsAvailable: (await currentPhase()).phase === "registry-serving",
@@ -1086,7 +1165,7 @@ export function mountAdminPages(options: {
         backHref: "/admin/accounts",
         backLabel: "Accounts",
       });
-    }),
+    }, OPEN_TO_OPERATORS),
   );
 
   // Only a valid DID is put into the redirect.
@@ -1168,7 +1247,11 @@ export function mountAdminPages(options: {
     formParser,
     requireAdminPost(accountPage, async (_req, _res, session, body) => {
       const did = stringField(body, "did");
-      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      await operations.confirmAccountTarget(
+        did,
+        stringField(body, "confirm"),
+        session.scope,
+      );
       await operations.updateAccountEmail(
         { did, email: stringField(body, "email") },
         fleetAdmin(session.did),
@@ -1211,7 +1294,11 @@ export function mountAdminPages(options: {
     formParser,
     requireAdminPost(accountPage, async (_req, _res, session, body) => {
       const did = stringField(body, "did");
-      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      await operations.confirmAccountTarget(
+        did,
+        stringField(body, "confirm"),
+        session.scope,
+      );
       await operations.deleteAccount({ did }, fleetAdmin(session.did));
       return "Account deleted.";
     }),
@@ -1223,7 +1310,11 @@ export function mountAdminPages(options: {
     formParser,
     requireAdminPost(accountPage, async (_req, _res, session, body) => {
       const did = stringField(body, "did");
-      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      await operations.confirmAccountTarget(
+        did,
+        stringField(body, "confirm"),
+        session.scope,
+      );
       const { targetHostId } = await operations.moveAccount(
         {
           did,
@@ -1231,6 +1322,7 @@ export function mountAdminPages(options: {
           transferId: stringField(body, "transferId"),
         },
         fleetAdmin(session.did),
+        session.scope,
       );
       return `Account moved to ${targetHostId}.`;
     }),
@@ -1245,6 +1337,7 @@ export function mountAdminPages(options: {
       const { status } = await operations.cancelAccountMove(
         { did, transferId: stringField(body, "transferId") },
         fleetAdmin(session.did),
+        session.scope,
       );
       return status === "abandoned"
         ? "Move cancelled."
@@ -1280,6 +1373,7 @@ export function mountAdminPages(options: {
             : {}),
         },
         fleetAdmin(session.did),
+        session.scope,
       );
       return "Recovery authorized. Retry the saved operation.";
     }),
@@ -1298,7 +1392,7 @@ export function mountAdminPages(options: {
         ? await operations.listInviteCodes({ hostId, cursor })
         : { codes: [] };
       const filter = typeof hostId === "string" ? hostId : "";
-      const hostIds = await operations.listHostIds();
+      const hostIds = await operations.listHostIds(session.scope);
       const next = new URLSearchParams({
         ...(filter ? { hostId: filter } : {}),
         cursor: listed.cursor ?? "",
@@ -1492,7 +1586,7 @@ export function mountAdminPages(options: {
     const content = renderOperatorGroupDetail({
       csrf: session.csrf,
       group,
-      grantableHostIds: (await operations.listHostIds()).filter(
+      grantableHostIds: (await operations.listHostIds(session.scope)).filter(
         (hostId) => !granted.has(hostId),
       ),
       memberPreview,

@@ -6,6 +6,7 @@ import type {
   OperatorGroupDetail,
   OperatorGroupStore,
 } from "../operator-groups.port.js";
+import { endRolelessSessions, operatorHostIds } from "./admin-scope.js";
 
 /** The kind of constraint a statement violated. Drizzle wraps the driver's
  * error, so the code can be on a cause. */
@@ -54,6 +55,7 @@ export function createOperatorGroupStore(
   const groups = db.tables.operator_groups;
   const members = db.tables.operator_group_members;
   const grants = db.tables.operator_group_pds_grants;
+  const sessions = db.tables.admin_sessions;
 
   const readRow = async (id: string) =>
     (
@@ -162,6 +164,7 @@ export function createOperatorGroupStore(
         },
         () =>
           db.transact(async () => {
+            await endRolelessSessions(db, eq(sessions.did, did));
             await db.insert("operator_group_members", {
               group_id: id,
               did,
@@ -192,6 +195,10 @@ export function createOperatorGroupStore(
             limit: 1,
           });
           if (!host) throw new Error("NotFound");
+          await endRolelessSessions(
+            db,
+            sql`${sessions.did} IN (SELECT ${members.did} FROM ${members} WHERE ${members.group_id} = ${id})`,
+          );
           await db.insert("operator_group_pds_grants", {
             group_id: id,
             host_id: hostId,
@@ -212,14 +219,6 @@ export function createOperatorGroupStore(
         throw new Error("OperatorGroupGrantNotFound");
       }),
 
-    async resolveOperatorHostIds(did) {
-      // One statement, so a caller without a transaction also sees one state.
-      const granted = await db.countBy(
-        "operator_group_pds_grants",
-        grants.host_id,
-        sql`${grants.group_id} IN (SELECT ${members.group_id} FROM ${members} WHERE ${members.did} = ${did})`,
-      );
-      return [...granted.keys()] as string[];
-    },
+    resolveOperatorHostIds: (did) => operatorHostIds(db, did),
   };
 }

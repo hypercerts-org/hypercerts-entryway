@@ -124,6 +124,96 @@ test("the host and status filters combine", async (t) => {
   assert.deepEqual(await list({ hostId: "absent" }), []);
 });
 
+test("a set of hosts limits the list, its searches and its pages, and an empty set matches nothing", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const email = "shared@example.test";
+  const one = await add("alpha", { email });
+  const two = await add("alphb", { pds_id: "two", email });
+  const three = await add("alphc", { pds_id: "three", email });
+  const newest = await add("alphd");
+
+  const list = async (query) =>
+    didsOf(await directory.list({ limit: 10, ...query }));
+  assert.deepEqual(await list({ hostIds: ["one"] }), [newest, one]);
+  assert.deepEqual(await list({ hostIds: ["one", "three"] }), [
+    newest,
+    three,
+    one,
+  ]);
+  for (const query of [
+    {},
+    { hostId: "one" },
+    { status: "active" },
+    { search: { by: "did", did: one } },
+  ])
+    assert.deepEqual(await list({ ...query, hostIds: [] }), []);
+  assert.deepEqual(await list({ hostId: "two", hostIds: ["one"] }), []);
+  for (const [search, expected] of [
+    [{ by: "did", did: two }, []],
+    [{ by: "didPrefix", prefix: "did:plc:alph" }, [newest, one]],
+    [{ by: "email", email }, [one]],
+    [{ by: "emailPrefix", prefix: "shared@" }, [one]],
+    [{ by: "handle", prefix: "alph" }, [newest, one]],
+    // Must not let the "or" of its two terms escape the hosts.
+    [{ by: "handleOrEmail", prefix: "alph" }, [newest, one]],
+  ])
+    assert.deepEqual(
+      await list({ search, hostIds: ["one"] }),
+      expected,
+      search.by,
+    );
+
+  // Pages can name the last account shown instead of its position.
+  const first = await directory.list({ limit: 1, hostIds: ["one", "two"] });
+  assert.deepEqual(didsOf(first), [newest]);
+  assert.deepEqual(await list({ hostIds: ["one", "two"], beforeDid: newest }), [
+    two,
+    one,
+  ]);
+  // The position of an account on another host is not told from no account.
+  for (const beforeDid of [three, didOf("stranger")])
+    await assert.rejects(
+      () => list({ hostIds: ["one", "two"], beforeDid }),
+      /^Error: AccountCursorNotFound$/,
+    );
+});
+
+test("a set of hosts limits the accounts that can be read and those that share an address", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const email = "shared@example.test";
+  const did = await add("subject", { email });
+  const near = await add("near", { email });
+  const far = await add("far", { email, pds_id: "two" });
+  for (let index = 0; index < 50; index++)
+    await add(`crowd${index}`, { email, pds_id: "three" });
+  const siblings = async (options) => {
+    const { sharedEmailAccounts, sharedEmailMore } = await directory.read(
+      did,
+      options,
+    );
+    return {
+      dids: sharedEmailAccounts.map((account) => account.did),
+      more: sharedEmailMore,
+    };
+  };
+  assert.equal((await siblings()).more, true);
+  assert.deepEqual(await siblings({ hostIds: ["one"] }), {
+    dids: [near],
+    more: false,
+  });
+  assert.deepEqual(await siblings({ hostIds: ["one", "two"] }), {
+    dids: [near, far],
+    more: false,
+  });
+  // An account elsewhere is not told from no account.
+  for (const [subject, hostIds] of [
+    [far, ["one"]],
+    [did, []],
+    [didOf("nobody"), ["one"]],
+  ])
+    assert.equal(await directory.read(subject, { hostIds }), null);
+});
+
 test("each attention filter returns its own accounts and each row lists its own states", async (t) => {
   const { db, directory, add, admit, transfer } = await openFixture(t);
   await seedHosts(db);

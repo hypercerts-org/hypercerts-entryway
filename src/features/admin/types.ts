@@ -66,16 +66,36 @@ export interface AdminAccountMove {
   authorizedBy: "owner" | "host-drain" | "admin";
 }
 
-export interface AdminAccountDetail extends AccountDirectoryDetail {
+/** A move as its reader may see it. A PDS that the reader does not administer
+ * is not named: its id is null, and `otherPds` says so. */
+export type AdminAccountMoveView = Omit<
+  AdminAccountMove,
+  "sourceHostId" | "targetHostId"
+> & {
+  sourceHostId: string | null;
+  targetHostId: string | null;
+  otherPds?: true;
+};
+
+export interface AdminAccountDetail extends Omit<
+  AccountDirectoryDetail,
+  "browserSessions"
+> {
+  /** Not given to a PDS operator. The sessions belong to the sign-in identity,
+   * so their number can tell of an account on another PDS. */
+  browserSessions?: number;
   /** Null on a node that does not serve accounts. */
   credentials: AdminAccountCredentialCounts | null;
   /** Null on a node that does not serve accounts. */
   attempts: AdminAccountAttempt[] | null;
+  /** Set when an attempt was left out, because it was not sent to a current
+   * address of a PDS that the reader administers. */
+  attemptsHidden?: true;
   /** Null for an account that never moved, and on a node that does not serve
    * accounts. */
-  move: AdminAccountMove | null;
-  /** The hosts that can take the account now. Empty on a node that does not
-   * serve accounts. */
+  move: AdminAccountMoveView | null;
+  /** The hosts that can take the account now, of those the reader administers.
+   * Empty on a node that does not serve accounts. */
   moveDestinations: string[];
 }
 
@@ -207,6 +227,19 @@ export interface AdminIncidentSummary {
   openedAt: number;
   closedAt: number | null;
   notices: { phase: string; role: string; state: string }[];
+}
+
+/** A host as the operator of the PDS sees it. The service DID and the URL are
+ * those of the active revision, and null before there is one. */
+export interface AdminPdsHostStatus {
+  hostId: string;
+  serviceDid: string | null;
+  publicUrl: string | null;
+  association: "unassociated" | "associated";
+  lifecycle: "disabled" | "enabled" | "draining" | "retired";
+  health: AdminHealthSummary | null;
+  /** For a PDS operator, only with the notices to the host's own contact. */
+  incident: AdminIncidentSummary | null;
 }
 
 export interface AdminDrainRunSummary {

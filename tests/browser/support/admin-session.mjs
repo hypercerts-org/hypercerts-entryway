@@ -10,8 +10,9 @@ import { databasePath } from "./oauth-client.mjs";
 // this Entryway, `entryway.atmosbox.test`, and every atproto OAuth provider,
 // the stock PDS and Entryway alike, refuses a client_id under a reserved
 // top-level domain before it fetches anything. So a session is stored here, by
-// the store the console itself uses, for an administrator added through the
-// API. The sign-in itself is covered by `tests/contracts/admin-interface.test.mjs`.
+// the store the console itself uses, for an administrator or an operator added
+// through the API. The sign-in itself is covered by
+// `tests/contracts/admin-interface.test.mjs`.
 
 /** A call to the administrator API with the shared password. */
 export async function adminApi(config, method, { params, body } = {}) {
@@ -24,9 +25,8 @@ export async function adminApi(config, method, { params, body } = {}) {
   return { status: response.status, body: json(response) };
 }
 
-/** Creates an account on `pds3`, the stock PDS outside this Entryway, and puts
- * its DID on the administrator roster. */
-export async function createSandboxAdmin(config, access) {
+/** Creates an account on `pds3`, the stock PDS outside this Entryway. */
+export async function createSandboxAccount(access) {
   const { availableUserDomains } = json(
     await call(access.sourceUrl, "com.atproto.server.describeServer"),
   );
@@ -44,6 +44,12 @@ export async function createSandboxAdmin(config, access) {
   );
   expect(created.status, "createAccount on pds3").toBe(200);
   const { did } = json(created);
+  return { did };
+}
+
+/** An account of `pds3` on the administrator roster. */
+export async function createSandboxAdmin(config, access) {
+  const { did } = await createSandboxAccount(access);
   const added = await adminApi(config, "addAdmin", { body: { did } });
   expect(added.status, "addAdmin").toBe(200);
   return { did };
