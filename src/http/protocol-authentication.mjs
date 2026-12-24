@@ -599,26 +599,31 @@ export async function createProtocolRouting({
   };
   const admin = async (req, did) => {
     const supplied = canonicalBasic(req.headers.authorization);
-    if (supplied) {
-      if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
-      const basicCredentials = Buffer.from(
-        `admin:${config.adminPassword}`,
-      ).toString("base64");
-      if (equalSecret(supplied, `Basic ${basicCredentials}`)) {
-        return {
-          did,
-          kind: "admin",
-          authenticatedAt: new Date(),
-          admin: SHARED_PASSWORD_ACTOR,
-        };
-      }
-      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+    if (!supplied) {
+      throw new HttpError(
+        401,
+        "AuthRequired",
+        "Administrator credentials required",
+      );
     }
-    throw new HttpError(
-      401,
-      "AuthRequired",
-      "Administrator credentials required",
-    );
+    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    if (!equalSecret(supplied, `Basic ${basicCredentials}`)) {
+      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+      throw new HttpError(
+        401,
+        "AuthRequired",
+        "Administrator credentials required",
+      );
+    }
+    return {
+      did,
+      kind: "admin",
+      authenticatedAt: new Date(),
+      admin: SHARED_PASSWORD_ACTOR,
+    };
   };
   const authenticateGrant = createGrantAuthentication({
     rootDid: adminUcanSigner?.did(),

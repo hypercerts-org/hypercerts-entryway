@@ -35,16 +35,22 @@ export function mountOperationRecoveryRoutes({
 }): void {
   const requireOperator = async (req: Request): Promise<void> => {
     const supplied = canonicalBasic(req.get("authorization"));
-    if (supplied) {
-      if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
-      if (operatorStatusAuthorized(supplied, config.adminPassword)) return;
-      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+    if (!supplied) {
+      throw new HttpError(
+        401,
+        "AuthenticationRequired",
+        "Entryway administrator authentication required",
+      );
     }
-    throw new HttpError(
-      401,
-      "AuthenticationRequired",
-      "Entryway administrator authentication required",
-    );
+    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
+    if (!operatorStatusAuthorized(supplied, config.adminPassword)) {
+      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+      throw new HttpError(
+        401,
+        "AuthenticationRequired",
+        "Entryway administrator authentication required",
+      );
+    }
   };
   const guarded =
     (
