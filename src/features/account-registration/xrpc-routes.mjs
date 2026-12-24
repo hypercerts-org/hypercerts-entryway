@@ -1,5 +1,6 @@
 import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
+import { hostCheckOf } from "../../accounts/admin-audit.js";
 import { queryText } from "../../accounts/account-query.js";
 import { emailAddress } from "../../accounts/input.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
@@ -126,10 +127,8 @@ function mountInviteAdministration({
       req,
       "com.atproto.server.createInviteCode",
     );
-    const { admin, authorizeHosts } = caller.actorFor(req.body.forAccount);
     return await protocolOperations.createInviteCode(req.body, {
-      actor: admin,
-      authorizeHosts,
+      ...caller.authority,
       assertOwnerHost: caller.assertHost,
       hostId: caller.hostId,
     });
@@ -146,14 +145,12 @@ function mountInviteAdministration({
       !(forAccounts ?? []).every((name) => name === "admin" || isValidDid(name))
     )
       throw invalid("Name each account by its DID");
-    const { admin, authorizeHosts } = caller.actorFor();
     return await protocolOperations.createInviteCodes({
       codeCount,
       useCount,
       forAccounts,
       hostId: caller.hostId,
-      actor: admin,
-      authorizeHosts,
+      ...caller.authority,
       assertOwnerHost: caller.assertHost,
     });
   });
@@ -183,12 +180,13 @@ function mountInviteAdministration({
     const { codes, accounts } = req.body;
     if (!isTextList(codes) || !isTextList(accounts))
       throw invalid("Provide codes and accounts as lists of text");
-    const { admin, currentHostIds } = caller.actorFor();
+    const { authority } = caller;
+    const currentHostIds = hostCheckOf(authority, "currentHostIds", "pds");
     return await db.transact(async () =>
       protocolOperations.disableInviteCodes({
         codes,
         accounts,
-        actor: admin,
+        actor: authority.actor,
         hostIds: await currentHostIds?.(),
       }),
     );
@@ -206,14 +204,11 @@ function mountInviteAdministration({
         (note !== undefined && typeof note !== "string")
       )
         throw invalid("Provide the DID of an account and optionally a note");
-      const { admin, hostScoped, authorizeChange } = caller.actorFor(did);
       return await protocolOperations.setAccountInvitesDisabled({
         did,
         disabled,
         note,
-        actor: admin,
-        hostScoped,
-        authorizeChange,
+        ...caller.authority,
       });
     });
 }

@@ -77,7 +77,7 @@ An operator can do with the accounts of their PDSes what the administrator of a 
 
 An operator can set an email address or a password and then sign in as the account, as the administrator of any PDS can. The [audit record](deployment.md#observe) names the operator.
 
-Accounts with a role in the console are the exception. An operator cannot set the email address or the password of a fleet administrator or a PDS operator, because whoever signs in as such an account has its role, and cannot delete the account, because that takes its access to the console away. That includes other operators of the same PDSes and the operator's own account; for their own, they use the account settings like every user. The answer is `403` and says so, and the account's page shows the reason in place of the two forms. Everything else in the table works for these accounts too.
+Accounts with a role in the console are the exception. An operator cannot set the email address or the password of a fleet administrator or a PDS operator, because whoever signs in as such an account has its role, and cannot delete the account, because that takes its access to the console away. A member of an operator group counts as well, also while the group has no PDS, because granting one gives the role to every member at once. The rule includes other operators of the same PDSes and the operator's own account; for their own, they use the account settings like every user. The answer is `403` and says so, and the account's page shows the reason in place of the two forms. Everything else in the table works for these accounts too.
 
 An operator can therefore take down or deactivate a fleet administrator's account on their PDS. The administrator can then no longer sign in through Entryway. Console sessions that are open stay open, for at most 12 hours. Every other fleet administrator, a script with `ADMIN_PASSWORD`, and every operator of that PDS can [reverse it](data-custody.md#account-takedown). Keep one administrator whose account is on no PDS of an operator, or `ADMIN_PASSWORD`, so that somebody can always reverse it and remove the operator.
 
@@ -104,7 +104,7 @@ An operator group binds the DIDs of its members to the PDSes granted to it. A DI
 
 Removing a member or revoking a PDS takes effect at the operator's next request. A DID that has no role left gets `403` once, which ends the session; after that it must sign in again, which is refused. An administrator who is removed but is also an operator stays signed in as an operator.
 
-**Before you give a DID a role in the console.** This applies when you add an administrator, add a member to a group, or grant a PDS to a group. Look in `security:events` for `admin-password-set` and `admin-email-change` with that DID as `did` ([audit records](deployment.md#observe)). Whoever set the password or the address may still hold the account, and would get the role with it. An operator can have done so while the DID had no role. If there is a record that you cannot explain, first go through the steps for an account below, or give the role to another DID.
+**Before you give a DID a role in the console.** This applies when you add an administrator, and when you add a member to a group, also to one that has no PDS yet. Look in `security:events` for `admin-password-set` and `admin-email-change` with that DID as `did` ([audit records](deployment.md#observe)). Whoever set the password or the address may still hold the account, and would get the role with it. An operator can have done so while the DID had no role. If there is a record that you cannot explain, first go through the steps for an account below, or give the role to another DID.
 
 - **Look again after you give the role.** From then on no operator and no admin key can make these changes, but one can have made them after you looked. If there is a new record, remove the role and go through the steps.
 - **An imported account has no such record.** Its address, whether that is confirmed, and its password can come from the PDS, so whoever ran the PDS can have chosen them. Ask the person to confirm the address and to set a new password before you give the role; see [What whoever runs a PDS can do](data-custody.md#what-whoever-runs-a-pds-can-do).
@@ -131,8 +131,8 @@ Which server may sign a fleet administrator or a PDS operator in depends on wher
 | --- | --- |
 | On a PDS of this Entryway | Entryway only, and only while the account is active |
 | Deleted here | Nobody. Give the role to another DID |
-| Arriving here, or gone from here | Its own PDS, as long as its DID document names a PDS that is not one of this Entryway |
-| Unknown to Entryway | Its own PDS, unless its DID document names a PDS of this Entryway |
+| Arriving here, or gone from here | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until an arrival is finished |
+| Unknown to Entryway | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until the account is imported |
 
 A PDS counts as one of this Entryway from its association to its retirement.
 
@@ -144,9 +144,11 @@ When another server is named for an account that only Entryway may sign in, the 
 
 If none of them applies, ask whoever runs the PDS why it names another server.
 
+The code `AdminSignInReplaced` means that two sign-ins to the same account ran at the same time. Try again. If it was not you both times, ask whoever runs the account's PDS.
+
 Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
 
-A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of a DID at once, take away every role it has: remove it as an administrator and from every operator group. An administrator who is also a PDS operator and is only removed as an administrator stays signed in as an operator. Giving a role again does not bring ended sessions back.
+A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of a DID at once, take away every role it has: remove it as an administrator and from every operator group. An administrator who is also a PDS operator and is only removed as an administrator stays signed in as an operator. Giving a role again does not bring ended sessions back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
 
 ### Delegated admin keys
 
@@ -1474,7 +1476,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 `transferId` names this move for good. Repeat the same request to resume the move or to read its outcome; use a new UUID for another move. The id of a move that the owner or a drain started answers `OperationConflict`.
 
-Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded.
+Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded. The same holds again if you go back to an earlier release.
 
 #### What can be moved
 

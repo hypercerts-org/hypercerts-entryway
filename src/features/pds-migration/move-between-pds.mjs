@@ -14,7 +14,7 @@ import { importJWK, SignJWT } from "jose";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
-import { adminAuditEvent, changeCheckOf } from "../../accounts/admin-audit.js";
+import { adminAuditEvent, hostCheckOf } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
@@ -2258,11 +2258,12 @@ export async function createAccountMigration({
   /** Refuses a host-scoped `authority` unless it may make `change` to the
    * account and administers every host in `hostIds`. */
   const authorizeMove = async (authority, change, did, hostIds) => {
-    const authorizeChange = changeCheckOf(authority);
+    const authorizeChange = hostCheckOf(authority, "authorizeChange");
+    const authorizeHosts = hostCheckOf(authority, "authorizeHosts", "move");
     if (!authorizeChange) return;
     await db.transact(async () => {
       await authorizeChange(change, did, (await accounts.get(did))?.pdsId);
-      await authority.authorizeHosts(hostIds, "move");
+      await authorizeHosts(hostIds, "move");
     });
   };
   const hostsOf = ({ sourcePdsId, targetPdsId }) => [sourcePdsId, targetPdsId];

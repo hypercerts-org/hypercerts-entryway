@@ -2,8 +2,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import {
   adminAuditEvent,
-  changeCheckOf,
   SHARED_PASSWORD_ACTOR,
+  hostCheckOf,
 } from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
 
@@ -129,18 +129,19 @@ export async function createInvites({ db, config, accounts }) {
       fail("InvalidRequest", "Invites are disabled for this account");
   };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
-   * `authorizeHosts` is given for a PDS operator or a delegated key, who must
-   * administer it. `assertOwnerHost` is asked about the host of each account as
-   * well, so that one elsewhere is refused as an unknown one is. */
+   * `authority` is the actor, with the checks of a host-scoped one, who must
+   * administer that host. `assertOwnerHost` is asked about the host of each
+   * account as well, so that one elsewhere is refused as an unknown one is. */
   const createInviteCodes = async ({
     codeCount = 1,
     useCount,
     forAccounts = ["admin"],
     hostId = null,
-    actor,
-    authorizeHosts,
     assertOwnerHost,
+    ...authority
   }) => {
+    const { actor } = authority;
+    const authorizeHosts = hostCheckOf(authority, "authorizeHosts", "pds");
     if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
     if (!integerBetween(codeCount, 1, MAX_CODES_PER_ACCOUNT))
@@ -204,20 +205,13 @@ export async function createInvites({ db, config, accounts }) {
   /** The stock method for one code. */
   const createInviteCode = async (
     { useCount, forAccount = "admin" },
-    {
-      actor = SHARED_PASSWORD_ACTOR,
-      authorizeHosts,
-      assertOwnerHost,
-      hostId = null,
-    } = {},
+    { actor = SHARED_PASSWORD_ACTOR, ...scope } = {},
   ) => {
     const { codes } = await createInviteCodes({
+      ...scope,
+      actor,
       useCount,
       forAccounts: [forAccount],
-      hostId,
-      actor,
-      authorizeHosts,
-      assertOwnerHost,
     });
     return { code: codes[0].codes[0] };
   };
@@ -228,13 +222,13 @@ export async function createInvites({ db, config, accounts }) {
     did,
     disabled,
     note,
-    actor,
-    ...scope
+    ...authority
   }) => {
+    const { actor } = authority;
     const change = disabled
       ? "admin-invites-disabled"
       : "admin-invites-enabled";
-    const authorize = changeCheckOf({ ...scope, actor });
+    const authorize = hostCheckOf(authority, "authorizeChange");
     return await db.transact(async () => {
       const row = await accounts.get(did);
       await authorize?.(change, did, row?.pdsId);

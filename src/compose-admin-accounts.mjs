@@ -1,21 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent, changeCheckOf } from "./accounts/admin-audit.js";
+import { adminAuditEvent, hostCheckOf } from "./accounts/admin-audit.js";
 
 /** An administrator's work on invite codes.
  * @returns {import("./features/admin/types.js").AdminInvites} */
 export function createAdminInvites({ db, protocolOperations }) {
   return {
-    create: ({ actor, authorizeHosts }, input) =>
-      protocolOperations.createInviteCodes({ ...input, actor, authorizeHosts }),
+    create: (authority, input) =>
+      protocolOperations.createInviteCodes({ ...input, ...authority }),
     list: (query) => protocolOperations.listInviteCodes(query),
-    disable: ({ actor, currentHostIds }, input) =>
-      db.transact(async () =>
-        protocolOperations.disableInviteCodes({
+    disable: (authority, input) =>
+      db.transact(async () => {
+        const currentHostIds = hostCheckOf(authority, "currentHostIds", "pds");
+        return protocolOperations.disableInviteCodes({
           ...input,
-          actor,
+          actor: authority.actor,
           hostIds: await currentHostIds?.(),
-        }),
-      ),
+        });
+      }),
   };
 }
 
@@ -68,12 +69,15 @@ export function createAdminAccountActions({
       (await pdsLifecycle.candidates()).map(({ hostId }) => hostId),
     approveRecovery: (authority, did, resource, recovery, targetHostId) =>
       db.transact(async () => {
-        const authorize = changeCheckOf(authority);
-        if (authorize) {
-          const row = await accounts.get(did);
-          await authorize("admin-recovery-authorized", did, row?.pdsId);
-          await authority.authorizeHosts([targetHostId], "attempt");
-        }
+        const authorizeChange = hostCheckOf(authority, "authorizeChange");
+        const authorizeHosts = hostCheckOf(
+          authority,
+          "authorizeHosts",
+          "attempt",
+        );
+        const row = await accounts.get(did);
+        await authorizeChange?.("admin-recovery-authorized", did, row?.pdsId);
+        await authorizeHosts?.([targetHostId], "attempt");
         await accounts.ownership.approveRecovery(recovery);
         const { operationId, externalAttemptId, action } = recovery;
         await db.set(

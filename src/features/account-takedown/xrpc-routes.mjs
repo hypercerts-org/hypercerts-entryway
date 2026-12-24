@@ -44,19 +44,15 @@ const parseAccountStatusUpdate = ({ subject, takedown, deactivated }) => {
 
 const applySubjectTakedown = async (
   accountTakedown,
-  actor,
+  authority,
   did,
   takedown,
   hasDeactivated,
 ) => {
-  const { admin, hostScoped, authorizeChange, currentHostIds } = actor;
   const result = await accountTakedown.set(did, {
     applied: takedown.applied,
     ref: takedown.ref,
-    actor: admin,
-    hostScoped,
-    authorizeChange,
-    currentHostIds,
+    ...authority,
   });
   // Not a 503, whose text the client never sees: a retry alone may not help.
   if (hasDeactivated && result.error === "OperationPending")
@@ -110,13 +106,10 @@ export function mountAccountTakedownXrpc({
     if (deactivated !== undefined)
       throw invalid("Only an account can be deactivated");
     assertTakedown(takedown);
-    const { admin, hostScoped, authorizeChange } = caller.actorFor(owned.did);
     return contentTakedown.set(owned, {
       applied: takedown.applied,
       ref: takedown.ref,
-      actor: admin,
-      hostScoped,
-      authorizeChange,
+      ...caller.authority,
     });
   };
   route("post", "admin.updateSubjectStatus", async (req) => {
@@ -129,12 +122,11 @@ export function mountAccountTakedownXrpc({
     const { subject, takedown, deactivated } = parseAccountStatusUpdate(
       req.body,
     );
-    const actor = caller.actorFor(subject.did);
     const answer = { subject };
     if (takedown !== undefined)
       answer.takedown = await applySubjectTakedown(
         accountTakedown,
-        actor,
+        caller.authority,
         subject.did,
         takedown,
         deactivated !== undefined,
@@ -142,7 +134,7 @@ export function mountAccountTakedownXrpc({
     if (deactivated !== undefined)
       await applySubjectDeactivation(
         security,
-        actor,
+        caller.actorFor(subject.did),
         subject.did,
         deactivated,
         Boolean(answer.takedown),

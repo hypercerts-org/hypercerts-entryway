@@ -2,7 +2,7 @@ import { isValidCid } from "@atproto/common";
 import { AtUri, isAtUriString, isValidDid } from "@atproto/syntax";
 import {
   adminAuditEvent,
-  changeCheckOf,
+  hostCheckOf,
   type AdminAuditEvent,
   type AdminAuthority,
   type AssertHost,
@@ -136,9 +136,7 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
       {
         applied,
         ref,
-        actor,
-        hostScoped,
-        authorizeChange,
+        ...authority
       }: AdminAuthority & { applied: boolean; ref?: string | undefined },
     ): Promise<ContentStatus> {
       const takedown = {
@@ -146,7 +144,8 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
         ...(applied && ref !== undefined ? { ref } : {}),
       };
       const change = "admin-content-takedown";
-      const authorize = changeCheckOf({ actor, hostScoped, authorizeChange });
+      const { actor } = authority;
+      const authorize = hostCheckOf(authority, "authorizeChange");
       const row = await deps.db.transact(async () => {
         const owner = await ownerOf(did, (hostId) =>
           authorize?.(change, did, hostId),

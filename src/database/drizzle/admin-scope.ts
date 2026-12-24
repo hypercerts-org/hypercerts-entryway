@@ -1,5 +1,6 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
+import type { AdminRole } from "../../accounts/admin-audit.js";
 import type { AdminScope } from "../admin-store.port.js";
 import type { DatabaseExecutor } from "../executor.js";
 
@@ -33,6 +34,21 @@ export async function readAdminScope(
   return hostIds.length
     ? { role: "pds-operator", allowedHostIds: new Set(hostIds) }
     : null;
+}
+
+/** The role that the DID has or is about to get. A member of a group without a
+ * PDS counts as an operator, because the grant of one gives the role at once. */
+export async function readConsoleRole(
+  db: DatabaseExecutor,
+  did: string,
+): Promise<AdminRole | null> {
+  const scope = await readAdminScope(db, did);
+  if (scope) return scope.role;
+  const [member] = await db.read("operator_group_members", {
+    where: eq(db.tables.operator_group_members.did, did),
+    limit: 1,
+  });
+  return member ? "pds-operator" : null;
 }
 
 /** Deletes the sessions, of those `among` selects, whose DID has no role. Call

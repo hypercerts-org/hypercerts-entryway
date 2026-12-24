@@ -54,6 +54,7 @@ import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { createAdminInvites } from "../../dist/src/compose-admin-accounts.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
 import { mountAdminFeature } from "../../dist/src/features/admin/index.js";
+import { HttpError } from "../../dist/src/http/http-error.mjs";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
 import { passingRegistryObservation } from "../support/registry-fixture.mjs";
@@ -202,7 +203,8 @@ async function createAdminHarness(
   const pendingOAuth = new Map();
   const signedOut = [];
   // By DID: the server that answers a sign-in, when it is not `OUTSIDE`. Its
-  // `page` is the origin that the browser is sent to.
+  // `page` is the origin that the browser is sent to, and `failure` is what the
+  // OAuth client's callback ends with.
   const servers = new Map();
 
   const oauthAdapter = {
@@ -236,12 +238,14 @@ async function createAdminHarness(
       const saved = pendingOAuth.get(code);
       if (!saved) throw new Error("InvalidCode");
       pendingOAuth.delete(code);
+      const { failure, ...server } = servers.get(saved.did) ?? {};
+      if (failure) throw failure;
       return {
         session: {
           did: saved.did,
           issuer: OUTSIDE.issuer,
           pdsUrl: OUTSIDE.pdsUrl,
-          ...servers.get(saved.did),
+          ...server,
           signOut: async () => {
             signedOut.push(saved.did);
           },
@@ -673,6 +677,10 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
     seeded: false,
   });
   assert.equal(await adminStore.scopeOf(SEED_DID), null);
+  assert.deepEqual(
+    (await adminStore.listAdmins()).map((row) => row.did),
+    [SECOND_DID],
+  );
 
   const removeLast = await fetch(
     `${origin}/xrpc/org.hypercerts.entryway.admin.removeAdmin`,
@@ -788,6 +796,23 @@ test("a sign-in by another server than Entryway ends without a session, a cookie
     logged.map((line) => JSON.parse(line)),
     [refusal, refusal],
   );
+
+  // Another sign-in as the DID ran at the same time.
+  const replaced = "Another sign-in to this account ran at the same time.";
+  servers.set(SEED_DID, {
+    ...rogue,
+    page: "https://entryway.example",
+    failure: new HttpError(400, "AdminSignInReplaced", replaced),
+  });
+  const { callbackResponse: second } = await loginAs("alice.example.test");
+  assert.equal(second.status, 400);
+  assert.ok((await second.text()).includes(replaced));
+  assert.deepEqual(await db.read("admin_sessions"), []);
+  assert.deepEqual(JSON.parse(logged.at(-1)), {
+    ...refusal,
+    status: 400,
+    code: "AdminSignInReplaced",
+  });
 
   servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
   const alice = await loginAs("alice.example.test");
@@ -7083,6 +7108,12 @@ test("an operator's page of an account with a role in the console says why it ha
   assertOffers(await h.page(accountPath(did)), all);
   await h.xrpc("removeAdmin", { did });
   assertOffers(await seen(), all);
+  // A group without a PDS gives no access yet.
+  const { group } = await h.xrpc("createOperatorGroup", { name: "Later" });
+  await h.xrpc("addOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), rest);
+  await h.xrpc("removeOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), all);
   // The same PDSes as the reader's own.
   await h.xrpc("addOperatorGroupMember", { groupId: h.groupId, did });
   assertOffers(await seen(), rest);
@@ -7143,6 +7174,21 @@ test("on a node that does not serve accounts, an account that the operator does 
       );
     assert.equal((await ask(own)).status, 503, name);
   }
+
+  const createCode = async (hostId) => {
+    const { status, body } = await h.operator.call("createInviteCodes", {
+      useCount: 1,
+      ...(hostId && { hostId }),
+    });
+    return [status, body.message];
+  };
+  for (const hostId of ["pds-b", "pds-z"])
+    assert.deepEqual(await createCode(hostId), [
+      403,
+      "That PDS is not one you administer",
+    ]);
+  assert.equal((await createCode())[0], 403);
+  assert.equal((await createCode("pds-a"))[0], 503);
 
   // Such a page asks for the restart, also about an account with a role.
   await activate(h);

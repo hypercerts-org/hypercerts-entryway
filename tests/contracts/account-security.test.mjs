@@ -1595,6 +1595,10 @@ test("a host-scoped caller without its check makes no change to an account", asy
     for (const caller of [
       { admin: fleetAdmin(administrator), hostScoped: true },
       { admin: { did: administrator, role: "pds-operator" } },
+      {
+        admin: fleetAdmin(administrator),
+        currentHostIds: async () => [f.alice.pdsId],
+      },
     ])
       await assert.rejects(
         f.security[name]({ kind: "admin", did, ...caller }, { did, ...input }),

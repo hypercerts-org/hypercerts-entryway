@@ -12,13 +12,12 @@ export function mountMailXrpc({
     const { recipientDid, subject, content, senderDid } = req.body;
     if (schemeCredential(req.headers.authorization, "Basic") !== undefined) {
       const caller = await adminCaller(req, "com.atproto.admin.sendEmail");
-      const { admin, hostScoped, authorizeChange } =
-        caller.actorFor(recipientDid);
+      const { actor, ...scope } = caller.authority;
       return await protocolOperations.sendAdminEmail(
-        admin,
+        actor,
         recipientDid,
         { subject, content, senderDid },
-        { hostScoped, authorizeChange },
+        scope,
       );
     }
     const recipient = await authenticate(req, "com.atproto.admin.sendEmail");

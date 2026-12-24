@@ -648,6 +648,11 @@ const roles = {
     await groups.addMember(id, did, null);
     await groups.grantHost(id, ELSEWHERE, null);
   },
+  "a member of a group without a PDS": async (did) => {
+    const name = `without a PDS: ${did}`;
+    const { id } = await groups.create({ name, description: null }, null);
+    await groups.addMember(id, did, null);
+  },
 };
 
 test("no key sets the password or the address of an account with a role in the console, or deletes it", async (t) => {
@@ -714,6 +719,33 @@ test("a role that the account gets during the request of a key stops each protec
         refusal: HAS_ROLE,
       })),
     );
+});
+
+test("a key whose maker becomes a fleet administrator during the request makes no protected change to an account with a role", async (t) => {
+  for (const [name, request] of changes.filter(isProtected))
+    await t.test(name, async (sub) => {
+      const { did } = await accountFor(request);
+      await admins.addAdmin(did, FLEET);
+      const calls = watchPds(sub);
+      const before = await everything();
+      let refusals = 0;
+      for (let position = 1; ; position += 1) {
+        const maker = await newOperator();
+        const { secret } = await newKeyOf(maker.did);
+        const answer = await interrupted(
+          position,
+          () => admins.addAdmin(maker.did, FLEET),
+          () => ask(secret, request.about(did)),
+        );
+        if (answer === undefined) break;
+        assert.deepEqual(answer, HAS_ROLE, `before transaction ${position}`);
+        assert.deepEqual(await ask(secret, request.about(did)), HAS_ROLE);
+        refusals += 1;
+      }
+      assert.ok(refusals > 0);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await everything(), before);
+    });
 });
 
 test("whoever holds a key cannot sign in as an administrator on its PDS", async () => {

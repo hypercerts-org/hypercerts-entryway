@@ -1378,10 +1378,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       async authorizeChange(change, account, hostId) {
         const scope = await currentScope();
         if (!covers(scope, [hostId])) throw outOfScope("account");
-        // One who became a fleet administrator since is host-scoped no more.
-        if (scope.role === "fleet-admin") return;
         await refuseConsoleAccount(change, account, (subject) =>
-          adminStore.scopeOf(subject),
+          adminStore.consoleRoleOf(subject),
         );
       },
       async authorizeHosts(hostIds, subject) {
@@ -2106,7 +2104,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       did: string,
       { role }: AdminScope,
     ): Promise<string | null> {
-      return role === "pds-operator" && (await adminStore.scopeOf(did))
+      return role === "pds-operator" && (await adminStore.consoleRoleOf(did))
         ? HAS_CONSOLE_ACCESS
         : null;
     },
@@ -2346,7 +2344,6 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       }
       const hostId =
         body.hostId === undefined ? undefined : assertHostId(body.hostId);
-      const store = requireInvites();
       if (hostId !== undefined) {
         assertAdministers(caller, hostId);
         if (!canBindInvite(await registry.readHost(hostId)))
@@ -2357,7 +2354,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "Forbidden",
           "Name one of your PDSes. Only a fleet administrator can create a code for any PDS",
         );
-      return store.create(authorityOf(caller), {
+      return requireInvites().create(authorityOf(caller), {
         useCount,
         ...(codeCount === undefined ? {} : { codeCount }),
         ...(forAccounts === undefined

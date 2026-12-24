@@ -200,7 +200,7 @@ export async function createProtocolRouting({
   oauth,
   legacy,
   adminKeys,
-  scopeOf,
+  consoleRoleOf,
 }) {
   const fullLegacy = new Set([
     "createAppPassword",
@@ -646,7 +646,7 @@ export async function createProtocolRouting({
       async authorizeChange(change, did, hostId) {
         await assertUsable();
         assertHost(hostId);
-        await refuseConsoleAccount(change, did, scopeOf);
+        await refuseConsoleAccount(change, did, consoleRoleOf);
       },
       async authorizeHosts(hostIds, subject) {
         await assertUsable();
@@ -688,6 +688,7 @@ export async function createProtocolRouting({
     return {
       hostId: null,
       hostIds: undefined,
+      authority: { actor: principal.admin },
       actorFor: (did) => ({ ...principal, did }),
       assertHost() {},
     };

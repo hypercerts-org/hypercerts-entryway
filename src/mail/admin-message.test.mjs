@@ -80,6 +80,7 @@ test("a host-scoped caller without its check sends nothing", async (t) => {
   for (const [actor, scope] of [
     [administrator, { hostScoped: true }],
     [{ ...administrator, role: "pds-operator" }],
+    [administrator, { authorizeHosts: async () => {} }],
   ])
     await assert.rejects(f.sendAdminEmail(actor, recipient, message, scope), {
       status: 403,

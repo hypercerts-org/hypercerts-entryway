@@ -960,13 +960,19 @@ const NOT_YOURS = "This account is not on a PDS you administer";
 const HAS_ROLE =
   "This account has a role in the admin console, so this needs a fleet administrator";
 
-/** Makes the DID a signed-in PDS operator, alone in a group with the PDSes. */
-async function makeOperator(did, ...hostIds) {
+/** Puts the DID alone into a new group with the PDSes. */
+async function addToGroup(did, ...hostIds) {
   const groups = createOperatorGroupStore(world.db);
   const name = `group ${(counter += 1)}`;
   const { id } = await groups.create({ name, description: null }, null);
   await groups.addMember(id, did, null);
   for (const hostId of hostIds) await groups.grantHost(id, hostId, null);
+  return { groups, id };
+}
+
+/** Makes the DID a signed-in PDS operator, alone in a group with the PDSes. */
+async function makeOperator(did, ...hostIds) {
+  const { groups, id } = await addToGroup(did, ...hostIds);
   const { id: token, csrf } = await signInAs(did);
   return {
     did,
@@ -1300,6 +1306,10 @@ const roles = {
     await makeOperator(did, ...hosts);
     return newOperator(...hosts);
   },
+  "a member of a group without a PDS": async (did, hosts) => {
+    await addToGroup(did);
+    return newOperator(...hosts);
+  },
   "the operator's own account": (did, hosts) => makeOperator(did, ...hosts),
 };
 const protectedChanges = Object.entries(changes).filter(
@@ -1396,6 +1406,34 @@ test("a role that the account gets during the request stops each protected chang
           message,
         });
       });
+});
+
+test("an operator who becomes a fleet administrator during the request makes no protected change to an account with a role", async (t) => {
+  for (const [name, change] of protectedChanges)
+    await t.test(name, async (sub) => {
+      const { account, procedure } = await readyFor(change);
+      await store.addAdmin(account.did, null);
+      const calls = watchPds(sub, change.reads);
+      const before = await everything();
+      const answers = [];
+      for (let position = 1; ; position += 1) {
+        const operator = await newOperator(HERE);
+        const answer = await interrupted(
+          position,
+          () => store.addAdmin(operator.did, null),
+          () => send(operator, ...procedure),
+        );
+        if (answer === undefined) break;
+        answers.push([answer.status, JSON.parse(answer.text).message]);
+      }
+      // The promotion ends the session, if that was not read yet.
+      const [first, ...rest] = answers;
+      assert.equal(first[0], 401);
+      assert.ok(rest.length > 0);
+      for (const answer of rest) assert.deepEqual(answer, [403, HAS_ROLE]);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await everything(), before);
+    });
 });
 
 test("an account elsewhere with a role in the console answers as an unknown one", async (t) => {

@@ -473,7 +473,7 @@ export async function createApp({
       readInviteFacts: protocolOperations.readInviteFacts,
     }),
     adminKeys,
-    scopeOf: (did) => adminStore.scopeOf(did),
+    consoleRoleOf: (did) => adminStore.consoleRoleOf(did),
     reconcile,
   });
   if (config.adminSeedDid)

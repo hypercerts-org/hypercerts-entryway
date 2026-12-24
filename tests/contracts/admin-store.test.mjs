@@ -27,6 +27,9 @@ const signIn = (store, did, handle) =>
     pdsUrl: "https://pds-a.example.org/",
   });
 
+const adminDids = async (store) =>
+  (await store.listAdmins()).map((row) => row.did);
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -97,10 +100,7 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
   const afterRestart = await store.seedInitialAdmin(SEED_DID);
   assert.equal(afterRestart.seeded, false);
   assert.equal(await store.scopeOf(SEED_DID), null);
-  assert.deepEqual(
-    (await store.listAdmins()).map((row) => row.did),
-    [SECOND_DID],
-  );
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 });
 
 test("removeAdmin rejects removing the last remaining admin atomically", async (t) => {
@@ -131,8 +131,13 @@ test("a DID's scope is its administrator role, or the hosts of all its groups", 
   assert.equal(await store.scopeOf(OTHER_DID), null);
 
   // A group without a PDS gives no role.
+  assert.equal(await store.consoleRoleOf(OTHER_DID), null);
   await groups.addMember(empty, OTHER_DID, SEED_DID);
   assert.equal(await store.scopeOf(OTHER_DID), null);
+  await assert.rejects(() => signIn(store, OTHER_DID), /AdminNotAuthorized/);
+  // It protects the account all the same.
+  assert.equal(await store.consoleRoleOf(OTHER_DID), "pds-operator");
+  assert.equal(await store.consoleRoleOf(SEED_DID), "fleet-admin");
   await groups.addMember(first, OTHER_DID, SEED_DID);
   await groups.addMember(second, OTHER_DID, SEED_DID);
   assert.deepEqual(
