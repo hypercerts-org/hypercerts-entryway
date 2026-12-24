@@ -600,7 +600,7 @@ export const hostFreeState = {
     "security:challenges":
       "Proof challenge; the migration proof holds the requested host id, which only gates the proof and is re-checked by placement when a move is admitted.",
     "security:events":
-      "Audit record of an email change, a recovery, or an administrator's takedown, deletion, email change, password set, mail or recovery authorization; names accounts and administrators, never a host.",
+      "Audit record of an email change, a recovery, or an administrator's takedown, status change, session revocation, deletion, email change, password set, mail or recovery authorization; names accounts and administrators, never a host.",
     "security:limits": "Rate-limit counter; a bare number.",
     "security:pending-email":
       "Pending email change: addresses, expiry and security version; no host field.",

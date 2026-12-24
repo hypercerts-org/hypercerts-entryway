@@ -4040,7 +4040,7 @@ function uncertainAttempt(overrides = {}) {
 async function actionHarness(t, { serving = true } = {}) {
   const calls = [];
   const pending = new Map();
-  const stub = { failure: null, sent: true };
+  const stub = { failure: null, sent: true, changed: true };
   const record =
     (name, answer = () => ({})) =>
     async (actor, ...input) => {
@@ -4058,6 +4058,8 @@ async function actionHarness(t, { serving = true } = {}) {
     updateEmail: record("updateEmail"),
     updatePassword: record("updatePassword"),
     sendEmail: record("sendEmail", () => ({ sent: stub.sent })),
+    setStatus: record("setStatus", () => ({ changed: stub.changed })),
+    revokeSessions: record("revokeSessions"),
     deleteAccount: record("deleteAccount"),
     approveRecovery: record("approveRecovery"),
   };
@@ -4134,6 +4136,8 @@ const accountProcedures = (did) => [
   ["updateAccountEmail", { did, email: "new@example.test" }],
   ["updateAccountPassword", { did, password: "a long new password" }],
   ["sendAccountEmail", { did, subject: "Notice", content: "Text" }],
+  ["setAccountStatus", { did, status: "deactivated" }],
+  ["revokeAccountSessions", { did }],
   ["deleteAccount", { did }],
   ["authorizeAccountRecovery", recoveryRequest(did)],
 ];
@@ -4144,6 +4148,8 @@ const handOver = (did) => {
     ["updateEmail", did, "new@example.test"],
     ["updatePassword", did, "a long new password"],
     ["sendEmail", did, { subject: "Notice", content: "Text" }],
+    ["setStatus", did, "deactivated"],
+    ["revokeSessions", did],
     ["deleteAccount", did],
     ["approveRecovery", did, resource, recovery],
   ];
@@ -4206,7 +4212,130 @@ test("account procedures refuse malformed input", async (t) => {
     assert.equal(refused.status, 400, `${name} ${JSON.stringify(body)}`);
     assert.equal(refused.body.error, "InvalidRequest");
   }
+  for (const status of [undefined, "departed", true]) {
+    const refused = await h.call(
+      "setAccountStatus",
+      { did, status },
+      h.asPassword,
+    );
+    assert.equal(refused.status, 400, String(status));
+    assert.equal(refused.body.error, "InvalidStatus");
+  }
   assert.deepEqual(h.calls, []);
+});
+
+test("the status and session forms need their box checked for the account of the page", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const other = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "other.certified.test",
+  });
+  const page = await h.page(accountPath(did));
+  const forms = {
+    status: {
+      section: "account-status-change",
+      call: { name: "setStatus", input: [did, "deactivated"] },
+      notice: "Account deactivated. Its sessions were ended.",
+    },
+    sessions: {
+      section: "account-sessions",
+      call: { name: "revokeSessions", input: [did] },
+      notice: "Sessions ended. The main password and app passwords still work.",
+    },
+  };
+  for (const [action, { section, call, notice }] of Object.entries(forms)) {
+    const shown = sectionByTestId(page, section);
+    for (const named of [did, "carol.certified.test", "pds-a"])
+      assert.ok(shown.includes(named), `${action} names ${named}`);
+    if (action === "status")
+      assert.match(
+        shown,
+        /use "Revoke all sessions" to end any\s+sign-in made/,
+      );
+    // Exactly what the page's own form posts once its box is checked.
+    const { target, ...fields } = formFields(
+      page,
+      `/admin/accounts/${action}`,
+      ["did", "target", ...(action === "status" ? ["status"] : [])],
+    );
+    assert.equal(target, did);
+
+    h.calls.length = 0;
+    for (const box of [{}, { target: other }, { target, did: other }]) {
+      const refused = await h.submitted(action, { ...fields, ...box });
+      assert.equal(
+        refused.error,
+        "Check the box that names the account to confirm.",
+      );
+    }
+    const forged = await h.submitted(action, {
+      ...fields,
+      target,
+      csrf: "wrong",
+    });
+    assert.ok(forged.error);
+    assert.deepEqual(h.calls, [], action);
+
+    const done = await h.submitted(action, { ...fields, target });
+    assert.equal(done.notice, notice);
+    assert.deepEqual(h.calls, [{ ...call, actor: signedInActor }]);
+  }
+});
+
+test("a deactivated account offers reactivation, naming the deletion it cancels", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const update = (columns) =>
+    h.db.update("accounts", columns, eq(h.db.tables.accounts.did, did));
+  await update({ status: "deactivated" });
+  const plain = await h.page(accountPath(did));
+  assert.doesNotMatch(plain, /cancels the deletion/);
+  assert.equal(
+    formFields(plain, "/admin/accounts/status", ["status"]).status,
+    "active",
+  );
+  await update({
+    data: JSON.stringify({ deleteAfter: "2030-01-02T03:04:05.000Z" }),
+  });
+  assert.match(
+    await h.page(accountPath(did)),
+    /cancels the deletion scheduled for 2030-01-02T03:04:05\.000Z/,
+  );
+
+  const fields = { target: did, status: "active" };
+  assert.equal(
+    (await h.submitted("status", fields)).notice,
+    "Account reactivated.",
+  );
+  h.stub.changed = false;
+  assert.equal(
+    (await h.submitted("status", fields)).notice,
+    "The account was already active. Nothing was changed.",
+  );
+  assert.equal(
+    (await h.submitted("status", { target: did, status: "deactivated" }))
+      .notice,
+    'The account was already deactivated. Nothing was changed. To end sign-ins made since, use "Revoke all sessions".',
+  );
+
+  // The takedown has to go first, so the page does not offer what is refused.
+  await update({ takedown_ref: "case-1" });
+  const taken = await h.page(accountPath(did));
+  assert.doesNotMatch(taken, /action="\/admin\/accounts\/status"/);
+  assert.match(taken, /Reverse the takedown before reactivating/);
+  await update({ takedown_ref: null });
+  await h.db.insert(
+    "account_departure_holds",
+    await departureHold(h.db, {
+      did,
+      source: "pds-a",
+      now: await h.db.databaseTime(),
+    }),
+  );
+  const held = await h.page(accountPath(did));
+  assert.doesNotMatch(held, /action="\/admin\/accounts\/status"/);
+  assert.match(held, /Resolve the hold before reactivating/);
 });
 
 test("changing the email or deleting needs the account's handle typed on the page", async (t) => {
@@ -4548,7 +4677,14 @@ test("the account page offers only the actions its state allows, and never a pas
     );
     return actions;
   };
-  const everything = ["email", "mail", "takedown", "delete"];
+  const everything = [
+    "sessions",
+    "status",
+    "email",
+    "mail",
+    "takedown",
+    "delete",
+  ];
   const expected = {
     active: everything,
     deactivated: everything,
@@ -4585,6 +4721,8 @@ test("a node that does not serve accounts offers no account action and refuses e
     ["takedown", { applied: "true" }],
     ["email", { email: "new@example.test", confirm }],
     ["mail", { content: "Text", target: did }],
+    ["status", { status: "deactivated", target: did }],
+    ["sessions", { target: did }],
     ["delete", { confirm }],
     ["recovery", recoveryRequest(did)],
   ])
@@ -4719,10 +4857,10 @@ test("listAccounts and getAccount answer administrators only", async (t) => {
   for (const name of [
     "listAccounts?status=bogus",
     "listAccounts?attention=bogus",
+    "listAccounts?emailConfirmed=maybe",
     "listAccounts?limit=101",
     "listAccounts?limit=0",
     "listAccounts?hostId=a%20b",
-    "listAccounts?q=100%25",
     "listAccounts?q=a%00@b.co",
     "listAccounts?q=@@bad",
     "listAccounts?q=@",
@@ -4738,13 +4876,127 @@ test("listAccounts and getAccount answer administrators only", async (t) => {
   assert.equal(unknown.body.error, "AccountNotFound");
 });
 
+test("an account search reads its term as a DID, an email address or a handle, whole or in part", async (t) => {
+  const h = await createPolicyHarness(t);
+  // Lookalikes that a wildcard, a wrong case or an exact match would confuse.
+  const under = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "zulu.certified.test",
+    email: "a_b@one.test",
+  });
+  const letter = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "a-b.certified.test",
+    email: "axb@one.test",
+  });
+  const alice = await insertAccountWithClaim(h.db, {
+    seed: 3,
+    handle: "alice.certified.test",
+    email: "carol@one.test",
+  });
+  const carol = await insertAccountWithClaim(h.db, {
+    seed: 4,
+    handle: "carol.certified.test",
+    email: "alice@one.test.example",
+  });
+  await h.db.update(
+    "accounts",
+    { data: JSON.stringify({ emailVerified: false }) },
+    eq(h.db.tables.accounts.did, carol),
+  );
+  const list = async (query) =>
+    (await h.xrpc(`listAccounts?${new URLSearchParams(query)}`)).accounts.map(
+      ({ did }) => did,
+    );
+  for (const [q, expected] of [
+    [alice, [alice]],
+    // One character short of a whole DID, and valid as a DID by itself.
+    [
+      alice.slice(0, -1),
+      [carol, alice, letter, under].filter((did) =>
+        did.startsWith(alice.slice(0, -1)),
+      ),
+    ],
+    ["did:plc:aaaa", [carol, alice, letter, under]],
+    ["did:plc:AAAA", []],
+    ["did:plc:aaa", []],
+    ["carol@one.test", [alice]],
+    ["Carol@One.test", [alice]],
+    ["alice@one", [carol]],
+    ["alice@", [carol]],
+    // What could be a whole address is not read as the start of a longer one.
+    ["alice@one.test", []],
+    ["a_b@", [under]],
+    ["alice", [carol, alice]],
+    ["@Alice", [carol, alice]],
+    ["a-b", [letter]],
+    ["a_", [under]],
+    ["100%", []],
+  ])
+    assert.deepEqual(await list({ q }), expected, q);
+  assert.deepEqual(await list({ emailConfirmed: "false" }), [carol]);
+  assert.deepEqual(await list({ emailConfirmed: "true", q: "alice" }), [alice]);
+
+  // The page offers the filter and carries it with the others.
+  const page = await h.page(
+    "/admin/accounts?hostId=pds-a&emailConfirmed=false",
+  );
+  assert.deepEqual(listedDids(page), [carol]);
+  assert.match(page, /<option value="false" selected[^>]*>\s*Unconfirmed/);
+});
+
+test("a sign-in callback counts only in the browser that began it", async (t) => {
+  const { origin, db } = await createAdminHarness(t);
+  const begin = async () => {
+    const page = await fetch(`${origin}/admin/login`);
+    const jar = extractCookies(page);
+    const response = await fetch(`${origin}/admin/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({
+        csrf: extractHiddenInput(await page.text(), "csrf"),
+        handle: SEED_DID,
+      }),
+      redirect: "manual",
+    });
+    const { searchParams } = new URL(response.headers.get("location"));
+    return { flow: extractCookies(response).entryway_admin_flow, searchParams };
+  };
+  const other = await begin();
+  for (const [flow, state] of [
+    [null, null],
+    [other.flow, null],
+    [null, "missing"],
+  ]) {
+    const { searchParams } = await begin();
+    if (state === "missing") searchParams.delete("state");
+    const response = await fetch(
+      `${origin}/admin/oauth/callback?${searchParams}`,
+      {
+        headers: flow ? { cookie: `entryway_admin_flow=${flow}` } : {},
+        redirect: "manual",
+      },
+    );
+    assert.equal(response.status, 400);
+    assert.equal(extractCookies(response).entryway_admin_session, undefined);
+  }
+  assert.deepEqual(await db.read("admin_sessions"), []);
+});
+
 test("a refused account search does not repeat the term", async (t) => {
   const { origin, config } = await createAdminHarness(t);
   const authorization = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
   for (const query of [
     { q: "secret.marker@@bad" },
     { q: "did:secret.marker" },
-    { q: "secret.marker/x" },
+    { q: "secret.marker x" },
+    { q: "secret.marker @example.test" },
+    { q: "secret.marker@example.test@" },
+    { q: "did:plc:secret.marker/x" },
+    { q: "secret.marker", emailConfirmed: "secret.marker" },
     { q: "secret.marker@example.test", cursor: "x" },
     { q: "secret.marker@example.test", status: "secret.marker" },
   ]) {
@@ -4755,6 +5007,11 @@ test("a refused account search does not repeat the term", async (t) => {
     const body = await response.text();
     assert.equal(response.status, 400, body);
     assert.equal(JSON.parse(body).error, "InvalidRequest");
+    if (Object.keys(query).length === 1)
+      assert.equal(
+        JSON.parse(body).message,
+        "Search by a DID, an email address, or the start of a DID, email address or handle",
+      );
     assert.doesNotMatch(body, /secret\.marker/);
   }
 });

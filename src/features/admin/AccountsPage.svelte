@@ -13,7 +13,13 @@
   import type { AccountAttention, AdminAccountListItem } from "./types.js";
 
   interface Props {
-    filters: { q: string; hostId: string; status: string; attention: string };
+    filters: {
+      q: string;
+      hostId: string;
+      status: string;
+      attention: string;
+      emailConfirmed: string;
+    };
     hostIds: string[];
     statuses: readonly string[];
     attentionKinds: readonly AccountAttention[];
@@ -52,7 +58,9 @@
     class="admin-form"
     data-testid="accounts-filter"
   >
-    <label for="accounts-query">DID, email or start of a handle</label>
+    <label for="accounts-query">
+      DID, email address or handle, or the start of one
+    </label>
     <Input
       id="accounts-query"
       name="q"
@@ -78,6 +86,16 @@
           {status}
         </option>
       {/each}
+    </Select>
+    <label for="accounts-email">Email</label>
+    <Select id="accounts-email" name="emailConfirmed">
+      <option value="" selected={!filters.emailConfirmed}>Any</option>
+      <option value="true" selected={filters.emailConfirmed === "true"}>
+        Confirmed
+      </option>
+      <option value="false" selected={filters.emailConfirmed === "false"}>
+        Unconfirmed
+      </option>
     </Select>
     <label for="accounts-attention">Needs attention</label>
     <Select id="accounts-attention" name="attention">

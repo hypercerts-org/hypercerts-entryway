@@ -241,6 +241,12 @@ export function mountAdminXrpcRoutes(options: {
   accountAction("sendAccountEmail", (body, actor) =>
     operations.sendAccountEmail(body, actor),
   );
+  accountAction("setAccountStatus", async (body, actor) => {
+    await operations.setAccountStatus(body, actor);
+  });
+  accountAction("revokeAccountSessions", (body, actor) =>
+    operations.revokeAccountSessions(body, actor),
+  );
   accountAction("deleteAccount", (body, actor) =>
     operations.deleteAccount(body, actor),
   );

@@ -245,6 +245,10 @@ test("operator methods", async () => {
     query: { did: judy.did },
   });
   assert.equal(status.takedown.applied, true);
+  await succeeds("com.atproto.admin.updateSubjectStatus", {
+    ...asAdmin(),
+    body: { subject, deactivated: { applied: true } },
+  });
   const leaver = await signUp("leaver");
   await succeeds("com.atproto.admin.deleteAccount", {
     ...asAdmin(),

@@ -18,12 +18,18 @@ export const ACCOUNT_ATTENTION = [
 ] as const;
 export type AccountAttention = (typeof ACCOUNT_ATTENTION)[number];
 
-/** `prefix` is lower case and holds only `[a-z0-9.-]`, so it is a safe LIKE
- * pattern without escaping. `email` is normalized. */
+/** The `prefix` of a handle is lower case and holds only `[a-z0-9.-]`, so it is
+ * a safe LIKE pattern without escaping. The `prefix` of an email address is
+ * lower case and may hold any other character; the one of a DID keeps its case.
+ * `email` is normalized. */
 export type AccountSearch =
   | { by: "did"; did: string }
+  | { by: "didPrefix"; prefix: string }
   | { by: "email"; email: string }
-  | { by: "handle"; prefix: string };
+  | { by: "emailPrefix"; prefix: string }
+  | { by: "handle"; prefix: string }
+  /** `prefix` meets the rule for a handle. */
+  | { by: "handleOrEmail"; prefix: string };
 
 export interface AccountDirectoryQuery {
   /** 1 to 100. */
@@ -33,6 +39,7 @@ export interface AccountDirectoryQuery {
   hostId?: string;
   status?: AccountStatus;
   attention?: AccountAttention;
+  emailConfirmed?: boolean;
   search?: AccountSearch;
 }
 

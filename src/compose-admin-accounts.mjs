@@ -27,6 +27,10 @@ export function createAdminAccountActions({
       security.adminUpdatePassword(asAdmin(actor, did), { did, password }),
     sendEmail: (actor, did, message) =>
       protocolOperations.sendAdminEmail(actor, did, message),
+    setStatus: (actor, did, status) =>
+      security.adminSetStatus(asAdmin(actor, did), { did, status }),
+    revokeSessions: (actor, did) =>
+      security.adminRevokeSessions(asAdmin(actor, did), { did }),
     deleteAccount: (actor, did) =>
       security.adminDeleteAccount(asAdmin(actor, did), { did }),
     approveRecovery: (actor, did, resource, recovery) =>

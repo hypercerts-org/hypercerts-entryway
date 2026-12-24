@@ -83,6 +83,19 @@ test("admin feature PR runs registry DB domain and registry E2E", () => {
   assert.equal(plan.run_registry, true);
 });
 
+test("the admin console and its browser spec select the browser-oauth job", () => {
+  for (const file of [
+    "src/features/admin/pages.ts",
+    "tests/browser/admin-console.spec.mjs",
+    "tests/browser/support/admin-session.mjs",
+  ]) {
+    const plan = classifyChanges({ event: "pull_request", files: [file] });
+    assert.equal(plan.full, false, file);
+    assert.equal(plan.run_browser_oauth, true, file);
+    assert.equal(plan.run_build_images, true, file);
+  }
+});
+
 test("UI/Svelte PR runs browser suites without database or registry suites", () => {
   const plan = classifyChanges({
     event: "pull_request",

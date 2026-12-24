@@ -1,4 +1,5 @@
 import { isValidDid } from "@atproto/syntax";
+import { DomainError } from "../../accounts/errors.js";
 import { HttpError } from "../../http/http-error.mjs";
 
 const REPO_REF = "com.atproto.admin.defs#repoRef";
@@ -16,39 +17,77 @@ const takedownOf = ({ applied, ref }) => ({
   ...(applied && ref !== null ? { ref } : {}),
 });
 
-/** The stock admin methods for an account takedown. Only the account is
+const assertTakedown = (takedown) => {
+  if (
+    typeof takedown?.applied !== "boolean" ||
+    (takedown.ref !== undefined &&
+      (typeof takedown.ref !== "string" ||
+        takedown.ref.length < 1 ||
+        takedown.ref.length > 256))
+  )
+    throw invalid("takedown needs applied; ref is 1 to 256 characters");
+};
+
+/** The stock admin methods for the status of an account. Only the account is
  * covered; records and blobs stay on the PDS. */
-export function mountAccountTakedownXrpc({ accountTakedown, route, admin }) {
+export function mountAccountTakedownXrpc({
+  accountTakedown,
+  security,
+  route,
+  admin,
+}) {
   route("post", "admin.updateSubjectStatus", async (req) => {
-    const { admin: actor } = await admin(req);
+    const principal = await admin(req);
     const { subject, takedown, deactivated } = req.body;
-    if (deactivated !== undefined)
-      throw invalid("Only a takedown can be changed here");
     if (subject?.$type !== REPO_REF)
-      throw invalid("Only an account takedown is supported here");
-    repoSubject(subject.did);
-    if (
-      !takedown ||
-      typeof takedown !== "object" ||
-      typeof takedown.applied !== "boolean" ||
-      (takedown.ref !== undefined &&
-        (typeof takedown.ref !== "string" ||
-          takedown.ref.length < 1 ||
-          takedown.ref.length > 256))
-    )
-      throw invalid("takedown.applied is required; ref is 1 to 256 characters");
-    const result = await accountTakedown.set(subject.did, {
-      applied: takedown.applied,
-      ref: takedown.ref,
-      actor,
-    });
-    if (!result.confirmed)
-      throw new HttpError(
-        503,
-        "PdsTakedownPending",
-        "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.",
-      );
-    return { subject: repoSubject(subject.did), takedown: takedownOf(result) };
+      throw invalid("Only the status of an account is supported here");
+    const answer = { subject: repoSubject(subject.did) };
+    if (takedown === undefined && deactivated === undefined)
+      throw invalid("Provide takedown, deactivated or both");
+    if (takedown !== undefined) assertTakedown(takedown);
+    if (deactivated !== undefined && typeof deactivated?.applied !== "boolean")
+      throw invalid("deactivated needs applied");
+    // The rule and the order of the stock PDS.
+    if (takedown?.applied === true && deactivated?.applied === false)
+      throw invalid("Cannot activate and takedown an account at the same time");
+    if (takedown !== undefined) {
+      const result = await accountTakedown.set(subject.did, {
+        applied: takedown.applied,
+        ref: takedown.ref,
+        actor: principal.admin,
+      });
+      // Not a 503, whose text the client never sees: a retry alone may not help.
+      if (deactivated !== undefined && result.error === "OperationPending")
+        throw new HttpError(
+          409,
+          "OperationPending",
+          "The takedown change is in force at Entryway. Entryway could not confirm it with the PDS now, because another operation on the account is unfinished and may need its recovery authorized. This request did not change the deactivation; repeat it when that operation has finished.",
+        );
+      if (!result.confirmed)
+        throw new HttpError(
+          503,
+          "PdsTakedownPending",
+          "The takedown change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.",
+        );
+      answer.takedown = takedownOf(result);
+    }
+    if (deactivated !== undefined)
+      try {
+        await security.adminSetStatus(principal, {
+          did: subject.did,
+          status: deactivated.applied ? "deactivated" : "active",
+        });
+      } catch (error) {
+        const refused =
+          error instanceof HttpError || error instanceof DomainError;
+        if (!answer.takedown || !refused) throw error;
+        throw new HttpError(
+          error.status,
+          error.error,
+          `The takedown change is in force, but the deactivation change is not complete. ${error.message}`,
+        );
+      }
+    return answer;
   });
   route("get", "admin.getSubjectStatus", async (req) => {
     await admin(req);

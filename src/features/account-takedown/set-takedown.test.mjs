@@ -485,7 +485,7 @@ test("a crash between the transaction and the PDS call is repaired", async (t) =
 });
 
 // The two stock methods, over a small stand-in for the protocol routing.
-async function xrpc(t, takedown) {
+async function xrpc(t, takedown, security) {
   const app = express();
   app.use(express.json());
   const route = (verb, name, fn) =>
@@ -506,7 +506,12 @@ async function xrpc(t, takedown) {
       );
     return { did: undefined, kind: "admin", admin: SHARED_PASSWORD_ACTOR };
   };
-  mountAccountTakedownXrpc({ accountTakedown: takedown, route, admin });
+  mountAccountTakedownXrpc({
+    accountTakedown: takedown,
+    security,
+    route,
+    admin,
+  });
   // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
   app.use((error, _req, res, _next) =>
     res
@@ -573,7 +578,10 @@ test("updateSubjectStatus and getSubjectStatus follow the stock contract for an 
     { subject, takedown: { applied: true, ref: "" } },
     { subject, takedown: { applied: true, ref: "x".repeat(257) } },
     { subject },
-    { subject, takedown: { applied: true }, deactivated: { applied: true } },
+    { subject, takedown: null },
+    { subject, deactivated: null },
+    { subject, deactivated: { applied: "yes" } },
+    { subject, takedown: { applied: true }, deactivated: { applied: false } },
   ])
     assert.equal((await call(update, body)).status, 400, JSON.stringify(body));
   for (const query of [
@@ -629,6 +637,65 @@ test("updateSubjectStatus and getSubjectStatus follow the stock contract for an 
     (await call(get, { did: "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz" })).status,
     404,
   );
+});
+
+test("updateSubjectStatus changes a takedown, a deactivation or both, the takedown first", async (t) => {
+  let down = false;
+  const order = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (!writes(method)) return;
+    if (down) return { status: 503, body: { error: "Unavailable" } };
+    order.push(body.takedown ? "takedown" : "deactivated");
+  });
+  const { did } = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  const actors = [];
+  const call = await xrpc(t, takedown, {
+    adminSetStatus: (principal, input) => {
+      actors.push(principal.admin);
+      return f.accounts.setStatus(input.did, input.status);
+    },
+  });
+  const subject = { $type: "com.atproto.admin.defs#repoRef", did };
+  const update = (body) =>
+    call("com.atproto.admin.updateSubjectStatus", { subject, ...body });
+  const status = async () => (await f.accounts.get(did)).status;
+
+  // A deactivation alone reports no takedown, and one alone changes no status.
+  assert.deepEqual(await update({ deactivated: { applied: true } }), {
+    status: 200,
+    body: { subject },
+  });
+  assert.equal(await status(), "deactivated");
+  assert.equal(f.remote.get(did).active, false);
+  assert.deepEqual(await update({ takedown: { applied: true, ref: "r" } }), {
+    status: 200,
+    body: { subject, takedown: { applied: true, ref: "r" } },
+  });
+  assert.equal(await status(), "deactivated");
+
+  order.length = 0;
+  assert.deepEqual(
+    await update({
+      takedown: { applied: false },
+      deactivated: { applied: false },
+    }),
+    { status: 200, body: { subject, takedown: { applied: false } } },
+  );
+  assert.deepEqual(order, ["takedown", "deactivated"]);
+  assert.equal(await status(), "active");
+  assert.deepEqual(actors, [SHARED_PASSWORD_ACTOR, SHARED_PASSWORD_ACTOR]);
+
+  // A takedown that the PDS has not confirmed stops before the deactivation.
+  down = true;
+  const pending = await update({
+    takedown: { applied: true },
+    deactivated: { applied: true },
+  });
+  assert.equal(pending.status, 503);
+  assert.equal(pending.body.error, "PdsTakedownPending");
+  assert.equal(await status(), "active");
+  assert.equal(actors.length, 2);
 });
 
 test("a PDS reply that does not match leaves the change unconfirmed", async (t) => {

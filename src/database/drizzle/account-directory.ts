@@ -8,6 +8,7 @@ import {
   isNotNull,
   lt,
   ne,
+  or,
   sql,
   type SQL,
 } from "drizzle-orm";
@@ -59,17 +60,47 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
     THEN substr(${admissions.resource}, ${sql.raw(String(ARRIVAL_PREFIX.length + 1))})
     ELSE ${admissions.resource} END`;
 
+  // Exact and case-sensitive in both dialects, with no wildcard: SQLite's LIKE
+  // ignores ASCII case, and an address may hold `%` and `_`. Both dialects count
+  // characters, not UTF-16 units.
+  const startsWith = (value: SQL, prefix: string): SQL =>
+    sql`substr(${value}, 1, ${sql.raw(String([...prefix].length))}) = ${prefix}`;
+  const handleStartsWith = (prefix: string): SQL => {
+    const pattern = `${prefix}%`;
+    return sql`${handleKey} LIKE ${pattern}`;
+  };
+
   const matches = (search: AccountSearch): SQL => {
     switch (search.by) {
       case "did":
         return eq(accounts.did, search.did);
+      case "didPrefix":
+        return startsWith(sql`${accounts.did}`, search.prefix);
       case "email":
         return eq(emailKey, search.email);
-      case "handle": {
-        const pattern = `${search.prefix}%`;
-        return sql`${handleKey} LIKE ${pattern}`;
-      }
+      case "emailPrefix":
+        return startsWith(emailKey, search.prefix);
+      case "handle":
+        return handleStartsWith(search.prefix);
+      case "handleOrEmail":
+        return or(
+          handleStartsWith(search.prefix),
+          startsWith(emailKey, search.prefix),
+        )!;
     }
+  };
+
+  // An account whose payload lacks the field counts as confirmed, as in
+  // `payloadFields`.
+  const emailIsConfirmed = (confirmed: boolean): SQL => {
+    if (db.backend === "sqlite") {
+      const verified = sql`json_extract(${accounts.data}, '$.emailVerified')`;
+      return confirmed ? sql`${verified} IS NOT 0` : sql`${verified} = 0`;
+    }
+    const verified = sql`(${accounts.data}::jsonb ->> 'emailVerified')`;
+    return confirmed
+      ? sql`${verified} IS DISTINCT FROM 'false'`
+      : sql`${verified} = 'false'`;
   };
 
   const transferOf = (kind: "managed" | "incoming") =>
@@ -135,7 +166,15 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
   };
 
   return {
-    list: ({ limit, before, hostId, status, attention, search }) =>
+    list: ({
+      limit,
+      before,
+      hostId,
+      status,
+      attention,
+      emailConfirmed,
+      search,
+    }) =>
       db.snapshot(async () => {
         const rows = await db.read("accounts", {
           where: and(
@@ -143,6 +182,9 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
             hostId === undefined ? undefined : eq(accounts.pds_id, hostId),
             status === undefined ? undefined : eq(accounts.status, status),
             attention === undefined ? undefined : needs(attention),
+            emailConfirmed === undefined
+              ? undefined
+              : emailIsConfirmed(emailConfirmed),
             search === undefined ? undefined : matches(search),
           ),
           orderBy: [desc(accounts.sequence)],

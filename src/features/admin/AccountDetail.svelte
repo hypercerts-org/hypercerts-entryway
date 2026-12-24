@@ -51,6 +51,18 @@
   </p>
 {/snippet}
 
+{#snippet checkedConfirmation(label: string)}
+  <div class="admin-checkbox-row">
+    <Checkbox
+      {label}
+      name="target"
+      value={account.did}
+      required
+      style="min-height: 0; padding: 0;"
+    />
+  </div>
+{/snippet}
+
 {#snippet typedConfirmation(id: string)}
   <label for={id}>Type the {confirmationKind} to confirm</label>
   <Input
@@ -163,7 +175,87 @@
       Devices, connected apps and app passwords: not available on this node.
     </p>
   {/if}
+  {#if actionsAvailable && isSetUp}
+    <h3>Revoke all sessions</h3>
+    <p class="muted">
+      This ends the OAuth sessions and grants, the remembered devices, the
+      password sessions and the browser sign-in at Entryway, which is shared by
+      every account of this sign-in identity. The main password and the app
+      passwords still work.
+    </p>
+    <form method="post" action="/admin/accounts/sessions" class="admin-form">
+      {@render hidden("csrf", csrf)}
+      {@render hidden("did", account.did)}
+      {@render target()}
+      {@render checkedConfirmation("End the sessions of this account")}
+      <div class="admin-form-actions">
+        <Button type="submit">Revoke all sessions</Button>
+      </div>
+    </form>
+  {/if}
 </section>
+
+{#if actionsAvailable && isSetUp}
+  <section
+    class="admin-card"
+    aria-labelledby="account-status-heading"
+    data-testid="account-status-change"
+  >
+    {#if account.status === "active"}
+      <h2 id="account-status-heading">Deactivate account</h2>
+      <p class="muted">
+        The PDS stops serving the repository, and every session ends. No
+        deletion is scheduled, and the user can reactivate the account. A
+        takedown is the choice that the user cannot undo.
+      </p>
+      <p class="muted">
+        If the PDS does not confirm the change, authorize its recovery and
+        repeat the change. After that, use "Revoke all sessions" to end any
+        sign-in made meanwhile.
+      </p>
+    {:else}
+      <h2 id="account-status-heading">Reactivate account</h2>
+      {#if account.deleteAfter}
+        <p data-testid="account-status-cancels-deletion">
+          Reactivation cancels the deletion scheduled for {account.deleteAfter}.
+        </p>
+      {/if}
+    {/if}
+    {#if account.status === "deactivated" && (account.takedown.applied || account.departureHold)}
+      {#if account.takedown.applied}
+        <p class="muted">
+          Reverse the takedown before reactivating this account.
+        </p>
+      {/if}
+      {#if account.departureHold}
+        <p class="muted">
+          This account has a departure hold, so it may have moved to another
+          PDS. Resolve the hold before reactivating this account.
+        </p>
+      {/if}
+    {:else}
+      <form method="post" action="/admin/accounts/status" class="admin-form">
+        {@render hidden("csrf", csrf)}
+        {@render hidden("did", account.did)}
+        {@render hidden(
+          "status",
+          account.status === "active" ? "deactivated" : "active",
+        )}
+        {@render target()}
+        {#if account.status === "active"}
+          {@render checkedConfirmation("Deactivate this account")}
+        {:else}
+          {@render checkedConfirmation("Reactivate this account")}
+        {/if}
+        <div class="admin-form-actions">
+          <Button type="submit">
+            {account.status === "active" ? "Deactivate" : "Reactivate"}
+          </Button>
+        </div>
+      </form>
+    {/if}
+  </section>
+{/if}
 
 <section
   class="admin-card"
@@ -371,15 +463,7 @@
         maxlength={16000}
       />
       {@render target()}
-      <div class="admin-checkbox-row">
-        <Checkbox
-          label="Send to this account"
-          name="target"
-          value={account.did}
-          required
-          style="min-height: 0; padding: 0;"
-        />
-      </div>
+      {@render checkedConfirmation("Send to this account")}
       <div class="admin-form-actions">
         <Button type="submit">Send mail</Button>
       </div>

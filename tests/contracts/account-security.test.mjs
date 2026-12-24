@@ -1581,6 +1581,84 @@ test("an administrator's password change records who made it and nothing of the 
   });
 });
 
+test("ending an account's sessions keeps its passwords, and does nothing without its record", async (t) => {
+  const f = await fixture(t);
+  const { did } = f.alice;
+  const main = "a main password that stays";
+  await f.legacy.setPassword(did, main);
+  const app = await f.legacy.createAppPassword(did, { name: "an app" });
+  const { stores } = f.oauth;
+  await createApprovedOAuthToken(stores, "token", { did }, "refresh");
+  await stores.upsertDeviceAccount("device", did);
+  await f.db.set("oauth:grants", did, { did });
+  const signIn = (password) =>
+    f.legacy.createSession({ identifier: did, password });
+  const { accessJwt } = await signIn(main);
+  const alive = async () => ({
+    token: Boolean(await stores.readToken("token")),
+    grant: Boolean(await f.db.get("oauth:grants", did)),
+    devices: (await f.db.deviceAccountMemberships.findKeys({ did })).length,
+    password: await f.legacy.verifyAccess(accessJwt).then(
+      () => true,
+      () => false,
+    ),
+    browser: Boolean(
+      await f.oauth.requireSession({ headers: { cookie: f.login.cookie } }),
+    ),
+  });
+  const everything = {
+    token: true,
+    grant: true,
+    devices: 1,
+    password: true,
+    browser: true,
+  };
+  assert.deepEqual(await alive(), everything);
+
+  const actor = { kind: "admin", admin: fleetAdmin(administrator) };
+  await assert.rejects(f.security.adminRevokeSessions(f.actor, { did }), {
+    status: 403,
+    error: "Forbidden",
+  });
+  const { set } = f.db;
+  f.db.set = (namespace, key, value) => {
+    if (value?.type === "admin-sessions-revoked")
+      throw new Error("the record could not be stored");
+    return set.call(f.db, namespace, key, value);
+  };
+  try {
+    await assert.rejects(f.security.adminRevokeSessions(actor, { did }), {
+      message: "the record could not be stored",
+    });
+  } finally {
+    f.db.set = set;
+  }
+  assert.deepEqual(await alive(), everything);
+  assert.deepEqual(await auditOf(f), []);
+
+  assert.deepEqual(await f.security.adminRevokeSessions(actor, { did }), {});
+  assert.deepEqual(await alive(), {
+    token: false,
+    grant: false,
+    devices: 0,
+    password: false,
+    browser: false,
+  });
+  assert.ok(await signIn(main));
+  assert.ok(await signIn(app.password));
+  assert.deepEqual(
+    (await auditOf(f)).map(({ at: _at, ...event }) => event),
+    [
+      {
+        type: "admin-sessions-revoked",
+        did,
+        actorDid: administrator,
+        actorRole: "fleet-admin",
+      },
+    ],
+  );
+});
+
 test("external reserved owner can renew verified sign-in while another user remains blocked", async (t) => {
   const f = await fixture(t);
   const email = "external@example.com";
