@@ -556,15 +556,6 @@ function parseAccountPosition(
 const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
   allowedHostIds === "all" || allowedHostIds.has(hostId);
 
-/** Whether the scope reaches every one of the hosts. No scope reaches any. */
-const covers = (
-  scope: AdminScope | null,
-  hostIds: readonly (string | undefined)[],
-): scope is AdminScope =>
-  scope !== null &&
-  (scope.role === "fleet-admin" ||
-    hostIds.every((id) => id !== undefined && administers(scope, id)));
-
 /** The hosts to constrain a query to; undefined constrains nothing. */
 const hostIdsOf = ({ allowedHostIds }: AdminScope): string[] | undefined =>
   allowedHostIds === "all" ? undefined : [...allowedHostIds];
@@ -1328,33 +1319,37 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   /** The caller for the features that own the changes. A PDS operator's comes
    * with checks that read the roles and the grants on the transaction they are
    * called in, so one that was revoked since the request was authenticated
-   * counts no more, and an account's own role that was given since counts. An
-   * operator who was made a fleet administrator since gets no more hosts. */
+   * counts no more, and an account's own role that was given since counts. One
+   * who was made a fleet administrator since is refused like one who was
+   * revoked: that ended the session, and the new role needs a new sign-in. */
   function authorityOf(caller: AdminCaller): AdminAuthority {
     const { did, role } = caller;
     const actor = { did, role };
     if (role === "fleet-admin") return { actor };
-    const currentScope = async () =>
-      did === null ? null : adminStore.scopeOf(did);
-    const operatorScope = async (subject: "pds" | "move" | "attempt") => {
-      const scope = await currentScope();
+    type Subject = Parameters<typeof outOfScope>[0];
+    const operatorScope = async (subject: Subject) => {
+      const scope = did === null ? null : await adminStore.scopeOf(did);
       if (scope?.role !== "pds-operator") throw outOfScope(subject);
       return scope;
+    };
+    const assertHolds = async (
+      hostIds: readonly (string | undefined)[],
+      subject: Subject,
+    ) => {
+      const { allowedHostIds } = await operatorScope(subject);
+      if (!hostIds.every((id) => id !== undefined && allowedHostIds.has(id)))
+        throw outOfScope(subject);
     };
     return {
       actor,
       hostScoped: true,
       async authorizeChange(change, account, hostId) {
-        const scope = await currentScope();
-        if (!covers(scope, [hostId])) throw outOfScope("account");
+        await assertHolds([hostId], "account");
         await refuseConsoleAccount(change, account, (subject) =>
           adminStore.consoleRoleOf(subject),
         );
       },
-      async authorizeHosts(hostIds, subject) {
-        if (!covers(await operatorScope(subject), hostIds))
-          throw outOfScope(subject);
-      },
+      authorizeHosts: assertHolds,
       async currentHostIds() {
         return [...(await operatorScope("pds")).allowedHostIds];
       },
