@@ -4151,3 +4151,40 @@ test("a PDS page links to the accounts on that PDS", async (t) => {
     ),
   );
 });
+
+test("account detail page keeps takedown controls when diagnostics fail and trims q for pagination", async (t) => {
+  const h = await createPolicyHarness(t, {
+    accountCredentials: async () => {
+      throw new Error("credential store unavailable");
+    },
+    pendingExternalAttempt: async () => {
+      throw new Error("ownership store unavailable");
+    },
+  });
+  await h.stage("pds-a");
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "resilient.example.test",
+    email: "resilient@example.test",
+  });
+  const html = await h.page(`/admin/accounts/${encodeURIComponent(did)}`);
+  assert.match(html, /resilient\.example\.test/);
+  assert.match(html, /Not available on this node|Unavailable/);
+  // Leading spaces on q are normalized in filters and rejected when raw > 320 chars.
+  const padded = await fetch(
+    `${h.origin}/admin/accounts?q=${encodeURIComponent("   resilient")}`,
+    { headers: { cookie: cookieHeader(h.jar) } },
+  );
+  assert.equal(padded.status, 200);
+  const paddedHtml = await padded.text();
+  assert.match(paddedHtml, /value="resilient"/);
+  const tooLong = await fetch(
+    `${h.origin}/xrpc/org.hypercerts.entryway.admin.listAccounts?q=${encodeURIComponent(`${" ".repeat(320)}resilient`)}`,
+    {
+      headers: {
+        authorization: `Basic ${Buffer.from(`admin:${h.config.adminPassword}`).toString("base64")}`,
+      },
+    },
+  );
+  assert.equal(tooLong.status, 400);
+});

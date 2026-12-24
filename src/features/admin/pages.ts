@@ -973,7 +973,7 @@ export function mountAdminPages(options: {
     requireAdminPage(async (req, res, session) => {
       const text = (name: string) => {
         const value = req.query[name];
-        return typeof value === "string" ? value.slice(0, 320) : "";
+        return typeof value === "string" ? value.trim().slice(0, 320) : "";
       };
       // What the form shows again; the operation reads the raw values.
       const filters = {
@@ -1031,7 +1031,9 @@ export function mountAdminPages(options: {
     "/admin/accounts/:did",
     adminPageRateLimit,
     requireAdminPage(async (req, res, session) => {
-      const account = await operations.getAccount(req.params.did);
+      const account = await operations.getAccount(req.params.did, {
+        resilientDiagnostics: true,
+      });
       const content = renderAccountDetail({
         csrf: session.csrf,
         account,

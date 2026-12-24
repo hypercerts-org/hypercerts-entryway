@@ -401,7 +401,12 @@ function parseAccountSearch(raw: string): AccountSearch {
       "Search by a full DID, a full email address or the start of a handle",
     );
   // PostgreSQL text cannot hold NUL, and no term needs a control character.
-  if (!term || term.length > MAX_SEARCH_LENGTH || /\p{Cc}/u.test(term))
+  if (
+    !term ||
+    raw.length > MAX_SEARCH_LENGTH ||
+    term.length > MAX_SEARCH_LENGTH ||
+    /\p{Cc}/u.test(term)
+  )
     throw refusal();
   if (term.startsWith("did:")) {
     if (!isValidDid(term)) throw refusal();
@@ -1516,21 +1521,34 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return { accounts, ...(next === null ? {} : { cursor: String(next) }) };
     },
 
-    async getAccount(rawDid: unknown): Promise<AdminAccountDetail> {
+    async getAccount(
+      rawDid: unknown,
+      options?: { resilientDiagnostics?: boolean },
+    ): Promise<AdminAccountDetail> {
       if (typeof rawDid !== "string" || !isValidDid(rawDid))
         throw invalid("Provide a valid DID");
       const account = await accountDirectory.read(rawDid);
       if (!account)
         throw new HttpError(404, "AccountNotFound", "Account not found");
-      const credentials = accountCredentials
-        ? await accountCredentials(rawDid)
-        : null;
+      let credentials: AdminAccountDetail["credentials"] = null;
+      if (accountCredentials) {
+        try {
+          credentials = await accountCredentials(rawDid);
+        } catch (error) {
+          if (!options?.resilientDiagnostics) throw error;
+        }
+      }
       let attempts: AdminAccountAttempt[] | null = null;
       if (pendingExternalAttempt) {
-        attempts = [];
-        for (const resource of [rawDid, `arrival:${rawDid}`]) {
-          const attempt = await pendingExternalAttempt(resource);
-          if (attempt) attempts.push(accountAttemptView(resource, attempt));
+        try {
+          const found: AdminAccountAttempt[] = [];
+          for (const resource of [rawDid, `arrival:${rawDid}`]) {
+            const attempt = await pendingExternalAttempt(resource);
+            if (attempt) found.push(accountAttemptView(resource, attempt));
+          }
+          attempts = found;
+        } catch (error) {
+          if (!options?.resilientDiagnostics) throw error;
         }
       }
       return { ...account, credentials, attempts };

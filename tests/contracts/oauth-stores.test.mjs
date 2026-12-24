@@ -1035,3 +1035,39 @@ test("two cleaners work off a backlog without failing or touching live rows", as
   assert.equal((await f.db.list("oauth:replay")).length, 1);
   assert.ok(await f.db.get("oauth:replay", "dpop/live"));
 });
+
+test("listWhereField matches exact JSON string paths across dialects without failing on NUL or lone surrogates", async (t) => {
+  const f = await fixture(t);
+  await f.db.set("oauth:requests", "sibling-unclean", {
+    state: "has\u0000and\ud800",
+  });
+  await f.db.set("oauth:tokens", "tok-unclean", {
+    data: { did: f.row.did, parameters: { state: "has\u0000and\ud800" } },
+  });
+  await f.db.set("oauth:tokens", "tok-other", {
+    data: { did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb" },
+  });
+  await f.db.set("oauth:tokens", "tok-number", {
+    data: { did: 123 },
+  });
+  await f.db.set("oauth:tokens", "tok-bool", {
+    data: { did: true },
+  });
+  const rows = await f.db.listWhereField(
+    "oauth:tokens",
+    ["data", "did"],
+    f.row.did,
+  );
+  assert.deepEqual(
+    rows.map(({ key }) => key),
+    ["tok-unclean"],
+  );
+  assert.deepEqual(
+    await f.db.listWhereField("oauth:tokens", ["data", "did"], "123"),
+    [],
+  );
+  assert.deepEqual(
+    await f.db.listWhereField("oauth:tokens", ["data", "did"], "true"),
+    [],
+  );
+});
