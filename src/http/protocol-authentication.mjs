@@ -23,6 +23,7 @@ import {
   covers,
   isGatewayMethod,
 } from "./admin-gateway-commands.js";
+import { createGatewayLimits } from "./gateway-limits.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
 const directoryUnavailable = () =>
@@ -150,7 +151,7 @@ const REFUSED_KEY_WINDOW_MS = 15 * 60_000;
  * from it is refused before it is looked up. Any other credential passes. The
  * limiter of the library counts a request while it is open, so parallel
  * requests with a good key would reach the limit. */
-function createRefusedKeyLimit() {
+function createRefusedKeyLimit(gatewayLimits) {
   const refusals = new MemoryStore();
   refusals.init({ windowMs: REFUSED_KEY_WINDOW_MS });
   const limit = async (req, res, next) => {
@@ -167,7 +168,11 @@ function createRefusedKeyLimit() {
       ),
     );
   };
-  limit.resetKey = (address) => refusals.resetKey(address);
+  // Like a limiter of the library. It forgets an address, or a PDS.
+  limit.resetKey = async (key) => {
+    await refusals.resetKey(key);
+    await gatewayLimits.resetHost(key);
+  };
   return { limit, count: (address) => refusals.increment(address) };
 }
 
@@ -493,7 +498,8 @@ export async function createProtocolRouting({
     triggerOpportunisticDeparture(account, method);
     return account;
   };
-  const refusedKeys = createRefusedKeyLimit();
+  const gatewayLimits = createGatewayLimits();
+  const refusedKeys = createRefusedKeyLimit(gatewayLimits);
   const mountXrpc = (nsid, verb, fn) => {
     const limits = isGatewayMethod(nsid) ? [refusedKeys.limit] : [];
     app[verb](`/xrpc/${nsid}`, ...limits, async (req, res, next) => {
@@ -613,6 +619,9 @@ export async function createProtocolRouting({
       return null;
     }
     req.adminKey = key;
+    // Every request with a delegated credential passes here, before anything
+    // that it asks for.
+    await gatewayLimits.countRequest(key.hostId, req.res);
     const assertCovers = (nsid) => {
       if (!covers(key.capabilities, commandOf(nsid)))
         throw new HttpError(
@@ -673,6 +682,8 @@ export async function createProtocolRouting({
       /** Refuses a key for an account elsewhere, and for one that does not
        * exist, before anything is said about it. */
       assertHost,
+      whileCallingPds: (work) =>
+        gatewayLimits.whileCallingPds(key.hostId, req.res, work),
     };
   };
   /** Who calls a stock administrator method that a delegated key may reach: the
@@ -691,6 +702,7 @@ export async function createProtocolRouting({
       authority: { actor: principal.admin },
       actorFor: (did) => ({ ...principal, did }),
       assertHost() {},
+      whileCallingPds: (work) => work(),
     };
   };
   /** The same keys and the same limit for a method that the admin feature

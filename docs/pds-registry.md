@@ -192,7 +192,14 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
 | `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. Or the account has a role in the console and the key may not make this change to it, which the message says. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
-| `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected. [Reading repositories](#read-repositories) has a limit of its own |
+| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+
+**Limits.** They count all keys of one PDS together, whoever made them, and each process counts for itself. One request too many gets `429 RateLimitExceeded` with `Retry-After`, and nothing is changed:
+
+- **600 requests a minute** for one PDS, with any method that takes a key.
+- **20 requests at the same time** that call the PDS: account details, the status of a record or a blob, takedowns, deactivation, handle changes and deletion. A request keeps its place until the PDS has answered, also when the client has gone.
+
+[Reading repositories](#read-repositories) has limits of its own as well. `ADMIN_PASSWORD` is not limited, apart from those of the repository reads.
 
 **Read accounts.** `getAccountInfo`, `getAccountInfos` (up to 100 `dids`) and `searchAccounts` answer from Entryway's data and from the PDS of each account:
 
@@ -243,7 +250,7 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 | `400 RepoNotFound` | The account does not exist, is deleted, has departed or is not set up yet; a key learns this of its own PDS only. Or the PDS has no such repository, for a Space also when the account wrote nothing in it |
 | `400` with another name of the method's lexicon, such as `BlobNotFound` | The PDS answered with that name |
 | `400 InvalidRequest` | A parameter is missing, repeated or not valid, or the PDS refused the request without a name of the lexicon, for example because it does not have the content |
-| `429 RateLimitExceeded` | Too many reads at Entryway in a minute or open at the same time, or the PDS answered `429`. `Retry-After`, when it is there, says when to try again; the time that a PDS names is passed on, up to one hour |
+| `429 RateLimitExceeded` | Too many reads at Entryway in a minute or open at the same time, or [too many requests](#delegated-admin-keys) with the keys of the PDS, or the PDS answered `429`. `Retry-After`, when it is there, says when to try again; the time that a PDS names is passed on, up to one hour |
 | `409 AccountUnavailable` | Entryway cannot use its saved connection to the PDS of the account |
 | `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on, such as a redirect, compressed content, or one that does not say where it ends, so that a broken connection would look like the end |
 | `503 UpstreamUnavailable` | The PDS cannot be reached or failed |

@@ -50,12 +50,14 @@ export function mountHandleChangeXrpc({
     if (typeof did !== "string" || !isValidDid(did))
       throw new HttpError(400, "InvalidRequest", "Provide a valid DID");
     const actor = caller.actorFor(did);
-    await accounts.updateHandle(did, handle, {
-      admin: {
-        actor: actor.admin,
-        authorize: () =>
-          security.authorizeAccount(actor, did, "admin-handle-change"),
-      },
-    });
+    await caller.whileCallingPds(() =>
+      accounts.updateHandle(did, handle, {
+        admin: {
+          actor: actor.admin,
+          authorize: () =>
+            security.authorizeAccount(actor, did, "admin-handle-change"),
+        },
+      }),
+    );
   });
 }

@@ -155,7 +155,8 @@ beforeEach(async () => {
   // The password is counted by address, and all requests here have one.
   for (const { route } of world.app._router.stack)
     for (const { handle } of route?.stack ?? [])
-      await handle.resetKey?.("127.0.0.1");
+      for (const key of ["127.0.0.1", ...world.hosts.map(({ id }) => id)])
+        await handle.resetKey?.(key);
 });
 
 const newKey = async (preset = "read", hostId = HERE) => {
@@ -1152,6 +1153,8 @@ test(
             },
           ],
         );
+      const { headers } = await read(password, GET_REPO, query);
+      assert.equal(headers["retry-after"], "5");
       assert.equal(pds.requests.length, asked);
     };
     pds.answer = beginning;

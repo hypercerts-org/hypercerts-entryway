@@ -13,8 +13,10 @@ export function createChangeProbes(world) {
       "entryway:limits",
       limits.map(({ key }) => key),
     );
-    for (const { route } of world.app._router.stack)
-      route?.stack[0].handle.resetKey?.("127.0.0.1");
+    // And those with a delegated key by PDS.
+    for (const key of ["127.0.0.1", ...world.hosts.map(({ id }) => id)])
+      for (const { route } of world.app._router.stack)
+        await route?.stack[0].handle.resetKey?.(key);
   };
 
   /** The audit records about an account, without their time. */

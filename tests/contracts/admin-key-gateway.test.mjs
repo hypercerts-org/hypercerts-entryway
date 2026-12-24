@@ -918,6 +918,182 @@ test("many requests at once with a good key are not refused, also when their cli
   assert.equal(await status(), 429);
 });
 
+test("600 requests a minute are taken for one PDS from all of its keys together, and no other caller is counted", async (t) => {
+  await forgetRequests();
+  t.after(forgetRequests);
+  const { did } = await newAccount();
+  const [one, other] = [await newKey(), await newKeyOf(FLEET)];
+  const elsewhere = await newKey({ hostId: ELSEWHERE });
+  const foreign = await newAccount();
+  await place(foreign.did, ELSEWHERE);
+  const { about } = requests["status read"];
+  for (let sent = 0; sent < 600; sent += 50)
+    for (const { status } of await Promise.all(
+      Array.from({ length: 50 }, (_, index) =>
+        ask(index % 2 ? one.secret : other.secret, about(did)),
+      ),
+    ))
+      assert.equal(status, 200);
+
+  const calls = watchPds(t);
+  const before = await everything();
+  const { transact } = world.db;
+  t.after(() => {
+    world.db.transact = transact;
+  });
+  let transactions = 0;
+  world.db.transact = (...args) => {
+    transactions += 1;
+    return transact.apply(world.db, args);
+  };
+  for (const { secret } of [one, other])
+    for (const { nsid, query, body } of [
+      about(did),
+      requests.takedown.about(did),
+      requests["session revocation"].about(did),
+      { nsid: "com.atproto.sync.getRepo", query: { did } },
+    ]) {
+      const refused = await world.call(nsid, {
+        query,
+        body,
+        authorization: basic(secret),
+      });
+      assert.deepEqual(
+        [refused.status, refused.body],
+        [
+          429,
+          {
+            error: "RateLimitExceeded",
+            message:
+              "Too many requests with delegated credentials for this PDS; try again later",
+          },
+        ],
+        nsid,
+      );
+      const wait = Number(refused.headers["retry-after"]);
+      assert.ok(wait > 0 && wait <= 60, `${wait} seconds`);
+    }
+  assert.equal(transactions, 0);
+  world.db.transact = transact;
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await everything(), before);
+  for (const [password, named] of [
+    [elsewhere.secret, foreign.did],
+    [world.config.adminPassword, did],
+  ])
+    assert.equal((await ask(password, about(named))).status, 200);
+});
+
+test("20 requests with the keys of one PDS wait for it at the same time, and each that ends makes room", async (t) => {
+  await forgetRequests();
+  const account = await newAccount();
+  const { did } = account;
+  publish(account);
+  const foreign = await newAccount();
+  publish(foreign);
+  await place(foreign.did, ELSEWHERE);
+  const [one, other] = [await newKey(), await newKeyOf(FLEET)];
+  const elsewhere = await newKey({ hostId: ELSEWHERE });
+  const { nsid, query } = requests["blob status"].about(did);
+  const url = `/xrpc/${nsid}?${new URLSearchParams(query)}`;
+  const { answer } = world.stock;
+  t.after(() => {
+    world.stock.answer = answer;
+  });
+  /** Opens 20 requests that wait for the PDS. `finish` lets it answer them. */
+  const fill = async () => {
+    const waiting = [];
+    world.stock.answer = (request) =>
+      request.query.get("did") === did && request.query.get("blob")
+        ? new Promise((resolve) => {
+            waiting.push((failure) => resolve(failure ?? answer(request)));
+          })
+        : answer(request);
+    const clients = [];
+    const started = Array.from({ length: 20 }, (_, index) => {
+      const client = new AbortController();
+      clients.push(client);
+      return world.request(url, {
+        headers: { authorization: basic((index % 2 ? one : other).secret) },
+        signal: client.signal,
+      });
+    });
+    const settled = Promise.allSettled(started);
+    for (let turn = 0; waiting.length < 20 && turn < 1_000; turn += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    t.after(() => {
+      for (const finish of waiting) finish();
+    });
+    assert.equal(waiting.length, 20);
+    return { waiting, clients, settled };
+  };
+
+  const { waiting, clients, settled } = await fill();
+  const before = await everything();
+  for (const name of [
+    "blob status",
+    "record takedown",
+    "account details",
+    "takedown",
+    "deactivation",
+    "handle change",
+    "deletion",
+  ]) {
+    const { nsid: method, ...rest } = requests[name].about(did);
+    const refused = await world.call(method, {
+      ...rest,
+      authorization: basic(one.secret),
+    });
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [429, "RateLimitExceeded"],
+      name,
+    );
+    assert.ok(Number(refused.headers["retry-after"]) > 0, name);
+  }
+  assert.equal(waiting.length, 20);
+  assert.deepEqual(await everything(), before);
+  // What does not call the PDS goes on, and so do other callers.
+  for (const [password, name, named] of [
+    [one.secret, "status read", did],
+    [one.secret, "session revocation", did],
+    [elsewhere.secret, "account details", foreign.did],
+    [world.config.adminPassword, "record status", did],
+  ])
+    assert.equal(
+      (await ask(password, requests[name].about(named))).status,
+      200,
+      name,
+    );
+
+  // A client that gives up keeps its place until the PDS has answered.
+  clients[0].abort();
+  const isFull = async () =>
+    (await ask(one.secret, requests["record status"].about(did))).status ===
+    429;
+  assert.ok(await isFull());
+  waiting[0]();
+  for (let turn = 0; (await isFull()) && turn < 200; turn += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(await isFull(), false);
+  // The others end well or with a failure of the PDS.
+  for (const [index, finish] of waiting.slice(1).entries())
+    finish(
+      index % 2 ? { status: 503, body: { error: "UpstreamFailure" } } : null,
+    );
+  const statuses = (await settled).map(({ value }) => value?.status);
+  assert.deepEqual(
+    [undefined, 200, 503].map(
+      (status) => statuses.filter((one) => one === status).length,
+    ),
+    [1, 10, 9],
+  );
+  // All twenty places are free again.
+  const again = await fill();
+  for (const finish of again.waiting) finish();
+  for (const { value } of await again.settled) assert.equal(value.status, 200);
+});
+
 test("the use of a key shows in the list", async () => {
   const { did } = await newAccount();
   const key = await newKey();
@@ -1090,6 +1266,14 @@ test("a content takedown that the PDS does not confirm is refused, and its recor
     ],
     "it is down": [
       () => ({ status: 503, body: { error: "NotFound", message: "own text" } }),
+      503,
+      "UpstreamUnavailable",
+    ],
+    "it limits how often it is asked": [
+      () => ({
+        status: 429,
+        body: { error: "RateLimitExceeded", message: "own text" },
+      }),
       503,
       "UpstreamUnavailable",
     ],

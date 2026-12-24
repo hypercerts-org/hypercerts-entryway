@@ -344,7 +344,7 @@ An administrator, or a delegated key with `moderation`, takes down or restores o
 
 - **The PDS alone keeps the state.** Entryway checks who asks, then sends the request to the account's PDS with the PDS admin password that it stores. It stores no state of its own, only an audit record. A record or blob that was taken down on the PDS directly has the same status here.
 - **Order.** One transaction checks the key and the account's PDS and writes the audit record. Entryway asks the PDS after that. So a request whose answer is lost still has its record, and a key that was revoked before reaches no PDS. A key that is revoked later does not stop the one request that is under way.
-- **Confirmation.** The call is an absolute write followed by a read that must match. It is not an [external attempt](shared-operations.md#external-attempts-and-upstream-fencing-limits), and no worker repeats it. After `503 UpstreamUnavailable` or `502 AccountUnavailable` the change can be in force or not: repeat it, or read the status.
+- **Confirmation.** The call is an absolute write followed by a read that must match. It is not an [external attempt](shared-operations.md#external-attempts-and-upstream-fencing-limits), and no worker repeats it. After `503 UpstreamUnavailable`, also when the PDS limits how often it is asked, or `502 AccountUnavailable` the change can be in force or not: repeat it, or read the status.
 - **A reference that was set on the PDS directly** is shown up to 256 characters, the most that Entryway accepts.
 - **No saved connection.** `409 AccountUnavailable` when Entryway cannot use its saved connection to the PDS.
 - **No `takedown` in the request.** `400 InvalidRequest`. The stock PDS answers `200` and changes nothing.

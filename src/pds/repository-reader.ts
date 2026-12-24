@@ -194,8 +194,10 @@ export function createRepositoryReader({
           response.status === 429
             ? retryAfter(response.headers.get("retry-after"))
             : null;
-        if (wait !== null) res.setHeader("Retry-After", wait);
-        throw await refusal(response, request);
+        const refused = await refusal(response, request);
+        if (wait !== null && !signal.aborted)
+          res.setHeader("Retry-After", wait);
+        throw refused;
       }
       if (
         !isPlain(response.headers) ||

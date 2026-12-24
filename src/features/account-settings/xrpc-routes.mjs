@@ -90,24 +90,24 @@ export function mountAccountSettingsXrpc({
       password,
     });
   });
-  route("get", "admin.getAccountInfo", async (req) =>
-    accountInfo.readOne(
-      req.query.did,
-      await adminCaller(req, "com.atproto.admin.getAccountInfo"),
-    ),
-  );
+  route("get", "admin.getAccountInfo", async (req) => {
+    const caller = await adminCaller(req, "com.atproto.admin.getAccountInfo");
+    return caller.whileCallingPds(() =>
+      accountInfo.readOne(req.query.did, caller),
+    );
+  });
   route("get", "admin.getAccountInfos", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.getAccountInfos");
     // Not `req.query`, which makes an object of a long list.
     const { searchParams } = new URL(req.originalUrl, config.issuer);
     return {
-      infos: await accountInfo.readMany(searchParams.getAll("dids"), caller),
+      infos: await caller.whileCallingPds(() =>
+        accountInfo.readMany(searchParams.getAll("dids"), caller),
+      ),
     };
   });
-  route("get", "admin.searchAccounts", async (req) =>
-    accountInfo.search(
-      req.query,
-      await adminCaller(req, "com.atproto.admin.searchAccounts"),
-    ),
-  );
+  route("get", "admin.searchAccounts", async (req) => {
+    const caller = await adminCaller(req, "com.atproto.admin.searchAccounts");
+    return caller.whileCallingPds(() => accountInfo.search(req.query, caller));
+  });
 }

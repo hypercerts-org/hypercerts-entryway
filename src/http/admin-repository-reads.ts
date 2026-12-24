@@ -15,6 +15,7 @@ import { adminActionEvent } from "../logging/admin-action-event.js";
 import type { PlacedPds } from "../pds/pinned-admin-read.js";
 import type { ForwardRepositoryRead } from "../pds/repository-reader.js";
 import type { GatewayMethod } from "./admin-gateway-commands.js";
+import { createOpenLimit } from "./gateway-limits.js";
 import { HttpError } from "./http-error.mjs";
 
 interface Parameter {
@@ -211,27 +212,10 @@ export function mountAdminRepositoryReads({
   forwardRepositoryRead: ForwardRepositoryRead;
 }): void {
   const callers = new WeakMap<Request, AdminCaller>();
-  const openReads = new Map<string, number>();
-  const whileOpen = async <T>(
-    hostId: string,
-    read: () => Promise<T>,
-  ): Promise<T> => {
-    const open = openReads.get(hostId) ?? 0;
-    if (open >= MAX_OPEN_READS)
-      throw new HttpError(
-        429,
-        "RateLimitExceeded",
-        "Too many repository reads of this PDS are open; try again when one has ended",
-      );
-    openReads.set(hostId, open + 1);
-    try {
-      return await read();
-    } finally {
-      const left = openReads.get(hostId)! - 1;
-      if (left) openReads.set(hostId, left);
-      else openReads.delete(hostId);
-    }
-  };
+  const whileOpen = createOpenLimit(
+    MAX_OPEN_READS,
+    "Too many repository reads of this PDS are open; try again when one has ended",
+  );
   const readLimit = rateLimit({
     windowMs: 60_000,
     limit: 60,
@@ -281,7 +265,7 @@ export function mountAdminRepositoryReads({
           let outcome = "RequestFailed";
           try {
             res.set(UNTRUSTED_CONTENT);
-            outcome = await whileOpen(pds.id, () =>
+            outcome = await whileOpen(pds.id, res, () =>
               forwardRepositoryRead(
                 pds,
                 {

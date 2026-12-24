@@ -572,7 +572,11 @@ async function xrpc(t, takedown, security) {
       kind: "admin",
       admin: SHARED_PASSWORD_ACTOR,
     });
-    return { actorFor, authority: { actor: SHARED_PASSWORD_ACTOR } };
+    return {
+      actorFor,
+      authority: { actor: SHARED_PASSWORD_ACTOR },
+      whileCallingPds: (work) => work(),
+    };
   };
   mountAccountTakedownXrpc({
     accountTakedown: takedown,
