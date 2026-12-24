@@ -632,6 +632,96 @@ test("every blob of an account is looked at before its move, a few at the same t
   assert.ok(most >= 3 && most <= 8, `${most} at the same time`);
 });
 
+/** Gives the account 30 blobs, which the source lists on one page. `reads` are
+ * the CIDs whose status is asked, and `answer` can answer one by itself. */
+async function manyBlobs(t, f, answer = () => undefined) {
+  const cids = await Promise.all(
+    Array.from({ length: 30 }, async (_, index) =>
+      String(await cidForCbor({ index })),
+    ),
+  );
+  f.state.source.references = new Set(cids);
+  f.state.source.blobs = new Map(cids.map((cid) => [cid, Buffer.from(cid)]));
+  const reads = [];
+  const respond = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const { pathname, searchParams } = new URL(input);
+    if (pathname.endsWith("listBlobs"))
+      return Response.json({ cids: [...f.state.source.references] });
+    if (!pathname.endsWith("getSubjectStatus")) return respond(input, init);
+    const cid = searchParams.get("blob");
+    reads.push(cid);
+    return (await answer(cid)) ?? respond(input, init);
+  });
+  return { cids, reads };
+}
+
+test("one blob status that cannot be read ends the check and refuses the move", async (t) => {
+  const f = await adminFixture(t);
+  const failed = Promise.withResolvers();
+  // The others are open when the third fails, and end after it.
+  const { cids, reads } = await manyBlobs(t, f, async (cid) => {
+    if (cid !== cids[2]) return failed.promise;
+    setTimeout(failed.resolve, 20);
+    return Response.json({ error: "Down" }, { status: 503 });
+  });
+  await assert.rejects(f.migration.moveForAdmin(adminMove(f)), {
+    error: "UpstreamUnavailable",
+    status: 503,
+    message: /could not check/,
+  });
+  assert.ok(reads.length < 20, `${reads.length} reads`);
+  f.state.calls.length = 0;
+  await assertNothingAdmitted(f);
+});
+
+test("a source that lists more blobs than it counted, and than a move may copy, is refused", async (t) => {
+  const f = await adminFixture(t);
+  f.config.migrationMaxBlobs = 10;
+  await f.reopen();
+  const { reads } = await manyBlobs(t, f);
+  const respond = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const response = await respond(input, init);
+    return String(input).includes("checkAccountStatus")
+      ? Response.json({ ...(await response.json()), expectedBlobs: 10 })
+      : response;
+  });
+  await assert.rejects(f.migration.moveForAdmin(adminMove(f)), {
+    error: "UpstreamUnavailable",
+    message: /could not check/,
+  });
+  assert.equal(reads.length, 10);
+  f.state.calls.length = 0;
+  await assertNothingAdmitted(f);
+});
+
+test("a drain stops at the first blob that cannot be copied, and neither check pins the source for each blob", async (t) => {
+  const f = await adminFixture(t);
+  const { cids, reads } = await manyBlobs(t, f);
+  const { transact } = f.db;
+  let transactions = 0;
+  f.db.transact = (...args) => {
+    transactions += 1;
+    return transact.apply(f.db, args);
+  };
+  f.state.takenDownBlobs = new Set([cids[0], cids[29]]);
+  const refusal = { error: "MigrationBlobsUnavailable", status: 409 };
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), refusal);
+  assert.ok(reads.length < 20, `${reads.length} reads`);
+
+  reads.length = 0;
+  transactions = 0;
+  await assert.rejects(f.migration.moveForAdmin(adminMove(f)), {
+    ...refusal,
+    message: /2 taken down, 0 missing/,
+  });
+  assert.equal(reads.length, 30);
+  assert.ok(transactions < 30, `${transactions} transactions`);
+  f.state.calls.length = 0;
+  await assertNothingAdmitted(f);
+});
+
 test("an account with too many bytes stays deactivated until the limit is raised, and then moves by itself", async (t) => {
   const f = await adminFixture(t);
   // Also when it equals the fixed limit of a list of blobs.

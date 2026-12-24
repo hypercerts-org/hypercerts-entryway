@@ -8,6 +8,7 @@ import {
   pinnedReadFailure,
   rejectAdminCredentials,
   type PinnedAdminDependencies,
+  type PinnedAdminTarget,
   type PlacedPds,
 } from "./pinned-admin-read.js";
 import { registryPdsFetch } from "./registry-transport.mjs";
@@ -68,17 +69,17 @@ async function answeredRef(
 export function createContentTakedownClient(deps: PinnedAdminDependencies) {
   /** The answer of the PDS, or null when it does not have the subject. */
   const ask = async (
-    pds: PlacedPds,
+    target: PinnedAdminTarget | PlacedPds,
     method: string,
     path: string,
     body?: object,
   ): Promise<unknown> => {
     let answer: unknown;
     try {
-      const { internalUrl, authorization } = await pinnedAdminTargetOf(
-        deps,
-        pds,
-      );
+      const { internalUrl, authorization } =
+        "authorization" in target
+          ? target
+          : await pinnedAdminTargetOf(deps, target);
       answer = await registryXrpc(
         internalUrl,
         path,
@@ -95,9 +96,11 @@ export function createContentTakedownClient(deps: PinnedAdminDependencies) {
     return answer;
   };
   return {
+    /** Pins the target once, for many reads in a row. */
+    target: (pds: PlacedPds) => pinnedAdminTargetOf(deps, pds),
     /** Null when the PDS does not have the content. */
     async read(
-      pds: PlacedPds,
+      pds: PinnedAdminTarget | PlacedPds,
       name: ContentName,
     ): Promise<ContentStatus | null> {
       const query = new URLSearchParams(
