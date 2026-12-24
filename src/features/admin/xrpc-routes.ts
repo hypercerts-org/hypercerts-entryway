@@ -4,6 +4,7 @@ import { rateLimit } from "express-rate-limit";
 import { fleetAdmin, type AdminActor } from "../../accounts/admin-audit.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { requestFailureEvent } from "../../logging/request-event.js";
+import { ADMIN_MESSAGE_BODY_LIMIT } from "../../mail/admin-message.mjs";
 import type { AdminPrincipal } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
 
@@ -68,21 +69,25 @@ export function mountAdminXrpcRoutes(options: {
 }): void {
   const { app, operations, authenticateXrpc } = options;
 
-  const jsonBody = express.json({ limit: "64kb" });
-  const parseJsonBody = (req: Request, res: Response, next: NextFunction) => {
-    jsonBody(req, res, (error: unknown) => {
-      if (
-        error &&
-        typeof error === "object" &&
-        "type" in error &&
-        error.type === "entity.parse.failed"
-      )
-        return next(
-          new HttpError(400, "InvalidRequest", "Invalid JSON request body"),
-        );
-      return next(error);
-    });
+  const jsonParser = (limit: string | number) => {
+    const jsonBody = express.json({ limit });
+    return (req: Request, res: Response, next: NextFunction) => {
+      jsonBody(req, res, (error: unknown) => {
+        if (
+          error &&
+          typeof error === "object" &&
+          "type" in error &&
+          error.type === "entity.parse.failed"
+        )
+          return next(
+            new HttpError(400, "InvalidRequest", "Invalid JSON request body"),
+          );
+        return next(error);
+      });
+    };
   };
+  const parseJsonBody = jsonParser("64kb");
+  const parseMailBody = jsonParser(ADMIN_MESSAGE_BODY_LIMIT);
 
   const adminXrpcRateLimit = rateLimit({
     windowMs: 60_000,
@@ -127,11 +132,12 @@ export function mountAdminXrpcRoutes(options: {
       body: Record<string, unknown>,
       principal: AdminPrincipal,
     ) => Promise<unknown>,
+    parseBody = parseJsonBody,
   ) => {
     app.post(
       `${NSID_PREFIX}${method}`,
       adminXrpcRateLimit,
-      parseJsonBody,
+      parseBody,
       async (req, res, next) => {
         try {
           const principal = await authenticateXrpc(req, { requireCsrf: true });
@@ -164,9 +170,12 @@ export function mountAdminXrpcRoutes(options: {
   const accountAction = (
     method: string,
     action: (body: unknown, actor: AdminActor) => Promise<unknown>,
+    parseBody = parseJsonBody,
   ) =>
-    procedure(method, (body, principal) =>
-      action(body, fleetAdmin(principal.did)),
+    procedure(
+      method,
+      (body, principal) => action(body, fleetAdmin(principal.did)),
+      parseBody,
     );
 
   // Authority & keyring
@@ -238,8 +247,10 @@ export function mountAdminXrpcRoutes(options: {
   accountAction("updateAccountPassword", (body, actor) =>
     operations.updateAccountPassword(body, actor),
   );
-  accountAction("sendAccountEmail", (body, actor) =>
-    operations.sendAccountEmail(body, actor),
+  accountAction(
+    "sendAccountEmail",
+    (body, actor) => operations.sendAccountEmail(body, actor),
+    parseMailBody,
   );
   accountAction("setAccountStatus", async (body, actor) => {
     await operations.setAccountStatus(body, actor);

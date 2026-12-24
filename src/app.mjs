@@ -46,6 +46,7 @@ import {
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { ADMIN_MESSAGE_BODY_LIMIT } from "./mail/admin-message.mjs";
 import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
@@ -393,6 +394,14 @@ export async function createApp({
     migration,
     rateLimit: protocolOperations.rateLimit,
   });
+  // The first parser to read a body decides its limit.
+  app.post(
+    [
+      "/xrpc/com.atproto.admin.sendEmail",
+      "/xrpc/org.hypercerts.entryway.admin.sendAccountEmail",
+    ],
+    express.json({ limit: ADMIN_MESSAGE_BODY_LIMIT }),
+  );
   app.use(express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")
