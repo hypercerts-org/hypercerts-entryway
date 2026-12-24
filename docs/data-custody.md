@@ -376,7 +376,7 @@ An administrator, or a delegated key with `moderation`, takes down or restores o
 
 - **A record** that was taken down is public again on the destination. Take it down again after the move.
 - **A blob** that is taken down cannot be copied, because the source lists it but does not hand it out. So every new move, whether the owner, an administrator or a drain starts it, is refused with `409 MigrationBlobsUnavailable`, and nothing is changed. The owner is refused before the code is mailed, and again before it is used up, so the same code works once the blob is restored, until it expires. Restore the blob, move the account, and take the blob down again on the destination. While a move is unfinished, Entryway refuses the takedown of a blob of the account with `409 MigrationPending`; a restore stays allowed.
-- **What Entryway does not prevent.** A blob can be taken down on the PDS directly after the check or while the move runs. The move then stays at `source-frozen` with the error `InvalidRequest`, and the account stays deactivated. Restore the blob; Entryway then goes on by itself.
+- **What Entryway does not prevent.** Two faults show only while the move copies: a blob that was taken down on the PDS directly after the check, and a blob whose file is gone from the storage of the PDS, which still reports it as present. The move then stays at `source-frozen` with the error `InvalidRequest`, and the account stays deactivated. Restore the blob, or put its file back into the storage; Entryway then goes on by itself. A move that has come this far cannot be cancelled, so repair a storage that has lost files before you move its accounts.
 
 ### Repository reads by an administrator
 
