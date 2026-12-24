@@ -15,9 +15,12 @@
     confirmation: string;
     /** False before registry serving, when no account can be changed. */
     actionsAvailable: boolean;
+    /** The id of the move that the form on this page starts. */
+    newTransferId: string;
   }
 
-  let { csrf, account, confirmation, actionsAvailable }: Props = $props();
+  let { csrf, account, confirmation, actionsAvailable, newTransferId }: Props =
+    $props();
 
   // A taken-down account can be released in any state.
   const isSetUp = $derived(["active", "deactivated"].includes(account.status));
@@ -26,6 +29,23 @@
   const canReceiveMail = $derived(
     !["deleted", "departed"].includes(account.status),
   );
+  const canMove = $derived(
+    actionsAvailable &&
+      account.status === "active" &&
+      !account.takedown.applied &&
+      !account.departureHold &&
+      !account.transfer &&
+      account.moveDestinations.length > 0,
+  );
+  const isMoveUnfinished = $derived(
+    account.move !== null &&
+      !["complete", "refused"].includes(account.move.phase),
+  );
+  const MOVE_AUTHORITIES = {
+    owner: "The owner",
+    "host-drain": "A host drain",
+    admin: "An administrator",
+  };
   const confirmationKind = $derived(
     confirmation === account.did ? "DID" : "handle",
   );
@@ -286,6 +306,53 @@
       {/if}
     </dd>
   </dl>
+  {#if account.move}
+    <h3>Latest move between managed PDSs</h3>
+    <dl data-testid="account-move">
+      <dt>Phase</dt>
+      <dd>
+        {account.move.phase}{#if account.move.abandoned}, cancelled before it
+          started{/if}
+      </dd>
+      <dt>From</dt>
+      <dd>{account.move.sourceHostId}</dd>
+      <dt>To</dt>
+      <dd>{account.move.targetHostId}</dd>
+      <dt>Authorized by</dt>
+      <dd>{MOVE_AUTHORITIES[account.move.authorizedBy]}</dd>
+      <dt>Last error</dt>
+      <dd>
+        {#if account.move.lastError}
+          <code>{account.move.lastError}</code>
+        {:else}
+          None
+        {/if}
+      </dd>
+      <dt>Updated</dt>
+      <dd>{formatTime(account.move.updatedAt)}</dd>
+    </dl>
+    {#if actionsAvailable && isMoveUnfinished && account.move.authorizedBy === "admin"}
+      <p class="muted">
+        Only a move that has not started can be cancelled. Entryway keeps trying
+        to finish any other one. When a request below has an uncertain outcome,
+        authorize its recovery first.
+      </p>
+      <form
+        method="post"
+        action="/admin/accounts/move/cancel"
+        class="admin-form"
+      >
+        {@render hidden("csrf", csrf)}
+        {@render hidden("did", account.did)}
+        {@render hidden("transferId", account.move.transferId)}
+        {@render target()}
+        {@render checkedConfirmation("Cancel the move of this account")}
+        <div class="admin-form-actions">
+          <Button type="submit">Cancel move</Button>
+        </div>
+      </form>
+    {/if}
+  {/if}
   {#if account.operationPending}
     <p>An operation on this account is unfinished.</p>
   {/if}
@@ -398,6 +465,68 @@
     {/each}
   {/if}
 </section>
+
+{#if canMove}
+  <section
+    class="admin-card"
+    aria-labelledby="account-move-heading"
+    data-testid="account-move-form"
+  >
+    <h2 id="account-move-heading">Move to another PDS</h2>
+    <p>
+      The owner is not asked. The account is unavailable while the move runs.
+    </p>
+    <ul>
+      <li>
+        Entryway signs the change of the DID document with its own key. It
+        refuses the move when that key is not one of the DID's rotation keys,
+        which can be so for an imported account.
+      </li>
+      <li>
+        The DID document names the new PDS, and the repository signing key and
+        the <code>#atproto_kem</code> key change to keys of that PDS.
+      </li>
+      <li>
+        Every session and every app password of the account ends, when the move
+        starts and again when it completes. The user signs in again; the main
+        password stays.
+      </li>
+      <li>
+        The browser sign-in at Entryway ends as well, for every account of this
+        sign-in identity.
+      </li>
+      <li>
+        The repository and its blobs are copied. Spaces data is not copied.
+      </li>
+      <li>
+        A move copies at most 1,000 blobs, and 256 MiB of repository and blobs,
+        unless this Entryway is configured otherwise. An account with too many
+        blobs is refused at once. Too many bytes are found only half-way: the
+        account then stays deactivated until the limit is raised.
+      </li>
+    </ul>
+    <form method="post" action="/admin/accounts/move" class="admin-form">
+      {@render hidden("csrf", csrf)}
+      {@render hidden("did", account.did)}
+      {@render hidden("transferId", newTransferId)}
+      <label for="account-move-destination">Destination PDS</label>
+      <Select id="account-move-destination" name="targetHostId">
+        {#each account.moveDestinations as hostId (hostId)}
+          <option value={hostId}>{hostId}</option>
+        {/each}
+      </Select>
+      {@render typedConfirmation("account-move-confirm")}
+      {@render target()}
+      <p class="muted">
+        This can take some minutes. The page loads again when the move is
+        complete or has stopped.
+      </p>
+      <div class="admin-form-actions">
+        <Button type="submit">Move account</Button>
+      </div>
+    </form>
+  </section>
+{/if}
 
 {#if actionsAvailable && isSetUp}
   <section

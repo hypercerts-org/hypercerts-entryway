@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getAccountMove",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the current or latest move of an account between two managed hosts, whoever authorized it.",
+      "parameters": {
+        "type": "params",
+        "required": ["did"],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["move"],
+          "nullable": ["move"],
+          "properties": {
+            "move": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#accountMove",
+              "description": "Null for an account that never moved."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account."
+        }
+      ]
+    }
+  }
+}

@@ -443,16 +443,24 @@ const abandonedJournal: JournalShape = {
   dates: ["authorizedAt"],
 };
 
-/** A drain's authorization of the move, the only one there is. */
+/**
+ * Who authorized the move instead of the owner: a drain run or an
+ * administrator. Neither names a host. An owner's move has none.
+ */
 function assertAuthorization(authorization: unknown): void {
   if (authorization === undefined) return;
-  if (
-    !isRecord(authorization) ||
-    !only(authorization, ["kind", "drainId"]) ||
-    authorization.kind !== "host-drain" ||
-    typeof authorization.drainId !== "string"
-  )
-    unmapped();
+  if (!isRecord(authorization)) unmapped();
+  const { kind, drainId, actorDid, actorRole } = authorization;
+  const byDrain =
+    kind === "host-drain" &&
+    only(authorization, ["kind", "drainId"]) &&
+    typeof drainId === "string";
+  const byAdministrator =
+    kind === "admin" &&
+    only(authorization, ["kind", "actorDid", "actorRole"]) &&
+    (actorDid === null || typeof actorDid === "string") &&
+    typeof actorRole === "string";
+  if (!byDrain && !byAdministrator) unmapped();
 }
 
 /** The closed shape of a journal row, and the facts about the row itself. */

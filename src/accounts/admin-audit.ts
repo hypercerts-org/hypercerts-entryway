@@ -24,6 +24,8 @@ export type AdminAuditType =
   | "admin-deactivate"
   | "admin-reactivate"
   | "admin-sessions-revoked"
+  | "admin-move"
+  | "admin-move-cancelled"
   | "admin-recovery-authorized";
 
 export interface AdminAuditEvent {

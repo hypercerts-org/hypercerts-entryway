@@ -250,6 +250,13 @@ export function mountAdminXrpcRoutes(options: {
   accountAction("deleteAccount", (body, actor) =>
     operations.deleteAccount(body, actor),
   );
+  accountAction("moveAccount", (body, actor) =>
+    operations.moveAccount(body, actor),
+  );
+  query("getAccountMove", (req) => operations.getAccountMove(req.query.did));
+  accountAction("cancelAccountMove", (body, actor) =>
+    operations.cancelAccountMove(body, actor),
+  );
   accountAction("authorizeAccountRecovery", (body, actor) =>
     operations.authorizeAccountRecovery(body, actor),
   );

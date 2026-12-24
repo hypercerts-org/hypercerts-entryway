@@ -10,6 +10,8 @@ export function createAdminAccountActions({
   security,
   protocolOperations,
   accountTakedown,
+  migration,
+  pdsLifecycle,
 }) {
   // `did` is the account acted on: the security operations lock by it.
   const asAdmin = (actor, did) => ({
@@ -33,6 +35,18 @@ export function createAdminAccountActions({
       security.adminRevokeSessions(asAdmin(actor, did), { did }),
     deleteAccount: (actor, did) =>
       security.adminDeleteAccount(asAdmin(actor, did), { did }),
+    moveAccount: (actor, did, { targetHostId, transferId }) =>
+      migration.moveForAdmin({
+        did,
+        targetPdsId: targetHostId,
+        transferId,
+        actor,
+      }),
+    cancelMove: (actor, did, transferId) =>
+      migration.cancelForAdmin({ did, transferId, actor }),
+    moveStatus: (did) => migration.moveStatus(did),
+    moveDestinations: async () =>
+      (await pdsLifecycle.candidates()).map(({ hostId }) => hostId),
     approveRecovery: (actor, did, resource, recovery) =>
       db.transact(async () => {
         await accounts.ownership.approveRecovery(recovery);

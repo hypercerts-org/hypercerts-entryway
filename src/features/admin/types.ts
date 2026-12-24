@@ -47,11 +47,33 @@ export interface AdminAccountAttempt {
   authorization: { id: string; version: number; action: string } | null;
 }
 
+/** The current or latest move of an account between two hosts. */
+export interface AdminAccountMove {
+  transferId: string;
+  did: string;
+  /** `complete` and `refused` are the ends; every other phase is unfinished. */
+  phase: string;
+  sourceHostId: string;
+  targetHostId: string;
+  /** The code of the last failure, never its text. */
+  lastError: string | null;
+  updatedAt: number;
+  /** Whether the move was given up before it started. */
+  abandoned: boolean;
+  authorizedBy: "owner" | "host-drain" | "admin";
+}
+
 export interface AdminAccountDetail extends AccountDirectoryDetail {
   /** Null on a node that does not serve accounts. */
   credentials: AdminAccountCredentialCounts | null;
   /** Null on a node that does not serve accounts. */
   attempts: AdminAccountAttempt[] | null;
+  /** Null for an account that never moved, and on a node that does not serve
+   * accounts. */
+  move: AdminAccountMove | null;
+  /** The hosts that can take the account now. Empty on a node that does not
+   * serve accounts. */
+  moveDestinations: string[];
 }
 
 export interface AdminAccountTakedown {
@@ -91,6 +113,22 @@ export interface AdminAccountActions {
   ): Promise<{ changed: boolean }>;
   revokeSessions(actor: AdminActor, did: string): Promise<unknown>;
   deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
+  /** Answers once the move is complete. A repeat of `transferId` names the same
+   * move. */
+  moveAccount(
+    actor: AdminActor,
+    did: string,
+    move: { targetHostId: string; transferId: string },
+  ): Promise<AdminAccountMove>;
+  /** `kept` when the move cannot be given up; then nothing changed. */
+  cancelMove(
+    actor: AdminActor,
+    did: string,
+    transferId: string,
+  ): Promise<"abandoned" | "kept">;
+  moveStatus(did: string): Promise<AdminAccountMove | null>;
+  /** The ids of the hosts that can take an account now. */
+  moveDestinations(): Promise<string[]>;
   approveRecovery(
     actor: AdminActor,
     did: string,

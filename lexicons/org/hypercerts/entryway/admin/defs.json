@@ -1861,14 +1861,17 @@
         "operationPending",
         "browserSessions",
         "credentials",
-        "attempts"
+        "attempts",
+        "move",
+        "moveDestinations"
       ],
       "nullable": [
         "deleteAfter",
         "transfer",
         "departureHold",
         "credentials",
-        "attempts"
+        "attempts",
+        "move"
       ],
       "properties": {
         "did": {
@@ -1960,6 +1963,18 @@
             "type": "ref",
             "ref": "#accountAttempt"
           }
+        },
+        "move": {
+          "type": "ref",
+          "ref": "#accountMove",
+          "description": "The current or latest move between two managed hosts. Null for an account that never moved, and on a node that does not serve accounts."
+        },
+        "moveDestinations": {
+          "type": "array",
+          "description": "The ids of the hosts that can take the account now, without its own. Empty on a node that does not serve accounts.",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -2015,6 +2030,73 @@
           "type": "string",
           "knownValues": ["managed", "incoming"],
           "description": "managed is a move between hosts of this fleet; incoming is an arrival from outside it."
+        }
+      }
+    },
+    "accountMove": {
+      "type": "object",
+      "description": "A move of an account between two managed hosts.",
+      "required": [
+        "transferId",
+        "did",
+        "phase",
+        "sourceHostId",
+        "targetHostId",
+        "lastError",
+        "updatedAt",
+        "abandoned",
+        "authorizedBy"
+      ],
+      "nullable": ["lastError"],
+      "properties": {
+        "transferId": {
+          "type": "string",
+          "description": "The id that names the move."
+        },
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "phase": {
+          "type": "string",
+          "description": "complete when the account is on the destination, refused when the move ended without moving it. Every other phase is unfinished.",
+          "knownValues": [
+            "authorized",
+            "return-pending",
+            "source-frozen",
+            "snapshot-ready",
+            "operation-ready",
+            "target-created",
+            "repo-imported",
+            "blobs-imported",
+            "target-ready",
+            "complete",
+            "refused"
+          ]
+        },
+        "sourceHostId": {
+          "type": "string"
+        },
+        "targetHostId": {
+          "type": "string"
+        },
+        "lastError": {
+          "type": "string",
+          "description": "The code of the last failure, or null. It can be a code of a PDS."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "abandoned": {
+          "type": "boolean",
+          "description": "Whether the move was given up before it started."
+        },
+        "authorizedBy": {
+          "type": "string",
+          "description": "owner for the owner's own proof, host-drain for a drain run, admin for moveAccount.",
+          "knownValues": ["owner", "host-drain", "admin"]
         }
       }
     },
