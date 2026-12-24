@@ -1,7 +1,6 @@
 import express from "express";
 import type { Express, Request, Response, NextFunction } from "express";
 import { rateLimit } from "express-rate-limit";
-import { fleetAdmin, type AdminActor } from "../../accounts/admin-audit.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { adminActionEvent } from "../../logging/admin-action-event.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
@@ -13,6 +12,7 @@ import {
   type AdminRouteOptions,
 } from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
+import type { AdminCaller } from "./types.js";
 
 const NSID_PREFIX = "/xrpc/org.hypercerts.entryway.admin.";
 
@@ -212,18 +212,12 @@ export function mountAdminXrpcRoutes(options: {
     );
   };
 
-  /** A procedure whose stored record names the caller. */
+  /** A procedure that a PDS operator can call as well, and whose stored record
+   * names the caller. */
   const accountAction = (
     method: string,
-    action: (
-      body: unknown,
-      actor: AdminActor,
-      scope: AdminScope,
-    ) => Promise<unknown>,
-  ) =>
-    procedure(method, (body, principal) =>
-      action(body, fleetAdmin(principal.did), principal),
-    );
+    action: (body: unknown, caller: AdminCaller) => Promise<unknown>,
+  ) => procedure(method, action, OPEN_TO_OPERATORS);
 
   // Authority & keyring
   query("getAuthorityPhase", () => operations.getAuthorityPhase());
@@ -304,49 +298,53 @@ export function mountAdminXrpcRoutes(options: {
     (req, principal) => operations.getAccount(req.query.did, principal),
     OPEN_TO_OPERATORS,
   );
-  accountAction("setAccountTakedown", (body, actor) =>
-    operations.setAccountTakedown(body, actor),
+  accountAction("setAccountTakedown", (body, caller) =>
+    operations.setAccountTakedown(body, caller),
   );
-  accountAction("updateAccountEmail", (body, actor) =>
-    operations.updateAccountEmail(body, actor),
+  accountAction("updateAccountEmail", (body, caller) =>
+    operations.updateAccountEmail(body, caller),
   );
-  accountAction("updateAccountPassword", (body, actor) =>
-    operations.updateAccountPassword(body, actor),
+  accountAction("updateAccountPassword", (body, caller) =>
+    operations.updateAccountPassword(body, caller),
   );
-  accountAction("sendAccountEmail", (body, actor) =>
-    operations.sendAccountEmail(body, actor),
+  accountAction("sendAccountEmail", (body, caller) =>
+    operations.sendAccountEmail(body, caller),
   );
-  accountAction("setAccountStatus", async (body, actor) => {
-    await operations.setAccountStatus(body, actor);
+  accountAction("setAccountStatus", async (body, caller) => {
+    await operations.setAccountStatus(body, caller);
   });
-  accountAction("revokeAccountSessions", (body, actor) =>
-    operations.revokeAccountSessions(body, actor),
+  accountAction("revokeAccountSessions", (body, caller) =>
+    operations.revokeAccountSessions(body, caller),
   );
-  accountAction("deleteAccount", (body, actor) =>
-    operations.deleteAccount(body, actor),
+  accountAction("deleteAccount", (body, caller) =>
+    operations.deleteAccount(body, caller),
   );
-  accountAction("moveAccount", (body, actor, scope) =>
-    operations.moveAccount(body, actor, scope),
+  accountAction("moveAccount", (body, caller) =>
+    operations.moveAccount(body, caller),
   );
   query(
     "getAccountMove",
     (req, principal) => operations.getAccountMove(req.query.did, principal),
     OPEN_TO_OPERATORS,
   );
-  accountAction("cancelAccountMove", (body, actor, scope) =>
-    operations.cancelAccountMove(body, actor, scope),
+  accountAction("cancelAccountMove", (body, caller) =>
+    operations.cancelAccountMove(body, caller),
   );
-  accountAction("authorizeAccountRecovery", (body, actor, scope) =>
-    operations.authorizeAccountRecovery(body, actor, scope),
+  accountAction("authorizeAccountRecovery", (body, caller) =>
+    operations.authorizeAccountRecovery(body, caller),
   );
 
   // Invite codes
-  accountAction("createInviteCodes", (body, actor) =>
-    operations.createInviteCodes(body, actor),
+  accountAction("createInviteCodes", (body, caller) =>
+    operations.createInviteCodes(body, caller),
   );
-  query("listInviteCodes", (req) => operations.listInviteCodes(req.query));
-  accountAction("disableInviteCodes", (body, actor) =>
-    operations.disableInviteCodes(body, actor),
+  query(
+    "listInviteCodes",
+    (req, principal) => operations.listInviteCodes(req.query, principal),
+    OPEN_TO_OPERATORS,
+  );
+  accountAction("disableInviteCodes", (body, caller) =>
+    operations.disableInviteCodes(body, caller),
   );
 
   // Administrator roster & handle resolution

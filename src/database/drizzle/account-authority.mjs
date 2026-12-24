@@ -30,12 +30,13 @@ async function releasePending(db, did) {
 }
 
 /** Retire selected-DID authority on the caller's transaction. Ordinary local
- * revocation limits flow cleanup to authenticated selections. Mailboxes,
- * shared sessions and legacy credential policy are owned by the caller. */
+ * revocation limits flow cleanup to authenticated selections. `verifiedEmail`
+ * adds the flows that proved that mailbox. Mailboxes, shared sessions and
+ * legacy credential policy are owned by the caller. */
 export async function revokeDidAuthority(
   db,
   did,
-  { authenticatedFlowsOnly = false } = {},
+  { authenticatedFlowsOnly = false, verifiedEmail } = {},
 ) {
   requireRevocationDid(did);
   const tokenKeys = [];
@@ -61,6 +62,7 @@ export async function revokeDidAuthority(
     .filter(
       ({ value }) =>
         value.authDid === did ||
+        (verifiedEmail !== undefined && value.authEmail === verifiedEmail) ||
         (!authenticatedFlowsOnly && value.consentDid === did),
     )
     .map(({ key }) => key);
@@ -271,7 +273,10 @@ export function createAccountAuthority({ db, accounts }) {
         eq(t.verification.identifier, `${type}-otp-${email}`),
       );
   };
-  const revokeLocal = async (did, { preserveBrowserSessions = false } = {}) => {
+  const revokeLocal = async (
+    did,
+    { preserveBrowserSessions = false, endUnfinishedSignIns = false } = {},
+  ) => {
     requireRevocationDid(did);
     const row = await accounts.get(did);
     assertNotDeparted(row);
@@ -279,7 +284,10 @@ export function createAccountAuthority({ db, accounts }) {
     if (userId && !preserveBrowserSessions)
       await db.remove("session", eq(t.session.userId, userId));
     if (row) await clearEmailProofs(row.email);
-    await revokeDidAuthority(db, did, { authenticatedFlowsOnly: true });
+    await revokeDidAuthority(db, did, {
+      authenticatedFlowsOnly: true,
+      verifiedEmail: endUnfinishedSignIns ? row?.email : undefined,
+    });
     await db.set("security:revoked-at", did, Date.now());
   };
   const backupCount = async (did) =>
@@ -333,8 +341,8 @@ export function createAccountAuthority({ db, accounts }) {
         )[0],
       );
     },
-    async revokeLocal(did, { preserveBrowserSessions = false } = {}) {
-      await tx(() => revokeLocal(did, { preserveBrowserSessions }));
+    async revokeLocal(did, options) {
+      await tx(() => revokeLocal(did, options));
     },
     async commitEmailChange({
       did,
@@ -343,6 +351,7 @@ export function createAccountAuthority({ db, accounts }) {
       verified,
       previousEmail,
       actor,
+      hostScoped = false,
     }) {
       email = normalizeEmail(email);
       await tx(async () => {
@@ -357,7 +366,7 @@ export function createAccountAuthority({ db, accounts }) {
           ? await accounts.storage.ensureVerifiedEmailUser(email)
           : undefined;
         await revokeLocal(did, {
-          preserveBrowserSessions: verified && !recovery,
+          preserveBrowserSessions: (verified && !recovery) || hostScoped,
         });
         for (const address of [row.email, email])
           await clearEmailProofs(address);

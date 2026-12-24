@@ -3,13 +3,19 @@ import { adminAuditEvent } from "./accounts/admin-audit.js";
 
 /** An administrator's work on invite codes.
  * @returns {import("./features/admin/types.js").AdminInvites} */
-export function createAdminInvites({ protocolOperations }) {
+export function createAdminInvites({ db, protocolOperations }) {
   return {
-    create: (actor, input) =>
-      protocolOperations.createInviteCodes({ ...input, actor }),
+    create: ({ actor, authorizeHosts }, input) =>
+      protocolOperations.createInviteCodes({ ...input, actor, authorizeHosts }),
     list: (query) => protocolOperations.listInviteCodes(query),
-    disable: (actor, input) =>
-      protocolOperations.disableInviteCodes({ ...input, actor }),
+    disable: ({ actor, currentHostIds }, input) =>
+      db.transact(async () =>
+        protocolOperations.disableInviteCodes({
+          ...input,
+          actor,
+          hostIds: await currentHostIds?.(),
+        }),
+      ),
   };
 }
 
@@ -26,41 +32,60 @@ export function createAdminAccountActions({
   pdsLifecycle,
 }) {
   // `did` is the account acted on: the security operations lock by it.
-  const asAdmin = (actor, did) => ({
+  const asAdmin = ({ actor, authorizeHosts, hostScoped }, did) => ({
     kind: "admin",
     did,
     authenticatedAt: new Date(),
     admin: actor,
+    authorizeHosts,
+    hostScoped,
   });
   return {
-    setTakedown: (actor, did, { applied, ref }) =>
-      accountTakedown.set(did, { applied, ref, actor }),
-    updateEmail: (actor, did, email) =>
-      security.adminUpdateEmail(asAdmin(actor, did), { did, email }),
-    updatePassword: (actor, did, password) =>
-      security.adminUpdatePassword(asAdmin(actor, did), { did, password }),
-    sendEmail: (actor, did, message) =>
-      protocolOperations.sendAdminEmail(actor, did, message),
-    setStatus: (actor, did, status) =>
-      security.adminSetStatus(asAdmin(actor, did), { did, status }),
-    revokeSessions: (actor, did) =>
-      security.adminRevokeSessions(asAdmin(actor, did), { did }),
-    deleteAccount: (actor, did) =>
-      security.adminDeleteAccount(asAdmin(actor, did), { did }),
-    moveAccount: (actor, did, { targetHostId, transferId }) =>
+    setTakedown: (authority, did, { applied, ref }) =>
+      accountTakedown.set(did, { ...authority, applied, ref }),
+    updateEmail: (authority, did, email) =>
+      security.adminUpdateEmail(asAdmin(authority, did), { did, email }),
+    updatePassword: (authority, did, password) =>
+      security.adminUpdatePassword(asAdmin(authority, did), { did, password }),
+    sendEmail: ({ actor, authorizeHosts }, did, message) =>
+      protocolOperations.sendAdminEmail(actor, did, message, {
+        authorizeHosts,
+      }),
+    setStatus: (authority, did, status) =>
+      security.adminSetStatus(asAdmin(authority, did), { did, status }),
+    revokeSessions: (authority, did) =>
+      security.adminRevokeSessions(asAdmin(authority, did), { did }),
+    deleteAccount: (authority, did) =>
+      security.adminDeleteAccount(asAdmin(authority, did), { did }),
+    moveAccount: (
+      { actor, authorizeHosts },
+      did,
+      { targetHostId, transferId },
+    ) =>
       migration.moveForAdmin({
         did,
         targetPdsId: targetHostId,
         transferId,
         actor,
+        authorizeHosts,
       }),
-    cancelMove: (actor, did, transferId) =>
-      migration.cancelForAdmin({ did, transferId, actor }),
+    cancelMove: ({ actor, authorizeHosts }, did, transferId) =>
+      migration.cancelForAdmin({ did, transferId, actor, authorizeHosts }),
     moveStatus: (did) => migration.moveStatus(did),
     moveDestinations: async () =>
       (await pdsLifecycle.candidates()).map(({ hostId }) => hostId),
-    approveRecovery: (actor, did, resource, recovery) =>
+    approveRecovery: (
+      { actor, authorizeHosts },
+      did,
+      resource,
+      recovery,
+      targetHostId,
+    ) =>
       db.transact(async () => {
+        if (authorizeHosts) {
+          await authorizeHosts([(await accounts.get(did))?.pdsId]);
+          await authorizeHosts([targetHostId], "attempt");
+        }
         await accounts.ownership.approveRecovery(recovery);
         const { operationId, externalAttemptId, action } = recovery;
         await db.set(

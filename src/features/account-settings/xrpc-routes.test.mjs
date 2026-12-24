@@ -18,7 +18,9 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
         return currentRetainedKey;
       },
     },
-    security: { revokeAccount: async (did) => revoked.push(did) },
+    security: {
+      revokeAccount: async (did, options) => revoked.push({ did, ...options }),
+    },
     protocolOperations: {},
     config: { issuer: "https://entryway.example" },
     route() {},
@@ -64,7 +66,9 @@ test("no credential schedules a deletion through deactivateAccount", async () =>
       assert.deepEqual(statusCalls, [
         { did: account.did, status: "deactivated", deleteAfter: undefined },
       ]);
-      assert.deepEqual(revoked, [account.did]);
+      assert.deepEqual(revoked, [
+        { did: account.did, preserveBrowserSessions: true },
+      ]);
     }
 });
 

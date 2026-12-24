@@ -13,7 +13,7 @@ import type {
   ExternalAttempt,
   OperatorRecovery,
 } from "../../database/operation-ownership.port.js";
-import type { AdminActor } from "../../accounts/admin-audit.js";
+import { outOfScope, type AdminAuthority } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { normalizeEmail } from "../../accounts/rules.js";
 import {
@@ -74,6 +74,7 @@ import type {
   AdminAccountDetail,
   AdminAccountListItem,
   AdminAccountMove,
+  AdminCaller,
   AdminAccountMoveView,
   AdminHealthSummary,
   AdminIncidentSummary,
@@ -551,8 +552,7 @@ const hostIdsOf = ({ allowedHostIds }: AdminScope): string[] | undefined =>
 
 /** The same answer for a host that exists and one that does not. */
 function assertAdministers(scope: AdminScope, hostId: string): void {
-  if (!administers(scope, hostId))
-    throw new HttpError(403, "Forbidden", "That PDS is not one you administer");
+  if (!administers(scope, hostId)) throw outOfScope("pds");
 }
 
 function moveInScope(
@@ -1305,6 +1305,34 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return { did, resolvedHandle: handle };
   }
 
+  /** The caller for the features that own the changes. A PDS operator's comes
+   * with a check that reads the grants on the transaction it is called in, so
+   * one that was revoked since the request was authenticated counts no more. */
+  function authorityOf(caller: AdminCaller): AdminAuthority {
+    const { did, role } = caller;
+    const actor = { did, role };
+    if (role === "fleet-admin") return { actor };
+    const currentScope = async () =>
+      did === null ? null : adminStore.scopeOf(did);
+    return {
+      actor,
+      hostScoped: true,
+      async authorizeHosts(hostIds, subject = "account") {
+        const scope = await currentScope();
+        const isAllowed =
+          scope !== null &&
+          (scope.role === "fleet-admin" ||
+            hostIds.every((id) => id !== undefined && administers(scope, id)));
+        if (!isAllowed) throw outOfScope(subject);
+      },
+      async currentHostIds() {
+        const scope = await currentScope();
+        if (!scope) throw outOfScope("pds");
+        return hostIdsOf(scope);
+      },
+    };
+  }
+
   /** An account that `scope` administers, with only the accounts of its hosts
    * among those that share the address. */
   async function requireAccount(did: string, scope: AdminScope) {
@@ -1316,16 +1344,24 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       throw new HttpError(404, "AccountNotFound", "Account not found");
     // One answer for every DID, because an arrival that is not public yet and a
     // departed account are known here as well.
-    throw new HttpError(
-      403,
-      "Forbidden",
-      "This account is not on a PDS you administer",
-    );
+    throw outOfScope("account");
   }
 
-  /** The URLs of the active and staged revisions of the given hosts. */
-  async function hostUrls(hostIds: readonly string[]): Promise<Set<string>> {
-    const urls = new Set<string>();
+  /** Refuses a PDS operator before a change can wait for, or tell of, another
+   * operation on an account elsewhere. The transaction that makes the change
+   * checks again. Every other caller learns there whether the account exists. */
+  async function assertAccountInScope(
+    did: string,
+    caller: AdminCaller,
+  ): Promise<void> {
+    if (caller.role === "pds-operator") await requireAccount(did, caller);
+  }
+
+  /** The host of each URL of the active and staged revisions of the hosts. */
+  async function hostUrls(
+    hostIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const urls = new Map<string, string>();
     for (const hostId of hostIds) {
       const host = await registry.readHost(hostId);
       if (!host) continue;
@@ -1336,8 +1372,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         if (number === null) continue;
         const revision = await registry.readHostRevision(hostId, number);
         if (!revision) continue;
-        urls.add(canonicalUrl(revision.publicUrl));
-        urls.add(canonicalUrl(revision.internalUrl));
+        urls.set(canonicalUrl(revision.publicUrl), hostId);
+        urls.set(canonicalUrl(revision.internalUrl), hostId);
       }
     }
     return urls;
@@ -2010,7 +2046,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         );
     },
 
-    async updateAccountEmail(body: unknown, actor: AdminActor) {
+    async updateAccountEmail(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.email !== "string" ||
@@ -2020,19 +2056,23 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID and the new email address");
       const did = requireDid(body.did);
-      await requireAccountActions().updateEmail(actor, did, body.email);
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      await actions.updateEmail(authorityOf(caller), did, body.email);
       return {};
     },
 
-    async updateAccountPassword(body: unknown, actor: AdminActor) {
+    async updateAccountPassword(body: unknown, caller: AdminCaller) {
       if (!isObjectRecord(body) || typeof body.password !== "string")
         throw invalid("Provide a DID and the new password");
       const did = requireDid(body.did);
-      await requireAccountActions().updatePassword(actor, did, body.password);
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      await actions.updatePassword(authorityOf(caller), did, body.password);
       return {};
     },
 
-    async sendAccountEmail(body: unknown, actor: AdminActor) {
+    async sendAccountEmail(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.content !== "string" ||
@@ -2040,7 +2080,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID, the content and optionally a subject");
       const did = requireDid(body.did);
-      const { sent } = await requireAccountActions().sendEmail(actor, did, {
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      const { sent } = await actions.sendEmail(authorityOf(caller), did, {
         content: body.content,
         ...(body.subject === undefined ? {} : { subject: body.subject }),
       });
@@ -2050,7 +2092,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     /** `changed` is false when the account already had the status. */
     async setAccountStatus(
       body: unknown,
-      actor: AdminActor,
+      caller: AdminCaller,
     ): Promise<{ changed: boolean }> {
       if (!isObjectRecord(body)) throw invalid("Provide a DID and a status");
       const did = requireDid(body.did);
@@ -2061,27 +2103,37 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "InvalidStatus",
           "The status must be active or deactivated",
         );
-      return requireAccountActions().setStatus(actor, did, status);
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      return actions.setStatus(authorityOf(caller), did, status);
     },
 
-    async revokeAccountSessions(body: unknown, actor: AdminActor) {
+    async revokeAccountSessions(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      await requireAccountActions().revokeSessions(actor, did);
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      await actions.revokeSessions(authorityOf(caller), did);
       return {};
     },
 
-    async deleteAccount(body: unknown, actor: AdminActor) {
+    async deleteAccount(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      await requireAccountActions().deleteAccount(actor, did);
+      const actions = requireAccountActions();
+      await assertAccountInScope(did, caller);
+      await actions.deleteAccount(authorityOf(caller), did);
       return {};
     },
 
-    async moveAccount(body: unknown, actor: AdminActor, scope: AdminScope) {
+    async moveAccount(body: unknown, caller: AdminCaller) {
       const { did, transferId, targetHostId: rawHostId } = parseMove(body);
       const targetHostId = assertHostId(rawHostId);
       const actions = requireAccountActions();
-      await requireAccount(did, scope);
-      return actions.moveAccount(actor, did, { targetHostId, transferId });
+      await requireAccount(did, caller);
+      assertAdministers(caller, targetHostId);
+      return actions.moveAccount(authorityOf(caller), did, {
+        targetHostId,
+        transferId,
+      });
     },
 
     async getAccountMove(rawDid: unknown, scope: AdminScope) {
@@ -2091,28 +2143,31 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return { move: moveInScope(await actions.moveStatus(did), scope) };
     },
 
-    async cancelAccountMove(
-      body: unknown,
-      actor: AdminActor,
-      scope: AdminScope,
-    ) {
+    async cancelAccountMove(body: unknown, caller: AdminCaller) {
       const { did, transferId } = parseMove(body);
       const actions = requireAccountActions();
-      await requireAccount(did, scope);
-      return { status: await actions.cancelMove(actor, did, transferId) };
+      await requireAccount(did, caller);
+      return {
+        status: await actions.cancelMove(authorityOf(caller), did, transferId),
+      };
     },
 
-    async authorizeAccountRecovery(
-      body: unknown,
-      actor: AdminActor,
-      scope: AdminScope,
-    ) {
+    async authorizeAccountRecovery(body: unknown, caller: AdminCaller) {
       const { did, resource, recovery } = parseAccountRecovery(body);
       const actions = requireAccountActions();
-      await requireAccount(did, scope);
+      await requireAccount(did, caller);
       // Binds the attempt to this account; the store checks the same
       // identifiers again in the transaction that authorizes the recovery.
       const attempt = await pendingExternalAttempt?.(resource);
+      const hostIds = hostIdsOf(caller);
+      let targetHostId: string | undefined;
+      if (hostIds && attempt) {
+        const urls = await hostUrls(hostIds);
+        targetHostId = urls.get(canonicalUrl(attempt.target));
+        // The account page says only that there is one, so its identifiers are
+        // not compared.
+        if (targetHostId === undefined) throw outOfScope("attempt");
+      }
       if (
         attempt?.operationId !== recovery.operationId ||
         attempt.id !== recovery.externalAttemptId ||
@@ -2124,11 +2179,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "OperationConflict",
           "The attempt changed. Reload the account page.",
         );
-      await actions.approveRecovery(actor, did, resource, recovery);
+      await actions.approveRecovery(
+        authorityOf(caller),
+        did,
+        resource,
+        recovery,
+        targetHostId,
+      );
       return { status: "recovery-authorized" };
     },
 
-    async setAccountTakedown(body: unknown, actor: AdminActor) {
+    async setAccountTakedown(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.did !== "string" ||
@@ -2142,7 +2203,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid(
           "Provide a DID, whether to apply the takedown, and optionally a reference of 1 to 256 characters",
         );
-      return requireAccountActions().setTakedown(actor, body.did, {
+      const actions = requireAccountActions();
+      await assertAccountInScope(body.did, caller);
+      return actions.setTakedown(authorityOf(caller), body.did, {
         applied: body.applied,
         ...(body.ref !== undefined ? { ref: body.ref } : {}),
       });
@@ -2150,13 +2213,15 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     invitesAvailable: invites !== undefined,
 
-    async listInviteHostIds(): Promise<string[]> {
+    async listInviteHostIds(scope: AdminScope): Promise<string[]> {
       return (await registry.listHosts())
-        .filter(canBindInvite)
+        .filter(
+          (host) => canBindInvite(host) && administers(scope, host.hostId),
+        )
         .map((host) => host.hostId);
     },
 
-    async createInviteCodes(body: unknown, actor: AdminActor) {
+    async createInviteCodes(body: unknown, caller: AdminCaller) {
       // An ignored key would widen the request: a code meant for one host
       // would admit onto any.
       if (
@@ -2179,12 +2244,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const hostId =
         body.hostId === undefined ? undefined : assertHostId(body.hostId);
       const store = requireInvites();
-      if (
-        hostId !== undefined &&
-        !canBindInvite(await registry.readHost(hostId))
-      )
-        throw new HttpError(404, "NotFound", "Unknown PDS host");
-      return store.create(actor, {
+      if (hostId !== undefined) {
+        assertAdministers(caller, hostId);
+        if (!canBindInvite(await registry.readHost(hostId)))
+          throw new HttpError(404, "NotFound", "Unknown PDS host");
+      } else if (caller.role === "pds-operator")
+        throw new HttpError(
+          403,
+          "Forbidden",
+          "Name one of your PDSes. Only a fleet administrator can create a code for any PDS",
+        );
+      return store.create(authorityOf(caller), {
         useCount,
         ...(codeCount === undefined ? {} : { codeCount }),
         ...(forAccounts === undefined
@@ -2194,22 +2264,34 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       });
     },
 
-    async listInviteCodes(rawQuery: unknown) {
+    async listInviteCodes(rawQuery: unknown, caller: AdminCaller) {
       if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
       const hostId = queryText(rawQuery, "hostId");
+      if (hostId !== undefined) assertAdministers(caller, assertHostId(hostId));
+      const hostIds = hostId === undefined ? hostIdsOf(caller) : [hostId];
       const limit = queryText(rawQuery, "limit");
       const cursor = queryText(rawQuery, "cursor");
-      return requireInvites().list({
-        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+      const listed = await requireInvites().list({
+        ...(hostIds === undefined ? {} : { hostIds }),
         // Anything but plain digits is out of the store's bounds.
         ...(limit === undefined
           ? {}
           : { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : 0 }),
         ...(cursor === undefined ? {} : { cursor }),
       });
+      if (caller.role === "fleet-admin") return listed;
+      // Who the other administrators are is not a PDS operator's to know.
+      return {
+        ...listed,
+        codes: listed.codes.map((invite) =>
+          invite.createdByDid === caller.did
+            ? invite
+            : { ...invite, createdByDid: null },
+        ),
+      };
     },
 
-    async disableInviteCodes(body: unknown, actor: AdminActor) {
+    async disableInviteCodes(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         !hasOnlyAllowedKeys(body, [], ["codes", "accounts"])
@@ -2220,7 +2302,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       if (!codes.length && !accounts.length)
         throw invalid("Provide at least one code or account");
       assertInviteOwners(accounts);
-      await requireInvites().disable(actor, { codes, accounts });
+      await requireInvites().disable(authorityOf(caller), { codes, accounts });
       return {};
     },
 

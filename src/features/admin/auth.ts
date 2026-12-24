@@ -35,7 +35,8 @@ export interface AdminRouteOptions {
   roles?: readonly AdminScope["role"][];
 }
 
-/** For a route whose handler limits its answer to the caller's hosts. */
+/** For a route whose handler limits its answer to the caller's hosts, and whose
+ * change checks them again in the transaction that makes it. */
 export const OPEN_TO_OPERATORS: AdminRouteOptions = {
   roles: ["fleet-admin", "pds-operator"],
 };

@@ -54,7 +54,10 @@ export function mountAccountSettingsXrpc({
             }
           : {}),
       });
-      if (status === "deactivated") await security.revokeAccount(a.did);
+      // A token belongs to one DID and proves no mailbox, while the browser
+      // sign-in can cover other accounts of the person, also on other hosts.
+      if (status === "deactivated")
+        await security.revokeAccount(a.did, { preserveBrowserSessions: true });
       return {};
     });
   authenticatedRoute("get", "server.checkAccountStatus", (_req, a) =>

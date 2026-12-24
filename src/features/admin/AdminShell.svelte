@@ -68,14 +68,14 @@
       label: "Accounts",
       icon: Users,
     },
-  ]);
-  const fleetLinks: NavigationLink[] = [
     {
       section: "invites",
       href: "/admin/invites",
       label: "Invites",
       icon: Ticket,
     },
+  ]);
+  const fleetLinks: NavigationLink[] = [
     {
       section: "authority",
       href: "/admin/authority",

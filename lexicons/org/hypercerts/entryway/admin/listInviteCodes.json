@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List invite codes, newest first, one page at a time. Used and disabled codes are included.",
+      "description": "List invite codes, newest first, one page at a time. Used and disabled codes are included. A PDS operator gets only the codes bound to its hosts, and Forbidden for any other hostId.",
       "parameters": {
         "type": "params",
         "properties": {

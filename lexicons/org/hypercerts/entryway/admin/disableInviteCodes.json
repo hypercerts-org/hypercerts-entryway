@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Stop invite codes for good. Accounts that a code already created stay, and a sign-up or arrival that already started with it can still finish. A code that does not exist or is already disabled is passed over, and the answer does not say so. Provide at least one code or account.",
+      "description": "Stop invite codes for good. Accounts that a code already created stay, and a sign-up or arrival that already started with it can still finish. A code that does not exist or is already disabled is passed over, and the answer does not say so. For a PDS operator, the same holds for a code that is not bound to one of its hosts. Provide at least one code or account.",
       "input": {
         "encoding": "application/json",
         "schema": {

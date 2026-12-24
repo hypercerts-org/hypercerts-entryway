@@ -223,7 +223,7 @@ test("codes are disabled by code, by account and within one host, and the answer
   assert.deepEqual(
     await disable({
       codes: [listed, elsewhere, unbound, "spike-unknown", "a\0b"],
-      hostId: "one",
+      hostIds: ["one"],
     }),
     {},
   );
@@ -244,6 +244,34 @@ test("codes are disabled by code, by account and within one host, and the answer
   // The record keeps who stopped the code first.
   await disable({ codes: [listed], actor: { ...ADMINISTRATOR, did: null } });
   assert.equal((await stored(listed)).disabledByDid, ADMINISTRATOR.did);
+});
+
+test("a caller who may not use the host creates nothing, and is asked before an account is looked up", async (t) => {
+  const { db, create } = await fixture(t);
+  const asked = [];
+  const refusal = new Error("not this host");
+  const authorizeHosts = async (...args) => {
+    asked.push(args);
+    await db.set("test:authorize", "written", true);
+    throw refusal;
+  };
+  for (const input of [
+    { hostId: "one" },
+    { hostId: "one", forAccounts: ["did:plc:unknown"] },
+    {},
+  ])
+    await assert.rejects(
+      create({ ...input, authorizeHosts }),
+      (error) => error === refusal,
+    );
+  assert.deepEqual(asked, [
+    [["one"], "pds"],
+    [["one"], "pds"],
+    [[undefined], "pds"],
+  ]);
+  assert.deepEqual(await db.list(INVITES), []);
+  // It was asked inside the transaction of the change.
+  assert.deepEqual(await db.list("test:authorize"), []);
 });
 
 test("the list is newest first and keeps its place while codes are added", async (t) => {
@@ -289,7 +317,7 @@ test("the list is newest first and keeps its place while codes are added", async
     whole.map(({ code }) => code),
   );
 
-  const bound = await invites.listInviteCodes({ hostId: "one", limit: 5 });
+  const bound = await invites.listInviteCodes({ hostIds: ["one"], limit: 5 });
   assert.deepEqual(
     bound.codes.map(({ code }) => code).sort(),
     [...batch].sort(),

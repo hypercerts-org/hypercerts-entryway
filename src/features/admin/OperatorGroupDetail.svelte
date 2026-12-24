@@ -43,8 +43,10 @@
 <section class="admin-card" aria-labelledby="operator-group-heading">
   <h2 id="operator-group-heading">Name and description</h2>
   <p data-testid="operator-group-access">
-    While the group has a PDS, its members can sign in here and read the status
-    and the accounts of its PDSes. They cannot change anything.
+    While the group has a PDS, its members can sign in here, see the status of
+    its PDSes, manage the accounts on them and issue invite codes for them. They
+    can also delete accounts, set email addresses and passwords, and move an
+    account between two PDSes of theirs.
   </p>
   <p class="muted">
     {@render recorded("Created", group.createdAt, group.createdByDid)}

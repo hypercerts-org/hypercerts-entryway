@@ -47,7 +47,6 @@ import {
   ACCOUNT_ATTENTION,
   ACCOUNT_STATUSES,
 } from "../../database/account-directory.port.js";
-import { fleetAdmin } from "../../accounts/admin-audit.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
@@ -70,7 +69,7 @@ import {
   mapAdminHttpError,
   type createAdminOperations,
 } from "./operations.js";
-import type { AdminFlashMessage } from "./types.js";
+import type { AdminCaller, AdminFlashMessage } from "./types.js";
 import { logAdminAction } from "./xrpc-routes.js";
 
 /** Admin screens are the operator's, so they keep the operator's name for the
@@ -100,6 +99,16 @@ type AdminOperations = ReturnType<typeof createAdminOperations>;
 /** What the start page is called: an operator sees a part of the fleet. */
 const homeLabel = ({ scope }: AdminSession): string =>
   scope.role === "fleet-admin" ? "PDS Fleet" : "Your PDSes";
+
+const callerOf = ({ did, scope }: AdminSession): AdminCaller => ({
+  did,
+  ...scope,
+});
+
+/** Whether a change leaves the person's browser sign-in, so that a notice says
+ * so: an operator's does, because it can cover accounts on other PDSes. */
+const keepsSignIn = ({ scope }: AdminSession): boolean =>
+  scope.role === "pds-operator";
 
 function redirectWithFlash(
   res: Response,
@@ -408,8 +417,13 @@ export function mountAdminPages(options: {
         }
       } catch (error) {
         logRejection(res, error);
-        // The page to return to is closed to this role as well.
-        if (!admits(options, session.scope))
+        // The page to return to is closed to this caller as well.
+        const mapped = mapAdminHttpError(error);
+        const isOutOfScope =
+          session.scope.role === "pds-operator" &&
+          mapped instanceof HttpError &&
+          mapped.error === "Forbidden";
+        if (isOutOfScope || !admits(options, session.scope))
           return renderError(req, res, session, error);
         if (!res.headersSent) {
           redirectWithFlash(
@@ -1150,7 +1164,7 @@ export function mountAdminPages(options: {
       );
       const content = renderAccountDetail({
         csrf: session.csrf,
-        readOnly: session.scope.role === "pds-operator",
+        keepsSignIn: keepsSignIn(session),
         account,
         confirmation: accountConfirmation(account),
         actionsAvailable: (await currentPhase()).phase === "registry-serving",
@@ -1180,21 +1194,25 @@ export function mountAdminPages(options: {
     "/admin/accounts/takedown",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const ref = stringField(body, "ref");
-      const applied = stringField(body, "applied") === "true";
-      const result = await operations.setAccountTakedown(
-        {
-          did: stringField(body, "did"),
-          applied,
-          ...(applied && ref ? { ref } : {}),
-        },
-        fleetAdmin(session.did),
-      );
-      if (!result.confirmed)
-        return "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.";
-      return applied ? "Account taken down." : "Takedown reversed.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const ref = stringField(body, "ref");
+        const applied = stringField(body, "applied") === "true";
+        const result = await operations.setAccountTakedown(
+          {
+            did: stringField(body, "did"),
+            applied,
+            ...(applied && ref ? { ref } : {}),
+          },
+          callerOf(session),
+        );
+        if (!result.confirmed)
+          return "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.";
+        return applied ? "Account taken down." : "Takedown reversed.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   /** The account a form names, which its checked box must name as well. */
@@ -1213,51 +1231,69 @@ export function mountAdminPages(options: {
     "/admin/accounts/status",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = checkedTarget(body);
-      const status = stringField(body, "status");
-      const { changed } = await operations.setAccountStatus(
-        { did, status },
-        fleetAdmin(session.did),
-      );
-      if (!changed)
-        return status === "deactivated"
-          ? 'The account was already deactivated. Nothing was changed. To end sign-ins made since, use "Revoke all sessions".'
-          : "The account was already active. Nothing was changed.";
-      return status === "deactivated"
-        ? "Account deactivated. Its sessions were ended."
-        : "Account reactivated.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = checkedTarget(body);
+        const status = stringField(body, "status");
+        const { changed } = await operations.setAccountStatus(
+          { did, status },
+          callerOf(session),
+        );
+        if (status !== "deactivated")
+          return changed
+            ? "Account reactivated."
+            : "The account was already active. Nothing was changed.";
+        if (keepsSignIn(session))
+          return changed
+            ? "Account deactivated. Its sessions were ended, but not the browser sign-in at Entryway itself."
+            : 'The account was already deactivated. Nothing was changed. To end sessions of the account made since, use "Revoke all sessions".';
+        return changed
+          ? "Account deactivated. Its sessions were ended."
+          : 'The account was already deactivated. Nothing was changed. To end sign-ins made since, use "Revoke all sessions".';
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/sessions",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = checkedTarget(body);
-      await operations.revokeAccountSessions({ did }, fleetAdmin(session.did));
-      return "Sessions ended. The main password and app passwords still work.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = checkedTarget(body);
+        await operations.revokeAccountSessions({ did }, callerOf(session));
+        return keepsSignIn(session)
+          ? "The sessions of the account ended, but not the browser sign-in at Entryway itself. The main password and app passwords still work."
+          : "Sessions ended. The main password and app passwords still work.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/email",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = stringField(body, "did");
-      await operations.confirmAccountTarget(
-        did,
-        stringField(body, "confirm"),
-        session.scope,
-      );
-      await operations.updateAccountEmail(
-        { did, email: stringField(body, "email") },
-        fleetAdmin(session.did),
-      );
-      return "Email changed. The address is unconfirmed, and the password, app passwords and sessions were removed.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = stringField(body, "did");
+        await operations.confirmAccountTarget(
+          did,
+          stringField(body, "confirm"),
+          session.scope,
+        );
+        await operations.updateAccountEmail(
+          { did, email: stringField(body, "email") },
+          callerOf(session),
+        );
+        return "Email changed. The address is unconfirmed, and the password, app passwords and sessions were removed.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   // 16,000 characters of content can take nine bytes each when form-encoded.
@@ -1269,114 +1305,131 @@ export function mountAdminPages(options: {
     "/admin/accounts/mail",
     adminPageRateLimit,
     mailFormParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = checkedTarget(body);
-      const subject = stringField(body, "subject");
-      const { sent } = await operations.sendAccountEmail(
-        {
-          did,
-          // A browser posts each line break as two characters but counts one
-          // towards the field's limit.
-          content: stringField(body, "content").replaceAll("\r\n", "\n"),
-          ...(subject ? { subject } : {}),
-        },
-        fleetAdmin(session.did),
-      );
-      return sent
-        ? "Mail sent."
-        : "Delivery was not confirmed. Check the mail service before sending it again.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = checkedTarget(body);
+        const subject = stringField(body, "subject");
+        const { sent } = await operations.sendAccountEmail(
+          {
+            did,
+            // A browser posts each line break as two characters but counts one
+            // towards the field's limit.
+            content: stringField(body, "content").replaceAll("\r\n", "\n"),
+            ...(subject ? { subject } : {}),
+          },
+          callerOf(session),
+        );
+        return sent
+          ? "Mail sent."
+          : "Delivery was not confirmed. Check the mail service before sending it again.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/delete",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = stringField(body, "did");
-      await operations.confirmAccountTarget(
-        did,
-        stringField(body, "confirm"),
-        session.scope,
-      );
-      await operations.deleteAccount({ did }, fleetAdmin(session.did));
-      return "Account deleted.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = stringField(body, "did");
+        await operations.confirmAccountTarget(
+          did,
+          stringField(body, "confirm"),
+          session.scope,
+        );
+        await operations.deleteAccount({ did }, callerOf(session));
+        return "Account deleted.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/move",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = stringField(body, "did");
-      await operations.confirmAccountTarget(
-        did,
-        stringField(body, "confirm"),
-        session.scope,
-      );
-      const { targetHostId } = await operations.moveAccount(
-        {
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = stringField(body, "did");
+        await operations.confirmAccountTarget(
           did,
-          targetHostId: stringField(body, "targetHostId"),
-          transferId: stringField(body, "transferId"),
-        },
-        fleetAdmin(session.did),
-        session.scope,
-      );
-      return `Account moved to ${targetHostId}.`;
-    }),
+          stringField(body, "confirm"),
+          session.scope,
+        );
+        const { targetHostId } = await operations.moveAccount(
+          {
+            did,
+            targetHostId: stringField(body, "targetHostId"),
+            transferId: stringField(body, "transferId"),
+          },
+          callerOf(session),
+        );
+        return `Account moved to ${targetHostId}.`;
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/move/cancel",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = checkedTarget(body);
-      const { status } = await operations.cancelAccountMove(
-        { did, transferId: stringField(body, "transferId") },
-        fleetAdmin(session.did),
-        session.scope,
-      );
-      return status === "abandoned"
-        ? "Move cancelled."
-        : "The move was not cancelled. It has started or ended, or Entryway is working on it now, or the outcome of a request to the destination is unknown. This page shows the phase, and the form to authorize the recovery of such a request.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const did = checkedTarget(body);
+        const { status } = await operations.cancelAccountMove(
+          { did, transferId: stringField(body, "transferId") },
+          callerOf(session),
+        );
+        return status === "abandoned"
+          ? "Move cancelled."
+          : "The move was not cancelled. It has started or ended, or Entryway is working on it now, or the outcome of a request to the destination is unknown. This page shows the phase, and the form to authorize the recovery of such a request.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   app.post(
     "/admin/accounts/recovery",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const text = (name: string) => stringField(body, name);
-      const previousId = text("previousAuthorizationId");
-      await operations.authorizeAccountRecovery(
-        {
-          did: text("did"),
-          resource: text("resource"),
-          operationId: text("operationId"),
-          externalAttemptId: text("externalAttemptId"),
-          executionAttemptId: text("executionAttemptId"),
-          target: text("target"),
-          dispatcherIsolationReference: text("dispatcherIsolationReference"),
-          upstreamDrainReference: text("upstreamDrainReference"),
-          action: text("action"),
-          ...(previousId
-            ? {
-                previousAuthorization: {
-                  id: previousId,
-                  version: intField(body, "previousAuthorizationVersion"),
-                },
-              }
-            : {}),
-        },
-        fleetAdmin(session.did),
-        session.scope,
-      );
-      return "Recovery authorized. Retry the saved operation.";
-    }),
+    requireAdminPost(
+      accountPage,
+      async (_req, _res, session, body) => {
+        const text = (name: string) => stringField(body, name);
+        const previousId = text("previousAuthorizationId");
+        await operations.authorizeAccountRecovery(
+          {
+            did: text("did"),
+            resource: text("resource"),
+            operationId: text("operationId"),
+            externalAttemptId: text("externalAttemptId"),
+            executionAttemptId: text("executionAttemptId"),
+            target: text("target"),
+            dispatcherIsolationReference: text("dispatcherIsolationReference"),
+            upstreamDrainReference: text("upstreamDrainReference"),
+            action: text("action"),
+            ...(previousId
+              ? {
+                  previousAuthorization: {
+                    id: previousId,
+                    version: intField(body, "previousAuthorizationVersion"),
+                  },
+                }
+              : {}),
+          },
+          callerOf(session),
+        );
+        return "Recovery authorized. Retry the saved operation.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   // --- Invite codes ---
@@ -1389,7 +1442,10 @@ export function mountAdminPages(options: {
       const available = operations.invitesAvailable;
       const { hostId, cursor } = req.query;
       const listed = available
-        ? await operations.listInviteCodes({ hostId, cursor })
+        ? await operations.listInviteCodes(
+            { hostId, cursor },
+            callerOf(session),
+          )
         : { codes: [] };
       const filter = typeof hostId === "string" ? hostId : "";
       const hostIds = await operations.listHostIds(session.scope);
@@ -1399,12 +1455,13 @@ export function mountAdminPages(options: {
       });
       const content = renderInvitesPage({
         csrf: session.csrf,
+        role: session.scope.role,
         available,
         required: options.inviteCodeRequired,
         filter,
         hostIds:
           !filter || hostIds.includes(filter) ? hostIds : [...hostIds, filter],
-        bindableHostIds: await operations.listInviteHostIds(),
+        bindableHostIds: await operations.listInviteHostIds(session.scope),
         codes: listed.codes,
         nextHref: listed.cursor ? `/admin/invites?${next.toString()}` : null,
       }).body;
@@ -1414,7 +1471,7 @@ export function mountAdminPages(options: {
         section: "invites",
         content,
       });
-    }),
+    }, OPEN_TO_OPERATORS),
   );
 
   app.post(
@@ -1433,11 +1490,12 @@ export function mountAdminPages(options: {
             ...(hostId ? { hostId } : {}),
             ...(account ? { forAccounts: [account] } : {}),
           },
-          fleetAdmin(session.did),
+          callerOf(session),
         );
         const count = codes.reduce((sum, item) => sum + item.codes.length, 0);
         return count === 1 ? "1 code created." : `${count} codes created.`;
       },
+      OPEN_TO_OPERATORS,
     ),
   );
 
@@ -1450,10 +1508,16 @@ export function mountAdminPages(options: {
       async (_req, _res, session, body) => {
         await operations.disableInviteCodes(
           { codes: [stringField(body, "code")] },
-          fleetAdmin(session.did),
+          callerOf(session),
         );
-        return "The code can no longer start a sign-up. A sign-up that already started with it can still finish.";
+        // A code of another PDS is passed over, and the answer must not tell.
+        const subject =
+          session.scope.role === "pds-operator"
+            ? "A code for one of your PDSes"
+            : "The code";
+        return `${subject} can no longer start a sign-up. A sign-up that already started with it can still finish.`;
       },
+      OPEN_TO_OPERATORS,
     ),
   );
 

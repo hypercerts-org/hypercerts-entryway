@@ -9,18 +9,26 @@ export function createEmailAuthorityChange({
   authority,
   proofs,
 }) {
-  const { account, assertEmailAvailable } = proofs;
-  /** `actor` is set only when an administrator makes the change. */
+  const { account, assertEmailAvailable, authorizeAccount } = proofs;
+  /** `actor` is set only when an administrator makes the change, and the two
+   * after it only when that is a PDS operator. */
   const swapEmail = (
     did,
     email,
-    { recovery = false, verified = true, actor } = {},
+    {
+      recovery = false,
+      verified = true,
+      actor,
+      authorizeHosts,
+      hostScoped = false,
+    } = {},
   ) =>
     ownership.accountStep(
       did,
       { kind: "email", request: { email, recovery, verified } },
       () =>
         db.transact(async () => {
+          await authorizeAccount({ authorizeHosts }, did);
           const old = await account(did);
           email = await assertEmailAvailable(email, did, {
             allowOwnBackup: recovery,
@@ -30,7 +38,8 @@ export function createEmailAuthorityChange({
           // Revoke DID-scoped credentials before legacy cleanup. Ordinary verified
           // email changes intentionally preserve sessions for the old shared user.
           await authority.revokeLocal(did, {
-            preserveBrowserSessions: verified && !recovery,
+            preserveBrowserSessions: (verified && !recovery) || hostScoped,
+            endUnfinishedSignIns: hostScoped,
           });
           if (recovery) await legacy.removePassword(did);
           await legacy.revokeAccount(did, { credentials: true });
@@ -41,6 +50,7 @@ export function createEmailAuthorityChange({
             verified,
             previousEmail: old.email,
             actor,
+            hostScoped,
           });
           return { did, email, reauthenticationRequired: true };
         }),

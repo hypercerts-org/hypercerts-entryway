@@ -29,6 +29,7 @@ export function createAccountSettingsSecurity({
     activeChallengeId,
     assertEmailAvailable,
     requireAdmin,
+    authorizeAccount,
     issue,
     commitProof,
     revokeAccount,
@@ -329,14 +330,20 @@ export function createAccountSettingsSecurity({
         recovery: true,
         verified: false,
         actor: who,
+        authorizeHosts: actor.authorizeHosts,
+        hostScoped: actor.hostScoped,
       });
     },
     async adminUpdatePassword(actor, { did, password }) {
       const who = requireAdmin(actor);
       await db.transact(async () => {
+        await authorizeAccount(actor, did);
         await account(did);
         await legacy.setPassword(did, password);
-        await revokeAccount(did, { credentials: true });
+        await revokeAccount(did, {
+          credentials: true,
+          preserveBrowserSessions: actor.hostScoped,
+        });
         await db.set(
           "security:events",
           randomUUID(),
@@ -354,14 +361,18 @@ export function createAccountSettingsSecurity({
       const who = requireAdmin(actor);
       if (!["active", "deactivated"].includes(status))
         throw fail(400, "InvalidStatus", "Invalid status");
+      // Also before admission, which waits for and tells of other operations.
+      await authorizeAccount(actor, did);
       const current = await accounts.get(did);
       if (!current || ["deleted", "departed"].includes(current.status))
         throw fail(404, "AccountNotFound", "Account not found");
       const deactivating = status === "deactivated";
+      const revocation = { preserveBrowserSessions: actor.hostScoped };
       const unchanged = new Error("The account already has this status");
       let admitted = false;
       const confirm = async (recordPending) => {
         await db.transact(async () => {
+          await authorizeAccount(actor, did);
           const { operationId, resumed } = ownership.currentClaim;
           const row = await accounts.storage.getByDid(did);
           if (!["active", "deactivated"].includes(row?.status))
@@ -374,7 +385,7 @@ export function createAccountSettingsSecurity({
           if (!deactivating) await assertMayReactivate(row);
           if (!resumed) await recordPending();
           // The worker can finish the operation, and it ends no session.
-          if (deactivating) await revokeAccount(did);
+          if (deactivating) await revokeAccount(did, revocation);
           // One record for each operation, also when the account's user began it
           // or an administrator repeats it.
           const key = `status:${operationId}`;
@@ -401,8 +412,11 @@ export function createAccountSettingsSecurity({
         // The change is saved, and the worker finishes it. The failure's own
         // text would read as a refusal, or as the administrator's own mistake,
         // such as a refused password.
+        const madeMeanwhile = actor.hostScoped
+          ? "session of the account"
+          : "sign-in";
         const lastStep = deactivating
-          ? ' After that, use "Revoke all sessions" to end any sign-in made meanwhile.'
+          ? ` After that, use "Revoke all sessions" to end any ${madeMeanwhile} made meanwhile.`
           : "";
         if (await ownership.pendingExternal(did))
           throw fail(
@@ -418,15 +432,19 @@ export function createAccountSettingsSecurity({
         );
       }
       // Ends the sign-ins made while the PDS was being told.
-      if (deactivating) await revokeAccount(did);
+      if (deactivating) await revokeAccount(did, revocation);
       return { changed: true };
     },
-    /** Ends every session and grant; the passwords stay. */
+    /** Ends every session and grant; the passwords stay. A PDS operator's
+     * request also leaves the person's browser sign-in. */
     async adminRevokeSessions(actor, { did }) {
       const who = requireAdmin(actor);
       await db.transact(async () => {
+        await authorizeAccount(actor, did);
         await account(did);
-        await revokeAccount(did);
+        await revokeAccount(did, {
+          preserveBrowserSessions: actor.hostScoped,
+        });
         await db.set(
           "security:events",
           randomUUID(),
@@ -441,8 +459,17 @@ export function createAccountSettingsSecurity({
   operations.confirmEmail = serialized(operations.confirmEmail);
   operations.setPassword = serialized(operations.setPassword);
   operations.removePassword = serialized(operations.removePassword);
-  operations.adminUpdateEmail = serialized(operations.adminUpdateEmail);
-  operations.adminUpdatePassword = serialized(operations.adminUpdatePassword);
-  operations.adminRevokeSessions = serialized(operations.adminRevokeSessions);
+  for (const name of [
+    "adminUpdateEmail",
+    "adminUpdatePassword",
+    "adminRevokeSessions",
+  ]) {
+    const admitted = serialized(operations[name]);
+    operations[name] = async (actor, input) => {
+      // Also before admission, which waits for and tells of other operations.
+      await authorizeAccount(actor, input.did);
+      return admitted(actor, input);
+    };
+  }
   return operations;
 }

@@ -122,6 +122,15 @@ export function createSecurityPrimitives({
       throw fail(403, "Forbidden", "Administrator authentication required");
     return actor.admin;
   };
+  /** Refuses a PDS operator, whose `actor` carries `authorizeHosts`, when the
+   * account is not on one of the operator's hosts at this moment. Both are read
+   * on the caller's transaction. */
+  const authorizeAccount = async ({ authorizeHosts }, did) => {
+    if (!authorizeHosts) return;
+    await db.transact(async () =>
+      authorizeHosts([(await accounts.get(did))?.pdsId]),
+    );
+  };
   const rate = async (
     email,
     bucket = "request",
@@ -372,9 +381,19 @@ export function createSecurityPrimitives({
       },
     );
   };
-  const revokeAccount = async (did, { credentials = false } = {}) => {
+  /** `preserveBrowserSessions` keeps the browser sign-in of the person, which
+   * can cover accounts on other hosts. All that belongs to the DID ends, and so
+   * do the person's unfinished sign-ins: with a live browser session, each of
+   * them could still choose this account without a new code. */
+  const revokeAccount = async (
+    did,
+    { credentials = false, preserveBrowserSessions = false } = {},
+  ) => {
     await db.transact(async () => {
-      await authority.revokeLocal(did);
+      await authority.revokeLocal(did, {
+        preserveBrowserSessions,
+        endUnfinishedSignIns: preserveBrowserSessions,
+      });
       await legacy.revokeAccount(did, { credentials });
     });
   };
@@ -426,6 +445,7 @@ export function createSecurityPrimitives({
     resendReconfirm,
     completeReconfirm,
     requireAdmin,
+    authorizeAccount,
     rate,
     issue,
     activeChallengeId,

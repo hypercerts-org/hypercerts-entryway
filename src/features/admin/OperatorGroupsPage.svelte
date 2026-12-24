@@ -25,7 +25,8 @@
   <h2 id="operator-groups-heading">Operator groups ({groups.length})</h2>
   <p class="muted">
     A group names the people who operate a set of PDSes. Members can sign in
-    here and read the status and the accounts of those PDSes, and nothing else.
+    here and see the status of those PDSes, manage the accounts on them, also
+    delete accounts, and issue invite codes for them.
   </p>
   {#if groups.length === 0}
     <p class="muted" data-testid="operator-groups-empty">No groups.</p>

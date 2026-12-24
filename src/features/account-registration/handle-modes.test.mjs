@@ -167,7 +167,7 @@ test("an invite already reserved for the email is carried into the creation, on 
     assert.deepEqual(await createdWith(invite), [undefined, "pds-a"]);
 });
 
-test("the form offers a code left by a failed sign-up and lets the user replace it", async () => {
+test("the form offers a code left by a failed sign-up, and lets the user replace only one for a single PDS", async () => {
   const field = async ({ pending = null, invite }) => {
     const { accounts } = accountsFixture({ pending });
     const store = flowStore({ code: "invite-1" }, invite);
@@ -181,7 +181,12 @@ test("the form offers a code left by a failed sign-up and lets the user replace 
     const [input] = /<input[^>]*id="inviteCode"[^>]*>/.exec(page.body);
     return [/value="([^"]*)"/.exec(input)?.[1] ?? "", /readonly/.test(input)];
   };
-  assert.deepEqual(await field({ invite: {} }), ["invite-1", false]);
+  for (const invite of [{}, { hostId: null }])
+    assert.deepEqual(await field({ invite }), ["invite-1", true]);
+  assert.deepEqual(await field({ invite: { hostId: "pds-b" } }), [
+    "invite-1",
+    false,
+  ]);
   assert.deepEqual(await field({ invite: { disabled: true } }), ["", false]);
   assert.deepEqual(await field({}), ["", false]);
   // A saved setup is tied to its code.

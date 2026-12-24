@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
+import { createAccountStorage } from "../../../dist/src/database/drizzle/account-storage.js";
 import { createAdminStore } from "../../../dist/src/database/drizzle/admin-store.js";
 import { openDatabase } from "../../../dist/src/database/connection.js";
 import { ADMIN_SESSION_COOKIE } from "../../../dist/src/features/admin/auth.js";
@@ -77,6 +78,27 @@ export async function openAdminConsole(browser, config, { did }) {
     },
   ]);
   return await context.newPage();
+}
+
+/** Gives `account` the mailbox and the sign-in identity of `other`, as an import
+ * leaves two accounts of one person. No request of a user can. */
+export async function shareMailbox(account, other) {
+  const db = await openDatabase({ backend: "sqlite", path: databasePath });
+  try {
+    const storage = createAccountStorage(db, async () => true);
+    const { userId, email } = await storage.getVerifiedBinding(other.did);
+    const { did } = account;
+    await db.transact(async () => {
+      const row = await storage.getByDid(did);
+      await storage.releaseEmail(row.email, did, "primary");
+      await storage.unbindAccount(did);
+      await storage.saveAccount({ ...row, email });
+      await storage.reserveEmail(email, did, "primary", userId);
+      await storage.bindVerifiedIdentity({ did, email, userId });
+    });
+  } finally {
+    await db.close();
+  }
 }
 
 /** Whether this browser holds a console session cookie. */

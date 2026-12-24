@@ -1,5 +1,6 @@
-import type { AdminActor } from "../../accounts/admin-audit.js";
+import type { AdminAuthority } from "../../accounts/admin-audit.js";
 import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
+import type { AdminScope } from "../../database/admin-store.port.js";
 import type { OperatorRecovery } from "../../database/operation-ownership.port.js";
 import type {
   PdsImportState,
@@ -28,6 +29,13 @@ export type {
   OperatorGroupDetail,
   OperatorGroupSummary,
 } from "../../database/operator-groups.port.js";
+
+/** Who asks for a change, and for which hosts. The hosts were read when the
+ * request was authenticated, so the change itself reads them again. */
+export type AdminCaller = {
+  /** Null for the shared administrator password, which names no person. */
+  did: string | null;
+} & AdminScope;
 
 export interface AdminAccountCredentialCounts {
   devices: number;
@@ -109,54 +117,62 @@ export interface AdminAccountTakedown {
   error?: string;
 }
 
-/** What an administrator can do to an account. Each records who acted. */
+/** What an administrator can do to an account. Each records who acted, and
+ * asks the authority again in the transaction that makes the change. */
 export interface AdminAccountActions {
   setTakedown(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     input: { applied: boolean; ref?: string | undefined },
   ): Promise<AdminAccountTakedown>;
-  updateEmail(actor: AdminActor, did: string, email: string): Promise<unknown>;
+  updateEmail(
+    authority: AdminAuthority,
+    did: string,
+    email: string,
+  ): Promise<unknown>;
   updatePassword(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     password: string,
   ): Promise<unknown>;
   /** `sent` is false when delivery was not confirmed, usually for good. */
   sendEmail(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     message: { subject?: string; content: string },
   ): Promise<{ sent: boolean }>;
   /** `changed` is false when the account already had the status. */
   setStatus(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     status: "active" | "deactivated",
   ): Promise<{ changed: boolean }>;
-  revokeSessions(actor: AdminActor, did: string): Promise<unknown>;
-  deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
+  revokeSessions(authority: AdminAuthority, did: string): Promise<unknown>;
+  deleteAccount(authority: AdminAuthority, did: string): Promise<unknown>;
   /** Answers once the move is complete. A repeat of `transferId` names the same
    * move. */
   moveAccount(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     move: { targetHostId: string; transferId: string },
   ): Promise<AdminAccountMove>;
   /** `kept` when the move cannot be given up; then nothing changed. */
   cancelMove(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     transferId: string,
   ): Promise<"abandoned" | "kept">;
   moveStatus(did: string): Promise<AdminAccountMove | null>;
   /** The ids of the hosts that can take an account now. */
   moveDestinations(): Promise<string[]>;
+  /** `targetHostId` is the host that the attempt was sent to, for a PDS
+   * operator only. */
   approveRecovery(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     resource: string,
     recovery: OperatorRecovery,
+    targetHostId?: string,
   ): Promise<void>;
 }
 
@@ -175,14 +191,15 @@ export interface AdminInviteCode {
   uses: { usedBy: string; usedAt: string }[];
   /** The one host the code admits onto. Null admits onto any host. */
   hostId: string | null;
-  /** Null for the shared administrator password, and for an older code. */
+  /** Null for the shared administrator password, and for an older code. A PDS
+   * operator is told only of codes of their own. */
   createdByDid: string | null;
 }
 
 /** Checks the bounds of its input and refuses with `InvalidRequest`. */
 export interface AdminInvites {
   create(
-    actor: AdminActor,
+    authority: AdminAuthority,
     input: {
       codeCount?: unknown;
       useCount: unknown;
@@ -191,12 +208,14 @@ export interface AdminInvites {
     },
   ): Promise<{ codes: { account: string; codes: string[] }[] }>;
   list(query: {
-    hostId?: string;
+    /** Only the codes bound to these hosts. */
+    hostIds?: readonly string[];
     limit?: number;
     cursor?: string;
   }): Promise<{ codes: AdminInviteCode[]; cursor?: string }>;
+  /** For a PDS operator, passes over the codes of other hosts. */
   disable(
-    actor: AdminActor,
+    authority: AdminAuthority,
     input: { codes: string[]; accounts: string[] },
   ): Promise<unknown>;
 }
