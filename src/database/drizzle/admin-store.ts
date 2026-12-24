@@ -15,7 +15,6 @@ import { holdsAccount, mustSignInHere } from "./admin-sign-in.js";
 
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60_000;
 const DEFAULT_OAUTH_STATE_TTL_MS = 15 * 60_000;
-const DEFAULT_OAUTH_SESSION_TTL_MS = 24 * 60 * 60_000;
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -75,10 +74,8 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
     await db.insert("admins", row);
   };
 
-  function makeOAuthStore<T>(
-    kind: "state" | "session",
-    ttlMs: number,
-  ): AdminOAuthKvStore<T> {
+  function makeOAuthStateStore<T>(ttlMs: number): AdminOAuthKvStore<T> {
+    const kind = "state";
     return {
       async get(key: string): Promise<T | undefined> {
         return db.transact(async () => {
@@ -101,10 +98,8 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
         const serialized = JSON.stringify(value);
         await db.transact(async () => {
           const now = await db.databaseTime();
-          await db.remove(
-            "admin_oauth_store",
-            and(eq(oauthTable.kind, kind), lte(oauthTable.expires_at, now))!,
-          );
+          // Of every kind: an earlier release stored tokens as `session`.
+          await db.remove("admin_oauth_store", lte(oauthTable.expires_at, now));
           await db.remove(
             "admin_oauth_store",
             and(eq(oauthTable.kind, kind), eq(oauthTable.key, key))!,
@@ -226,13 +221,14 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000)
         throw new Error("InvalidAdminSessionTtl");
       return db.transact(async () => {
-        const scope = await readAdminScope(db, normalized);
-        if (!scope) throw new Error("AdminNotAuthorized");
+        // Before the role is read: a refused server must not learn who has one.
         if (
           !input.byEntryway &&
           (await mustSignInHere(db, normalized, input.pdsUrl))
         )
           throw new Error("AdminSignInElsewhere");
+        const scope = await readAdminScope(db, normalized);
+        if (!scope) throw new Error("AdminNotAuthorized");
         const now = await db.databaseTime();
         await db.remove("admin_sessions", lte(sessionsTable.expires_at, now));
         const row = {
@@ -286,11 +282,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
     },
 
     oauthStateStore<T = unknown>(ttlMs = DEFAULT_OAUTH_STATE_TTL_MS) {
-      return makeOAuthStore<T>("state", ttlMs);
-    },
-
-    oauthSessionStore<T = unknown>(ttlMs = DEFAULT_OAUTH_SESSION_TTL_MS) {
-      return makeOAuthStore<T>("session", ttlMs);
+      return makeOAuthStateStore<T>(ttlMs);
     },
   };
 }

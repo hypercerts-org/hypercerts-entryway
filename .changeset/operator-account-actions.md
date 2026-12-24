@@ -12,7 +12,7 @@ As at any PDS, someone who can set an account's email or password can sign in as
 
 - An operator's change ends the sessions, grants and remembered devices of that account. It does not end the person's browser sign-in at Entryway, which can cover accounts on PDSes the operator does not hold. The same change by a fleet administrator still ends it.
 - An operator can reverse a takedown that a fleet administrator applied. While an unfinished move takes an account to a PDS the operator does not hold, the operator can neither take it down nor reverse a takedown.
-- The operator's PDSes and the account's PDS are read again when the change is made. A PDS that was just revoked, or an account that just moved, stops it with `403`.
+- The operator's PDSes and the account's PDS are read again when the change is made. A PDS that was just revoked, an account that just moved, or an operator who was just made a fleet administrator stops it with `403`.
 - An account on another PDS and one that does not exist get the same `403`.
 
 **Deactivating an account through an app no longer signs the user out of Entryway in the browser.** `com.atproto.server.deactivateAccount` ended the browser sign-in for every account with the same email address, although an app acts for one account only. It still ends all sessions, app access and remembered devices of the deactivated account, so opening that account at Entryway needs a new sign-in. To end the browser sign-in as well, use **Sign out all browsers** in account settings.

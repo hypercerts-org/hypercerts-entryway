@@ -60,9 +60,8 @@ export const hasConsoleAccess = (): HttpError =>
  * change that is not known counts as protected, because not every caller is
  * type-checked.
  *
- * Every host-scoped caller asks this in its `AuthorizeChange`, also one who got
- * a higher role during the request, and after the check of the host, so that
- * nothing is said about an account elsewhere. */
+ * Every host-scoped caller asks this in its `AuthorizeChange`, after the check
+ * of the host, so that nothing is said about an account elsewhere. */
 export async function refuseConsoleAccount(
   change: AdminAuditType,
   did: string,
@@ -84,10 +83,11 @@ const OUT_OF_SCOPE = {
 export const outOfScope = (subject: keyof typeof OUT_OF_SCOPE): HttpError =>
   new HttpError(403, "Forbidden", OUT_OF_SCOPE[subject]);
 
-/** Throws unless the caller may make the change to the account now. `hostId` is
- * the host of the account, or undefined when there is no such account. It joins
- * the caller's transaction: call it in the one that makes the change, with the
- * host read there, before anything is written or said about the account. */
+/** Throws unless the caller may make the change to the account now, and also for
+ * one who got a higher role during the request. `hostId` is the host of the
+ * account, or undefined when there is no such account. It joins the caller's
+ * transaction: call it in the one that makes the change, with the host read
+ * there, before anything is written or said about the account. */
 export type AuthorizeChange = (
   change: AdminAuditType,
   did: string,

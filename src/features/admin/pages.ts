@@ -1590,6 +1590,7 @@ export function mountAdminPages(options: {
         csrf: session.csrf,
         role: session.scope.role,
         available,
+        isActivated: (await currentPhase()).phase === "registry-serving",
         required: options.inviteCodeRequired,
         filter,
         hostIds:

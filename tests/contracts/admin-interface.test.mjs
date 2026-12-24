@@ -203,7 +203,6 @@ async function createAdminHarness(
 
   const pendingOAuth = new Map();
   const signedOut = [];
-  const discarded = [];
   // By DID: the server that answers a sign-in, when it is not `OUTSIDE`. Its
   // `page` is the origin that the browser is sent to.
   const servers = new Map();
@@ -247,9 +246,6 @@ async function createAdminHarness(
           ...servers.get(saved.did),
           signOut: async () => {
             signedOut.push(saved.did);
-          },
-          discard: async () => {
-            discarded.push(saved.did);
           },
         },
         state: saved.state,
@@ -382,7 +378,6 @@ async function createAdminHarness(
     db,
     adminStore,
     signedOut,
-    discarded,
     servers,
     loginAs,
     phase,
@@ -748,17 +743,37 @@ test("a failed administrator sign-in says what to check and is logged without th
 });
 
 test("a sign-in by another server than Entryway ends without a session, a cookie or the DID in the log", async (t) => {
-  const { origin, db, servers, signedOut, discarded, loginAs } =
+  const { origin, db, adminStore, servers, signedOut, loginAs } =
     await createAdminHarness(t);
-  await db.insert("accounts", {
-    did: SEED_DID,
-    email: "alice@example.test",
-    handle: "alice.example.test",
-    pds_id: "pds-a",
-    status: "active",
-    data: "{}",
-    sequence: nextUsageSequence++,
+  await db.insert("pds_hosts", {
+    id: "pds-a",
+    revision: 1,
+    configured_order: 0,
+    association: "associated",
+    lifecycle: "enabled",
+    lifecycle_version: 1,
+    active_revision: 1,
+    staged_revision: 1,
   });
+  const groups = createOperatorGroupStore(db);
+  const { id } = await groups.create({ name: "ops", description: null }, null);
+  await groups.grantHost(id, "pds-a", null);
+  await groups.addMember(id, OUTSIDER_DID, null);
+  const people = [
+    { did: SEED_DID, name: "alice", role: "fleet-admin" },
+    { did: OUTSIDER_DID, name: "mallory", role: "pds-operator" },
+    { did: SECOND_DID, name: "bob", role: undefined },
+  ];
+  for (const { did, name } of people)
+    await db.insert("accounts", {
+      did,
+      email: `${name}@example.test`,
+      handle: `${name}.example.test`,
+      pds_id: "pds-a",
+      status: "active",
+      data: "{}",
+      sequence: nextUsageSequence++,
+    });
   const logged = [];
   t.mock.method(console, "error", (line) => logged.push(line));
   const rogue = { issuer: "https://rogue.example", pdsUrl: "https://a.test/" };
@@ -788,17 +803,25 @@ test("a sign-in by another server than Entryway ends without a session, a cookie
   assert.ok((await start.text()).includes(SIGN_IN_ELSEWHERE));
   assert.deepEqual(signedOut, []);
 
-  // A page at Entryway's address does not make Entryway the issuer.
-  servers.set(SEED_DID, { ...rogue, page: "https://entryway.example" });
-  const { callbackResponse, jar } = await loginAs("alice.example.test");
-  assert.equal(callbackResponse.status, 403);
-  assert.ok((await callbackResponse.text()).includes(SIGN_IN_ELSEWHERE));
-  assert.equal(jar.entryway_admin_session, undefined);
+  // A page at Entryway's address does not make Entryway the issuer. The answer
+  // does not tell who has a role.
+  const pages = [];
+  for (const { did, name, role } of people) {
+    assert.equal((await adminStore.scopeOf(did))?.role, role);
+    servers.set(did, { ...rogue, page: "https://entryway.example" });
+    const { callbackResponse, jar } = await loginAs(`${name}.example.test`);
+    assert.equal(callbackResponse.status, 403);
+    assert.equal(jar.entryway_admin_session, undefined);
+    const html = await callbackResponse.text();
+    pages.push(html.replaceAll(extractHiddenInput(html, "csrf"), "csrf"));
+  }
+  assert.ok(pages[0].includes(SIGN_IN_ELSEWHERE));
+  assert.deepEqual(pages, Array(people.length).fill(pages[0]));
   assert.deepEqual(await db.read("admin_sessions"), []);
-  assert.deepEqual([signedOut, discarded], [[], [SEED_DID]]);
+  assert.deepEqual(signedOut, []);
   assert.deepEqual(
     logged.map((line) => JSON.parse(line)),
-    [refusal, refusal],
+    [refusal, refusal, refusal, refusal],
   );
 
   servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
@@ -2306,7 +2329,6 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
           issuer: saved.issuer,
           pdsUrl: saved.pdsUrl,
           signOut: async () => {},
-          discard: async () => {},
         },
         state: saved.state,
       };
@@ -2619,11 +2641,15 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     });
     return {
       offered: shown.text.includes('action="/admin/invites/create"'),
+      asksForRestart: shown.text.includes(
+        "Restart Entryway to manage invite codes",
+      ),
       status: created.status,
     };
   };
   assert.deepEqual(await invitesOf(bootstrapServer, bootstrapSession), {
     offered: false,
+    asksForRestart: false,
     status: 503,
   });
   assert.deepEqual(await db.list("entryway:invites"), []);
@@ -3411,6 +3437,11 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     offered: false,
     asksForRestart: true,
   });
+  assert.deepEqual(await invitesOf(bootstrapServer, bootstrapSession), {
+    offered: false,
+    asksForRestart: true,
+    status: 503,
+  });
 
   // --- Registry-Serving Mode ---
   const { app: servingExpress } = await createApp({
@@ -3431,6 +3462,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const servingSession = await loginOnServer(servingServer);
   assert.deepEqual(await invitesOf(servingServer, servingSession), {
     offered: true,
+    asksForRestart: false,
     status: 200,
   });
   assert.deepEqual(await groupsOf(servingServer, servingSession, "Serving"), [
@@ -5887,7 +5919,7 @@ test("the invite procedures name their caller, refuse unfit hosts and need a ses
 test("a node that does not serve accounts has no invite codes to offer", async (t) => {
   const h = await createPolicyHarness(t);
   const page = await h.page(inviteUrl);
-  assert.match(page, /Invite codes are available after the authority/);
+  assert.match(page, /Invite codes are available once the authority/);
   assert.doesNotMatch(page, /action="\/admin\/invites/);
   const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
   for (const [action, fields] of [
@@ -5898,7 +5930,7 @@ test("a node that does not serve accounts has no invite codes to offer", async (
       (
         await h.post(`${inviteUrl}/${action}`, { csrf, ...fields })
       ).searchParams.get("error"),
-      "Invite codes are unavailable until the authority is activated",
+      "Invite codes are unavailable until the authority is activated and Entryway is restarted",
     );
   const { config, origin } = h;
   const basic = Buffer.from(`admin:${config.adminPassword}`).toString("base64");

@@ -1223,13 +1223,14 @@ test("each change of an account elsewhere, and of an unknown one, gets one refus
 
 /** Tries a change once for each moment of the request at which `lose` can take
  * its authorization away, up to the one at which the change is made. Until then
- * each try is refused with `message` and changes nothing. */
+ * each try is refused with `message` and changes nothing. With `endsSession` the
+ * first one, before the sign-in is read, is refused as not signed in. */
 async function assertStoppedUntilMade(
   t,
   change,
   ready,
   operator,
-  { lose, restore, message },
+  { lose, restore, message, endsSession = false },
 ) {
   const { did } = ready.account;
   const calls = watchPds(t, change.reads);
@@ -1252,7 +1253,15 @@ async function assertStoppedUntilMade(
     await restore();
     assert.deepEqual(
       [answer.status, JSON.parse(answer.text)],
-      [403, { error: "Forbidden", message }],
+      endsSession && position === 1
+        ? [
+            401,
+            {
+              error: "AuthRequired",
+              message: "Administrator authentication required",
+            },
+          ]
+        : [403, { error: "Forbidden", message }],
       `before transaction ${position}`,
     );
     assert.deepEqual(calls, [], `before transaction ${position}`);
@@ -1274,6 +1283,16 @@ const losses = {
   "an account that moves to another PDS": (_operator, did) => ({
     lose: () => place(did, "pds9"),
     restore: () => place(did, HERE),
+  }),
+  "a promotion of the operator to fleet administrator": (operator) => ({
+    lose: () => store.addAdmin(operator.did, null),
+    restore: async () => {
+      await store.removeAdmin(operator.did, null);
+      const { id, csrf } = await signInAs(operator.did);
+      operator.csrf = csrf;
+      operator.cookie = `${ADMIN_SESSION_COOKIE}=${id}`;
+    },
+    endsSession: true,
   }),
 };
 for (const [loss, prepareLoss] of Object.entries(losses))
@@ -1430,7 +1449,7 @@ test("an operator who becomes a fleet administrator during the request makes no 
       const [first, ...rest] = answers;
       assert.equal(first[0], 401);
       assert.ok(rest.length > 0);
-      for (const answer of rest) assert.deepEqual(answer, [403, HAS_ROLE]);
+      for (const answer of rest) assert.deepEqual(answer, [403, NOT_YOURS]);
       assert.deepEqual(calls, []);
       assert.deepEqual(await everything(), before);
     });
