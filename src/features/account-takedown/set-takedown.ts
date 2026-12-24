@@ -1,3 +1,8 @@
+import {
+  adminAuditEvent,
+  type AdminActor,
+  type AdminAuditEvent,
+} from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import type { AccountRow } from "../../accounts/types.js";
@@ -28,6 +33,8 @@ export interface AccountTakedownDeps {
   assertNoMigration(did: string): Promise<void>;
   /** Ends every session and token of the account; keeps its passwords. */
   revokeAccount(did: string): Promise<void>;
+  /** Stores the audit record on the caller's transaction. */
+  recordEvent(event: AdminAuditEvent & { ref: string | null }): Promise<void>;
   now?: () => Date;
 }
 
@@ -123,7 +130,11 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
 
   async function set(
     did: string,
-    { applied, ref }: { applied: boolean; ref?: string | undefined },
+    {
+      applied,
+      ref,
+      actor,
+    }: { applied: boolean; ref?: string | undefined; actor: AdminActor },
   ): Promise<TakedownResult> {
     await deps.db.transact(async () => {
       const row = await storage.getByDid(did);
@@ -135,12 +146,20 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
           "AccountUnavailable",
           "Only an active or deactivated account can be taken down",
         );
-      await storage.setTakedown(
-        did,
-        applied ? (row.takedownRef ?? ref ?? now().toISOString()) : null,
-        true,
+      const takedownRef = applied
+        ? (row.takedownRef ?? ref ?? now().toISOString())
+        : null;
+      await storage.setTakedown(did, takedownRef, true);
+      if (applied === taken) return;
+      await deps.recordEvent(
+        adminAuditEvent(
+          applied ? "admin-takedown" : "admin-takedown-reversed",
+          did,
+          actor,
+          { ref: takedownRef },
+        ),
       );
-      if (applied && !taken) await deps.revokeAccount(did);
+      if (applied) await deps.revokeAccount(did);
     });
     // A new state is a new intent: an earlier failure's pause no longer applies.
     retryAfter.delete(did);

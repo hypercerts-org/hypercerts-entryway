@@ -34,10 +34,14 @@ import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.j
 import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retention.js";
 import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
+import { DomainError } from "../../dist/src/accounts/errors.js";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../../dist/src/app.mjs";
-import { createMailFeature } from "../../dist/src/mail/create-mail.js";
+import {
+  createMailFeature,
+  MailDeliveryError,
+} from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
@@ -99,7 +103,7 @@ async function createAdminHarness(
   {
     seedDid = SEED_DID,
     outbound = passingRegistryObservation,
-    accountTakedown,
+    accountActions,
     accountCredentials,
     pendingExternalAttempt,
   } = {},
@@ -189,7 +193,8 @@ async function createAdminHarness(
     async authorize(input, opts) {
       const did =
         handles.get(input) ?? (input.startsWith("did:") ? input : null);
-      if (!did) throw new Error("UnknownHandle");
+      // The OAuth client's own failures are sentences that repeat the input.
+      if (!did) throw new Error(`Failed to resolve identity: ${input}`);
       const code = randomBytes(12).toString("base64url");
       pendingOAuth.set(code, { did, state: opts?.state ?? null });
       const url = new URL("https://pds.auth.example/oauth/authorize");
@@ -228,7 +233,7 @@ async function createAdminHarness(
     keyRotation: createPdsKeyRotationStore(db, keyring),
     handleDomainUsage: createHandleDomainUsage(db),
     accountDirectory: createAccountDirectory(db),
-    ...(accountTakedown ? { accountTakedown } : {}),
+    ...(accountActions ? { accountActions } : {}),
     ...(accountCredentials ? { accountCredentials } : {}),
     ...(pendingExternalAttempt ? { pendingExternalAttempt } : {}),
     oauthAdapter,
@@ -619,6 +624,51 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   );
   assert.equal(removeLast.status, 409);
   assert.equal((await removeLast.json()).error, "LastAdminCannotBeRemoved");
+});
+
+test("a failed administrator sign-in says what to check and is logged without the identifier", async (t) => {
+  const { origin } = await createAdminHarness(t);
+  const logged = [];
+  t.mock.method(console, "error", (line) => logged.push(line));
+  const loginPage = await fetch(`${origin}/admin/login`);
+  const response = await fetch(`${origin}/admin/login`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(extractCookies(loginPage)),
+    },
+    body: new URLSearchParams({
+      csrf: extractHiddenInput(await loginPage.text(), "csrf"),
+      handle: "mistyped.example.test",
+    }),
+    redirect: "manual",
+  });
+  assert.equal(response.status, 400);
+  const html = await response.text();
+  assert.match(html, /Could not find or reach the account's sign-in service\./);
+  assert.doesNotMatch(html, /Failed to resolve identity/);
+
+  const callback = await fetch(
+    `${origin}/admin/oauth/callback?code=unknown&state=unknown`,
+    { redirect: "manual" },
+  );
+  assert.equal(callback.status, 400);
+  assert.match(
+    await callback.text(),
+    /Could not verify the AT Protocol sign-in callback/,
+  );
+
+  assert.deepEqual(
+    logged.map((line) => JSON.parse(line)),
+    [
+      { status: 502, code: "OAuthAuthorizeFailed" },
+      { status: 400, code: "OAuthCallbackFailed" },
+    ].map((failure) => ({
+      event: "request.failed",
+      operationId: "",
+      ...failure,
+    })),
+  );
 });
 
 test("a verifier policy change is flagged on the fleet and host pages and resolved through the guided steps", async (t) => {
@@ -3615,8 +3665,8 @@ function takedownStub() {
     calls,
     pdsDown: false,
     db: null,
-    async set(did, { applied, ref }) {
-      calls.push({ did, applied, ref });
+    async setTakedown(actor, did, { applied, ref }) {
+      calls.push({ actor, did, applied, ref });
       const state = {
         did,
         applied,
@@ -3635,6 +3685,9 @@ function takedownStub() {
     },
   };
 }
+
+const signedInActor = { did: SEED_DID, role: "fleet-admin" };
+const passwordActor = { did: null, role: "fleet-admin" };
 
 const accountPath = (did) => `/admin/accounts/${encodeURIComponent(did)}`;
 
@@ -3826,7 +3879,7 @@ test("an account page shows its authority state, credential counts and uncertain
 
 test("an account page takes the account down and reverses it", async (t) => {
   const stub = takedownStub();
-  const h = await createPolicyHarness(t, { accountTakedown: stub });
+  const h = await createPolicyHarness(t, { accountActions: stub });
   stub.db = h.db;
   // Without a session the action sends the user to sign in.
   const anonymous = await fetch(`${h.origin}/admin/accounts/takedown`, {
@@ -3860,7 +3913,9 @@ test("an account page takes the account down and reverses it", async (t) => {
   });
   assert.equal(applied.pathname, path);
   assert.equal(applied.searchParams.get("notice"), "Account taken down.");
-  assert.deepEqual(stub.calls, [{ did, applied: true, ref: "case-9" }]);
+  assert.deepEqual(stub.calls, [
+    { actor: signedInActor, did, applied: true, ref: "case-9" },
+  ]);
   const taken = await h.page(path);
   const takenText = innerOfTestId(taken, "account-takedown");
   assert.ok(takenText.includes("Taken down"));
@@ -3950,7 +4005,7 @@ test("accounts can be read on a node that does not serve them, and not taken dow
   assert.equal(refused.pathname, path);
   assert.equal(
     refused.searchParams.get("error"),
-    "Account takedown is unavailable",
+    "Account actions are unavailable",
   );
   const unchanged = await h.xrpc(`getAccount?did=${encodeURIComponent(did)}`);
   assert.deepEqual(unchanged.takedown, detail.takedown);
@@ -3979,6 +4034,566 @@ function uncertainAttempt(overrides = {}) {
     ...overrides,
   };
 }
+
+/** A console over a serving authority, with one account on pds-a. The account
+ * actions are stand-ins that keep what they were asked. */
+async function actionHarness(t, { serving = true } = {}) {
+  const calls = [];
+  const pending = new Map();
+  const stub = { failure: null, sent: true };
+  const record =
+    (name, answer = () => ({})) =>
+    async (actor, ...input) => {
+      calls.push({ name, actor, input });
+      if (stub.failure) throw stub.failure;
+      return answer(...input);
+    };
+  const accountActions = {
+    setTakedown: record("setTakedown", (did, { applied, ref = null }) => ({
+      did,
+      applied,
+      ref,
+      confirmed: true,
+    })),
+    updateEmail: record("updateEmail"),
+    updatePassword: record("updatePassword"),
+    sendEmail: record("sendEmail", () => ({ sent: stub.sent })),
+    deleteAccount: record("deleteAccount"),
+    approveRecovery: record("approveRecovery"),
+  };
+  const h = await createPolicyHarness(t, {
+    ...(serving ? { accountActions } : {}),
+    pendingExternalAttempt: async (resource) => pending.get(resource) ?? null,
+  });
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  if (serving) await activate(h);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
+  const basic = Buffer.from(`admin:${h.config.adminPassword}`).toString(
+    "base64",
+  );
+  const call = async (name, body, headers) => {
+    const response = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.${name}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      },
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  return {
+    ...h,
+    did,
+    csrf,
+    calls,
+    pending,
+    stub,
+    call,
+    asPassword: { authorization: `Basic ${basic}` },
+    asSession: { cookie: cookieHeader(h.jar), "x-admin-csrf": csrf },
+    /** The text shown after posting a form of the account page. */
+    submitted: async (action, fields) => {
+      const location = await h.post(`/admin/accounts/${action}`, {
+        csrf,
+        did,
+        ...fields,
+      });
+      return {
+        location,
+        notice: location.searchParams.get("notice"),
+        error: location.searchParams.get("error"),
+      };
+    },
+  };
+}
+
+const awaitedAttempt = uncertainAttempt({
+  state: "dispatched",
+  recovery: null,
+});
+const recoveryRequest = (did, overrides = {}) => ({
+  did,
+  resource: did,
+  operationId: awaitedAttempt.operationId,
+  externalAttemptId: awaitedAttempt.id,
+  executionAttemptId: awaitedAttempt.executionAttemptId,
+  target: awaitedAttempt.target,
+  dispatcherIsolationReference: "case-1/isolated",
+  upstreamDrainReference: "case-1/drained",
+  action: "observe",
+  ...overrides,
+});
+const accountProcedures = (did) => [
+  ["setAccountTakedown", { did, applied: true, ref: "case-1" }],
+  ["updateAccountEmail", { did, email: "new@example.test" }],
+  ["updateAccountPassword", { did, password: "a long new password" }],
+  ["sendAccountEmail", { did, subject: "Notice", content: "Text" }],
+  ["deleteAccount", { did }],
+  ["authorizeAccountRecovery", recoveryRequest(did)],
+];
+const handOver = (did) => {
+  const { did: _did, resource, ...recovery } = recoveryRequest(did);
+  return [
+    ["setTakedown", did, { applied: true, ref: "case-1" }],
+    ["updateEmail", did, "new@example.test"],
+    ["updatePassword", did, "a long new password"],
+    ["sendEmail", did, { subject: "Notice", content: "Text" }],
+    ["deleteAccount", did],
+    ["approveRecovery", did, resource, recovery],
+  ];
+};
+
+test("each account procedure names its caller, and a browser session needs its token", async (t) => {
+  const h = await actionHarness(t);
+  h.pending.set(h.did, awaitedAttempt);
+  const { cookie } = h.asSession;
+  for (const [credentials, actor] of [
+    [h.asPassword, passwordActor],
+    [h.asSession, signedInActor],
+  ]) {
+    h.calls.length = 0;
+    for (const [name, body] of accountProcedures(h.did)) {
+      const answer = await h.call(name, body, credentials);
+      assert.equal(answer.status, 200, `${name}: ${answer.body.message}`);
+    }
+    assert.deepEqual(
+      h.calls,
+      handOver(h.did).map(([name, ...input]) => ({ name, actor, input })),
+    );
+  }
+
+  h.calls.length = 0;
+  for (const [name, body] of accountProcedures(h.did)) {
+    for (const [headers, status, error] of [
+      [{ cookie }, 403, "InvalidCsrf"],
+      [{ cookie, "x-admin-csrf": "wrong" }, 403, "InvalidCsrf"],
+      [{}, 401, "AuthRequired"],
+    ]) {
+      const refused = await h.call(name, body, headers);
+      assert.equal(refused.status, status, name);
+      assert.equal(refused.body.error, error, name);
+    }
+  }
+  assert.deepEqual(h.calls, []);
+});
+
+test("account procedures refuse malformed input", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  h.pending.set(did, awaitedAttempt);
+  for (const [name, body] of [
+    ...accountProcedures("carol"),
+    ["updateAccountEmail", { did, email: "a@" }],
+    ["updateAccountEmail", { did, email: "a@example.test\r\nBcc: b" }],
+    ["updateAccountEmail", { did, email: `${"a".repeat(320)}@b` }],
+    ["updateAccountPassword", { did }],
+    ["sendAccountEmail", { did }],
+    ["sendAccountEmail", { did, content: "Text", subject: 1 }],
+    ["authorizeAccountRecovery", recoveryRequest(did, { action: "force" })],
+    ["authorizeAccountRecovery", recoveryRequest(did, { target: "" })],
+    [
+      "authorizeAccountRecovery",
+      recoveryRequest(did, { previousAuthorization: { id: "a", version: 0 } }),
+    ],
+  ]) {
+    const refused = await h.call(name, body, h.asPassword);
+    assert.equal(refused.status, 400, `${name} ${JSON.stringify(body)}`);
+    assert.equal(refused.body.error, "InvalidRequest");
+  }
+  assert.deepEqual(h.calls, []);
+});
+
+test("changing the email or deleting needs the account's handle typed on the page", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const actions = {
+    email: {
+      fields: { email: "new@example.test" },
+      call: { name: "updateEmail", input: [did, "new@example.test"] },
+      notice: /^Email changed\. The address is unconfirmed/,
+    },
+    delete: {
+      fields: {},
+      call: { name: "deleteAccount", input: [did] },
+      notice: /^Account deleted\.$/,
+    },
+  };
+  const page = await h.page(accountPath(did));
+  for (const [action, { fields, call, notice }] of Object.entries(actions)) {
+    const section = sectionByTestId(page, `account-${action}`);
+    for (const named of [did, "carol.certified.test", "pds-a"])
+      assert.ok(section.includes(named), `${action} names ${named}`);
+    assert.match(section, /Type the handle to confirm/);
+
+    h.calls.length = 0;
+    for (const typed of [
+      {},
+      { confirm: "" },
+      { confirm: "carol" },
+      { confirm: "sibling.certified.test" },
+      { confirm: did },
+    ]) {
+      const refused = await h.submitted(action, { ...fields, ...typed });
+      assert.equal(refused.location.pathname, accountPath(did));
+      assert.equal(
+        refused.error,
+        "Type the account's handle exactly as shown to confirm.",
+      );
+    }
+    assert.deepEqual(h.calls, [], action);
+
+    const done = await h.submitted(action, {
+      ...fields,
+      confirm: "@Carol.Certified.Test",
+    });
+    assert.match(done.notice, notice);
+    assert.deepEqual(h.calls, [{ ...call, actor: signedInActor }]);
+
+    // The right handle does not replace the session's token.
+    h.calls.length = 0;
+    const forged = await h.submitted(action, {
+      ...fields,
+      confirm: "carol.certified.test",
+      csrf: "wrong",
+    });
+    assert.ok(forged.error);
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test("an account without a valid handle is confirmed by its DID", async (t) => {
+  const h = await actionHarness(t);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "handle.invalid",
+  });
+  assert.match(
+    sectionByTestId(await h.page(accountPath(did)), "account-delete"),
+    /Type the DID to confirm/,
+  );
+  const refused = await h.submitted("delete", {
+    did,
+    confirm: "handle.invalid",
+  });
+  assert.equal(
+    refused.error,
+    "Type the account's DID exactly as shown to confirm.",
+  );
+  assert.deepEqual(h.calls, []);
+  assert.equal(
+    (await h.submitted("delete", { did, confirm: did })).notice,
+    "Account deleted.",
+  );
+  assert.deepEqual(
+    h.calls.map(({ input }) => input),
+    [[did]],
+  );
+});
+
+test("the mail form needs its box checked and takes the longest content it offers", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const unchecked = await h.submitted("mail", { content: "Text" });
+  assert.equal(
+    unchecked.error,
+    "Check the box that names the account to confirm.",
+  );
+  assert.deepEqual(h.calls, []);
+
+  const longest = "語".repeat(16_000);
+  assert.equal(
+    (await h.submitted("mail", { target: did, content: longest })).notice,
+    "Mail sent.",
+  );
+  h.stub.sent = false;
+  assert.equal(
+    (
+      await h.submitted("mail", {
+        target: did,
+        subject: "Notice",
+        content: "one\r\ntwo",
+      })
+    ).notice,
+    "Delivery was not confirmed. Check the mail service before sending it again.",
+  );
+  assert.deepEqual(
+    h.calls.map(({ input }) => input),
+    [
+      [did, { content: longest }],
+      [did, { subject: "Notice", content: "one\ntwo" }],
+    ],
+  );
+});
+
+test("the account page posts exactly the pending attempt and its earlier authorization", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const references = {
+    dispatcherIsolationReference: "case-1/isolated",
+    upstreamDrainReference: "case-1/drained",
+  };
+  const resource = `arrival:${did}`;
+  const names = [
+    "resource",
+    "operationId",
+    "externalAttemptId",
+    "executionAttemptId",
+    "target",
+    "previousAuthorizationId",
+    "previousAuthorizationVersion",
+  ];
+  const { did: _did, resource: _resource, ...observed } = recoveryRequest(did);
+  for (const [attempt, action, expected] of [
+    [awaitedAttempt, "observe", observed],
+    [
+      uncertainAttempt(),
+      "retry-if-safe",
+      {
+        ...observed,
+        action: "retry-if-safe",
+        previousAuthorization: { id: "authorization-1", version: 1 },
+      },
+    ],
+  ]) {
+    h.pending.set(resource, attempt);
+    h.calls.length = 0;
+    const page = await h.page(accountPath(did));
+    const done = await h.submitted("recovery", {
+      ...formFields(page, "/admin/accounts/recovery", names),
+      ...references,
+      action,
+    });
+    assert.equal(
+      done.notice,
+      "Recovery authorized. Retry the saved operation.",
+    );
+    assert.deepEqual(h.calls, [
+      {
+        name: "approveRecovery",
+        actor: signedInActor,
+        input: [did, resource, expected],
+      },
+    ]);
+  }
+  // An attempt that may already be sent again has nothing left to authorize.
+  h.pending.set(
+    resource,
+    uncertainAttempt({
+      recovery: { id: "authorization-2", version: 2, action: "retry-if-safe" },
+    }),
+  );
+  assert.doesNotMatch(
+    await h.page(accountPath(did)),
+    /action="\/admin\/accounts\/recovery"/,
+  );
+});
+
+test("recovery is authorized only for the attempt that is pending on the named account", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const other = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "other.certified.test",
+  });
+  h.pending.set(did, awaitedAttempt);
+  h.pending.set(`arrival:${other}`, awaitedAttempt);
+  const authorize = (body) =>
+    h.call("authorizeAccountRecovery", body, h.asPassword);
+
+  for (const changed of [
+    { operationId: "operation-2" },
+    { externalAttemptId: "external-2" },
+    { executionAttemptId: "execution-2" },
+    { target: "https://pds-b.example" },
+    // Nothing is pending there.
+    { resource: `arrival:${did}` },
+    { did: other, resource: other },
+  ]) {
+    const refused = await authorize(recoveryRequest(did, changed));
+    assert.equal(refused.status, 409, JSON.stringify(changed));
+    assert.deepEqual(refused.body, {
+      error: "OperationConflict",
+      message: "The attempt changed. Reload the account page.",
+    });
+  }
+  // The attempt of one account through the page of another.
+  for (const resource of [`arrival:${other}`, other]) {
+    const refused = await authorize(recoveryRequest(did, { resource }));
+    assert.equal(refused.status, 400, resource);
+  }
+  const absent = await authorize(recoveryRequest("did:plc:nobody"));
+  assert.equal(absent.status, 404);
+  assert.equal(absent.body.error, "AccountNotFound");
+  assert.deepEqual(h.calls, []);
+
+  const arrival = recoveryRequest(other, { resource: `arrival:${other}` });
+  assert.deepEqual((await authorize(arrival)).body, {
+    status: "recovery-authorized",
+  });
+  assert.deepEqual(
+    h.calls.map(({ input }) => input.slice(0, 2)),
+    [[other, `arrival:${other}`]],
+  );
+});
+
+test("a posted address, subject or content reaches no URL, page or log line", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  h.pending.set(did, awaitedAttempt);
+  const secrets = {
+    email: "secret.address@example.test",
+    subject: "secret subject",
+    content: "secret content",
+  };
+  const forms = [
+    [
+      "email",
+      { email: secrets.email, confirm: "carol.certified.test" },
+      /^Email changed/,
+    ],
+    [
+      "mail",
+      { subject: secrets.subject, content: secrets.content, target: did },
+      /^Mail sent/,
+    ],
+    ["delete", { confirm: "carol.certified.test" }, /^Account deleted/],
+    ["recovery", recoveryRequest(did), /^Recovery authorized/],
+  ];
+  const logged = [];
+  t.mock.method(console, "error", (...line) => logged.push(line.join(" ")));
+  const assertSilent = async (location) => {
+    const next = await h.page(`${location.pathname}${location.search}`);
+    for (const value of Object.values(secrets)) {
+      assert.ok(!decodeURIComponent(location.search).includes(value));
+      assert.ok(!next.includes(value));
+      assert.ok(!logged.join("\n").includes(value));
+    }
+  };
+  for (const [action, fields, notice] of forms) {
+    const done = await h.submitted(action, fields);
+    assert.match(done.notice, notice);
+    await assertSilent(done.location);
+  }
+  // A database error repeats the values of its statement in its message.
+  h.stub.failure = new Error(
+    `Failed query: insert into t values (?) params: ${Object.values(secrets)}`,
+  );
+  for (const [action, fields] of forms) {
+    const failed = await h.submitted(action, fields);
+    assert.equal(failed.error, "The admin action could not be completed.");
+    await assertSilent(failed.location);
+  }
+  assert.equal(logged.length, forms.length);
+});
+
+test("a refusal of the account operation keeps its status and code", async (t) => {
+  const h = await actionHarness(t);
+  h.stub.failure = new DomainError(
+    "OperationPending",
+    409,
+    "Finish the pending account operation before requesting another",
+  );
+  const refused = await h.call(
+    "updateAccountEmail",
+    { did: h.did, email: "new@example.test" },
+    h.asPassword,
+  );
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, "OperationPending");
+
+  const logged = [];
+  t.mock.method(console, "error", (line) => logged.push(JSON.parse(line)));
+  const form = await h.submitted("delete", { confirm: "carol.certified.test" });
+  assert.equal(form.error, h.stub.failure.message);
+  assert.deepEqual(
+    logged.map(({ status, code }) => ({ status, code })),
+    [{ status: 409, code: "OperationPending" }],
+  );
+});
+
+test("a failure of the mail service keeps its status and says the mail may be lost", async (t) => {
+  const h = await actionHarness(t);
+  h.stub.failure = new MailDeliveryError();
+  const logged = [];
+  t.mock.method(console, "error", (line) => logged.push(JSON.parse(line)));
+  const form = await h.submitted("mail", { target: h.did, content: "Text" });
+  assert.equal(
+    form.error,
+    "The mail service failed, and the mail may not have been sent. Check it before sending the mail again.",
+  );
+  assert.deepEqual(
+    logged.map(({ status, code }) => ({ status, code })),
+    [{ status: 503, code: "MailDeliveryFailed" }],
+  );
+});
+
+test("the account page offers only the actions its state allows, and never a password form", async (t) => {
+  const h = await actionHarness(t);
+  const offered = async (did) => {
+    const page = await h.page(accountPath(did));
+    assert.doesNotMatch(page, /type="password"|name="password"/);
+    const actions = [
+      ...page.matchAll(/action="\/admin\/accounts\/([a-z]+)"/g),
+    ].map(([, action]) => action);
+    // The takedown text points to the delete form only when there is one.
+    assert.equal(
+      page.includes("Delete an account below"),
+      actions.includes("delete"),
+    );
+    return actions;
+  };
+  const everything = ["email", "mail", "takedown", "delete"];
+  const expected = {
+    active: everything,
+    deactivated: everything,
+    provisioning: ["mail"],
+    departed: [],
+    deleted: [],
+  };
+  let seed = 10;
+  for (const [status, actions] of Object.entries(expected)) {
+    const did = await insertAccountWithClaim(h.db, {
+      seed: (seed += 1),
+      handle: `${status}.certified.test`,
+      status,
+    });
+    assert.deepEqual(await offered(did), actions, status);
+  }
+});
+
+test("a node that does not serve accounts offers no account action and refuses each one", async (t) => {
+  const h = await actionHarness(t, { serving: false });
+  const { did } = h;
+  h.pending.set(did, awaitedAttempt);
+  assert.doesNotMatch(
+    await h.page(accountPath(did)),
+    /action="\/admin\/accounts\//,
+  );
+  for (const [name, body] of accountProcedures(did)) {
+    const refused = await h.call(name, body, h.asPassword);
+    assert.equal(refused.status, 503, name);
+    assert.equal(refused.body.message, "Account actions are unavailable");
+  }
+  const confirm = "carol.certified.test";
+  for (const [action, fields] of [
+    ["takedown", { applied: "true" }],
+    ["email", { email: "new@example.test", confirm }],
+    ["mail", { content: "Text", target: did }],
+    ["delete", { confirm }],
+    ["recovery", recoveryRequest(did)],
+  ])
+    assert.equal(
+      (await h.submitted(action, fields)).error,
+      "Account actions are unavailable",
+      action,
+    );
+});
 
 test("listAccounts and getAccount answer administrators only", async (t) => {
   const credentials = {

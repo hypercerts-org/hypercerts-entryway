@@ -1,0 +1,62 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.updateAccountEmail",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Change an account's primary email. The new address is unconfirmed. This removes the password, the app passwords, every session and the browser sign-in link. An audit record names the caller and both addresses.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "email"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "email": {
+              "type": "string",
+              "description": "The new address. No control characters.",
+              "minLength": 3,
+              "maxLength": 320
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account, or it is not active or deactivated."
+        },
+        {
+          "name": "InvalidEmail"
+        },
+        {
+          "name": "EmailNotAvailable",
+          "description": "Another account or an arrival uses or reserves the address."
+        },
+        {
+          "name": "OperationPending",
+          "description": "Another operation on the account is unfinished."
+        },
+        {
+          "name": "OperationRecoveryRequired",
+          "description": "An external change of the account has an uncertain outcome; authorize its recovery first."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

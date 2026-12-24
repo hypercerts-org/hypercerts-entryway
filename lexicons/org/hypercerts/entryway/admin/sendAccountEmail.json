@@ -1,0 +1,61 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.sendAccountEmail",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Send a mail to an account's primary email. An audit record names the caller and the account, never the subject or the content; it is written before the mail is sent.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "content"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "subject": {
+              "type": "string",
+              "description": "One line of at most 256 characters. A general subject is used when absent.",
+              "minLength": 1
+            },
+            "content": {
+              "type": "string",
+              "description": "Plain text, or HTML, which is sent with a text copy. At most 16000 characters.",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["sent"],
+          "properties": {
+            "sent": {
+              "type": "boolean",
+              "description": "Whether the mail server accepted the mail. false when it refused the mail, could not be reached or did not confirm it; Entryway usually does not try again."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account, or it is deleted or has departed."
+        },
+        {
+          "name": "MailDeliveryFailed",
+          "description": "The mail service failed. The mail may not have been sent."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

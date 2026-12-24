@@ -42,6 +42,7 @@ import {
   ACCOUNT_ATTENTION,
   ACCOUNT_STATUSES,
 } from "../../database/account-directory.port.js";
+import { fleetAdmin } from "../../accounts/admin-audit.js";
 import type { AdminSession } from "../../database/admin-store.port.js";
 import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js";
 import { HttpError } from "../../http/http-error.mjs";
@@ -50,7 +51,11 @@ import { DEFAULT_BRAND } from "../../ui/experience.js";
 import { page } from "../../ui/html.mjs";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import type { createAdminAuth } from "./auth.js";
-import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
+import {
+  accountConfirmation,
+  mapAdminHttpError,
+  type createAdminOperations,
+} from "./operations.js";
 import type { AdminFlashMessage } from "./types.js";
 
 /** Admin screens are the operator's, so they keep the operator's name for the
@@ -96,16 +101,23 @@ function readFlash(req: Request): AdminFlashMessage | null {
   return null;
 }
 
+const ERROR_CODE = /^[A-Z][A-Za-z]{2,63}$/;
+
+/** The text becomes part of a redirect URL. An unexpected error's own message
+ * can repeat what was posted, such as an address in a failed query's values, so
+ * only a bare code is shown. */
 function errorText(error: unknown): string {
   const mapped = mapAdminHttpError(error);
   if (mapped instanceof HttpError) return mapped.message;
-  if (mapped instanceof Error && mapped.message) return mapped.message;
+  if (mapped instanceof Error && ERROR_CODE.test(mapped.message))
+    return mapped.message;
   return "The admin action could not be completed.";
 }
 
-/** The redirect hides a rejected form from the error middleware, so log it here.
- * Only an identifier-shaped code is logged, never a message or request value. */
-function logRejectedPost(res: Response, error: unknown): void {
+/** A redirect or a sign-in page hides a refusal from the error middleware, so
+ * log it here. Only an identifier-shaped code is logged, never a message or
+ * request value. */
+function logRejection(res: Response, error: unknown): void {
   const mapped = mapAdminHttpError(error);
   const operationId: unknown = res.locals.operationId;
   const reason = error instanceof Error ? error.message : "";
@@ -116,7 +128,7 @@ function logRejectedPost(res: Response, error: unknown): void {
         mapped,
         typeof operationId === "string" ? operationId : "",
       ),
-      ...(/^[A-Z][A-Za-z]{2,63}$/.test(reason) ? { reason } : {}),
+      ...(ERROR_CODE.test(reason) ? { reason } : {}),
     }),
   );
 }
@@ -318,7 +330,7 @@ export function mountAdminPages(options: {
           );
         }
       } catch (error) {
-        logRejectedPost(res, error);
+        logRejection(res, error);
         if (!res.headersSent) {
           redirectWithFlash(
             res,
@@ -367,6 +379,7 @@ export function mountAdminPages(options: {
         const { redirectUrl } = await auth.beginLogin(handle, res);
         return res.redirect(303, redirectUrl.href);
       } catch (error) {
+        logRejection(res, error);
         const csrf = auth.ensureLoginCsrf(req, res);
         return renderStandalone(
           res,
@@ -407,6 +420,7 @@ export function mountAdminPages(options: {
         }
         return res.redirect(303, "/admin");
       } catch (error) {
+        logRejection(res, error);
         const csrf = auth.ensureLoginCsrf(req, res);
         return renderStandalone(
           res,
@@ -1037,7 +1051,8 @@ export function mountAdminPages(options: {
       const content = renderAccountDetail({
         csrf: session.csrf,
         account,
-        takedownAvailable: (await currentPhase()).phase === "registry-serving",
+        confirmation: accountConfirmation(account),
+        actionsAvailable: (await currentPhase()).phase === "registry-serving",
       }).body;
       await renderShell(req, res, session, {
         title: `${account.handle} · Admin`,
@@ -1050,33 +1065,127 @@ export function mountAdminPages(options: {
     }),
   );
 
+  // Only a valid DID is put into the redirect.
+  const accountPage = (req: Request): string => {
+    const did = stringField((req.body ?? {}) as Record<string, unknown>, "did");
+    return isValidDid(did)
+      ? `/admin/accounts/${encodeURIComponent(did)}`
+      : "/admin/accounts";
+  };
+
   app.post(
     "/admin/accounts/takedown",
     adminPageRateLimit,
     formParser,
-    requireAdminPost(
-      (req) => {
-        const did = stringField(
-          (req.body ?? {}) as Record<string, unknown>,
-          "did",
-        );
-        return isValidDid(did)
-          ? `/admin/accounts/${encodeURIComponent(did)}`
-          : "/admin/accounts";
-      },
-      async (_req, _res, _session, body) => {
-        const ref = stringField(body, "ref");
-        const applied = stringField(body, "applied") === "true";
-        const result = await operations.setAccountTakedown({
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const ref = stringField(body, "ref");
+      const applied = stringField(body, "applied") === "true";
+      const result = await operations.setAccountTakedown(
+        {
           did: stringField(body, "did"),
           applied,
           ...(applied && ref ? { ref } : {}),
-        });
-        if (!result.confirmed)
-          return "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.";
-        return applied ? "Account taken down." : "Takedown reversed.";
-      },
-    ),
+        },
+        fleetAdmin(session.did),
+      );
+      if (!result.confirmed)
+        return "The change is in force at Entryway. The PDS has not confirmed it yet; Entryway keeps trying.";
+      return applied ? "Account taken down." : "Takedown reversed.";
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/email",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = stringField(body, "did");
+      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      await operations.updateAccountEmail(
+        { did, email: stringField(body, "email") },
+        fleetAdmin(session.did),
+      );
+      return "Email changed. The address is unconfirmed, and the password, app passwords and sessions were removed.";
+    }),
+  );
+
+  // 16,000 characters of content can take nine bytes each when form-encoded.
+  const mailFormParser = express.urlencoded({
+    extended: false,
+    limit: "160kb",
+  });
+  app.post(
+    "/admin/accounts/mail",
+    adminPageRateLimit,
+    mailFormParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = stringField(body, "did");
+      if (stringField(body, "target") !== did)
+        throw new HttpError(
+          400,
+          "InvalidRequest",
+          "Check the box that names the account to confirm.",
+        );
+      const subject = stringField(body, "subject");
+      const { sent } = await operations.sendAccountEmail(
+        {
+          did,
+          // A browser posts each line break as two characters but counts one
+          // towards the field's limit.
+          content: stringField(body, "content").replaceAll("\r\n", "\n"),
+          ...(subject ? { subject } : {}),
+        },
+        fleetAdmin(session.did),
+      );
+      return sent
+        ? "Mail sent."
+        : "Delivery was not confirmed. Check the mail service before sending it again.";
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/delete",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = stringField(body, "did");
+      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      await operations.deleteAccount({ did }, fleetAdmin(session.did));
+      return "Account deleted.";
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/recovery",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const text = (name: string) => stringField(body, name);
+      const previousId = text("previousAuthorizationId");
+      await operations.authorizeAccountRecovery(
+        {
+          did: text("did"),
+          resource: text("resource"),
+          operationId: text("operationId"),
+          externalAttemptId: text("externalAttemptId"),
+          executionAttemptId: text("executionAttemptId"),
+          target: text("target"),
+          dispatcherIsolationReference: text("dispatcherIsolationReference"),
+          upstreamDrainReference: text("upstreamDrainReference"),
+          action: text("action"),
+          ...(previousId
+            ? {
+                previousAuthorization: {
+                  id: previousId,
+                  version: intField(body, "previousAuthorizationVersion"),
+                },
+              }
+            : {}),
+        },
+        fleetAdmin(session.did),
+      );
+      return "Recovery authorized. Retry the saved operation.";
+    }),
   );
 
   // --- Administrator Roster ---

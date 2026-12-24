@@ -274,10 +274,19 @@ export function createAdminAuth(options: {
         d: digestFlowId(flowId),
         h: isValidHandle(normalized) ? normalized : null,
       });
-      const redirectUrl = await oauth.authorize(normalized, {
-        scope: "atproto",
-        state: statePayload,
-      });
+      let redirectUrl: URL;
+      try {
+        redirectUrl = await oauth.authorize(normalized, {
+          scope: "atproto",
+          state: statePayload,
+        });
+      } catch {
+        throw new HttpError(
+          502,
+          "OAuthAuthorizeFailed",
+          "Could not find or reach the account's sign-in service. Check the handle or DID, and that its PDS is reachable.",
+        );
+      }
       setHttpCookie(res, ADMIN_FLOW_COOKIE, flowId, config, 15 * 60);
       return { redirectUrl };
     },

@@ -6,7 +6,12 @@ import {
   type AccountSearch,
 } from "../../database/account-directory.port.js";
 import type { AdminStore } from "../../database/admin-store.port.js";
-import type { ExternalAttempt } from "../../database/operation-ownership.port.js";
+import type {
+  ExternalAttempt,
+  OperatorRecovery,
+} from "../../database/operation-ownership.port.js";
+import type { AdminActor } from "../../accounts/admin-audit.js";
+import { DomainError } from "../../accounts/errors.js";
 import { normalizeEmail } from "../../accounts/rules.js";
 import {
   MAX_APP_PASSWORDS,
@@ -59,12 +64,14 @@ import { createRegistryErrorMapper } from "../../http/registry-errors.js";
 import { equalSecret } from "../../secret-equality.js";
 import { normalizeHandleInput } from "./auth.js";
 import type {
+  AdminAccountActions,
   AdminAccountAttempt,
   AdminAccountCredentialCounts,
   AdminAccountDetail,
   AdminAccountListItem,
   VerifierPolicyAction,
 } from "./types.js";
+import { MailDeliveryError } from "../../mail/create-mail.js";
 import { isResendWebhookSecret } from "../../mail/resend-webhook-secret.js";
 
 const RELEASE_COUNTS = [
@@ -330,6 +337,15 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
 });
 
 export function mapAdminHttpError(error: unknown): unknown {
+  if (error instanceof DomainError)
+    return new HttpError(error.status, error.code, error.message);
+  // The outbox can fail after the mail server took the message.
+  if (error instanceof MailDeliveryError)
+    return new HttpError(
+      error.status,
+      error.code,
+      "The mail service failed, and the mail may not have been sent. Check it before sending the mail again.",
+    );
   if (
     error instanceof PdsImportError &&
     error.code === "PdsImportBatchConflict"
@@ -450,6 +466,11 @@ function oneOf<T extends string>(
   return found;
 }
 
+/** Where an operation on the account is admitted. A sign-up is admitted under
+ * its email address as well, but accounts can share an address and a sign-up
+ * binds its DID when it creates the account, so the address is never asked. */
+const accountResources = (did: string) => [did, `arrival:${did}`];
+
 function accountAttemptView(
   resource: string,
   attempt: ExternalAttempt,
@@ -470,6 +491,76 @@ function accountAttemptView(
     authorization: recovery
       ? { id: recovery.id, version: recovery.version, action: recovery.action }
       : null,
+  };
+}
+
+/** What an administrator types to confirm a change to this account. */
+export function accountConfirmation({
+  did,
+  handle,
+}: {
+  did: string;
+  handle: string;
+}): string {
+  return handle && handle !== "handle.invalid" ? handle : did;
+}
+
+function requireDid(did: unknown): string {
+  if (typeof did !== "string" || !isValidDid(did))
+    throw invalid("Provide a valid DID");
+  return did;
+}
+
+function parsePreviousAuthorization(value: unknown) {
+  if (
+    !hasExactKeys(value, ["id", "version"]) ||
+    typeof value.id !== "string" ||
+    !value.id ||
+    !isPositiveSafeInt(value.version)
+  )
+    throw invalid("Provide the exact prior authorization ID and version");
+  return { id: value.id, version: value.version };
+}
+
+function parseAccountRecovery(body: unknown): {
+  did: string;
+  resource: string;
+  recovery: OperatorRecovery;
+} {
+  if (!isObjectRecord(body)) throw invalid("Provide a recovery request");
+  const did = requireDid(body.did);
+  const { resource, action, previousAuthorization } = body;
+  if (typeof resource !== "string" || !accountResources(did).includes(resource))
+    throw invalid("The resource must be the account's DID or arrival:<did>");
+  if (action !== "observe" && action !== "retry-if-safe")
+    throw invalid("The action must be observe or retry-if-safe");
+  const text = (name: string): string => {
+    const value = body[name];
+    if (typeof value !== "string" || !value)
+      throw invalid(
+        "Provide the exact pending attempt and both isolation and upstream-drain audit references",
+      );
+    return value;
+  };
+  return {
+    did,
+    resource,
+    recovery: {
+      operationId: text("operationId"),
+      externalAttemptId: text("externalAttemptId"),
+      executionAttemptId: text("executionAttemptId"),
+      target: text("target"),
+      dispatcherIsolationReference: text("dispatcherIsolationReference"),
+      upstreamDrainReference: text("upstreamDrainReference"),
+      action,
+      ...(previousAuthorization === undefined
+        ? {}
+        : {
+            previousAuthorization: parsePreviousAuthorization(
+              previousAuthorization,
+            ),
+          }),
+    },
   };
 }
 
@@ -791,22 +882,6 @@ function verifierPolicyAction(
     : "check";
 }
 
-/** What the console needs from the account takedown operation. */
-export interface AccountTakedownOperations {
-  set(
-    did: string,
-    input: { applied: boolean; ref?: string | undefined },
-  ): Promise<AccountTakedownStatus & { error?: string }>;
-}
-
-export interface AccountTakedownStatus {
-  did: string;
-  applied: boolean;
-  ref: string | null;
-  /** Whether the PDS has confirmed this state. */
-  confirmed: boolean;
-}
-
 export interface AdminOperationsDependencies {
   config: {
     issuer: string;
@@ -820,7 +895,8 @@ export interface AdminOperationsDependencies {
     handleDomains?: string[];
   };
   handleDomainUsage?: HandleDomainUsage;
-  accountTakedown?: AccountTakedownOperations;
+  /** Present where accounts are served. */
+  accountActions?: AdminAccountActions;
   accountDirectory: AccountDirectory;
   /** Present where accounts are served. */
   accountCredentials?: (did: string) => Promise<AdminAccountCredentialCounts>;
@@ -959,7 +1035,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     resendWebhook,
     keyRotation,
     handleDomainUsage,
-    accountTakedown,
+    accountActions,
     accountDirectory,
     accountCredentials,
     pendingExternalAttempt,
@@ -991,14 +1067,21 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return keyRotation;
   }
 
-  function requireAccountTakedown(): AccountTakedownOperations {
-    if (!accountTakedown)
+  function requireAccountActions(): AdminAccountActions {
+    if (!accountActions)
       throw new HttpError(
         503,
         "InvalidRequest",
-        "Account takedown is unavailable",
+        "Account actions are unavailable",
       );
-    return accountTakedown;
+    return accountActions;
+  }
+
+  async function requireAccount(did: string) {
+    const account = await accountDirectory.read(did);
+    if (!account)
+      throw new HttpError(404, "AccountNotFound", "Account not found");
+    return account;
   }
 
   function requirePdsImport(): PdsImportStore {
@@ -1525,15 +1608,12 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       rawDid: unknown,
       options?: { resilientDiagnostics?: boolean },
     ): Promise<AdminAccountDetail> {
-      if (typeof rawDid !== "string" || !isValidDid(rawDid))
-        throw invalid("Provide a valid DID");
-      const account = await accountDirectory.read(rawDid);
-      if (!account)
-        throw new HttpError(404, "AccountNotFound", "Account not found");
+      const did = requireDid(rawDid);
+      const account = await requireAccount(did);
       let credentials: AdminAccountDetail["credentials"] = null;
       if (accountCredentials) {
         try {
-          credentials = await accountCredentials(rawDid);
+          credentials = await accountCredentials(did);
         } catch (error) {
           if (!options?.resilientDiagnostics) throw error;
         }
@@ -1542,7 +1622,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       if (pendingExternalAttempt) {
         try {
           const found: AdminAccountAttempt[] = [];
-          for (const resource of [rawDid, `arrival:${rawDid}`]) {
+          for (const resource of accountResources(did)) {
             const attempt = await pendingExternalAttempt(resource);
             if (attempt) found.push(accountAttemptView(resource, attempt));
           }
@@ -1558,7 +1638,87 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return (await registry.listHosts()).map((host) => host.hostId);
     },
 
-    async setAccountTakedown(body: unknown) {
+    /** Refuses unless `typed` names the account. The console asks before a
+     * change that a click on the wrong page would make. */
+    async confirmAccountTarget(rawDid: unknown, typed: string): Promise<void> {
+      const account = await requireAccount(requireDid(rawDid));
+      const expected = accountConfirmation(account);
+      const byDid = expected === account.did;
+      const confirmed = byDid
+        ? typed === expected
+        : normalizeHandleInput(typed) === normalizeHandleInput(expected);
+      if (!confirmed)
+        throw invalid(
+          `Type the account's ${byDid ? "DID" : "handle"} exactly as shown to confirm.`,
+        );
+    },
+
+    async updateAccountEmail(body: unknown, actor: AdminActor) {
+      if (
+        !isObjectRecord(body) ||
+        typeof body.email !== "string" ||
+        body.email.length < 3 ||
+        body.email.length > 320 ||
+        /\p{Cc}/u.test(body.email)
+      )
+        throw invalid("Provide a DID and the new email address");
+      const did = requireDid(body.did);
+      await requireAccountActions().updateEmail(actor, did, body.email);
+      return {};
+    },
+
+    async updateAccountPassword(body: unknown, actor: AdminActor) {
+      if (!isObjectRecord(body) || typeof body.password !== "string")
+        throw invalid("Provide a DID and the new password");
+      const did = requireDid(body.did);
+      await requireAccountActions().updatePassword(actor, did, body.password);
+      return {};
+    },
+
+    async sendAccountEmail(body: unknown, actor: AdminActor) {
+      if (
+        !isObjectRecord(body) ||
+        typeof body.content !== "string" ||
+        (body.subject !== undefined && typeof body.subject !== "string")
+      )
+        throw invalid("Provide a DID, the content and optionally a subject");
+      const did = requireDid(body.did);
+      const { sent } = await requireAccountActions().sendEmail(actor, did, {
+        content: body.content,
+        ...(body.subject === undefined ? {} : { subject: body.subject }),
+      });
+      return { sent };
+    },
+
+    async deleteAccount(body: unknown, actor: AdminActor) {
+      const did = requireDid(isObjectRecord(body) ? body.did : undefined);
+      await requireAccountActions().deleteAccount(actor, did);
+      return {};
+    },
+
+    async authorizeAccountRecovery(body: unknown, actor: AdminActor) {
+      const { did, resource, recovery } = parseAccountRecovery(body);
+      const actions = requireAccountActions();
+      await requireAccount(did);
+      // Binds the attempt to this account; the store checks the same
+      // identifiers again in the transaction that authorizes the recovery.
+      const attempt = await pendingExternalAttempt?.(resource);
+      if (
+        attempt?.operationId !== recovery.operationId ||
+        attempt.id !== recovery.externalAttemptId ||
+        attempt.executionAttemptId !== recovery.executionAttemptId ||
+        attempt.target !== recovery.target
+      )
+        throw new HttpError(
+          409,
+          "OperationConflict",
+          "The attempt changed. Reload the account page.",
+        );
+      await actions.approveRecovery(actor, did, resource, recovery);
+      return { status: "recovery-authorized" };
+    },
+
+    async setAccountTakedown(body: unknown, actor: AdminActor) {
       if (
         !isObjectRecord(body) ||
         typeof body.did !== "string" ||
@@ -1572,7 +1732,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid(
           "Provide a DID, whether to apply the takedown, and optionally a reference of 1 to 256 characters",
         );
-      return requireAccountTakedown().set(body.did, {
+      return requireAccountActions().setTakedown(actor, body.did, {
         applied: body.applied,
         ...(body.ref !== undefined ? { ref: body.ref } : {}),
       });

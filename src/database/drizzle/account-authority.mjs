@@ -2,6 +2,7 @@ import { invalidateAccountApprovals } from "../oauth-approval.mjs";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { and, asc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
 import { HttpError } from "../../http/http-error.mjs";
+import { adminAuditEvent } from "../../accounts/admin-audit.js";
 import { normalizeEmail } from "../../accounts/rules.js";
 const fail = (status, error, message) => new HttpError(status, error, message);
 
@@ -335,7 +336,14 @@ export function createAccountAuthority({ db, accounts }) {
     async revokeLocal(did, { preserveBrowserSessions = false } = {}) {
       await tx(() => revokeLocal(did, { preserveBrowserSessions }));
     },
-    async commitEmailChange({ did, email, recovery, verified, previousEmail }) {
+    async commitEmailChange({
+      did,
+      email,
+      recovery,
+      verified,
+      previousEmail,
+      actor,
+    }) {
       email = normalizeEmail(email);
       await tx(async () => {
         const row = await account(did);
@@ -390,13 +398,19 @@ export function createAccountAuthority({ db, accounts }) {
             email,
             userId: destinationUserId,
           });
-        await db.set("security:events", randomUUID(), {
-          type: recovery ? "recovery" : "email-change",
-          did,
-          previousEmail,
-          email,
-          at: new Date(),
-        });
+        const addresses = { previousEmail, email };
+        await db.set(
+          "security:events",
+          randomUUID(),
+          actor
+            ? adminAuditEvent("admin-email-change", did, actor, addresses)
+            : {
+                type: recovery ? "recovery" : "email-change",
+                did,
+                ...addresses,
+                at: new Date(),
+              },
+        );
       });
     },
     async confirmEmail({ did, email }) {

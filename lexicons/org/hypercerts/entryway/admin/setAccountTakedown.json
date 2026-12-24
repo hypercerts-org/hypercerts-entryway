@@ -1,0 +1,76 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.setAccountTakedown",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Apply or reverse an account takedown. Entryway applies it and ends every session at once; the PDS follows and is retried until it confirms. An audit record names the caller when the state changes.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "applied"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "applied": {
+              "type": "boolean",
+              "description": "true applies the takedown, false reverses it."
+            },
+            "ref": {
+              "type": "string",
+              "description": "The operator's reference, for example a case number. At most 256 characters. Kept from the first call while the takedown is in force.",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "applied", "ref", "confirmed"],
+          "nullable": ["ref"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did"
+            },
+            "applied": {
+              "type": "boolean"
+            },
+            "ref": {
+              "type": "string",
+              "description": "The reference in force, or null when no takedown is."
+            },
+            "confirmed": {
+              "type": "boolean",
+              "description": "Whether the PDS has confirmed this state. false is not a failure: the change is in force at Entryway."
+            },
+            "error": {
+              "type": "string",
+              "description": "The code of the failure that left the PDS unconfirmed. Absent when it has confirmed."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account, or it is deleted."
+        },
+        {
+          "name": "AccountUnavailable",
+          "description": "Only an active or deactivated account can be taken down."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

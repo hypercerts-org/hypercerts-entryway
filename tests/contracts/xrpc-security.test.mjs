@@ -409,6 +409,11 @@ test("PDS admin credentials cannot mutate another PDS account and body principal
   });
   assert.equal(adminCalls[0].actor.did, alice.did);
   assert.equal(adminCalls[0].actor.kind, "admin");
+  // The operator is the shared password, not the account it acts on.
+  assert.deepEqual(adminCalls[0].actor.admin, {
+    did: null,
+    role: "fleet-admin",
+  });
   assert.equal(adminCalls[0].body.did, alice.did);
 });
 

@@ -1,6 +1,7 @@
 import express from "express";
 import type { Express, Request, Response, NextFunction } from "express";
 import { rateLimit } from "express-rate-limit";
+import { fleetAdmin, type AdminActor } from "../../accounts/admin-audit.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import type { AdminPrincipal } from "./auth.js";
@@ -159,6 +160,15 @@ export function mountAdminXrpcRoutes(options: {
     );
   };
 
+  /** A procedure whose audit record names the caller. */
+  const accountAction = (
+    method: string,
+    action: (body: unknown, actor: AdminActor) => Promise<unknown>,
+  ) =>
+    procedure(method, (body, principal) =>
+      action(body, fleetAdmin(principal.did)),
+    );
+
   // Authority & keyring
   query("getAuthorityPhase", () => operations.getAuthorityPhase());
   procedure("activateAuthority", (body) => operations.activateAuthority(body));
@@ -219,6 +229,24 @@ export function mountAdminXrpcRoutes(options: {
   // Accounts
   query("listAccounts", (req) => operations.listAccounts(req.query));
   query("getAccount", (req) => operations.getAccount(req.query.did));
+  accountAction("setAccountTakedown", (body, actor) =>
+    operations.setAccountTakedown(body, actor),
+  );
+  accountAction("updateAccountEmail", (body, actor) =>
+    operations.updateAccountEmail(body, actor),
+  );
+  accountAction("updateAccountPassword", (body, actor) =>
+    operations.updateAccountPassword(body, actor),
+  );
+  accountAction("sendAccountEmail", (body, actor) =>
+    operations.sendAccountEmail(body, actor),
+  );
+  accountAction("deleteAccount", (body, actor) =>
+    operations.deleteAccount(body, actor),
+  );
+  accountAction("authorizeAccountRecovery", (body, actor) =>
+    operations.authorizeAccountRecovery(body, actor),
+  );
 
   // Administrator roster & handle resolution
   query("listAdmins", () => operations.listAdmins());

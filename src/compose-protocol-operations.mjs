@@ -57,7 +57,10 @@ export async function createProtocolOperations({
     operations,
     await createScopeReferences({ db, config, accounts, ...operations }),
   );
-  Object.assign(operations, await createAdminMessage({ mail: plcMail }));
+  Object.assign(
+    operations,
+    await createAdminMessage({ mail: plcMail, db, config, accounts }),
+  );
   return {
     ...operations,
     checkAccountStatus: (row) =>
