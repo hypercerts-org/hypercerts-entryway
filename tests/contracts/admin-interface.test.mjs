@@ -2588,11 +2588,15 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     });
     return {
       offered: shown.text.includes('action="/admin/invites/create"'),
+      asksForRestart: shown.text.includes(
+        "Restart Entryway to manage invite codes",
+      ),
       status: created.status,
     };
   };
   assert.deepEqual(await invitesOf(bootstrapServer, bootstrapSession), {
     offered: false,
+    asksForRestart: false,
     status: 503,
   });
   assert.deepEqual(await db.list("entryway:invites"), []);
@@ -3352,6 +3356,11 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     offered: false,
     asksForRestart: true,
   });
+  assert.deepEqual(await invitesOf(bootstrapServer, bootstrapSession), {
+    offered: false,
+    asksForRestart: true,
+    status: 503,
+  });
 
   // --- Registry-Serving Mode ---
   const { app: servingExpress } = await createApp({
@@ -3372,6 +3381,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const servingSession = await loginOnServer(servingServer);
   assert.deepEqual(await invitesOf(servingServer, servingSession), {
     offered: true,
+    asksForRestart: false,
     status: 200,
   });
 
@@ -5797,7 +5807,7 @@ test("the invite procedures name their caller, refuse unfit hosts and need a ses
 test("a node that does not serve accounts has no invite codes to offer", async (t) => {
   const h = await createPolicyHarness(t);
   const page = await h.page(inviteUrl);
-  assert.match(page, /Invite codes are available after the authority/);
+  assert.match(page, /Invite codes are available once the authority/);
   assert.doesNotMatch(page, /action="\/admin\/invites/);
   const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
   for (const [action, fields] of [
@@ -5808,7 +5818,7 @@ test("a node that does not serve accounts has no invite codes to offer", async (
       (
         await h.post(`${inviteUrl}/${action}`, { csrf, ...fields })
       ).searchParams.get("error"),
-      "Invite codes are unavailable until the authority is activated",
+      "Invite codes are unavailable until the authority is activated and Entryway is restarted",
     );
   const { config, origin } = h;
   const basic = Buffer.from(`admin:${config.adminPassword}`).toString("base64");

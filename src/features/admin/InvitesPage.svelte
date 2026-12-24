@@ -14,8 +14,10 @@
 
   interface Props {
     csrf: string;
-    /** False on a node that does not serve accounts. */
+    /** False in a process that does not serve accounts, such as one that
+     * started before the activation. */
     available: boolean;
+    isActivated: boolean;
     /** Whether a new account needs a code. */
     required: boolean;
     /** The host whose codes are listed, or empty for all codes. */
@@ -29,6 +31,7 @@
   let {
     csrf,
     available,
+    isActivated,
     required,
     filter,
     hostIds,
@@ -45,7 +48,13 @@
 {#if !available}
   <section class="admin-card" data-testid="invites-unavailable">
     <p class="muted">
-      Invite codes are available after the authority is activated.
+      {#if isActivated}
+        The authority is activated, but this Entryway process started before
+        that. Restart Entryway to manage invite codes.
+      {:else}
+        Invite codes are available once the authority is activated and Entryway
+        is restarted.
+      {/if}
     </p>
   </section>
 {:else}
