@@ -20,7 +20,7 @@ const takedownOf = ({ applied, ref }) => ({
  * covered; records and blobs stay on the PDS. */
 export function mountAccountTakedownXrpc({ accountTakedown, route, admin }) {
   route("post", "admin.updateSubjectStatus", async (req) => {
-    await admin(req);
+    const { admin: actor } = await admin(req);
     const { subject, takedown, deactivated } = req.body;
     if (deactivated !== undefined)
       throw invalid("Only a takedown can be changed here");
@@ -40,6 +40,7 @@ export function mountAccountTakedownXrpc({ accountTakedown, route, admin }) {
     const result = await accountTakedown.set(subject.did, {
       applied: takedown.applied,
       ref: takedown.ref,
+      actor,
     });
     if (!result.confirmed)
       throw new HttpError(

@@ -38,6 +38,7 @@ import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
+import { createAdminAccountActions } from "./compose-admin-accounts.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
@@ -195,6 +196,7 @@ export async function createApp({
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
     revokeAccount: (did) => security.revokeAccount(did),
+    recordEvent: (event) => db.set("security:events", randomUUID(), event),
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,
@@ -456,7 +458,13 @@ export async function createApp({
     pdsImport: registryRuntime.pdsImport,
     keyRotation: registryRuntime.keyRotation,
     handleDomainUsage: createHandleDomainUsage(db),
-    accountTakedown,
+    accountActions: createAdminAccountActions({
+      db,
+      accounts,
+      security,
+      protocolOperations,
+      accountTakedown,
+    }),
     accountDirectory: createAccountDirectory(db),
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([

@@ -281,11 +281,12 @@ A user can delete the account at a later date instead of at once. The account is
 
 ## Account takedown
 
-Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it) or on the account's page under **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
+Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it), with `org.hypercerts.entryway.admin.setAccountTakedown`, or on the account's page under **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
 
 - **State.** `accounts.takedown_ref` is null or text, beside the status, so a reversal returns the account to active or deactivated. `takedown_sync_pending` says the PDS has not confirmed the current state. Only `setTakedown` and `confirmTakedown` in account storage write the two columns; `listPendingTakedowns` and the account readers only read them. They never enter the account payload, so a long operation that read a row before the takedown and saves it afterwards cannot erase it (`hosting_generation` works the same way).
 - **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
 - **Telling the PDS.** The call is an absolute write followed by a read that must match. It is not an external attempt, so a lost reply never leaves the account locked for operator recovery. A worker repeats it until the PDS confirms, skipping an account for five minutes on this node after a failure of the PDS. A takedown set during a move waits for it without that pause and reaches the PDS on the first pass after the move ends. The XRPC method answers `503 PdsTakedownPending` while the PDS has not confirmed; repeating the request is safe.
+- **Audit record.** `security:events`, type `admin-takedown` or `admin-takedown-reversed`, with the DID, the administrator's DID and role, the reference and the time. It is written in the transaction that changes the state, so a repeat that changes nothing leaves no record.
 - **Known limit: deletion.** A takedown does not stop a deletion that has started. A confirmed deletion, and a scheduled deletion that has started, finish despite the takedown, including one being retried after a PDS failure; only a scheduled deletion that has not started waits until the takedown is reversed.
 - **Who can be taken down.** Only an `active` or `deactivated` account; an arrival in progress must finish or be cancelled first. Any account except a deleted one can be released.
 - **Departure and return.** A takedown survives a departure. A taken-down departed DID cannot start a return (`AccountTakedown`) until the takedown is reversed.
@@ -315,9 +316,13 @@ The takendown session opens exactly the three allowed methods, and the stock PDS
 
 ## Account deletion by an operator
 
-Call `com.atproto.admin.deleteAccount` **at Entryway**, with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). **Never call it on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
+An operator deletes an account **at Entryway**, in one of three ways: the **Delete account** form on the account's page in the admin console, `org.hypercerts.entryway.admin.deleteAccount`, or the stock `com.atproto.admin.deleteAccount` with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). All three run the same operation. **Never call the stock method on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
 
-Deletion cannot be undone and asks for no confirmation. A takedown can be undone. There is no button in the admin console, because a page would let every listed administrator delete accounts permanently.
+Deletion cannot be undone. A takedown can be undone.
+
+Every listed administrator can delete an account from its page, so the form asks for a confirmation: it names the account's handle, DID and PDS, and the administrator types the handle, or the DID when the account has no valid handle. Entryway checks the typed value and the session's CSRF token before it deletes anything. Both methods ask for no confirmation.
+
+The answers below are those of the two methods; the page shows the same refusals as text.
 
 | Account | Answer |
 | --- | --- |
@@ -339,7 +344,7 @@ A refusal changes nothing. An account with an unresolved departure hold is refus
 - **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. Backup and pending email addresses are released. The same holds when users delete their own account.
 - **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
 - **Recovery.** Deletion is the same operation as the user's own, so it uses the same recovery; see [Supported operator recovery](shared-operations.md#supported-operator-recovery). If the status answers `no-uncertain-attempt`, no request reached the PDS: repeat the call, or wait for the worker, which finishes any authorized deletion every 30 seconds.
-- **Audit record.** `security:events`, type `admin-delete`, with the DID, the operation ID and the time. It names no person, because the password is shared. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
+- **Audit record.** `security:events`, type `admin-delete`, with the DID, the administrator's DID and role, the operation ID and the time. The administrator's DID is `null` when the shared `ADMIN_PASSWORD` was used, because it names no person. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
 
 ## Migration and whole-PDS joining
 

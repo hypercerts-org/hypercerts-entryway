@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { adminAuditEvent } from "../../accounts/admin-audit.js";
 import { fail, normalizeEmail } from "../../accounts/security-primitives.mjs";
 
 const assertLegacyMainScope = (actor) => {
@@ -302,19 +304,25 @@ export function createAccountSettingsSecurity({
       return { reauthenticationRequired: true };
     },
     async adminUpdateEmail(actor, { did, email }) {
-      requireAdmin(actor);
+      const who = requireAdmin(actor);
       // Admin control can repair authority, but is not proof of mailbox ownership.
       return changeEmailAuthority(did, email, {
         recovery: true,
         verified: false,
+        actor: who,
       });
     },
     async adminUpdatePassword(actor, { did, password }) {
-      requireAdmin(actor);
+      const who = requireAdmin(actor);
       await db.transact(async () => {
         await account(did);
         await legacy.setPassword(did, password);
         await revokeAccount(did, { credentials: true });
+        await db.set(
+          "security:events",
+          randomUUID(),
+          adminAuditEvent("admin-password-set", did, who),
+        );
       });
       return {};
     },

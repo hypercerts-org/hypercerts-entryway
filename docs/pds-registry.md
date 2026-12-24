@@ -32,7 +32,8 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
-- **Deleting an account.** Call `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials, never on the PDS; see [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
+- **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
+- **Audit records of account actions.** Every takedown, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -45,6 +46,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | PLC key rotation | `/admin/pds/<hostId>` | `getPdsKeyRotation`, `setPdsRotationKey`, `discardPdsRotationKey` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
+| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `deleteAccount`, `authorizeAccountRecovery` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
@@ -708,17 +710,17 @@ A takedown made on the PDS is not reported to Entryway, which keeps signing the 
 
 ### Account email and password changes
 
-Call both methods on Entryway, with Entryway's admin password:
+Make both changes at Entryway:
 
-- **`com.atproto.admin.updateAccountEmail`** sets an unconfirmed address. It removes the password, app passwords, sessions and browser sign-in link.
-- **`com.atproto.admin.updateAccountPassword`** sets the password, ends all sessions and deletes app passwords.
+- **Email.** The **Change email** form on the account's page, `org.hypercerts.entryway.admin.updateAccountEmail`, or `com.atproto.admin.updateAccountEmail` with Entryway's admin password. Each sets an unconfirmed address and removes the password, app passwords, sessions and browser sign-in link. The form asks you to type the account's handle.
+- **Password.** `org.hypercerts.entryway.admin.updateAccountPassword`, or `com.atproto.admin.updateAccountPassword` with Entryway's admin password. Each sets the password, ends all sessions and deletes app passwords. The admin console has no form for it.
 
-Through the PDS, both always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
+Through the PDS, the two `com.atproto.admin` methods always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
 
 While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
 
 - **Backup email:** the user recovers through an existing backup email at `/recover`.
-- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
+- **New password:** you set one at Entryway as above. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
 
 ### Invite codes
 

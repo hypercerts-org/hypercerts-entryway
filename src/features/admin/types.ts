@@ -1,4 +1,6 @@
+import type { AdminActor } from "../../accounts/admin-audit.js";
 import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
+import type { OperatorRecovery } from "../../database/operation-ownership.port.js";
 import type {
   PdsImportState,
   PdsOnboardingMode,
@@ -49,6 +51,44 @@ export interface AdminAccountDetail extends AccountDirectoryDetail {
   credentials: AdminAccountCredentialCounts | null;
   /** Null on a node that does not serve accounts. */
   attempts: AdminAccountAttempt[] | null;
+}
+
+export interface AdminAccountTakedown {
+  did: string;
+  applied: boolean;
+  ref: string | null;
+  /** Whether the PDS has confirmed this state. */
+  confirmed: boolean;
+  /** The code of the failure that left the PDS unconfirmed. */
+  error?: string;
+}
+
+/** What an administrator can do to an account. Each records who acted. */
+export interface AdminAccountActions {
+  setTakedown(
+    actor: AdminActor,
+    did: string,
+    input: { applied: boolean; ref?: string | undefined },
+  ): Promise<AdminAccountTakedown>;
+  updateEmail(actor: AdminActor, did: string, email: string): Promise<unknown>;
+  updatePassword(
+    actor: AdminActor,
+    did: string,
+    password: string,
+  ): Promise<unknown>;
+  /** `sent` is false when delivery was not confirmed, usually for good. */
+  sendEmail(
+    actor: AdminActor,
+    did: string,
+    message: { subject?: string; content: string },
+  ): Promise<{ sent: boolean }>;
+  deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
+  approveRecovery(
+    actor: AdminActor,
+    did: string,
+    resource: string,
+    recovery: OperatorRecovery,
+  ): Promise<void>;
 }
 
 export interface AdminFlashMessage {

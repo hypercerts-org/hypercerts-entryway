@@ -26,7 +26,9 @@ export const databaseDomains = {
     "shared-authentication",
     "schedule-deletion",
     "admin-delete-account",
+    "admin-account-actions",
     "src/features/account-takedown/set-takedown.test.mjs",
+    "src/mail/admin-message.test.mjs",
   ],
   protocol: [
     "oauth-stores",

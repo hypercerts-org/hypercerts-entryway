@@ -116,9 +116,11 @@ export function createSecurityPrimitives({
       );
     return row;
   };
+  /** Who acts. `actor.did` is the account acted on, never the administrator. */
   const requireAdmin = (actor) => {
-    if (actor?.kind !== "admin")
+    if (actor?.kind !== "admin" || !actor.admin)
       throw fail(403, "Forbidden", "Administrator authentication required");
+    return actor.admin;
   };
   const rate = async (
     email,

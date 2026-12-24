@@ -150,6 +150,9 @@ test("one call deletes the account at both servers", async () => {
   const [attempt, ...more] = await attemptsOf(account.did);
   assert.equal(more.length, 0);
   assert.equal(record.operationId, attempt.operation_id);
+  // The shared password names no person; the deleted account is not the actor.
+  assert.equal(record.actorDid, null);
+  assert.equal(record.actorRole, "fleet-admin");
 
   assert.deepEqual(await remove(account.did), {
     status: 200,
