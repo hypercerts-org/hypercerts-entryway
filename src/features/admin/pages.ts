@@ -144,7 +144,7 @@ const ERROR_CODE = /^[A-Z][A-Za-z]{2,63}$/;
  * only a bare code is shown. */
 function errorText(error: unknown): string {
   const mapped = mapAdminHttpError(error);
-  if (mapped instanceof HttpError) return mapped.message;
+  if (mapped instanceof HttpError && mapped.status < 500) return mapped.message;
   if (mapped instanceof Error && ERROR_CODE.test(mapped.message))
     return mapped.message;
   return "The admin action could not be completed.";
@@ -211,18 +211,32 @@ export function mountAdminPages(options: {
   const { app, auth, operations } = options;
   const handleDomains = options.handleDomains ?? [];
   const formParser = express.urlencoded({ extended: false, limit: "32kb" });
+  const sendAdminRateLimitHtml = (
+    res: Response,
+    title: string,
+    message: string,
+    retryAfterSeconds: number,
+  ) => {
+    res.set("Retry-After", String(retryAfterSeconds));
+    res.set("Cache-Control", "no-store");
+    res
+      .status(429)
+      .type("html")
+      .send(
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body><main><h1>${title}</h1><p role="alert">${message}</p></main></body></html>`,
+      );
+  };
   const adminLoginRateLimit = rateLimit({
     windowMs: 15 * 60_000,
     limit: 60,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    handler: (_req, _res, next) =>
-      next(
-        new HttpError(
-          429,
-          "RateLimitExceeded",
-          "Too many sign-in attempts; try again later",
-        ),
+    handler: (_req, res) =>
+      sendAdminRateLimitHtml(
+        res,
+        "Too many sign-in attempts",
+        "Too many sign-in attempts; try again later.",
+        900,
       ),
   });
   const adminPageRateLimit = rateLimit({
@@ -230,13 +244,12 @@ export function mountAdminPages(options: {
     limit: 300,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    handler: (_req, _res, next) =>
-      next(
-        new HttpError(
-          429,
-          "RateLimitExceeded",
-          "Too many admin requests; try again later",
-        ),
+    handler: (_req, res) =>
+      sendAdminRateLimitHtml(
+        res,
+        "Too many admin requests",
+        "Too many admin requests; try again later.",
+        60,
       ),
   });
 

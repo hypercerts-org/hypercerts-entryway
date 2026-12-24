@@ -1610,10 +1610,9 @@ test("consent association and final flow save roll back together before committi
       throw Error("Controlled final flow write failure");
     return set(namespace, key, value);
   };
-  assert.equal(
-    (await f.request("/auth/verify", { otp: "controlled-proof" })).statusCode,
-    400,
-  );
+  const failed = await f.request("/auth/verify", { otp: "controlled-proof" });
+  assert.equal(failed.statusCode, 500);
+  assert.doesNotMatch(failed.body, /Controlled final flow write failure/);
   assert.equal(f.cookies, 0);
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
   const current = await f.db.get("auth-flows", f.flow.id);

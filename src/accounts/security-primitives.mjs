@@ -256,7 +256,7 @@ export function createSecurityPrimitives({
     return null;
   };
 
-  const consume = async (token, purpose, expected = {}) => {
+  const consume = async (token, purpose, expected = {}, options = {}) => {
     const [id, code, excess] = String(token ?? "").split(".");
     return await authority.consumeChallenge({
       id,
@@ -264,8 +264,14 @@ export function createSecurityPrimitives({
       expected,
       malformed: Boolean(excess),
       hash: digest(id, purpose, code ?? ""),
+      consume: options.consume !== false,
     });
   };
+  /** Verifies a proof without consuming it, while still committing failed
+   * attempt counters on wrong guesses. Used when an unauthenticated caller
+   * must prove token possession before password or account-state checks run. */
+  const verifyProof = async (token, purpose, expected = {}) =>
+    await consume(token, purpose, expected, { consume: false });
   // Negative proof attempts commit their counters; a valid proof and its local
   // authority mutation commit together. Callbacks here must contain no I/O.
   const commitProof = async (token, purpose, expected, change) => {
@@ -458,6 +464,7 @@ export function createSecurityPrimitives({
     activeChallengeId,
     matchesProof,
     consume,
+    verifyProof,
     commitProof,
     revokeAccount,
     currentPassword,

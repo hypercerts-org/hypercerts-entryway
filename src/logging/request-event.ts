@@ -39,6 +39,8 @@ const safeCodes = new Set([
   "DatabaseStatementTimeout",
   "DatabaseTransactionAborted",
   "DepartureHeld",
+  "DrainAccountIneligible",
+  "EmailConfirmed",
   "EmailNotAvailable",
   "EmailReserved",
   "ExpiredToken",
@@ -71,6 +73,7 @@ const safeCodes = new Set([
   "InvalidSpaceMac",
   "InvalidStatus",
   "InvalidToken",
+  "InvalidUpstreamResponse",
   "LastAdminCannotBeRemoved",
   "MailDeliveryFailed",
   "ManualRecoveryRequired",
@@ -84,9 +87,11 @@ const safeCodes = new Set([
   "OAuthCallbackFailed",
   "OperationConflict",
   "OperationLeaseLost",
+  "OperationNoLongerEligible",
   "OperationNoLongerPending",
   "OperationPending",
   "OperationRecoveryRequired",
+  "OperationScopeMismatch",
   "OperatorGroupGrantExists",
   "OperatorGroupGrantNotFound",
   "OperatorGroupMemberExists",
@@ -152,6 +157,10 @@ const safeCodes = new Set([
   "use_dpop_nonce",
 ]);
 
+export function isSafeErrorCode(code: unknown): code is string {
+  return typeof code === "string" && safeCodes.has(code);
+}
+
 export function requestFailureEvent(
   status: number,
   error: unknown,
@@ -166,9 +175,6 @@ export function requestFailureEvent(
     operationId,
     status:
       Number.isInteger(status) && status >= 400 && status < 600 ? status : 500,
-    code:
-      typeof candidate === "string" && safeCodes.has(candidate)
-        ? candidate
-        : "RequestFailed",
+    code: isSafeErrorCode(candidate) ? candidate : "RequestFailed",
   };
 }

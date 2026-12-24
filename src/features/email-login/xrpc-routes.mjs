@@ -1,4 +1,5 @@
 import { didDocForSession } from "../../plc/session-document.js";
+import { normalizeClientIp } from "../../accounts/rate-limit.js";
 export function mountEmailLoginXrpc({
   app,
   accounts,
@@ -26,7 +27,10 @@ export function mountEmailLoginXrpc({
     }
   });
   route("post", "server.createSession", async (req) => {
-    await protocolOperations.rateLimit(`login-ip:${req.ip}`, 60);
+    await protocolOperations.rateLimit(
+      `login-ip:${normalizeClientIp(req.ip)}`,
+      60,
+    );
     return legacy.createSession(req.body);
   });
   route("post", "server.refreshSession", (req) =>

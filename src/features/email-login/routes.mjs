@@ -1,4 +1,5 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
+import { HttpError } from "../../http/http-error.mjs";
 import { accountEmailSchema } from "../../accounts/input-schema.js";
 import {
   ChangedFlowIntentError,
@@ -6,6 +7,11 @@ import {
   StaleDeviceSessionError,
 } from "../../http/browser-flow.mjs";
 import { isSafeHandleLoginUrl } from "../../oauth/client-metadata.js";
+import {
+  createRateLimit,
+  normalizeClientIp,
+  retryAfterSecondsFromUntil,
+} from "../../accounts/rate-limit.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import {
   flowLoginHints as loginHints,
@@ -18,6 +24,8 @@ const RESEND_COOLDOWN = 5_000;
 const EMAIL_CODE_LIMIT = 5;
 const AUTOMATIC_CODE_LIMIT = 2;
 const LIMIT_WINDOW = 600_000;
+const OTP_VERIFY_HOURLY_FAILURE_LIMIT = 15;
+const OTP_VERIFY_HOURLY_WINDOW_MS = 3_600_000;
 // How long a refusal asks the person to wait, in words. The time left is
 // computed when the send is refused, so nobody waits longer than needed.
 const minutesLeft = (remaining) => {
@@ -146,7 +154,16 @@ export function mountEmailLogin({
   // send for a newly typed address shows that form with the typed address,
   // never the code form for the old one. A flow whose code went to a hinted
   // account's address never confirms a guess of it, so the form returns there.
-  const refusalPage = async (res, flow, browser, message, typedEmail) => {
+  const refusalPage = async (
+    res,
+    flow,
+    browser,
+    message,
+    typedEmail,
+    retryAfterSeconds,
+  ) => {
+    if (Number.isInteger(retryAfterSeconds) && retryAfterSeconds > 0)
+      res.setHeader?.("Retry-After", String(retryAfterSeconds));
     const sameAddress =
       typedEmail !== undefined &&
       typedEmail === flow.email &&
@@ -195,6 +212,7 @@ export function mountEmailLogin({
         flow: current,
         reason,
         message: REFUSALS[reason](left),
+        retryAfterSeconds: Math.max(1, Math.ceil(left / 1000)),
       });
       if (current.otpRequestCount >= 5)
         return refuse(
@@ -274,7 +292,14 @@ export function mountEmailLogin({
       if (reserved.reason === "auto-limit" && options.automatic)
         return "auto-limit";
       if (reserved.reason)
-        return refusalPage(res, flow, browser, reserved.message, prefillEmail);
+        return refusalPage(
+          res,
+          flow,
+          browser,
+          reserved.message,
+          prefillEmail,
+          reserved.retryAfterSeconds,
+        );
       await reserved.dispatch.deliver();
     } catch (error) {
       if (reserved)
@@ -376,9 +401,10 @@ export function mountEmailLogin({
           // The request may still be usable, so the client is not told the
           // sign-in ended. The user sees a generic failure and can retry.
           logFailure(res, "par.retire-failed", error);
-          throw Object.assign(
-            new Error("The sign-in could not be ended. Try again."),
-            { status: 500 },
+          throw new HttpError(
+            500,
+            "RequestFailed",
+            "The sign-in could not be ended. Try again.",
           );
         }
       const reason = [req.body?.reason, req.query?.reason].includes("cancelled")
@@ -387,11 +413,13 @@ export function mountEmailLogin({
       return cleanExit(res, flow, reason);
     }),
   );
+  const ipRateLimit = createRateLimit(db);
   app.post(
     "/auth/email",
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
+      await ipRateLimit(`otp-request-ip:${normalizeClientIp(req.ip)}`, 30);
       await sendCode(res, flow, browser, req.body.email ?? "");
     }),
   );
@@ -434,6 +462,7 @@ export function mountEmailLogin({
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
+      await ipRateLimit(`otp-request-ip:${normalizeClientIp(req.ip)}`, 30);
       await sendCode(res, flow, browser, undefined, { resent: true });
     }),
   );
@@ -445,14 +474,38 @@ export function mountEmailLogin({
         const { flow, browser } = await getFlow(req, res);
         if (!flow.email)
           throw new InvalidRequestError("Request a sign-in code first");
+        await ipRateLimit(`otp-verify-ip:${normalizeClientIp(req.ip)}`, 60);
+        const now = Date.now();
+        const hourBucket = Math.floor(now / OTP_VERIFY_HOURLY_WINDOW_MS);
+        const failureKey = `otp-failed/${flow.email}/${hourBucket}`;
+        const priorFailures = Number(
+          (await db.get("otp-limits", failureKey)) ?? 0,
+        );
+        if (priorFailures >= OTP_VERIFY_HOURLY_FAILURE_LIMIT) {
+          const until = (hourBucket + 1) * OTP_VERIFY_HOURLY_WINDOW_MS;
+          res.setHeader?.(
+            "Retry-After",
+            String(retryAfterSecondsFromUntil(until, now)),
+          );
+          return codePage(res, flow, browser, 429, {
+            error: "Too many failed code attempts. Try again later.",
+          });
+        }
         const response = await authentication.verifySignInCode({
           email: flow.email,
           otp: String(req.body.otp ?? "").trim(),
         });
-        if (!response.ok)
+        if (!response.ok) {
+          await db.transact(async () => {
+            const currentFailures = Number(
+              (await db.get("otp-limits", failureKey)) ?? 0,
+            );
+            await db.set("otp-limits", failureKey, currentFailures + 1);
+          });
           return codePage(res, flow, browser, 400, {
             error: "Invalid or expired code. Please try again.",
           });
+        }
         const identity = response.principal;
         if (
           !identity?.emailVerified ||

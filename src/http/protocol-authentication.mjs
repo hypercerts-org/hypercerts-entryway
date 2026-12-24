@@ -216,6 +216,7 @@ export async function createProtocolRouting({
   adminKeys,
   adminUcanSigner,
   consoleRoleOf,
+  adminAuthGuard,
 }) {
   const fullLegacy = new Set([
     "createAppPassword",
@@ -597,16 +598,19 @@ export async function createProtocolRouting({
     return req.auth;
   };
   const admin = async (req, did) => {
+    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
     const supplied = canonicalBasic(req.headers.authorization);
     const basicCredentials = Buffer.from(
       `admin:${config.adminPassword}`,
     ).toString("base64");
-    if (!equalSecret(supplied, `Basic ${basicCredentials}`))
+    if (!equalSecret(supplied, `Basic ${basicCredentials}`)) {
+      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
       throw new HttpError(
         401,
         "AuthRequired",
         "Administrator credentials required",
       );
+    }
     return {
       did,
       kind: "admin",

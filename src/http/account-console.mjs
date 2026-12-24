@@ -2,6 +2,7 @@ import express from "express";
 import { page } from "../ui/html.mjs";
 import { renderAccountChooser, renderNotice } from "#entryway-ssr/ui";
 import { HttpError } from "./http-error.mjs";
+import { requestFailureEvent } from "../logging/request-event.js";
 import { isTakenDown, takenDownMessage } from "../accounts/takedown.js";
 import {
   createPendingArrivalGuard,
@@ -55,21 +56,38 @@ export function createAccountConsole({
       await handler(req, res);
     } catch (error) {
       if (res.headersSent) return next(error);
-      const status = Number(error.status ?? error.statusCode ?? 400);
-      const code = error.code ?? error.error;
+      const rawStatus = Number(error?.status ?? error?.statusCode ?? 500);
+      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+      const code = error?.code ?? error?.error;
       const recovery = code === "OperationRecoveryRequired";
       if (code === "AccountMismatch") delete res.locals.accountUrl;
+      const failure = requestFailureEvent(
+        status,
+        error,
+        typeof res?.locals?.operationId === "string"
+          ? res.locals.operationId
+          : "",
+      );
+      console.error(JSON.stringify(failure));
+      if (
+        Number.isInteger(error?.retryAfterSeconds) &&
+        error.retryAfterSeconds > 0
+      )
+        res.setHeader?.("Retry-After", String(error.retryAfterSeconds));
       page(
         res,
         recovery
           ? "Account change waiting for recovery"
           : "Account operation could not be completed",
         renderAccountError({
-          message: String(error.message ?? ""),
+          message:
+            status < 500
+              ? String(error?.message ?? "")
+              : "The operation could not be completed. Retry or inspect service logs.",
           accountUrl: res.locals?.accountUrl ?? "/account",
           recovery,
         }).body,
-        status >= 400 && status < 600 ? status : 400,
+        status,
         { layout: "settings" },
       );
     }

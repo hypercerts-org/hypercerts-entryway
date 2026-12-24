@@ -4,6 +4,7 @@ import {
 } from "../../accounts/admin-audit.js";
 import { noExternalResult } from "../../accounts/operation-ownership.js";
 import { isTakenDown } from "../../accounts/takedown.js";
+import { createRateLimit } from "../../accounts/rate-limit.js";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
 import { PlcError } from "../../plc/errors.js";
@@ -97,6 +98,7 @@ export function createHandleChange({
   plcSigner,
   ownership,
 }: Context) {
+  const rateLimit = createRateLimit(db);
   const authorityNotDelegated = () =>
     new HttpError(
       409,
@@ -178,6 +180,8 @@ export function createHandleChange({
     const resumed = existingOp !== null && existingOp.phase !== "complete";
     let pdsApplied = false;
     let docNamesHandle = false;
+    if (hosted && !resumed && row.handle !== handle)
+      await rateLimit(`hosted-handle:${did}`, 10, 300_000);
     if (!hosted && !resumed && row.handle !== handle) {
       // Confirm delegation before contacting the domain or PDS.
       const last = await plcClient.getLastOp(did);

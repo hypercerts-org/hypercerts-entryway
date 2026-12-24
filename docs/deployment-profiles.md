@@ -27,9 +27,9 @@ Entryway separates liveness, ingress readiness, and authenticated operator diagn
 
 - `GET /_health`: confirms that the HTTP process is alive.
 - `GET /_readyz`: lightweight, nonsecret ingress probe that passes only when initialization is complete, authority storage is usable, the process is not draining and, with several nodes, the registry keyring holds every key that stored credentials reference. Returns status and the per-boot instance ID, which is also sent as the `x-entryway-instance` response header.
-- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). In both phases it also returns `fingerprint` and `authorityPhase`; see [Observe](deployment.md#observe).
+- `GET /_ready`: authenticated endpoint exposing detailed operator status, including an `instance` object that identifies the answering process (`instanceId`, `deploymentMode`, `hostname`, and an optional `platform` locator). Mounted before request admission so operators can still inspect `status` (`ready`, `draining`, or `unavailable`), `reason` (`initializing`, `withdrawing`, `draining`, `keyring-unavailable`, `database-unavailable`, or `bootstrap-inactive`), `dependencies` (database, keyring, PDS fleet health summary, and mail outbox summary), and `recovery` counts (uncertain external attempts, approved recovery attempts, pending authority operations, active drains, departure holds, and pending takedown syncs) even while the node answers HTTP 503. In both phases it also returns `fingerprint` and `authorityPhase`; see [Observe](deployment.md#observe).
 
-When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
+When readiness fails, Entryway rejects new application requests with HTTP 503 and `Retry-After: 2`. For `/oauth/*` and `/.well-known/oauth-authorization-server` non-HTML requests, both Entryway and the shipped ingress emit CORS headers and OAuth-shaped `temporarily_unavailable` JSON (`error_description` + `message`); for `/xrpc/*` they emit `ServiceUnavailable` JSON with CORS headers. The browser refusal page states that the request did not start, makes no claim that unsent details were saved, and links back to the previous page. This refusal is distinct from [durable pending recovery](shared-operations.md) for an already-dispatched account operation.
 
 The following table lists the probe and shutdown deadline environment variables:
 
@@ -63,7 +63,7 @@ Key shutdown and lease invariants:
 - An already-admitted request whose client disconnects stays conservatively tracked, because socket closure does not confirm that authority work finished. A forwarded [repository read](pds-registry.md#read-repositories) that is cut off is released once its request to the PDS is closed. Step 3 cuts off every read that is still open, so that none keeps the process until the deadline; its log line says `ServiceStopping`.
 - A completed drain exits `0`. Reaching `SHUTDOWN_TIMEOUT_MS` exits `1` and leaves durable claims and uncertain external attempts intact without clearing ownership or asserting remote cancellation. The deadline counts from the signal and includes `SHUTDOWN_WITHDRAWAL_MS`, so with the defaults admitted work has 10 seconds after the listener closes.
 - From the stop signal on, every response whose headers are not yet sent carries `Connection: close`, so a proxy or client that reuses connections cannot keep the process from stopping.
-- `GET /_ready` does not report draining. During the withdrawal it is still admitted and still answers `status: "ready"`; `/_readyz` is the endpoint that says `draining`.
+- `GET /_ready` reports `status: "draining"` (with `reason: "withdrawing"` during `SHUTDOWN_WITHDRAWAL_MS` and `reason: "draining"` after the listener closes) with HTTP 503 so operators can distinguish graceful drain from database or keyring unavailability. `/_readyz` remains the unauthenticated ingress probe.
 - Run Entryway directly as `node dist/src/main.mjs` under a supervisor that forwards signals, as the repository container and templates do.
 - Account operation leases default to 120 seconds with renewal every 30 seconds; mail claims remain 30 seconds. Existing recovery requirements are unchanged.
 
@@ -71,7 +71,7 @@ Key shutdown and lease invariants:
 
 Entryway sends no CORS headers on `/xrpc/*` or `/.well-known/atproto-did`. Because a stock PDS allows any origin on both routes — and web migration tools, password-login apps, and browser OAuth handle resolution depend on them — deployments serving browser clients place a reverse proxy in front of Entryway that adds CORS to those two paths on the issuer host and every hosted handle domain.
 
-- **Excluded routes.** Do not add CORS headers on `/oauth/*` or OAuth metadata documents; the OAuth provider already emits them, and duplicate `Access-Control-Allow-Origin` headers cause browser rejection. Account pages and other browser routes are same-origin and must not receive CORS headers.
+- **Excluded routes.** Do not add unconditional response CORS headers on `/oauth/*` or `/.well-known/oauth-authorization-server`; the OAuth provider already emits them on live responses, and duplicate `Access-Control-Allow-Origin` headers cause browser rejection. Only `OPTIONS` preflight requests (answered directly by the proxy) and proxy-generated `502`/`503`/`504` outage responses carry proxy CORS headers for `/oauth/*` and `/.well-known/oauth-authorization-server`. Account pages and other browser routes are same-origin and must not receive CORS headers.
 - **Stock-matched policy.** Allow any origin (`*`) without credentials, reflect requested preflight headers (`Authorization`, `DPoP`, `Content-Type`, and custom headers), cache preflights for one day (`86400` seconds), and expose `DPoP-Nonce`, `WWW-Authenticate` (for DPoP nonce retries), and `Retry-After` (for rate limits and draining).
 - **Cookie-authenticated XRPC defense.** Wildcard origins without credentials block cross-origin response reads but do not stop browsers from attaching cookies to simple cross-origin requests. `com.atproto.server.createAccount` reads the browser session:
   - With a `did`, a request with a verified session must pass Entryway's `Origin` check against the issuer and supply a body CSRF token; without a session, it authenticates its own credential and requires `did` to match that account.
@@ -84,7 +84,7 @@ Use the following Caddy configuration for the reverse proxy:
 (atproto_cors) {
 	@preflight {
 		method OPTIONS
-		path /xrpc/* /.well-known/atproto-did
+		path /xrpc/* /.well-known/atproto-did /oauth/* /.well-known/oauth-authorization-server
 	}
 	handle @preflight {
 		header Access-Control-Allow-Origin "*"

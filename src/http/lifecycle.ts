@@ -62,6 +62,7 @@ export function createLifecycle({
   // This process's own configuration can no longer serve the shared state;
   // only a restart clears it.
   let unusable = false;
+  let unusableReason: string | null = null;
   let activeRequests = 0;
   let notifyIdle: (() => void) | undefined;
   let shutdown: Promise<"complete" | "deadline"> | undefined;
@@ -91,6 +92,21 @@ export function createLifecycle({
     closeWhenDraining(response);
     response.setHeader("Retry-After", "2");
     response.setHeader("Cache-Control", "no-store");
+    const path = request.path;
+    const isOAuthProtocol =
+      path.startsWith("/oauth/") ||
+      path === "/.well-known/oauth-authorization-server";
+    const isCorsProtocol =
+      isOAuthProtocol ||
+      path.startsWith("/xrpc/") ||
+      path === "/.well-known/atproto-did";
+    if (isCorsProtocol) {
+      response.setHeader("Access-Control-Allow-Origin", "*");
+      response.setHeader(
+        "Access-Control-Expose-Headers",
+        "DPoP-Nonce, WWW-Authenticate, Retry-After",
+      );
+    }
     if (request.get("accept")?.includes("text/html")) {
       const nonce = randomUUID();
       const rendered = renderExperiencePage({
@@ -107,6 +123,16 @@ export function createLifecycle({
       response.setHeader("Referrer-Policy", "same-origin");
       response.setHeader("X-Content-Type-Options", "nosniff");
       response.status(503).type("html").send(rendered.html);
+      return;
+    }
+    if (isOAuthProtocol) {
+      const description =
+        "This request was not started because the service is temporarily unavailable. Retry when service resumes.";
+      response.status(503).json({
+        error: "temporarily_unavailable",
+        error_description: description,
+        message: description,
+      });
       return;
     }
     response.status(503).json({
@@ -177,8 +203,20 @@ export function createLifecycle({
      * client, and can be cut off, ends then instead of at the deadline. */
     drainSignal: drain.signal,
     /** Take this process out of service until it is restarted. */
-    markUnusable() {
+    markUnusable(reason = "keyring-unavailable") {
       unusable = true;
+      unusableReason = reason;
+    },
+    status() {
+      return {
+        initialized,
+        draining,
+        withdrawing,
+        leaving: leaving(),
+        unusable,
+        unusableReason,
+        probeTimeoutMs: configuration.probeTimeoutMs,
+      };
     },
     get draining() {
       return draining;

@@ -116,11 +116,16 @@ for (const instanceLocator of [
       },
     });
     const bodies = [];
-    for (const ready of [app.call, app.bootstrapCall]) {
+    for (const [ready, expectedStatus] of [
+      [app.call, 200],
+      // The seeded database is already in registry-serving, so the bootstrap
+      // application's /_ready matches /_readyz with 503 bootstrap-inactive.
+      [app.bootstrapCall, 503],
+    ]) {
       assert.equal((await ready("/_ready", { method: "GET" })).status, 401);
       assert.equal((await ready("/_ready", basic("wrong"))).status, 401);
       const response = await ready("/_ready", basic(app.config.adminPassword));
-      assert.equal(response.status, 200);
+      assert.equal(response.status, expectedStatus);
       assert.deepEqual(response.body.instance, {
         instanceId: response.headers["x-entryway-instance"],
         deploymentMode: "multi-node",
@@ -132,7 +137,12 @@ for (const instanceLocator of [
     assert.equal(serving.status, "ready");
     for (const key of ["schema", "pending", "custody"])
       assert.ok(key in serving);
+    assert.equal(bootstrap.status, "unavailable");
+    assert.equal(bootstrap.reason, "bootstrap-inactive");
     assert.deepEqual(Object.keys(bootstrap), [
+      "status",
+      "reason",
+      "dependencies",
       "instance",
       "fingerprint",
       "authorityPhase",
@@ -203,7 +213,10 @@ test("/_ready limits rejected credentials per application and counts nothing els
   });
   const limited = await application(t);
   const fresh = await application(t);
-  for (const name of ["call", "bootstrapCall"]) {
+  for (const [name, expectedValidStatus] of [
+    ["call", 200],
+    ["bootstrapCall", 503],
+  ]) {
     const ready = limited[name];
     for (let i = 0; i < 60; i += 1)
       assert.equal((await ready("/_ready", basic("wrong"))).status, 401);
@@ -216,7 +229,7 @@ test("/_ready limits rejected credentials per application and counts nothing els
       assert.equal(
         (await fresh[name]("/_ready", basic(fresh.config.adminPassword)))
           .status,
-        200,
+        expectedValidStatus,
       );
   }
 });
@@ -358,7 +371,9 @@ test("a node whose keyring lacks a referenced key withdraws itself from both app
   await app.runtime.checkRegistryKeys();
   assert.equal((await app.call("/_readyz", { method: "GET" })).status, 200);
   assert.equal((await app.call("/_ready", basic)).status, 200);
-  assert.equal((await app.bootstrapCall("/_ready", basic)).status, 200);
+  const bootstrapBefore = await app.bootstrapCall("/_ready", basic);
+  assert.equal(bootstrapBefore.status, 503);
+  assert.equal(bootstrapBefore.body.reason, "bootstrap-inactive");
   assert.deepEqual(events, []);
 
   const [row] = await app.db.read("pds_host_credentials");

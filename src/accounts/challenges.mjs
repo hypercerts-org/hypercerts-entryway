@@ -1,7 +1,11 @@
 import { randomInt, createHmac, timingSafeEqual } from "node:crypto";
 
 import { fail } from "./input.mjs";
-import { createRateLimit } from "./rate-limit.js";
+import { createRateLimit, retryAfterSecondsFromUntil } from "./rate-limit.js";
+import { HttpError } from "../http/http-error.mjs";
+
+const CHALLENGE_HOURLY_FAILURE_LIMIT = 15;
+const CHALLENGE_HOURLY_WINDOW_MS = 3_600_000;
 
 export async function createProtocolChallenges({
   db,
@@ -57,19 +61,21 @@ export async function createProtocolChallenges({
     await dispatch?.deliver();
     return {};
   };
-  const consumeCode = async (purpose, subject, code) =>
-    await db.transact(async () => {
+  const consumeCodeResult = async (purpose, subject, code) => {
+    const result = await db.transact(async () => {
+      const now = Date.now();
       const key = `${purpose}:${subject}`;
       const row = await db.get("entryway:challenges", key);
-      if (!row || row.expiresAt <= Date.now() || row.attempts >= 5)
-        return false;
+      if (!row) return { ok: false, reason: "invalid" };
+      if (row.expiresAt <= now) return { ok: false, reason: "expired" };
+      if (row.attempts >= 5) return { ok: false, reason: "exhausted" };
       // Challenges written before version binding was introduced must not survive
       // a security upgrade and become reusable after an account reset.
       if (
         purpose === "plc-operation" &&
         (!row.did || !Number.isInteger(row.version))
       )
-        return false;
+        return { ok: false, reason: "invalid" };
       if (row.did) {
         const current = await accounts.get(row.did);
         if (
@@ -78,7 +84,19 @@ export async function createProtocolChallenges({
           ["deleted", "provisioning", "departed"].includes(current.status) ||
           row.version !== ((await db.get("security:versions", row.did)) ?? 0)
         )
-          return false;
+          return { ok: false, reason: "invalid" };
+      }
+      const hourBucket = Math.floor(now / CHALLENGE_HOURLY_WINDOW_MS);
+      const failureKey = `challenge-failed:${purpose}:${subject}:${hourBucket}`;
+      const failureRow = await db.get("entryway:limits", failureKey);
+      const failureCount = Number(failureRow?.count ?? 0);
+      if (failureCount >= CHALLENGE_HOURLY_FAILURE_LIMIT) {
+        const until = (hourBucket + 1) * CHALLENGE_HOURLY_WINDOW_MS;
+        return {
+          ok: false,
+          reason: "rate-limited",
+          retryAfterSeconds: retryAfterSecondsFromUntil(until, now),
+        };
       }
       const storedHash = Buffer.from(String(row.hash ?? ""), "hex");
       const candidateHash =
@@ -90,19 +108,48 @@ export async function createProtocolChallenges({
         storedHash.length > 0 &&
         storedHash.length === candidateHash.length &&
         timingSafeEqual(storedHash, candidateHash);
-      if (valid) await db.delete("entryway:challenges", key);
-      else
-        await db.set("entryway:challenges", key, {
-          ...row,
-          attempts: row.attempts + 1,
-        });
-      return valid;
+      if (valid) {
+        await db.delete("entryway:challenges", key);
+        return { ok: true };
+      }
+      await db.set("entryway:challenges", key, {
+        ...row,
+        attempts: row.attempts + 1,
+      });
+      await db.set("entryway:limits", failureKey, {
+        count: failureCount + 1,
+        until: (hourBucket + 1) * CHALLENGE_HOURLY_WINDOW_MS,
+      });
+      return { ok: false, reason: "invalid" };
     });
+    return result;
+  };
+  const consumeCode = async (purpose, subject, code) =>
+    (await consumeCodeResult(purpose, subject, code)).ok;
+  const throwCodeFailure = (outcome) => {
+    if (outcome.reason === "rate-limited")
+      throw new HttpError(
+        429,
+        "RateLimitExceeded",
+        "Too many failed verification attempts; try again later",
+        { retryAfterSeconds: outcome.retryAfterSeconds },
+      );
+    if (outcome.reason === "expired")
+      fail("ExpiredToken", "This confirmation code has expired");
+    fail("InvalidToken", "Code is invalid or already used");
+  };
   const requireCode = async (purpose, subject, code) => {
-    if (!(await consumeCode(purpose, subject, code)))
-      fail("InvalidToken", "Code is invalid, expired or already used");
+    const outcome = await consumeCodeResult(purpose, subject, code);
+    if (!outcome.ok) throwCodeFailure(outcome);
   };
   // Callers composing an authority transaction must throw only after commit,
   // otherwise an ordinary wrong guess would roll back its attempt increment.
-  return { rateLimit, sendCode, consumeCode, requireCode };
+  return {
+    rateLimit,
+    sendCode,
+    consumeCode,
+    consumeCodeResult,
+    throwCodeFailure,
+    requireCode,
+  };
 }

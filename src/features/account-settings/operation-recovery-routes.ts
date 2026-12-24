@@ -1,8 +1,18 @@
-import type { Express, RequestHandler, Response } from "express";
+import type { Express, Request, RequestHandler, Response } from "express";
 import type { OperationOwnership } from "../../accounts/operation-ownership.js";
+import type { AuthorityDatabase } from "../../database/connection.js";
+import type { AdminAuthFailureGuard } from "../../http/instance-status.js";
 import { timingSafeEqual } from "node:crypto";
+import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
 import { canonicalBasic } from "../../http/authorization-scheme.js";
+
+function classifyAttempt(step: string, method: string): string {
+  if (method.includes("PlcOperation") || step.toLowerCase().includes("plc"))
+    return "pending-plc-publication";
+  if (method.startsWith("com.atproto.")) return "uncertain-pds-write";
+  return "uncertain-external-write";
+}
 
 /** Existing Entryway administrator credentials authorize recovery attestations.
  * PDS administrator credentials confer no authority at these local endpoints. */
@@ -10,11 +20,37 @@ export function mountOperationRecoveryRoutes({
   app,
   config,
   ownership,
+  db,
+  adminAuthGuard,
 }: {
   app: Express;
-  config: { adminPassword: string };
+  config: {
+    adminPassword: string;
+    plcRecoveryKeyDid?: string;
+    plcRotationKeyDid?: string;
+  };
   ownership: OperationOwnership;
+  db?: AuthorityDatabase;
+  adminAuthGuard?: AdminAuthFailureGuard;
 }): void {
+  const requireOperator = async (req: Request): Promise<void> => {
+    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
+    const expected = Buffer.from(
+      `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+    );
+    const supplied = Buffer.from(canonicalBasic(req.get("authorization")));
+    if (
+      expected.length !== supplied.length ||
+      !timingSafeEqual(expected, supplied)
+    ) {
+      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+      throw new HttpError(
+        401,
+        "AuthenticationRequired",
+        "Entryway administrator authentication required",
+      );
+    }
+  };
   const guarded =
     (
       handler: (
@@ -24,19 +60,7 @@ export function mountOperationRecoveryRoutes({
     ): RequestHandler =>
     async (req, res, next) => {
       try {
-        const expected = Buffer.from(
-          `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
-        );
-        const supplied = Buffer.from(canonicalBasic(req.get("authorization")));
-        if (
-          expected.length !== supplied.length ||
-          !timingSafeEqual(expected, supplied)
-        )
-          throw new HttpError(
-            401,
-            "AuthenticationRequired",
-            "Entryway administrator authentication required",
-          );
+        await requireOperator(req);
         const body: unknown = req.body;
         if (!body || typeof body !== "object" || Array.isArray(body))
           throw new HttpError(
@@ -44,11 +68,72 @@ export function mountOperationRecoveryRoutes({
             "InvalidRequest",
             "Provide a recovery request object",
           );
+        res.set("Cache-Control", "no-store");
         await handler(Object.fromEntries(Object.entries(body)), res);
       } catch (error) {
         next(error);
       }
     };
+  app.get("/_operations/pending", async (req, res, next) => {
+    try {
+      await requireOperator(req);
+      if (!db)
+        throw new HttpError(
+          503,
+          "ServiceUnavailable",
+          "Operation diagnostics storage is not configured",
+        );
+      const rawLimit =
+        typeof req.query.limit === "string" ? Number(req.query.limit) : 50;
+      const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
+      res.set("Cache-Control", "no-store");
+      res.json(await db.pendingDiagnostics({ limit }));
+    } catch (error) {
+      next(error);
+    }
+  });
+  app.post(
+    "/_operations/account-diagnostics",
+    guarded(async (body, res) => {
+      if (!db)
+        throw new HttpError(
+          503,
+          "ServiceUnavailable",
+          "Account diagnostics storage is not configured",
+        );
+      const did = body.did;
+      if (typeof did !== "string" || !isValidDid(did))
+        throw new HttpError(400, "InvalidRequest", "Provide a valid DID");
+      const operatorKeys = [
+        config.plcRecoveryKeyDid,
+        config.plcRotationKeyDid,
+      ].filter(
+        (value): value is string => typeof value === "string" && !!value,
+      );
+      const [custody, pendingOperation, attempt] = await Promise.all([
+        db.accountCustodyDiagnostics(did, operatorKeys),
+        db.pendingOperationForResource(did),
+        ownership.pendingExternal(did),
+      ]);
+      res.json({
+        ...custody,
+        pendingOperation,
+        uncertainAttempt: attempt
+          ? {
+              externalAttemptId: attempt.id,
+              operationId: attempt.operationId,
+              executionAttemptId: attempt.executionAttemptId,
+              workerId: attempt.workerId,
+              target: attempt.target,
+              step: attempt.step,
+              method: attempt.method,
+              state: attempt.state,
+              diagnosticCategory: classifyAttempt(attempt.step, attempt.method),
+            }
+          : null,
+      });
+    }),
+  );
   app.post(
     "/_operations/status",
     guarded(async (body, res) => {
@@ -63,7 +148,15 @@ export function mountOperationRecoveryRoutes({
           "Provide the affected DID, normalized email or arrival:<did> resource",
         );
       const attempt = await ownership.pendingExternal(resource);
-      if (!attempt) return res.json({ status: "no-uncertain-attempt" });
+      if (!attempt) {
+        const pendingOperation = db
+          ? await db.pendingOperationForResource(resource)
+          : null;
+        return res.json({
+          status: "no-uncertain-attempt",
+          ...(pendingOperation ? { pendingOperation } : {}),
+        });
+      }
       const {
         id,
         operationId,
@@ -79,6 +172,7 @@ export function mountOperationRecoveryRoutes({
           state === "recovery-approved"
             ? "recovery-authorized"
             : "recovery-required",
+        diagnosticCategory: classifyAttempt(step, method),
         authorization: attempt.recovery
           ? {
               id: attempt.recovery.id,

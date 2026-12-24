@@ -190,7 +190,7 @@ test("signup and phone proofs are purpose-bound, single-use, expire and exhaust 
         token,
       }),
     {
-      error: "InvalidToken",
+      error: "ExpiredToken",
     },
   );
 });

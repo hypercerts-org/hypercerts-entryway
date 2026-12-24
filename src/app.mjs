@@ -21,9 +21,9 @@ import { createAccountMigration } from "./features/pds-migration/move-between-pd
 import { requestFailureEvent } from "./logging/request-event.js";
 import { bodyParserFailure } from "./http/body-parser-failure.js";
 import {
+  createAdminAuthFailureGuard,
   instanceStatus,
   operatorStatusAuthorized,
-  operatorStatusRateLimit,
   readInstanceLocator,
 } from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
@@ -117,12 +117,127 @@ export async function createApp({
     res.setHeader("x-request-id", res.locals.operationId);
     next();
   });
+  const adminAuthGuard = createAdminAuthFailureGuard(db);
+  const readyAuthGuard = createAdminAuthFailureGuard(db, {
+    scope: "ready-auth-ip:serving",
+    limit: 60,
+    windowMs: 15 * 60_000,
+  });
   app.get("/_health", (_req, res) =>
     res.json({
       status: "ok",
       role: "entryway",
     }),
   );
+  // Operator readiness diagnostics stay reachable even when the node is
+  // draining, unready, or has lost its database connection, while still
+  // returning HTTP 503 whenever the node cannot admit traffic.
+  app.get("/_ready", async (req, res, next) => {
+    try {
+      if (lifecycle?.instanceId)
+        res.setHeader("x-entryway-instance", lifecycle.instanceId);
+      res.set("Cache-Control", "no-store");
+      const life = lifecycle?.status();
+      const probeTimeoutMs = life?.probeTimeoutMs ?? 2_000;
+      // Probe database connectivity with the bounded probe timeout BEFORE
+      // touching the pooled auth-failure guard so a real PostgreSQL outage
+      // cannot stall /_ready past DATABASE_PROBE_TIMEOUT_MS.
+      const dbOk = await db.probe(probeTimeoutMs).catch(() => false);
+      try {
+        await readyAuthGuard.assertAllowed(req, { dbAvailable: dbOk });
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 429) {
+          if (error.retryAfterSeconds)
+            res.set("Retry-After", String(error.retryAfterSeconds));
+          return res.status(429).send("Too Many Requests");
+        }
+        throw error;
+      }
+      if (
+        !operatorStatusAuthorized(
+          req.get("authorization"),
+          config.adminPassword,
+        )
+      ) {
+        await readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
+        return res.sendStatus(401);
+      }
+      const ready =
+        dbOk &&
+        (!life || (life.initialized && !life.leaving && !life.unusable));
+      const reason = ready
+        ? null
+        : life?.draining
+          ? "draining"
+          : life?.withdrawing
+            ? "withdrawing"
+            : life?.unusable
+              ? (life.unusableReason ?? "keyring-unavailable")
+              : life && !life.initialized
+                ? "initializing"
+                : !dbOk
+                  ? "database-unavailable"
+                  : "unavailable";
+      const statusLabel = ready
+        ? "ready"
+        : life?.leaving
+          ? "draining"
+          : "unavailable";
+      const [pending, diagnostics, authorityPhase, trustStatus] = dbOk
+        ? await Promise.all([
+            db.pendingCounts().catch(() => null),
+            db.diagnosticsSummary().catch(() => null),
+            registryRuntime.phase.read().catch(() => null),
+            pdsRegistryTrustStatus(db, pdsPublicTrust(config)).catch(
+              () => null,
+            ),
+          ])
+        : [null, null, null, null];
+      res.status(ready ? 200 : 503).json({
+        status: statusLabel,
+        reason,
+        schema: db.schema,
+        pending,
+        dependencies: {
+          database: {
+            status: dbOk ? "ready" : "unavailable",
+            backend: config.database.backend,
+          },
+          keyring: {
+            status: life?.unusable ? "unusable" : "ready",
+          },
+          pdsFleet: diagnostics?.pdsFleet ?? null,
+          mail: diagnostics
+            ? { mode: config.mail?.mode ?? "unconfigured", ...diagnostics.mail }
+            : {
+                mode: config.mail?.mode ?? "unconfigured",
+                status: "unavailable",
+              },
+        },
+        recovery: diagnostics?.recovery ?? null,
+        custody: {
+          accountBinding: true,
+          managedMigration: true,
+          externalMigration: {
+            operatorFixtureConfigured: Boolean(
+              process.env.SOURCE_FIXTURE_URL &&
+              process.env.SOURCE_FIXTURE_TOKEN_FILE,
+            ),
+          },
+          trustMismatchedHostIds: trustStatus?.mismatchedHostIds ?? null,
+        },
+        instance: instanceStatus({
+          instanceId: lifecycle?.instanceId,
+          deploymentMode: config.database.mode,
+          locator: instanceLocator,
+        }),
+        fingerprint: registryRuntime.configFingerprint("registry-serving"),
+        authorityPhase,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
   if (lifecycle) {
     app.get("/_readyz", lifecycle.readiness);
     app.use(lifecycle.admission);
@@ -355,45 +470,6 @@ export async function createApp({
     assertActive: () => accounts.ownership.assertActive(),
     shouldStop: () => lifecycle?.isLeaving() ?? false,
   });
-  app.get("/_ready", operatorStatusRateLimit(), async (req, res, next) => {
-    try {
-      if (
-        !operatorStatusAuthorized(
-          req.get("authorization"),
-          config.adminPassword,
-        )
-      ) {
-        return res.sendStatus(401);
-      }
-      res.json({
-        status: "ready",
-        schema: db.schema,
-        pending: await db.pendingCounts(),
-        custody: {
-          accountBinding: true,
-          managedMigration: true,
-          externalMigration: {
-            operatorFixtureConfigured: Boolean(
-              process.env.SOURCE_FIXTURE_URL &&
-              process.env.SOURCE_FIXTURE_TOKEN_FILE,
-            ),
-          },
-          trustMismatchedHostIds: (
-            await pdsRegistryTrustStatus(db, pdsPublicTrust(config))
-          ).mismatchedHostIds,
-        },
-        instance: instanceStatus({
-          instanceId: lifecycle?.instanceId,
-          deploymentMode: config.database.mode,
-          locator: instanceLocator,
-        }),
-        fingerprint: registryRuntime.configFingerprint("registry-serving"),
-        authorityPhase: await registryRuntime.phase.read(),
-      });
-    } catch (error) {
-      next(error);
-    }
-  });
   let repairPromise;
   const reconcile = () => {
     if (!repairPromise)
@@ -435,7 +511,13 @@ export async function createApp({
       );
     return next(error);
   });
-  mountOperationRecoveryRoutes({ app, config, ownership: accounts.ownership });
+  mountOperationRecoveryRoutes({
+    app,
+    config,
+    ownership: accounts.ownership,
+    db,
+    adminAuthGuard,
+  });
   const incoming = await createIncomingArrival({
     db,
     config,
@@ -483,6 +565,7 @@ export async function createApp({
     adminUcanSigner,
     consoleRoleOf: (did) => adminStore.consoleRoleOf(did),
     reconcile,
+    adminAuthGuard,
   });
   if (config.adminSeedDid)
     await adminStore.seedInitialAdmin(config.adminSeedDid);
@@ -503,6 +586,7 @@ export async function createApp({
     adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook,
+    basicAuthGuard: adminAuthGuard,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry: registryRuntime.registry,
@@ -612,6 +696,11 @@ export async function createApp({
     console.error(JSON.stringify(failure));
     // Authority-lock contention clears within seconds; tell clients to retry.
     if (failure.code === "AuthorityBusy") res.set("Retry-After", "1");
+    else if (
+      Number.isInteger(error?.retryAfterSeconds) &&
+      error.retryAfterSeconds > 0
+    )
+      res.set("Retry-After", String(error.retryAfterSeconds));
     res.status(status >= 400 && status < 600 ? status : 500).json({
       error: failure.code,
       message:

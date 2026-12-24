@@ -14,6 +14,7 @@ export function createDeletionAuthorization({
     account,
     principal,
     issue,
+    verifyProof,
     commitProof,
     revokeAccount,
     currentPassword,
@@ -103,6 +104,10 @@ export function createDeletionAuthorization({
     },
     async deleteAccount({ did, token, password }) {
       return await finishDeletion(did, async () => {
+        // Verify the deletion token FIRST so unauthenticated callers cannot
+        // enumerate account existence/takedown or spend the victim's password
+        // lockout budget without holding a valid deletion proof.
+        await verifyProof(token, "account-delete", { did });
         const row = await account(did);
         // Only a deletion confirmed before the takedown may finish.
         if (isTakenDown(row)) throw accountTakenDown();

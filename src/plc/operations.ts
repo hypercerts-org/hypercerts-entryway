@@ -112,6 +112,23 @@ interface Context {
     subject: string,
     code: unknown,
   ): Promise<boolean>;
+  consumeCodeResult?(
+    purpose: string,
+    subject: string,
+    code: unknown,
+  ): Promise<
+    | { ok: true }
+    | {
+        ok: false;
+        reason: "invalid" | "expired" | "exhausted" | "rate-limited";
+        retryAfterSeconds?: number;
+      }
+  >;
+  throwCodeFailure?(outcome: {
+    ok: false;
+    reason: "invalid" | "expired" | "exhausted" | "rate-limited";
+    retryAfterSeconds?: number;
+  }): never;
   pdsCall(row: Account, method: string, body: unknown): Promise<unknown>;
 }
 function inputRecord(value: unknown): Record<string, unknown> {
@@ -331,6 +348,8 @@ export function createPlcOperations({
   accounts,
   sendCode,
   consumeCode,
+  consumeCodeResult,
+  throwCodeFailure,
   pdsCall,
 }: Context) {
   const signer = accounts.plcSigner;
@@ -490,16 +509,23 @@ export function createPlcOperations({
                 "Account authority changed; request a new signature code",
               );
             await accounts.assertNoMigration?.(row.did);
-            // Returning false commits ordinary failed-attempt accounting. Fence or
-            // history failures throw and roll back proof and history together.
-            if (
-              !(await consumeCode(
-                "plc-operation",
-                `${row.did}:${row.email}`,
-                body.token,
-              ))
-            )
-              return false;
+            // Returning a failure outcome commits ordinary failed-attempt
+            // accounting. Fence or history failures throw and roll back proof
+            // and history together.
+            const codeOutcome = consumeCodeResult
+              ? await consumeCodeResult(
+                  "plc-operation",
+                  `${row.did}:${row.email}`,
+                  body.token,
+                )
+              : (await consumeCode(
+                    "plc-operation",
+                    `${row.did}:${row.email}`,
+                    body.token,
+                  ))
+                ? ({ ok: true } as const)
+                : ({ ok: false, reason: "invalid" } as const);
+            if (!codeOutcome.ok) return codeOutcome;
             await custody.recordSigned({
               id: crypto.randomUUID(),
               did: row.did,
@@ -510,10 +536,14 @@ export function createPlcOperations({
               provenance: "entryway-authorized",
               at: new Date().toISOString(),
             });
-            return true;
+            return { ok: true } as const;
           });
-          if (!accepted)
-            fail("InvalidToken", "Code is invalid, expired or already used");
+          if (!accepted.ok) {
+            if (throwCodeFailure) throwCodeFailure(accepted);
+            if (accepted.reason === "expired")
+              fail("ExpiredToken", "This confirmation code has expired");
+            fail("InvalidToken", "Code is invalid or already used");
+          }
         },
       );
     } catch (error) {

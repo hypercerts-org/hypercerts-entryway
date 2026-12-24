@@ -2097,11 +2097,22 @@ export async function createAccountMigration({
     } catch (error_) {
       // A signer callback may have committed exact bytes before return failed.
       // Read that committed journal rather than erasing it with our older object.
+      const safeErrorPattern = /^[A-Za-z]\w{1,63}$/;
+      const saved = savedCode(operation, error_);
+      let candidateCode = "MigrationError";
+      if (typeof saved === "string" && safeErrorPattern.test(saved)) {
+        candidateCode = saved;
+      } else if (
+        typeof error_?.code === "string" &&
+        safeErrorPattern.test(error_.code)
+      ) {
+        candidateCode = error_.code;
+      }
       await journal(
         (await db.get("migration:history", operation.id)) ?? operation,
         {
-          lastError: savedCode(operation, error_),
-          lastErrorMessage: error_.message,
+          lastError: candidateCode,
+          lastErrorMessage: candidateCode,
         },
       );
       throw error_;

@@ -154,13 +154,33 @@ Delivery attempts follow fixed retry and outcome rules:
 - **Expired leases.** An expired `sending` lease can be retried within the attempt budget and lifetime while retaining `delivery_uncertain`. A final attempt whose lease expires becomes failed with an unknown delivery outcome and clears the stored code.
 - **SMTP responses.** Positive SMTP acknowledgement marks delivery; 4xx replies record a retryable rejection; 5xx replies record permanent failure (`TransportRejected`). Lost replies and connection errors record an unknown outcome (`DeliveryUnknown`). Retrying after uncertainty can deliver duplicate mail; SMTP delivery is not exactly-once.
 
-To inspect aggregate delivery status without exposing recipients or message content, run the following read-only SQL query against the authority database. Queued or sending rows remain eligible for worker retry, terminal rows are pruned after the retention window, and SMTP acceptance does not confirm inbox receipt.
+To inspect aggregate delivery status, failed or uncertain mail outbox rows, pending authority operations, and uncertain external writes without exposing recipients, OTPs, private keys, or message content, call the authenticated operator endpoints `GET /_operations/pending`, `POST /_operations/status`, and `POST /_operations/account-diagnostics`. Operators with direct database access can still run the read-only SQL summary below. Queued or sending rows remain eligible for worker retry, terminal rows are pruned after the retention window, and SMTP acceptance does not confirm inbox receipt.
 
 ```sql
 SELECT state, last_error_code, delivery_uncertain, COUNT(*) AS messages
 FROM mail_outbox
 GROUP BY state, last_error_code, delivery_uncertain;
 ```
+
+## Abuse controls and rate/attempt limits
+
+Sensitive authentication, recovery, registration, identity, migration, and administrator actions enforce atomic database-backed rate and attempt limits across single-node SQLite, single-node PostgreSQL, and multi-node PostgreSQL deployments (all per-IP database keys normalize IPv4-mapped IPv6 addresses and group IPv6 addresses by `/56`, and `429 RateLimitExceeded` responses carry `Retry-After`):
+
+| Surface / Action | Scope & Window | Limit | Storage & Multi-Node Behavior |
+| --- | --- | --- | --- |
+| Browser OTP request / resend (`/auth/email`, `/auth/resend`) | Per-IP (`otp-request-ip`), per-flow, per-email, per-auto-DID | 30 / 10m per IP; 5 / flow + 5s cooldown; 5 / 10m per email; 2 / 10m per auto-DID | Shared DB (fleet-wide) |
+| Browser OTP verify (`/auth/verify`) | Per-IP (`otp-verify-ip`), per-code, per-email hourly failures | 60 / 10m per IP; 5 guesses / code; 15 failed attempts / hour across resends | Shared DB (fleet-wide) |
+| Legacy password login (`com.atproto.server.createSession`, `/recover/email/start`) | Per-IP (`login-ip`), per-account (`legacy:auth-limits`) | 60 / 10m per IP; 10 / 5m per DID or unknown identifier | Shared DB (fleet-wide) |
+| Account signup / phone / reserve key (`signup.requestCode`, `createAccount`, `/auth/account`, `requestPhoneVerification`, `reserveSigningKey`) | Per-IP (`signup-ip`, `create-ip`, `phone-ip`, `reserve-ip`), per-subject | 30 / 10m per IP; 5 sends / 10m per subject; 5 guesses / code; 15 failed verifications / hour | Shared DB (fleet-wide) |
+| Account security proofs (email change, backup email, password reset, recovery, deletion, migration, reconfirm) | Per-IP (`reset-ip`, `recover-ip`, `delete-ip`, `recover-verify-ip`), per-email | 30 / 10m request IP; 60 / 10m verify IP; 5 sends / 10m per email; 5 guesses / challenge; 15 failed verifications / hour (valid proofs never spend failed slots) | Shared DB (fleet-wide) |
+| PLC confirmation (`requestPlcOperationSignature`, `signPlcOperation`) | Per-account (`plc-operation`), hourly failures | 5 sends / 10m; 5 guesses / code (`ExpiredToken` distinct from `InvalidToken`); 15 failed attempts / hour | Shared DB (fleet-wide) |
+| Handle change (`com.atproto.identity.updateHandle`, `/account/handle`) | Per-DID (`hosted-handle`, `own-domain`) | 10 / 5m per DID (hosted and own-domain) | Shared DB (fleet-wide) |
+| Incoming migration forms & tool create (`/incoming/*`, `createAccount` with arrival code) | Per-IP (`signup-ip`, `create-ip`), per-user action | 30 / 10m per IP; 5 / 10m per user action | Shared DB (fleet-wide) |
+| Basic administrator auth (`/_operations/*`, `/admin/pds-registry/*`, `/xrpc/com.atproto.admin.*`, `/xrpc/org.hypercerts.entryway.admin.*` Basic) | Per-IP failed credentials only (`admin-auth-ip`) | 30 failed attempts / 15m (valid calls uncounted) | Shared DB with outage fallback (fleet-wide) |
+| Operator readiness status (`GET /_ready`) | Per-IP failed credentials per role (`ready-auth-ip`) | 60 failed attempts / 15m (valid calls uncounted) | Shared DB with outage fallback (fleet-wide) |
+| High-frequency edge endpoints (`/oauth/par`, `/auth/check-handle`, `/auth/generate-handle`, `/admin/*` UI, `/webhooks/resend`) | Per-IP / per-client (`express-rate-limit`) | `/oauth/par`: 3000/5m IP & 50/5m public client; handle lookup: 120/60s; `/admin/login`: 60/15m; `/admin/*`: 300/60s; `/webhooks/resend`: 300/60s | Intentionally per-process in-memory to avoid contending on the global authority lock; scales by replica count and resets on restart (no unmeasured fleet throughput claim) |
+
+Unauthenticated `com.atproto.server.deleteAccount` verifies the deletion proof token before checking account existence, takedown state, or password, preventing account/takedown enumeration and victim password-lockout abuse. All error boundaries (`src/app.mjs`, `src/http/account-console.mjs`, `src/http/browser-flow.mjs`, `src/features/admin/pages.ts`, and `src/features/oauth-authorization/provider.mjs`) mask unexpected 5xx messages and emit allow-listed structured `request.failed` events without credentials, OTPs, private keys, or repository bodies.
 
 ## Authentication ordering
 

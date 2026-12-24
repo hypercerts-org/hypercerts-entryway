@@ -22,6 +22,7 @@ export const databaseDomains = {
     "reconciliation-admission",
     "operation-ownership",
     "external-operation-ownership",
+    "dependency-fault-matrix",
     "mail-ownership",
     "shared-authentication",
     "schedule-deletion",
@@ -104,6 +105,7 @@ export const databaseDomains = {
   ],
   routes: [
     "log-redaction",
+    "readiness-diagnostics-abuse",
     "src/features/email-login/routes.test.mjs",
     "src/features/account-settings/operation-recovery-routes.test.mjs",
   ],
