@@ -2095,8 +2095,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID and the new email address");
       const did = requireDid(body.did);
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       await actions.updateEmail(
         authorityOf(caller, { preventPrivilegeEscalationFor: did }),
         did,
@@ -2109,8 +2109,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       if (!isObjectRecord(body) || typeof body.password !== "string")
         throw invalid("Provide a DID and the new password");
       const did = requireDid(body.did);
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       await actions.updatePassword(
         authorityOf(caller, { preventPrivilegeEscalationFor: did }),
         did,
@@ -2127,8 +2127,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID, the content and optionally a subject");
       const did = requireDid(body.did);
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       const { sent } = await actions.sendEmail(authorityOf(caller), did, {
         content: body.content,
         ...(body.subject === undefined ? {} : { subject: body.subject }),
@@ -2150,23 +2150,23 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "InvalidStatus",
           "The status must be active or deactivated",
         );
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       return actions.setStatus(authorityOf(caller), did, status);
     },
 
     async revokeAccountSessions(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       await actions.revokeSessions(authorityOf(caller), did);
       return {};
     },
 
     async deleteAccount(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
       await actions.deleteAccount(authorityOf(caller), did);
       return {};
     },
@@ -2174,9 +2174,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     async moveAccount(body: unknown, caller: AdminCaller) {
       const { did, transferId, targetHostId: rawHostId } = parseMove(body);
       const targetHostId = assertHostId(rawHostId);
-      const actions = requireAccountActions();
       await requireAccount(did, caller);
       assertAdministers(caller, targetHostId);
+      const actions = requireAccountActions();
       return actions.moveAccount(authorityOf(caller), did, {
         targetHostId,
         transferId,
@@ -2185,15 +2185,15 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async getAccountMove(rawDid: unknown, scope: AdminScope) {
       const did = requireDid(rawDid);
-      const actions = requireAccountActions();
       await requireAccount(did, scope);
+      const actions = requireAccountActions();
       return { move: moveInScope(await actions.moveStatus(did), scope) };
     },
 
     async cancelAccountMove(body: unknown, caller: AdminCaller) {
       const { did, transferId } = parseMove(body);
-      const actions = requireAccountActions();
       await requireAccount(did, caller);
+      const actions = requireAccountActions();
       return {
         status: await actions.cancelMove(authorityOf(caller), did, transferId),
       };
@@ -2201,8 +2201,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async authorizeAccountRecovery(body: unknown, caller: AdminCaller) {
       const { did, resource, recovery } = parseAccountRecovery(body);
-      const actions = requireAccountActions();
       await requireAccount(did, caller);
+      const actions = requireAccountActions();
       // Binds the attempt to this account; the store checks the same
       // identifiers again in the transaction that authorizes the recovery.
       const attempt = await pendingExternalAttempt?.(resource);
@@ -2250,8 +2250,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid(
           "Provide a DID, whether to apply the takedown, and optionally a reference of 1 to 256 characters",
         );
-      const actions = requireAccountActions();
       await assertAccountInScope(body.did, caller);
+      const actions = requireAccountActions();
       return actions.setTakedown(authorityOf(caller), body.did, {
         applied: body.applied,
         ...(body.ref !== undefined ? { ref: body.ref } : {}),

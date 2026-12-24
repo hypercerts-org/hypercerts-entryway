@@ -6771,10 +6771,17 @@ test("an operator's pages offer no form and no link that would be refused, and n
   const textOf = (heading) => {
     const start = page.indexOf(`aria-labelledby="${heading}"`);
     assert.notEqual(start, -1, heading);
-    return page
+    // Each part but the first begins with a tag or a comment. A tag separates
+    // words, and a comment does not.
+    const [before, ...parts] = page
       .slice(page.indexOf(">", start) + 1, page.indexOf("</section>", start))
-      .replaceAll(/<!--.*?-->/gs, "")
-      .replaceAll(/<[^>]+>/g, " ")
+      .split("<");
+    const texts = parts.map(
+      (part) =>
+        (part.startsWith("!--") ? "" : " ") + part.slice(part.indexOf(">") + 1),
+    );
+    return [before, ...texts]
+      .join("")
       .replaceAll(/\s+/g, " ")
       .replaceAll(/ ([,:])/g, "$1")
       .trim();
@@ -6862,6 +6869,63 @@ test("an operator's pages offer no form and no link that would be refused, and n
   assert.equal(detail.status, 200);
   assert.ok(!("browserSessions" in detail.body));
   assert.equal((await h.xrpc(`getAccount?did=${did}`)).browserSessions, 0);
+});
+
+test("on a node that does not serve accounts, an account that the operator does not administer is refused as elsewhere", async (t) => {
+  const h = await operatorHarness(t);
+  const [own, foreign] = await Promise.all(
+    ["pds-a", "pds-b"].map((pdsId, seed) =>
+      insertAccountWithClaim(h.db, {
+        seed: seed + 1,
+        handle: `${pdsId}.certified.test`,
+        pdsId,
+      }),
+    ),
+  );
+  const requests = {
+    getAccountMove: null,
+    setAccountTakedown: { applied: true },
+    updateAccountEmail: { email: "new@example.test" },
+    updateAccountPassword: { password: "a new password" },
+    sendAccountEmail: { content: "Text" },
+    setAccountStatus: { status: "deactivated" },
+    revokeAccountSessions: {},
+    deleteAccount: {},
+    moveAccount: { targetHostId: "pds-a", transferId: TRANSFER },
+    cancelAccountMove: { transferId: TRANSFER },
+    authorizeAccountRecovery: {
+      operationId: "operation-1",
+      externalAttemptId: "external-1",
+      executionAttemptId: "execution-1",
+      target: "https://pds-a.example",
+      dispatcherIsolationReference: "test/isolated",
+      upstreamDrainReference: "test/drained",
+      action: "observe",
+    },
+  };
+  for (const [name, input] of Object.entries(requests)) {
+    const ask = (did) =>
+      input === null
+        ? h.operator.call(`${name}?did=${did}`)
+        : h.operator.call(name, {
+            did,
+            ...input,
+            ...(input.action && { resource: did }),
+          });
+    for (const did of [foreign, "did:plc:nobodynobodynobodynobody"])
+      assert.deepEqual(
+        await ask(did),
+        {
+          status: 403,
+          body: {
+            error: "Forbidden",
+            message: "This account is not on a PDS you administer",
+          },
+        },
+        name,
+      );
+    assert.equal((await ask(own)).status, 503, name);
+  }
 });
 
 test("an operator sees a move and an attempt without the other PDS", async (t) => {
