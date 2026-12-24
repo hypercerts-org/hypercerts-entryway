@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
-import { Secp256k1Keypair } from "@atproto/crypto";
 import { encode } from "@atproto/lex-cbor";
 import { ECDSASigner } from "iso-signatures/signers/ecdsa.js";
 import { EdDSASigner } from "iso-signatures/signers/eddsa.js";
@@ -11,9 +11,12 @@ import { Resolver } from "iso-signatures/verifiers/resolver.js";
 import { Delegation } from "iso-ucan/delegation";
 import { Invocation } from "iso-ucan/invocation";
 import { verifyInvocation } from "../../dist/src/http/ucan/chain.js";
-import { signToken } from "../../dist/src/http/ucan/envelope.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 
 const verifierResolver = new Resolver({ ...eddsa, ...ecdsa });
+const rootSigner = await UcanRootSigner.fromHex(
+  randomBytes(32).toString("hex"),
+);
 const COMMAND = "/atproto/admin/read/get-account-info";
 const HOST = "entryway:pds:host-a";
 const input = { did: "did:plc:one" };
@@ -114,52 +117,55 @@ test("an Invocation with the lifetime that iso-ucan gives by default verifies th
   assert.equal(invokerDid, invoker.did);
 });
 
-test("a root Delegation that this encoder signs validates in iso-ucan and starts a chain there", async () => {
-  const root = await Secp256k1Keypair.create();
-  const [delegate, invoker] = await Promise.all([
-    EdDSASigner.generate(),
-    EdDSASigner.generate(),
-  ]);
-  const payload = {
-    iss: root.did(),
-    aud: delegate.did,
-    sub: root.did(),
-    cmd: "/atproto/admin/read",
-    pol: [["==", ".uri", HOST]],
-    nonce: crypto.getRandomValues(new Uint8Array(16)),
-    exp: now() + 3600,
-    meta: { group: "group-a" },
-  };
-  const issued = await signToken({ tag: "ucan/dlg@1.0.0", payload }, root);
+for (const [name, generate] of Object.entries(signers))
+  test(`a grant that Entryway signs for a ${name} key validates in iso-ucan and starts a chain here and there`, async () => {
+    const [delegate, invoker] = await Promise.all([generate(), generate()]);
+    const issued = await rootSigner.signRootDelegation({
+      audienceDid: delegate.did,
+      command: "/atproto/admin/read",
+      hostId: "host-a",
+      groupId: "group-a",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    const received = await Delegation.from({
+      bytes: issued.bytes,
+      verifierResolver,
+    });
+    assert.equal(await received.validate({ verifierResolver }), true);
+    assert.equal(received.cid.toString(), issued.cid);
+    assert.equal(received.iss, rootSigner.did());
+    assert.equal(received.sub, rootSigner.did());
+    assert.equal(received.aud, delegate.did);
+    assert.equal(received.cmd, "/atproto/admin/read");
+    assert.deepEqual(received.pol, [["==", ".uri", HOST]]);
 
-  const received = await Delegation.from({
-    bytes: issued.bytes,
-    verifierResolver,
-  });
-  assert.equal(await received.validate({ verifierResolver }), true);
-  assert.equal(received.cid.toString(), issued.cid);
-  assert.deepEqual(received.envelope.payload, payload);
+    const narrower = await Delegation.create({
+      iss: delegate,
+      aud: invoker.did,
+      sub: rootSigner.did(),
+      cmd: COMMAND,
+      pol: [["==", ".input.did", input.did]],
+      exp: now() + 600,
+    });
+    const invocation = await invoke(invoker, rootSigner.did(), [
+      received,
+      narrower,
+    ]);
+    const proofs = new Map(
+      [received, narrower].map((proof) => [proof.cid.toString(), proof]),
+    );
+    const accepted = await Invocation.from({
+      bytes: invocation.bytes,
+      verifierResolver,
+      resolveProof: async (cid) => proofs.get(cid.toString()),
+    });
+    assert.equal(accepted.delegations.length, 2);
 
-  const narrower = await Delegation.create({
-    iss: delegate,
-    aud: invoker.did,
-    sub: root.did(),
-    cmd: COMMAND,
-    pol: [["==", ".input.did", input.did]],
-    exp: now() + 600,
+    const verified = await verify(
+      pack(issued, narrower, invocation),
+      rootSigner.did(),
+    );
+    assert.equal(verified.rootCid, issued.cid);
+    assert.equal(verified.rootAudience, delegate.did);
+    assert.equal(verified.invokerDid, invoker.did);
   });
-  const invocation = await invoke(invoker, root.did(), [received, narrower]);
-  const proofs = new Map(
-    [received, narrower].map((proof) => [proof.cid.toString(), proof]),
-  );
-  const accepted = await Invocation.from({
-    bytes: invocation.bytes,
-    verifierResolver,
-    resolveProof: async (cid) => proofs.get(cid.toString()),
-  });
-  assert.equal(accepted.delegations.length, 2);
-
-  const verified = await verify(pack(issued, narrower, invocation), root.did());
-  assert.equal(verified.rootCid, issued.cid);
-  assert.equal(verified.rootAudience, delegate.did);
-});
