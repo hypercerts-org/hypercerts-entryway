@@ -163,23 +163,49 @@ test("a takedown that cannot end the sessions changes nothing and leaves no reco
   assert.deepEqual(await auditOf(f), []);
 });
 
+test("a host-scoped caller without its check changes nothing", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  for (const caller of [
+    { actor, hostScoped: true },
+    { actor: { ...actor, role: "pds-operator" } },
+  ])
+    for (const applied of [true, false])
+      await assert.rejects(takedown.set(account.did, { ...caller, applied }), {
+        status: 403,
+        error: "Forbidden",
+      });
+  assert.equal((await f.accounts.get(account.did)).takedownRef, undefined);
+  assert.deepEqual(await auditOf(f), []);
+});
+
 test("a caller who may not act on the account's PDS changes nothing and reaches no PDS", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);
   const { takedown, revoked } = operation(f);
   const asked = [];
   const refusal = new Error("not this PDS");
-  const authorizeHosts = async (hostIds) => {
-    asked.push(hostIds);
+  const authorizeChange = async (...args) => {
+    asked.push(args);
     await f.db.set("test:authorize", "written", true);
     throw refusal;
   };
-  for (const did of [account.did, "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz"])
+  const unknown = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+  for (const [did, applied] of [
+    [account.did, true],
+    [account.did, false],
+    [unknown, true],
+  ])
     await assert.rejects(
-      takedown.set(did, { actor, authorizeHosts, applied: true }),
+      takedown.set(did, { actor, authorizeChange, applied }),
       (error) => error === refusal,
     );
-  assert.deepEqual(asked, [[alice.pdsId], [undefined]]);
+  assert.deepEqual(asked, [
+    ["admin-takedown", account.did, alice.pdsId],
+    ["admin-takedown-reversed", account.did, alice.pdsId],
+    ["admin-takedown", unknown, undefined],
+  ]);
   // It was asked inside the transaction of the change.
   assert.deepEqual(await f.db.list("test:authorize"), []);
   const row = await f.accounts.get(account.did);

@@ -417,7 +417,7 @@ export function mountAdminPages(options: {
         }
       } catch (error) {
         logRejection(res, error);
-        // The page to return to is closed to this caller as well.
+        // The page to return to can be closed to this caller as well.
         const mapped = mapAdminHttpError(error);
         const isOutOfScope =
           session.scope.role === "pds-operator" &&
@@ -1166,6 +1166,10 @@ export function mountAdminPages(options: {
       const content = renderAccountDetail({
         csrf: session.csrf,
         keepsSignIn: keepsSignIn(session),
+        protectedChangeRefusal: await operations.protectedChangeRefusal(
+          account.did,
+          session.scope,
+        ),
         account,
         confirmation: accountConfirmation(account),
         actionsAvailable: (await currentPhase()).phase === "registry-serving",

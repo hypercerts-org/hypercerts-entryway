@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent } from "../accounts/admin-audit.js";
+import { adminAuditEvent, changeCheckOf } from "../accounts/admin-audit.js";
 import { fail } from "../accounts/input.mjs";
 import { htmlToPlainText, looksLikeHtml } from "./html-text.js";
 
@@ -50,11 +50,12 @@ export async function createAdminMessage({ mail, db, config, accounts }) {
    * between the two leaves a record of mail that was not sent, never mail
    * without a record. A `senderDid` in `input`, even an undefined one, is
    * checked as the stock method checks it; without one the actor is the sender.
-   * `authorizeHosts` is given for a PDS operator. */
-  const sendAdminEmail = async (actor, did, input, { authorizeHosts } = {}) => {
+   * `scope` is the rest of the authority of a host-scoped actor. */
+  const sendAdminEmail = async (actor, did, input, scope) => {
+    const authorize = changeCheckOf({ ...scope, actor });
     const message = await db.transact(async () => {
       const found = await accounts.get(did);
-      await authorizeHosts?.([found?.pdsId]);
+      await authorize?.("admin-mail", did, found?.pdsId);
       const row = mailRecipient(found);
       const composed = composeMessage(row, {
         senderDid: actor.did ?? config.serviceDid,

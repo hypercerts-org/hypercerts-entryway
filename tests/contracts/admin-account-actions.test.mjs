@@ -5,6 +5,7 @@ import { after, before, test } from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { eq, isNotNull } from "drizzle-orm";
+import { decodeJwt } from "jose";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
@@ -35,12 +36,14 @@ before(async () => {
   world = await createProtocolWorld();
   store = createAdminStore(world.db);
   await store.addAdmin(ADMINISTRATOR, null);
-  session = await store.createSession({ did: ADMINISTRATOR });
+  session = await signInAs(ADMINISTRATOR);
 });
 after(async () => {
   await world?.close();
 });
 
+/** A console session of the DID. */
+const signInAs = (did) => store.createSession({ did });
 /** Entryway counts requests by address, and all of this file have one. */
 const forgetRequests = async () => {
   const limits = await world.db.list("entryway:limits");
@@ -963,15 +966,17 @@ test("the stock method says what is in force when only the takedown went through
 const UNKNOWN = "did:plc:nobodynobodynobodynobody";
 const [HERE, ELSEWHERE] = ["pds1", "pds2"];
 const NOT_YOURS = "This account is not on a PDS you administer";
+const HAS_ROLE =
+  "This account has a role in the admin console, so this needs a fleet administrator";
 
-/** A signed-in PDS operator, alone in a group with the given PDSes. */
-async function newOperator(...hostIds) {
+/** Makes the DID a signed-in PDS operator, alone in a group with the PDSes. */
+async function makeOperator(did, ...hostIds) {
   const groups = createOperatorGroupStore(world.db);
-  const did = `did:plc:operator${(counter += 1)}`;
-  const { id } = await groups.create({ name: did, description: null }, null);
+  const name = `group ${(counter += 1)}`;
+  const { id } = await groups.create({ name, description: null }, null);
   await groups.addMember(id, did, null);
   for (const hostId of hostIds) await groups.grantHost(id, hostId, null);
-  const { id: token, csrf } = await store.createSession({ did });
+  const { id: token, csrf } = await signInAs(did);
   return {
     did,
     csrf,
@@ -980,6 +985,8 @@ async function newOperator(...hostIds) {
     revoke: (hostId) => groups.revokeHost(id, hostId),
   };
 }
+const newOperator = (...hostIds) =>
+  makeOperator(`did:plc:operator${(counter += 1)}`, ...hostIds);
 const asFleet = () => ({
   csrf: session.csrf,
   cookie: `${ADMIN_SESSION_COOKIE}=${session.id}`,
@@ -1026,7 +1033,8 @@ const deactivate = async (did) =>
  * procedure and the form get besides the DID. `prepare` puts the account into
  * the state that the change needs and can add to the input. `hosts` are the
  * PDSes that the operator must administer. `reads` are the requests to a PDS
- * that come before the change is saved. */
+ * that come before the change is saved. `isProtected` marks a change that an
+ * operator may not make to an account with a role in the console. */
 const changes = {
   takedown: {
     method: "setAccountTakedown",
@@ -1047,11 +1055,13 @@ const changes = {
     form: "email",
     prepare: async () => ({ email: `changed${(counter += 1)}@example.com` }),
     record: "admin-email-change",
+    isProtected: true,
   },
   "password set": {
     method: "updateAccountPassword",
     input: { password: "a password that an operator set" },
     record: "admin-password-set",
+    isProtected: true,
   },
   mail: {
     method: "sendAccountEmail",
@@ -1063,6 +1073,7 @@ const changes = {
     method: "deleteAccount",
     form: "delete",
     record: "admin-delete",
+    isProtected: true,
   },
   deactivation: {
     method: "setAccountStatus",
@@ -1270,8 +1281,51 @@ async function interrupted(position, interrupt, request) {
   }
 }
 
-// The state that authorizes a change can go away at any moment of the request.
-// Each of these moments is tried, up to the one at which the change is made.
+/** Tries a change once for each moment of the request at which `lose` can take
+ * its authorization away, up to the one at which the change is made. Until then
+ * each try is refused with `message` and changes nothing. */
+async function assertStoppedUntilMade(
+  t,
+  change,
+  ready,
+  operator,
+  { lose, restore, message },
+) {
+  const { did } = ready.account;
+  const calls = watchPds(t, change.reads);
+  const before = await everything();
+  const isMade = async () =>
+    (await auditOf(did)).some(({ actorRole }) => actorRole === "pds-operator");
+  let answer;
+  let refusals = 0;
+  for (let position = 1; ; position += 1) {
+    let made = false;
+    answer = await interrupted(
+      position,
+      async () => {
+        made = await isMade();
+        if (!made) await lose();
+      },
+      () => send(operator, ...ready.procedure),
+    );
+    if (answer === undefined || made) break;
+    await restore();
+    assert.deepEqual(
+      [answer.status, JSON.parse(answer.text)],
+      [403, { error: "Forbidden", message }],
+      `before transaction ${position}`,
+    );
+    assert.deepEqual(calls, [], `before transaction ${position}`);
+    assert.deepEqual(await everything(), before);
+    refusals += 1;
+  }
+  // Before the sign-in was read, and after the first look at the account.
+  assert.ok(refusals >= 2, `${refusals} refusals`);
+  // The last request, which nothing interrupted in time, made the change.
+  assert.ok(await isMade());
+}
+
+// What authorizes a change can go away at any moment of the request.
 const losses = {
   "a grant that is revoked": (operator) => ({
     lose: () => operator.revoke(HERE),
@@ -1287,45 +1341,150 @@ for (const [loss, prepareLoss] of Object.entries(losses))
     for (const [name, change] of Object.entries(changes))
       await t.test(name, async (sub) => {
         const ready = await readyFor(change);
-        const { did } = ready.account;
         // Another PDS stays, so that the operator keeps the role.
         const operator = await newOperator(HERE, ELSEWHERE);
-        const { lose, restore } = prepareLoss(operator, did);
-        const calls = watchPds(sub, change.reads);
-        const before = await everything();
-        const isMade = async () =>
-          (await auditOf(did)).some(
-            ({ actorRole }) => actorRole === "pds-operator",
-          );
-        let answer;
-        let refusals = 0;
-        for (let position = 1; ; position += 1) {
-          let made = false;
-          answer = await interrupted(
-            position,
-            async () => {
-              made = await isMade();
-              if (!made) await lose();
-            },
-            () => send(operator, ...ready.procedure),
-          );
-          if (answer === undefined || made) break;
-          await restore();
-          assert.deepEqual(
-            [answer.status, JSON.parse(answer.text)],
-            [403, { error: "Forbidden", message: NOT_YOURS }],
-            `before transaction ${position}`,
-          );
-          assert.deepEqual(calls, [], `before transaction ${position}`);
-          assert.deepEqual(await everything(), before);
-          refusals += 1;
-        }
-        // Before the sign-in was read, and after the first look at the account.
-        assert.ok(refusals >= 2, `${refusals} refusals`);
-        // The last request, which nothing interrupted in time, made the change.
-        assert.ok(await isMade());
+        await assertStoppedUntilMade(sub, change, ready, operator, {
+          ...prepareLoss(operator, ready.account.did),
+          message: NOT_YOURS,
+        });
       });
   });
+
+/** The roles that an account can have in the console. Each gives one to the
+ * account and returns the operator who then asks for a change of it, and who
+ * administers `hosts`. */
+const roles = {
+  "a fleet administrator": async (did, hosts) => {
+    await store.addAdmin(did, null);
+    return newOperator(...hosts);
+  },
+  "an operator who holds another PDS": async (did, hosts) => {
+    await makeOperator(did, HERE, ELSEWHERE);
+    return newOperator(...hosts);
+  },
+  "an operator of the same PDSes": async (did, hosts) => {
+    await makeOperator(did, ...hosts);
+    return newOperator(...hosts);
+  },
+  "the operator's own account": (did, hosts) => makeOperator(did, ...hosts),
+};
+const protectedChanges = Object.entries(changes).filter(
+  ([, { isProtected }]) => isProtected,
+);
+
+test("an operator makes no protected change to an account with a role in the console", async (t) => {
+  for (const [name, change] of protectedChanges)
+    for (const [who, giveRole] of Object.entries(roles))
+      await t.test(`${name} of ${who}`, async (sub) => {
+        const { account, procedure, form } = await readyFor(change);
+        const { did } = account;
+        const operator = await giveRole(did, change.hosts ?? [HERE]);
+        const operations = async () =>
+          (await world.db.read("authority_operations")).length;
+        const admitted = await operations();
+        const calls = watchPds(sub, change.reads);
+        const before = await everything();
+
+        const refused = await send(operator, ...procedure);
+        assert.deepEqual(
+          [refused.status, JSON.parse(refused.text)],
+          [403, { error: "Forbidden", message: HAS_ROLE }],
+        );
+        if (form) {
+          const page = await send(operator, ...form);
+          assert.equal(page.status, 403);
+          assert.ok(page.text.includes(HAS_ROLE));
+        }
+        assert.deepEqual(calls, []);
+        assert.deepEqual(await everything(), before);
+        assert.equal(await operations(), admitted);
+
+        const made = await send(asFleet(), ...procedure);
+        assert.equal(made.status, 200, made.text);
+        assert.deepEqual(
+          (await auditOf(did)).map(({ type, actorDid }) => [type, actorDid]),
+          [[change.record, ADMINISTRATOR]],
+        );
+      });
+});
+
+test("the shared password sets the password and the address of an account with a role in the console", async () => {
+  const { did } = await newAccount();
+  await store.addAdmin(did, null);
+  await run("updateAccountPassword", { did, password: "set by the password" });
+  assert.equal(await signInStatus(did, "set by the password"), 200);
+  const email = `changed${(counter += 1)}@example.com`;
+  await run("updateAccountEmail", { did, email });
+  assert.equal((await read(did)).email, email);
+});
+
+test("an operator makes every other change to an account with a role in the console", async (t) => {
+  for (const [name, change] of Object.entries(changes)) {
+    if (change.isProtected) continue;
+    await t.test(name, async () => {
+      const { account, procedure } = await readyFor(change);
+      const operator = await roles["a fleet administrator"](
+        account.did,
+        change.hosts ?? [HERE],
+      );
+      const answer = await send(operator, ...procedure);
+      assert.equal(answer.status, change.stops ? 409 : 200, answer.text);
+      assert.ok(
+        (await auditOf(account.did)).some(
+          ({ type, actorDid }) =>
+            type === change.record && actorDid === operator.did,
+        ),
+      );
+    });
+  }
+});
+
+test("a role that the account gets during the request stops each protected change", async (t) => {
+  for (const [name, change] of protectedChanges)
+    // An account that is elsewhere by then says nothing about its role.
+    for (const [where, pdsId, message] of [
+      ["on the same PDS", HERE, HAS_ROLE],
+      ["on another PDS by then", "pds9", NOT_YOURS],
+    ])
+      await t.test(`${name} of an account ${where}`, async (sub) => {
+        const ready = await readyFor(change);
+        const { did } = ready.account;
+        const operator = await newOperator(HERE, ELSEWHERE);
+        await assertStoppedUntilMade(sub, change, ready, operator, {
+          lose: async () => {
+            await store.addAdmin(did, null);
+            await place(did, pdsId);
+          },
+          restore: async () => {
+            await store.removeAdmin(did);
+            await place(did, HERE);
+          },
+          message,
+        });
+      });
+});
+
+test("an account elsewhere with a role in the console answers as an unknown one", async (t) => {
+  for (const [name, change] of protectedChanges)
+    for (const who of [
+      "a fleet administrator",
+      "an operator who holds another PDS",
+    ])
+      await t.test(`${name} of ${who}`, async () => {
+        const { account, procedure, form } = await readyFor(change);
+        const operator = await roles[who](account.did, [ELSEWHERE]);
+        for (const [path, body] of [procedure, form].filter(Boolean)) {
+          const unknown = await send(
+            operator,
+            path,
+            JSON.parse(JSON.stringify(body).replaceAll(account.did, UNKNOWN)),
+          );
+          assert.equal(unknown.status, 403);
+          assert.ok(unknown.text.includes(NOT_YOURS));
+          assert.deepEqual(await send(operator, path, body), unknown);
+        }
+      });
+});
 
 test("an operator who loses the last PDS during the request changes nothing", async () => {
   const { did } = await newAccount();
@@ -2238,6 +2397,80 @@ test("an address that an operator sets opens that account only, and the person's
   await anew.signIn(outside.email, outside.did);
   assert.ok(await anew.reaches(outside));
   assert.equal(await anew.reaches(inside), false);
+});
+
+/** All that an operator can try to sign in as the account with an address and a
+ * password of the operator's choice, and how far each step gets. `signedInAs`
+ * is the DID that an OAuth client is told, which is what the console goes by. */
+async function takeOver(operator, { did }) {
+  const mailbox = `operator${(counter += 1)}@example.com`;
+  const pass = "a password known to the operator";
+  const change = async (method, body) =>
+    (await send(operator, `/xrpc/${ADMIN}${method}`, { did, ...body })).status;
+  const steps = {
+    address: await change("updateAccountEmail", { email: mailbox }),
+    password: await change("updateAccountPassword", { password: pass }),
+    session: await signInStatus(did, pass),
+  };
+  const browser = newBrowser();
+  const page = await browser.open("/recover/email");
+  const since = world.mails.length;
+  const asked = await browser.open("/recover/email/start", {
+    ...browser.hidden(page.text),
+    identifier: did,
+    password: pass,
+    email: mailbox,
+  });
+  steps.mailbox = asked.status === 200;
+  if (steps.mailbox)
+    await browser.open("/recover/email/confirm", {
+      ...browser.hidden(asked.text),
+      token: otpIn(await world.mailAfter(since, mailbox)),
+    });
+  await browser.signIn(mailbox, did);
+  const { status } = await browser.open(
+    `/account?did=${encodeURIComponent(did)}`,
+  );
+  steps.signedInAs = null;
+  if (status === 200) {
+    const credential = await oauthCredential(browser, did);
+    const { authorization } = await credential("any.method");
+    steps.signedInAs = decodeJwt(authorization.replace("DPoP ", "")).sub;
+  }
+  return steps;
+}
+
+test("an operator who can sign in as an account by its address and password cannot do so for one with a role in the console", async (t) => {
+  await t.test("an account without a role", async () => {
+    const account = await newAccount();
+    assert.deepEqual(await takeOver(await newOperator(HERE), account), {
+      address: 200,
+      password: 200,
+      session: 200,
+      mailbox: true,
+      signedInAs: account.did,
+    });
+  });
+  for (const who of [
+    "a fleet administrator",
+    "an operator who holds another PDS",
+  ])
+    await t.test(who, async () => {
+      const account = await newAccount();
+      const operator = await roles[who](account.did, [HERE]);
+      assert.deepEqual(await takeOver(operator, account), {
+        address: 403,
+        password: 403,
+        session: 401,
+        mailbox: false,
+        signedInAs: null,
+      });
+      // Its owner notices nothing.
+      assert.equal(await signInStatus(account.did, password), 200);
+      const owner = newBrowser();
+      await owner.signIn(account.email, account.did);
+      assert.ok(await owner.reaches(account));
+    });
 });
 
 test("no credential of an account ends the person's browser sign-in or changes another account", async (t) => {

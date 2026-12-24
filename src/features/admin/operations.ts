@@ -13,7 +13,12 @@ import type {
   ExternalAttempt,
   OperatorRecovery,
 } from "../../database/operation-ownership.port.js";
-import { outOfScope, type AdminAuthority } from "../../accounts/admin-audit.js";
+import {
+  HAS_CONSOLE_ACCESS,
+  outOfScope,
+  refuseConsoleAccount,
+  type AdminAuthority,
+} from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { normalizeEmail } from "../../accounts/rules.js";
 import {
@@ -550,6 +555,15 @@ function parseAccountPosition(
 
 const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
   allowedHostIds === "all" || allowedHostIds.has(hostId);
+
+/** Whether the scope reaches every one of the hosts. No scope reaches any. */
+const covers = (
+  scope: AdminScope | null,
+  hostIds: readonly (string | undefined)[],
+): scope is AdminScope =>
+  scope !== null &&
+  (scope.role === "fleet-admin" ||
+    hostIds.every((id) => id !== undefined && administers(scope, id)));
 
 /** The hosts to constrain a query to; undefined constrains nothing. */
 const hostIdsOf = ({ allowedHostIds }: AdminScope): string[] | undefined =>
@@ -1312,12 +1326,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   }
 
   /** The caller for the features that own the changes. A PDS operator's comes
-   * with a check that reads the grants on the transaction it is called in, so
-   * one that was revoked since the request was authenticated counts no more. */
-  function authorityOf(
-    caller: AdminCaller,
-    options?: { preventPrivilegeEscalationFor?: string },
-  ): AdminAuthority {
+   * with checks that read the roles and the grants on the transaction they are
+   * called in, so one that was revoked since the request was authenticated
+   * counts no more, and an account's own role that was given since counts. */
+  function authorityOf(caller: AdminCaller): AdminAuthority {
     const { did, role } = caller;
     const actor = { did, role };
     if (role === "fleet-admin") return { actor };
@@ -1326,30 +1338,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return {
       actor,
       hostScoped: true,
-      async authorizeHosts(hostIds, subject = "account") {
+      async authorizeChange(change, account, hostId) {
         const scope = await currentScope();
-        const isAllowed =
-          scope !== null &&
-          (scope.role === "fleet-admin" ||
-            hostIds.every((id) => id !== undefined && administers(scope, id)));
-        if (!isAllowed) throw outOfScope(subject);
-        if (
-          options?.preventPrivilegeEscalationFor &&
-          scope.role === "pds-operator"
-        ) {
-          const targetScope = await adminStore.scopeOf(
-            options.preventPrivilegeEscalationFor,
-          );
-          const targetHasConsoleAccess =
-            targetScope !== null &&
-            options.preventPrivilegeEscalationFor !== did;
-          if (targetHasConsoleAccess)
-            throw new HttpError(
-              403,
-              "Forbidden",
-              "You cannot change the credentials of another console administrator or operator",
-            );
-        }
+        if (!covers(scope, [hostId])) throw outOfScope("account");
+        // One who became a fleet administrator since is host-scoped no more.
+        if (scope.role === "fleet-admin") return;
+        await refuseConsoleAccount(change, account, (subject) =>
+          adminStore.scopeOf(subject),
+        );
+      },
+      async authorizeHosts(hostIds, subject) {
+        if (!covers(await currentScope(), hostIds)) throw outOfScope(subject);
       },
       async currentHostIds() {
         const scope = await currentScope();
@@ -2060,6 +2059,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
+    /** Why every protected change of the caller to the account is refused, or
+     * null. For its page only: the change itself checks again. */
+    async protectedChangeRefusal(
+      did: string,
+      { role }: AdminScope,
+    ): Promise<string | null> {
+      return role === "pds-operator" && (await adminStore.scopeOf(did))
+        ? HAS_CONSOLE_ACCESS
+        : null;
+    },
+
     async listHostIds(scope: AdminScope): Promise<string[]> {
       return (await registry.listHosts())
         .map((host) => host.hostId)
@@ -2097,11 +2107,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const did = requireDid(body.did);
       await assertAccountInScope(did, caller);
       const actions = requireAccountActions();
-      await actions.updateEmail(
-        authorityOf(caller, { preventPrivilegeEscalationFor: did }),
-        did,
-        body.email,
-      );
+      await actions.updateEmail(authorityOf(caller), did, body.email);
       return {};
     },
 
@@ -2111,11 +2117,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const did = requireDid(body.did);
       await assertAccountInScope(did, caller);
       const actions = requireAccountActions();
-      await actions.updatePassword(
-        authorityOf(caller, { preventPrivilegeEscalationFor: did }),
-        did,
-        body.password,
-      );
+      await actions.updatePassword(authorityOf(caller), did, body.password);
       return {};
     },
 

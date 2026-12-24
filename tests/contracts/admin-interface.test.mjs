@@ -6871,6 +6871,61 @@ test("an operator's pages offer no form and no link that would be refused, and n
   assert.equal((await h.xrpc(`getAccount?did=${did}`)).browserSessions, 0);
 });
 
+test("an operator's page of an account with a role in the console says why it has no form that would be refused", async (t) => {
+  const h = await operatorHarness(t, {
+    accountActions: {
+      moveStatus: async () => null,
+      moveDestinations: async () => ["pds-a", "pds-b"],
+    },
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  await activate(h);
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: h.groupId,
+    hostId: "pds-b",
+  });
+  const reason =
+    "This account has a role in the admin console, so this needs a fleet administrator.";
+  const formsOf = (html) =>
+    [...html.matchAll(/<form[^>]*action="\/admin\/accounts\/([^"]+)"/g)]
+      .map(([, form]) => form)
+      .sort();
+  const all = [
+    "delete",
+    "email",
+    "mail",
+    "move",
+    "sessions",
+    "status",
+    "takedown",
+  ];
+  const assertOffers = (html, forms) => {
+    assert.deepEqual(formsOf(html), forms);
+    for (const section of ["account-email", "account-delete"])
+      assert.equal(
+        sectionByTestId(html, section).includes(reason),
+        forms !== all,
+        section,
+      );
+    assert.equal(html.includes("Delete an account below"), forms === all);
+  };
+  const seen = async () => (await h.operator.read(accountPath(did))).html;
+
+  assertOffers(await seen(), all);
+  const rest = all.filter((form) => !["email", "delete"].includes(form));
+  await h.xrpc("addAdmin", { did });
+  assertOffers(await seen(), rest);
+  assertOffers(await h.page(accountPath(did)), all);
+  await h.xrpc("removeAdmin", { did });
+  assertOffers(await seen(), all);
+  // The same PDSes as the reader's own.
+  await h.xrpc("addOperatorGroupMember", { groupId: h.groupId, did });
+  assertOffers(await seen(), rest);
+});
+
 test("on a node that does not serve accounts, an account that the operator does not administer is refused as elsewhere", async (t) => {
   const h = await operatorHarness(t);
   const [own, foreign] = await Promise.all(
@@ -7343,11 +7398,11 @@ test("a PDS operator cannot reset credentials of a fleet admin or another operat
   const h = await operatorHarness(t, {
     accountActions: {
       updateEmail: async (authority, did, email) => {
-        await authority.authorizeHosts?.(["pds-a"]);
+        await authority.authorizeChange?.("admin-email-change", did, "pds-a");
         updated.push(["email", did, email]);
       },
       updatePassword: async (authority, did) => {
-        await authority.authorizeHosts?.(["pds-a"]);
+        await authority.authorizeChange?.("admin-password-set", did, "pds-a");
         updated.push(["password", did]);
       },
     },

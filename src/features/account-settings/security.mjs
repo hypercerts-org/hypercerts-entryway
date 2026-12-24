@@ -330,14 +330,14 @@ export function createAccountSettingsSecurity({
         recovery: true,
         verified: false,
         actor: who,
-        authorizeHosts: actor.authorizeHosts,
+        authorizeChange: actor.authorizeChange,
         hostScoped: actor.hostScoped,
       });
     },
     async adminUpdatePassword(actor, { did, password }) {
       const who = requireAdmin(actor);
       await db.transact(async () => {
-        await authorizeAccount(actor, did);
+        await authorizeAccount(actor, did, "admin-password-set");
         await account(did);
         await legacy.setPassword(did, password);
         await revokeAccount(did, {
@@ -361,18 +361,19 @@ export function createAccountSettingsSecurity({
       const who = requireAdmin(actor);
       if (!["active", "deactivated"].includes(status))
         throw fail(400, "InvalidStatus", "Invalid status");
+      const deactivating = status === "deactivated";
+      const change = deactivating ? "admin-deactivate" : "admin-reactivate";
       // Also before admission, which waits for and tells of other operations.
-      await authorizeAccount(actor, did);
+      await authorizeAccount(actor, did, change);
       const current = await accounts.get(did);
       if (!current || ["deleted", "departed"].includes(current.status))
         throw fail(404, "AccountNotFound", "Account not found");
-      const deactivating = status === "deactivated";
       const revocation = { preserveBrowserSessions: actor.hostScoped };
       const unchanged = new Error("The account already has this status");
       let admitted = false;
       const confirm = async (recordPending) => {
         await db.transact(async () => {
-          await authorizeAccount(actor, did);
+          await authorizeAccount(actor, did, change);
           const { operationId, resumed } = ownership.currentClaim;
           const row = await accounts.storage.getByDid(did);
           if (!["active", "deactivated"].includes(row?.status))
@@ -393,12 +394,7 @@ export function createAccountSettingsSecurity({
             await db.set(
               "security:events",
               key,
-              adminAuditEvent(
-                deactivating ? "admin-deactivate" : "admin-reactivate",
-                did,
-                who,
-                { operationId },
-              ),
+              adminAuditEvent(change, did, who, { operationId }),
             );
         });
         admitted = true;
@@ -440,7 +436,7 @@ export function createAccountSettingsSecurity({
     async adminRevokeSessions(actor, { did }) {
       const who = requireAdmin(actor);
       await db.transact(async () => {
-        await authorizeAccount(actor, did);
+        await authorizeAccount(actor, did, "admin-sessions-revoked");
         await account(did);
         await revokeAccount(did, {
           preserveBrowserSessions: actor.hostScoped,
@@ -459,15 +455,16 @@ export function createAccountSettingsSecurity({
   operations.confirmEmail = serialized(operations.confirmEmail);
   operations.setPassword = serialized(operations.setPassword);
   operations.removePassword = serialized(operations.removePassword);
-  for (const name of [
-    "adminUpdateEmail",
-    "adminUpdatePassword",
-    "adminRevokeSessions",
+  for (const [name, change] of [
+    ["adminUpdateEmail", "admin-email-change"],
+    ["adminUpdatePassword", "admin-password-set"],
+    ["adminRevokeSessions", "admin-sessions-revoked"],
   ]) {
     const admitted = serialized(operations[name]);
     operations[name] = async (actor, input) => {
+      requireAdmin(actor);
       // Also before admission, which waits for and tells of other operations.
-      await authorizeAccount(actor, input.did);
+      await authorizeAccount(actor, input.did, change);
       return admitted(actor, input);
     };
   }

@@ -953,19 +953,27 @@ test("a PDS cannot choose what an administrator is told about a stopped move", a
  * `asked` is called before each answer. */
 function operatorOf(...hostIds) {
   const held = new Set(hostIds);
+  const authorize = (ids, subject) => {
+    authority.asked();
+    if (!ids.every((id) => held.has(id))) throw outOfScope(subject);
+  };
   const authority = {
     held,
     asked: () => {},
     actor: { did: "did:plc:operatoraaaaaaaaaaaaaaaa", role: "pds-operator" },
-    authorizeHosts: async (ids, subject = "account") => {
-      authority.asked();
-      if (!ids.every((id) => held.has(id))) throw outOfScope(subject);
-    },
+    authorizeChange: async (_change, _did, hostId) =>
+      authorize([hostId], "account"),
+    authorizeHosts: async (ids, subject) => authorize(ids, subject),
   };
   return authority;
 }
-const asOperator = ({ actor, authorizeHosts }, overrides = {}) => ({
+const asOperator = (
+  { actor, authorizeChange, authorizeHosts },
+  overrides = {},
+) => ({
   actor,
+  hostScoped: true,
+  authorizeChange,
   authorizeHosts,
   ...overrides,
 });
@@ -1170,6 +1178,21 @@ test("a move that an operator started keeps the browser sign-in at both ends, al
       );
       assert.deepEqual(await sessions(), stays ? ["before", "between"] : []);
     });
+});
+
+test("a host-scoped caller without its check starts and cancels no move", async (t) => {
+  const f = await adminFixture(t);
+  const before = await untouched(f);
+  for (const caller of [
+    { hostScoped: true },
+    { actor: { ...administrator, role: "pds-operator" } },
+  ])
+    for (const request of [
+      f.migration.moveForAdmin(adminMove(f, caller)),
+      cancel(f, caller),
+    ])
+      await assert.rejects(request, { status: 403, error: "Forbidden" });
+  assert.equal(await untouched(f), before);
 });
 
 test("the status and the refusal of a stopped move repeat nothing that a PDS wrote", async (t) => {

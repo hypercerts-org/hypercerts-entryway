@@ -6,6 +6,7 @@ import {
 } from "node:crypto";
 import { HttpError } from "../http/http-error.mjs";
 import { z } from "zod";
+import { changeCheckOf } from "./admin-audit.js";
 import { accountEmailSchema } from "./input-schema.js";
 import { accountTakenDown, isTakenDown } from "./takedown.js";
 
@@ -122,13 +123,22 @@ export function createSecurityPrimitives({
       throw fail(403, "Forbidden", "Administrator authentication required");
     return actor.admin;
   };
-  /** Refuses a PDS operator, whose `actor` carries `authorizeHosts`, when the
-   * account is not on one of the operator's hosts at this moment. Both are read
-   * on the caller's transaction. */
-  const authorizeAccount = async ({ authorizeHosts }, did) => {
-    if (!authorizeHosts) return;
+  /** Refuses an administrator who may not make the change to the account at this
+   * moment. `change` is the type of its audit record. All is read on the caller's
+   * transaction. */
+  const authorizeAccount = async (
+    { admin, hostScoped, authorizeChange },
+    did,
+    change,
+  ) => {
+    const authorize = changeCheckOf({
+      actor: admin,
+      hostScoped,
+      authorizeChange,
+    });
+    if (!authorize) return;
     await db.transact(async () =>
-      authorizeHosts([(await accounts.get(did))?.pdsId]),
+      authorize(change, did, (await accounts.get(did))?.pdsId),
     );
   };
   const rate = async (

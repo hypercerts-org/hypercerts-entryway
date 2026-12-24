@@ -57,7 +57,7 @@ export function createDeletionAuthorization({
   };
   /** Whether an operator's deletion has anything left to do. */
   const operatorMayDelete = async (actor, did) => {
-    await authorizeAccount(actor, did);
+    await authorizeAccount(actor, did, "admin-delete");
     await accounts.assertNoMigration(did);
     const row = await accounts.get(did);
     if (!row || row.status === "departed")
