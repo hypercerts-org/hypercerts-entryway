@@ -310,6 +310,7 @@ What a taken-down account can do at Entryway:
 | Moving to another PDS with a standard tool | Not possible while taken down: the stock PDS refuses the service token its `createAccount` needs (`getServiceAuth`, 400 `InvalidRequest`). An operator reverses the takedown first, or the user holds their own means. The repository export stays available. |
 | Handle resolution at Entryway | Not found |
 | Host drain | Not moved, `DrainAccountIneligible`, like a deactivated account |
+| An administrator's [move of one account](pds-registry.md#move-one-account-to-another-host) | Refused, 409 `AccountUnavailable`, like a deactivated account |
 | PLC key rotation after an import | Continues, so that signing a move away works |
 
 The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
@@ -353,7 +354,7 @@ The following table contrasts the four account-movement scenarios Entryway suppo
 | Case | Stable state | Changing state | Required behavior |
 | --- | --- | --- | --- |
 | Individual external account into Entryway | DID and user data | Login binding, host, and permitted PLC authority | Public protocol operations and normal credentials; no operator database edits or private fixture APIs |
-| PDS A to PDS B within Entryway | DID, account binding, and Entryway relationship | Placement, repository key reference, and hosting endpoint | Resumable move with record and blob integrity and working client access |
+| PDS A to PDS B within Entryway | DID, account binding, and Entryway relationship | Placement, repository key reference, and hosting endpoint | Resumable move with record and blob integrity and working client access. Authorized by the owner's emailed proof, by a drain run, or by an administrator for [one account](pds-registry.md#move-one-account-to-another-host) |
 | Individual account leaving Entryway | DID and user data | Host and permitted PLC authority | Valid destination keys may replace former host authority through standard PLC operations |
 | Whole existing PDS joining Entryway | DIDs, hosted data, and valid existing PLC rotation authority | Entryway integration and login associations | Import established DID and email associations, including multiple DIDs for one email; do not merge accounts |
 

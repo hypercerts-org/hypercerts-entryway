@@ -211,7 +211,8 @@ export async function createApp({
   // One drain store serves the worker, the operator's commands and the status
   // read, and answers for the move: inside the admission of each new drain
   // move, the move asks it whether the run still admits that move. The worker
-  // is the only caller of the operator-authorized move.
+  // is the only caller of a drain's move; an administrator's move of one
+  // account needs no run.
   const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
   const migration = await createAccountMigration({
     custody: accounts.custody,
@@ -464,6 +465,8 @@ export async function createApp({
       security,
       protocolOperations,
       accountTakedown,
+      migration,
+      pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
     accountDirectory: createAccountDirectory(db),
     accountCredentials: async (did) => {

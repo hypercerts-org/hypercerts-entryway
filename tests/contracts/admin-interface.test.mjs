@@ -22,6 +22,7 @@ import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
 import { createAccountDirectory } from "../../dist/src/database/drizzle/account-directory.js";
+import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import { createHandleDomainUsage } from "../../dist/src/database/drizzle/handle-domain-usage.js";
 import { createPdsKeyRotationStore } from "../../dist/src/database/drizzle/pds-key-rotation.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
@@ -3663,6 +3664,8 @@ function takedownStub() {
   const calls = [];
   return {
     calls,
+    moveStatus: async () => null,
+    moveDestinations: async () => [],
     pdsDown: false,
     db: null,
     async setTakedown(actor, did, { applied, ref }) {
@@ -4035,12 +4038,34 @@ function uncertainAttempt(overrides = {}) {
   };
 }
 
+const TRANSFER = "11111111-1111-4111-8111-111111111111";
+/** A move as the account actions report it. */
+const moveOf = (did, overrides = {}) => ({
+  transferId: TRANSFER,
+  did,
+  phase: "complete",
+  sourceHostId: "pds-a",
+  targetHostId: "pds-b",
+  lastError: null,
+  updatedAt: Date.UTC(2030, 0, 2, 3, 4, 5),
+  abandoned: false,
+  authorizedBy: "admin",
+  ...overrides,
+});
+
 /** A console over a serving authority, with one account on pds-a. The account
  * actions are stand-ins that keep what they were asked. */
 async function actionHarness(t, { serving = true } = {}) {
   const calls = [];
   const pending = new Map();
-  const stub = { failure: null, sent: true, changed: true };
+  const stub = {
+    failure: null,
+    sent: true,
+    changed: true,
+    cancelled: "abandoned",
+    move: null,
+    destinations: ["pds-a", "pds-b"],
+  };
   const record =
     (name, answer = () => ({})) =>
     async (actor, ...input) => {
@@ -4061,6 +4086,12 @@ async function actionHarness(t, { serving = true } = {}) {
     setStatus: record("setStatus", () => ({ changed: stub.changed })),
     revokeSessions: record("revokeSessions"),
     deleteAccount: record("deleteAccount"),
+    moveAccount: record("moveAccount", (did, { targetHostId, transferId }) =>
+      moveOf(did, { targetHostId, transferId }),
+    ),
+    cancelMove: record("cancelMove", () => stub.cancelled),
+    moveStatus: async () => stub.move,
+    moveDestinations: async () => stub.destinations,
     approveRecovery: record("approveRecovery"),
   };
   const h = await createPolicyHarness(t, {
@@ -4139,6 +4170,8 @@ const accountProcedures = (did) => [
   ["setAccountStatus", { did, status: "deactivated" }],
   ["revokeAccountSessions", { did }],
   ["deleteAccount", { did }],
+  ["moveAccount", { did, targetHostId: "pds-b", transferId: TRANSFER }],
+  ["cancelAccountMove", { did, transferId: TRANSFER }],
   ["authorizeAccountRecovery", recoveryRequest(did)],
 ];
 const handOver = (did) => {
@@ -4151,6 +4184,8 @@ const handOver = (did) => {
     ["setStatus", did, "deactivated"],
     ["revokeSessions", did],
     ["deleteAccount", did],
+    ["moveAccount", did, { targetHostId: "pds-b", transferId: TRANSFER }],
+    ["cancelMove", did, TRANSFER],
     ["approveRecovery", did, resource, recovery],
   ];
 };
@@ -4201,6 +4236,15 @@ test("account procedures refuse malformed input", async (t) => {
     ["updateAccountPassword", { did }],
     ["sendAccountEmail", { did }],
     ["sendAccountEmail", { did, content: "Text", subject: 1 }],
+    ["moveAccount", { did, targetHostId: "pds-b" }],
+    ["moveAccount", { did, targetHostId: "pds-b", transferId: "transfer-1" }],
+    ["moveAccount", { did, transferId: TRANSFER }],
+    ["moveAccount", { did, targetHostId: "../clients", transferId: TRANSFER }],
+    ["cancelAccountMove", { did }],
+    [
+      "cancelAccountMove",
+      { did, transferId: "AAAAAAAA-1111-4111-8111-AAAAAAAAAAAA" },
+    ],
     ["authorizeAccountRecovery", recoveryRequest(did, { action: "force" })],
     ["authorizeAccountRecovery", recoveryRequest(did, { target: "" })],
     [
@@ -4394,6 +4438,205 @@ test("changing the email or deleting needs the account's handle typed on the pag
     assert.ok(forged.error);
     assert.deepEqual(h.calls, []);
   }
+});
+
+test("the move form states what the move does, names only hosts that can take the account and needs the handle typed", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const page = await h.page(accountPath(did));
+  const section = sectionByTestId(page, "account-move-form");
+  const button = section.indexOf("Move account");
+  for (const consequence of [
+    /The owner is not asked/,
+    /signs the change of the DID document with its own key/,
+    /key is not one of the DID's rotation keys/,
+    /<code>#atproto_kem<\/code>/,
+    /Every session and every app password/,
+    /for every account of this\s+sign-in identity/,
+    /Spaces data is not copied/,
+    /at most 1,000 blobs, and 256 MiB/,
+    /unless this Entryway is configured otherwise/,
+  ]) {
+    const at = section.search(consequence);
+    assert.ok(at > -1 && at < button, String(consequence));
+  }
+  for (const named of [did, "carol.certified.test", "pds-a"])
+    assert.ok(section.includes(named), named);
+  // The account's own host cannot take it.
+  assert.deepEqual(
+    [...section.matchAll(/<option value="([^"]+)"/g)].map(([, id]) => id),
+    ["pds-b"],
+  );
+
+  const fields = {
+    ...formFields(page, "/admin/accounts/move", ["did", "transferId"]),
+    targetHostId: "pds-b",
+  };
+  assert.match(fields.transferId, /^[0-9a-f-]{36}$/);
+  assert.notEqual(
+    formFields(await h.page(accountPath(did)), "/admin/accounts/move", [
+      "transferId",
+    ]).transferId,
+    fields.transferId,
+  );
+  for (const typed of [{}, { confirm: "carol" }, { confirm: did }]) {
+    const refused = await h.submitted("move", { ...fields, ...typed });
+    assert.equal(
+      refused.error,
+      "Type the account's handle exactly as shown to confirm.",
+    );
+  }
+  const confirm = "carol.certified.test";
+  assert.ok(
+    (await h.submitted("move", { ...fields, confirm, csrf: "wrong" })).error,
+  );
+  assert.deepEqual(h.calls, []);
+
+  const done = await h.submitted("move", { ...fields, confirm });
+  assert.equal(done.location.pathname, accountPath(did));
+  assert.equal(done.notice, "Account moved to pds-b.");
+  assert.deepEqual(h.calls, [
+    {
+      name: "moveAccount",
+      actor: signedInActor,
+      input: [did, { targetHostId: "pds-b", transferId: fields.transferId }],
+    },
+  ]);
+});
+
+test("the move form is offered only to an account that can move, and only with a destination", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const offered = async () =>
+    (await h.page(accountPath(did))).includes('action="/admin/accounts/move"');
+  const { accounts } = h.db.tables;
+  const update = (columns) =>
+    h.db.update("accounts", columns, eq(accounts.did, did));
+  assert.equal(await offered(), true);
+  h.stub.destinations = ["pds-a"];
+  assert.equal(await offered(), false, "no other host");
+  h.stub.destinations = ["pds-b"];
+  await update({ takedown_ref: "case-1" });
+  assert.equal(await offered(), false, "taken down");
+  await update({ takedown_ref: null });
+  const transfers = createActiveDidTransferStore(h.db);
+  const claim = { did, operationId: "move", transferKind: "managed" };
+  await transfers.claim(claim);
+  assert.equal(await offered(), false, "a move holds the account");
+  await transfers.release(claim);
+  assert.equal(await offered(), true);
+  await h.db.insert(
+    "account_departure_holds",
+    await departureHold(h.db, {
+      did,
+      source: "pds-a",
+      now: await h.db.databaseTime(),
+    }),
+  );
+  assert.equal(await offered(), false, "departure hold");
+});
+
+test("the account page and the API show the latest move, and only an administrator's unfinished one can be cancelled", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  const query = `did=${encodeURIComponent(did)}`;
+  assert.deepEqual(await h.xrpc(`getAccountMove?${query}`), { move: null });
+  assert.equal((await h.xrpc(`getAccount?${query}`)).move, null);
+  assert.equal(
+    sectionByTestId(await h.page(accountPath(did)), "account-move"),
+    null,
+  );
+
+  const authorities = {
+    admin: "An administrator",
+    owner: "The owner",
+    "host-drain": "A host drain",
+  };
+  for (const [authorizedBy, shownAuthority] of Object.entries(authorities))
+    for (const [phase, unfinished] of [
+      ["authorized", true],
+      ["source-frozen", true],
+      ["complete", false],
+      ["refused", false],
+    ]) {
+      const move = moveOf(did, {
+        phase,
+        authorizedBy,
+        lastError: "SourceChanged",
+        abandoned: phase === "refused",
+      });
+      h.stub.move = move;
+      assert.deepEqual(await h.xrpc(`getAccountMove?${query}`), { move });
+      const detail = await h.xrpc(`getAccount?${query}`);
+      assert.deepEqual(detail.move, move);
+      assert.deepEqual(detail.moveDestinations, ["pds-b"]);
+      const page = await h.page(accountPath(did));
+      const shown = sectionByTestId(page, "account-move");
+      for (const text of [
+        phase,
+        "pds-a",
+        "pds-b",
+        shownAuthority,
+        "SourceChanged",
+        "2030-01-02 03:04:05 UTC",
+      ])
+        assert.ok(shown.includes(text), `${authorizedBy} ${phase}: ${text}`);
+      assert.equal(
+        page.includes('action="/admin/accounts/move/cancel"'),
+        unfinished && authorizedBy === "admin",
+        `${authorizedBy} ${phase}`,
+      );
+    }
+
+  const absent = await fetch(
+    `${h.origin}/xrpc/org.hypercerts.entryway.admin.getAccountMove?did=did:plc:nobody`,
+    { headers: h.asPassword },
+  );
+  assert.equal(absent.status, 404);
+  assert.equal((await absent.json()).error, "AccountNotFound");
+  for (const [name, body] of [
+    ["moveAccount", { targetHostId: "pds-b" }],
+    ["cancelAccountMove", {}],
+  ]) {
+    const refused = await h.call(
+      name,
+      { did: "did:plc:nobody", transferId: TRANSFER, ...body },
+      h.asPassword,
+    );
+    assert.equal(refused.status, 404, name);
+    assert.equal(refused.body.error, "AccountNotFound");
+  }
+  assert.deepEqual(h.calls, []);
+});
+
+test("the cancel form needs its box checked and says whether the move was cancelled", async (t) => {
+  const h = await actionHarness(t);
+  const { did } = h;
+  h.stub.move = moveOf(did, { phase: "authorized" });
+  const { target, ...fields } = formFields(
+    await h.page(accountPath(did)),
+    "/admin/accounts/move/cancel",
+    ["did", "transferId", "target"],
+  );
+  assert.equal(target, did);
+  assert.equal(
+    (await h.submitted("move/cancel", fields)).error,
+    "Check the box that names the account to confirm.",
+  );
+  assert.deepEqual(h.calls, []);
+  assert.equal(
+    (await h.submitted("move/cancel", { ...fields, target })).notice,
+    "Move cancelled.",
+  );
+  h.stub.cancelled = "kept";
+  assert.match(
+    (await h.submitted("move/cancel", { ...fields, target })).notice,
+    /^The move was not cancelled\. .*, or the outcome of a request to the destination is unknown\. .*recovery of such a request\.$/,
+  );
+  assert.deepEqual(
+    h.calls.map(({ name, actor, input }) => [name, actor, ...input]),
+    Array(2).fill(["cancelMove", signedInActor, did, TRANSFER]),
+  );
 });
 
 test("an account without a valid handle is confirmed by its DID", async (t) => {
@@ -4680,6 +4923,7 @@ test("the account page offers only the actions its state allows, and never a pas
   const everything = [
     "sessions",
     "status",
+    "move",
     "email",
     "mail",
     "takedown",
@@ -4687,7 +4931,7 @@ test("the account page offers only the actions its state allows, and never a pas
   ];
   const expected = {
     active: everything,
-    deactivated: everything,
+    deactivated: everything.filter((action) => action !== "move"),
     provisioning: ["mail"],
     departed: [],
     deleted: [],
@@ -4723,6 +4967,8 @@ test("a node that does not serve accounts offers no account action and refuses e
     ["mail", { content: "Text", target: did }],
     ["status", { status: "deactivated", target: did }],
     ["sessions", { target: did }],
+    ["move", { targetHostId: "pds-b", transferId: TRANSFER, confirm }],
+    ["move/cancel", { transferId: TRANSFER, target: did }],
     ["delete", { confirm }],
     ["recovery", recoveryRequest(did)],
   ])

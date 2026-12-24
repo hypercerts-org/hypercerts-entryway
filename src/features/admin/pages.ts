@@ -1054,6 +1054,8 @@ export function mountAdminPages(options: {
         account,
         confirmation: accountConfirmation(account),
         actionsAvailable: (await currentPhase()).phase === "registry-serving",
+        // Made with the page, so a form that is sent twice names one move.
+        newTransferId: randomUUID(),
       }).body;
       await renderShell(req, res, session, {
         title: `${account.handle} · Admin`,
@@ -1191,6 +1193,41 @@ export function mountAdminPages(options: {
       await operations.confirmAccountTarget(did, stringField(body, "confirm"));
       await operations.deleteAccount({ did }, fleetAdmin(session.did));
       return "Account deleted.";
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/move",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = stringField(body, "did");
+      await operations.confirmAccountTarget(did, stringField(body, "confirm"));
+      const { targetHostId } = await operations.moveAccount(
+        {
+          did,
+          targetHostId: stringField(body, "targetHostId"),
+          transferId: stringField(body, "transferId"),
+        },
+        fleetAdmin(session.did),
+      );
+      return `Account moved to ${targetHostId}.`;
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/move/cancel",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = checkedTarget(body);
+      const { status } = await operations.cancelAccountMove(
+        { did, transferId: stringField(body, "transferId") },
+        fleetAdmin(session.did),
+      );
+      return status === "abandoned"
+        ? "Move cancelled."
+        : "The move was not cancelled. It has started or ended, or Entryway is working on it now, or the outcome of a request to the destination is unknown. This page shows the phase, and the form to authorize the recovery of such a request.";
     }),
   );
 

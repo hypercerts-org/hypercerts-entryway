@@ -14,6 +14,10 @@ import {
   hasAdminCookie,
   openAdminConsole,
 } from "./support/admin-session.mjs";
+import {
+  expectServedBy,
+  uploadTextRecord,
+} from "./support/registry-drain-helpers.mjs";
 
 // The administrator console in a real browser, on real hosts. The sessions are
 // stored by the test, because no provider in the sandbox accepts the console as
@@ -272,6 +276,71 @@ test("deactivating and revoking end the user's own browser session", async ({
   } finally {
     await context.close();
   }
+});
+
+test("a moved account is on the other PDS, and its user signs in again and writes there", async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  const [from, to] = config.pds;
+  // Not one of `accounts`, which the list tests count.
+  const label = accountLabel("mov");
+  const mover = await createAccountOnHost(config, access, {
+    email: `${label}@example.com`,
+    handle: `${label}${config.handleDomains[0]}`,
+    pdsId: from.id,
+  });
+  const before = await createSession(config, mover);
+  const account = {
+    ...mover,
+    text: "written before the move",
+  };
+  Object.assign(
+    account,
+    await uploadTextRecord({
+      origin: from.url,
+      did: mover.did,
+      token: before.accessJwt,
+      text: account.text,
+    }),
+  );
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const user = await context.newPage();
+    await signInAccount(user, mover);
+
+    await page.goto(accountUrl(mover));
+    const form = page.getByTestId("account-move-form");
+    const destination = form.getByLabel("Destination PDS");
+    await expect(destination.getByRole("option")).toHaveText([to.id]);
+    await destination.selectOption(to.id);
+    await form.getByLabel("Type the handle to confirm").fill(mover.handle);
+    await form
+      .getByRole("button", { name: "Move account" })
+      .click({ timeout: 180_000 });
+    await expect(page.getByText(`Account moved to ${to.id}.`)).toBeVisible({
+      timeout: 180_000,
+    });
+    await expect(
+      page.getByTestId("account-identity").getByRole("link", { name: to.id }),
+    ).toBeVisible();
+    await expect(page.getByTestId("account-move")).toContainText("complete");
+    await expectServedBy({ config, access, account, hostId: to.id });
+
+    await user.goto(consoleUrl("/account"));
+    await expect(user).toHaveURL(/\/login/);
+    await signInAccount(user, mover);
+  } finally {
+    await context.close();
+  }
+  const after = await createSession(config, mover);
+  expect(after.status).toBe(200);
+  await uploadTextRecord({
+    origin: to.url,
+    did: mover.did,
+    token: after.accessJwt,
+    text: "written after the move",
+  });
 });
 
 test("a deleted account is gone from its PDS and cannot sign in", async () => {

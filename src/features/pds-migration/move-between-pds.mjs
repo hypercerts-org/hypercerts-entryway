@@ -14,6 +14,8 @@ import { importJWK, SignJWT } from "jose";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
+import { adminAuditEvent } from "../../accounts/admin-audit.js";
+import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import { readCustodyObservation } from "../../plc/observations.js";
@@ -45,6 +47,32 @@ const PHASES = [
   "target-ready",
   "complete",
 ];
+/** Why an admitted move cannot go on, by the code that stopped it. */
+const STOPPED_MOVE = {
+  IdentityChanged:
+    "The account's DID document changed, so the move cannot go on. Cancel it if it has not started; otherwise it needs operator reconciliation.",
+  SourceChanged:
+    "The source PDS does not hold the account as the move left it, so the move cannot go on. It needs operator reconciliation.",
+  PdsLifecycleIneligible:
+    "The destination can no longer accept this move. If the move has not started, cancel it and start another one; otherwise it needs operator reconciliation.",
+  TargetAccountExists:
+    "The destination already holds this account in a state that the move cannot use. If the move has not started, cancel it; otherwise it needs operator reconciliation.",
+  MigrationLimitExceeded:
+    "The account is larger than a move may copy, so it stays deactivated. Raise migrationMaxBytes or migrationMaxBlobs in the service configuration file of every node, then restart the nodes. Entryway then goes on with the move.",
+};
+const isStopCode = (code) =>
+  typeof code === "string" && Object.hasOwn(STOPPED_MOVE, code);
+const errorCode = /^[A-Za-z][A-Za-z0-9]{0,127}$/;
+/** What an answer larger than this says is about the PDS, not the account. */
+const METADATA_LIMIT = 1_000_000;
+/** The failures whose name and message a PDS chose, or could have. */
+const pdsFailures = new WeakSet();
+const fromPds = (failure) => {
+  pdsFailures.add(failure);
+  return failure;
+};
+/** The failures of a read that went over the configured byte limit. */
+const overruns = new WeakSet();
 const basic = (pds) =>
   `Basic ${Buffer.from(`admin:${pds.adminPassword}`).toString("base64")}`;
 const isStockBlobAbsent = (failure) =>
@@ -282,7 +310,11 @@ export async function createAccountMigration({
       },
       65536,
     );
-    return readXrpcResponse(response, pds.internalUrl, method);
+    try {
+      return await readXrpcResponse(response, pds.internalUrl, method);
+    } catch (error_) {
+      throw fromPds(error_);
+    }
   };
   const userCall = async (did, pds, method, body) =>
     pdsXrpc(pds, method, body, `Bearer ${await jwt(did, pds)}`);
@@ -413,7 +445,15 @@ export async function createAccountMigration({
         observe: async () => ({ state: "replay-safe" }),
       },
     );
-  const request = async (pds, url, init = {}, limit = maxBytes) => {
+  /** `limit` is the configured byte limit, or what is left of it, unless the
+   * caller names another set than `overruns` for a failure of going over it. */
+  const request = async (
+    pds,
+    url,
+    init = {},
+    limit = maxBytes,
+    whenOver = overruns,
+  ) => {
     const response = await fetchPds(
       pds,
       url,
@@ -426,29 +466,44 @@ export async function createAccountMigration({
     );
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw error(
-        body.error ?? "MigrationUpstreamError",
-        body.message ?? `Migration request failed (${response.status})`,
-        response.status,
+      throw fromPds(
+        error(
+          body.error ?? "MigrationUpstreamError",
+          body.message ?? `Migration request failed (${response.status})`,
+          response.status,
+        ),
       );
     }
     const chunks = [];
     let total = 0;
-    for await (const chunk of response.body ?? []) {
-      total += chunk.length;
-      if (total > limit)
-        throw error(
-          "MigrationLimitExceeded",
-          "Migration snapshot exceeds the configured size limit",
-          413,
-        );
-      chunks.push(chunk);
+    try {
+      for await (const chunk of response.body ?? []) {
+        total += chunk.length;
+        if (total > limit)
+          throw error(
+            "MigrationLimitExceeded",
+            "Migration snapshot exceeds the configured size limit",
+            413,
+          );
+        chunks.push(chunk);
+      }
+    } catch (error_) {
+      // The registry transport cuts the answer off before it is counted here,
+      // and only its message says so.
+      if (
+        error_.error === "MigrationLimitExceeded" ||
+        error_.message === "PdsResponseTooLarge"
+      )
+        whenOver.add(error_);
+      throw error_;
     }
     return {
       bytes: Buffer.concat(chunks),
       type: response.headers.get("content-type") ?? "application/octet-stream",
     };
   };
+  const requestMetadata = (pds, url, init) =>
+    request(pds, url, init, METADATA_LIMIT, pdsFailures);
   const getUrl = (pds, method, params) => {
     const url = new URL(`/xrpc/${method}`, pds.internalUrl);
     for (const [key, value] of Object.entries(params))
@@ -488,7 +543,7 @@ export async function createAccountMigration({
     let cursor,
       totalBytes = repo.bytes.length;
     for (;;) {
-      const result = await request(
+      const result = await requestMetadata(
         source,
         getUrl(source, "com.atproto.sync.listBlobs", {
           did: operation.did,
@@ -496,7 +551,6 @@ export async function createAccountMigration({
           cursor,
         }),
         { headers: { authorization: basic(source) } },
-        1_000_000,
       );
       const list = JSON.parse(result.bytes.toString());
       for (const cid of list.cids) {
@@ -717,13 +771,12 @@ export async function createAccountMigration({
   };
   const probeTarget = async (operation, target) => {
     try {
-      const result = await request(
+      const result = await requestMetadata(
         target,
         getUrl(target, "com.atproto.admin.getAccountInfo", {
           did: operation.did,
         }),
         { headers: { authorization: basic(target) } },
-        1_000_000,
       );
       return JSON.parse(result.bytes.toString());
     } catch (error_) {
@@ -1020,6 +1073,9 @@ export async function createAccountMigration({
               },
               body: Buffer.from(repo.base64, "base64"),
             },
+            maxBytes,
+            // The answer to an import is not the account's content.
+            pdsFailures,
           );
         },
         observe: async () => {
@@ -1232,6 +1288,16 @@ export async function createAccountMigration({
         409,
       );
     await ownership.assertActive();
+  };
+  /** The code that a failed step leaves in the journal. An administrator's move
+   * keeps it honest: a name that `STOPPED_MOVE` explains is never a PDS's. */
+  const savedCode = (operation, failure) => {
+    const code = failure.error ?? failure.name;
+    if (operation.authorization?.kind !== "admin") return code;
+    if (overruns.has(failure)) return "MigrationLimitExceeded";
+    return pdsFailures.has(failure) && isStopCode(code)
+      ? "UpstreamError"
+      : code;
   };
   const resume = async (initial) => {
     let operation = initial;
@@ -1504,7 +1570,7 @@ export async function createAccountMigration({
                   await qualifyRetainedBlobStaging(operation, target);
                 const token = await jwt(operation.did, target);
                 await ownership.assertActive();
-                const result = await request(
+                const result = await requestMetadata(
                   target,
                   new URL(
                     "/xrpc/com.atproto.repo.uploadBlob",
@@ -1518,7 +1584,6 @@ export async function createAccountMigration({
                     },
                     body: Buffer.from(blob.base64, "base64"),
                   },
-                  1_000_000,
                 );
                 const uploaded = JSON.parse(result.bytes.toString());
                 if (uploaded.blob?.ref?.$link !== cid)
@@ -2013,7 +2078,7 @@ export async function createAccountMigration({
       await journal(
         (await db.get("migration:history", operation.id)) ?? operation,
         {
-          lastError: error_.error ?? error_.name,
+          lastError: savedCode(operation, error_),
           lastErrorMessage: error_.message,
         },
       );
@@ -2024,13 +2089,7 @@ export async function createAccountMigration({
     const row = await requireOwner(principal);
     if (row.pdsId === pdsId)
       throw error("InvalidPds", "Choose another configured PDS");
-    const target = await chooseTarget(pdsId);
-    if (!(await placement.eligible(pdsId, target.revision)))
-      throw error(
-        "PdsLifecycleIneligible",
-        "The destination cannot accept a new migration",
-        409,
-      );
+    await assertEligibleTarget(pdsId);
     return await security.requestMigrationProof(principal, { pdsId });
   };
   /** The one admission for a managed move. `authorize` runs inside the
@@ -2109,6 +2168,11 @@ export async function createAccountMigration({
       "The destination cannot accept a new migration",
       409,
     );
+  const assertEligibleTarget = async (pdsId) => {
+    const target = await chooseTarget(pdsId);
+    if (!(await placement.eligible(pdsId, target.revision)))
+      throw destinationRefused();
+  };
   const releaseUnadmitted = async (did) => {
     const saved = await read(did);
     if (
@@ -2139,19 +2203,26 @@ export async function createAccountMigration({
       );
     return Boolean(await accounts.readCurrentDepartureHold(did));
   };
-  /** What a drain move for this id must do. One id names one move for good: a
-   * replay answers that move's saved outcome and never admits a second move. */
-  const planDrainMove = async ({
-    did,
-    sourcePdsId,
-    targetPdsId,
-    transferId,
-  }) => {
+  /** What a move without the owner's proof, a drain's or an administrator's,
+   * must do for this id. One id names one move for good: a replay answers that
+   * move's saved outcome and never admits a second move. A caller that names
+   * no `sourcePdsId` moves the account from wherever it is. A caller that names
+   * `authorizedBy` is answered only for a saved move of that authorization.
+   * `refusal.account` makes the error for an account that may not move, and
+   * `refusal.spent` the one for an id whose move the destination refused. */
+  const planMove = async (
+    { did, sourcePdsId, targetPdsId, transferId, authorizedBy },
+    refusal,
+  ) => {
+    const isSource = (pdsId) =>
+      sourcePdsId === undefined || pdsId === sourcePdsId;
     const prior = await db.get("migration:history", transferId);
     const savedMove = (saved) =>
       saved.did === did &&
-      saved.sourcePdsId === sourcePdsId &&
-      saved.targetPdsId === targetPdsId;
+      isSource(saved.sourcePdsId) &&
+      saved.targetPdsId === targetPdsId &&
+      (authorizedBy === undefined ||
+        saved.authorization?.kind === authorizedBy);
     if (prior) {
       if (!savedMove(prior))
         throw error(
@@ -2161,7 +2232,7 @@ export async function createAccountMigration({
         );
       if (prior.phase === "complete") return { complete: prior };
       if (prior.phase === "refused") {
-        if (prior.placementRefused === true) throw destinationRefused();
+        if (prior.placementRefused === true) throw refusal.spent();
         throw error(
           "OperationConflict",
           "The transfer id was already used",
@@ -2183,7 +2254,8 @@ export async function createAccountMigration({
       );
     const row = await managedAccount(did);
     if (
-      row.pdsId !== sourcePdsId ||
+      !isSource(row.pdsId) ||
+      row.pdsId === targetPdsId ||
       row.status !== "active" ||
       isTakenDown(row) ||
       (await isDepartureHeld(did))
@@ -2193,13 +2265,179 @@ export async function createAccountMigration({
       const saved = await db.get("migration:history", transferId);
       if (saved?.phase === "complete" && savedMove(saved))
         return { complete: saved };
-      throw error(
+      throw refusal.account(row);
+    }
+    return { admit: row };
+  };
+  const drainRefusal = {
+    account: () =>
+      error(
         "DrainAccountIneligible",
         "Only an active, unheld account on the drained host can be moved",
         409,
-      );
+      ),
+    spent: destinationRefused,
+  };
+  const sourceOf = (row) =>
+    chooseSource({
+      sourcePdsId: row.pdsId,
+      sourcePdsRevision: row.pdsRevision,
+      sourcePdsUrl: row.pdsUrl,
+    });
+  /** Starts or resumes the move `request` names and returns its saved journal.
+   * The account rule is checked here, inside the serialized operation.
+   * `authorize` receives the account's row inside the admission transaction,
+   * before the journal's first record, and returns what that record keeps as
+   * the move's authorization. It throws to refuse. A move that exists is
+   * resumed or replayed without asking. */
+  const performMove = (request, refusal, authorize) => {
+    const { did, targetPdsId, transferId } = request;
+    return serial(did, targetPdsId, async () => {
+      try {
+        const plan = await planMove(request, refusal);
+        if (plan.complete) return plan.complete;
+        if (plan.resume) await resume(plan.resume);
+        else {
+          const row = plan.admit;
+          const savedReservation = await placement.read(ownership.currentClaim);
+          const target = await chooseTarget(
+            targetPdsId,
+            savedReservation?.revision,
+          );
+          const sourceHost = await sourceOf(row);
+          await admit({
+            row,
+            target,
+            sourceHost,
+            authorize: async () => {
+              // The id was free when the plan was read; another account's
+              // move may have taken it since.
+              if (await db.get("migration:history", transferId))
+                return {
+                  failure: error(
+                    "OperationConflict",
+                    "The transfer id was already used",
+                    409,
+                  ),
+                };
+              return {
+                id: transferId,
+                fields: { authorization: await authorize(row) },
+              };
+            },
+          });
+        }
+        return await db.get("migration:history", transferId);
+      } catch (error_) {
+        await releaseUnadmitted(did);
+        throw error_;
+      }
+    });
+  };
+  const uncheckedAccount = () =>
+    error(
+      "UpstreamUnavailable",
+      "Entryway could not check the account's DID or its PDS, so nothing was moved. Try again later.",
+      503,
+    );
+  /** Refuses an account with more blobs than a move may copy, which the move
+   * itself finds only after it has deactivated the account. No method of the
+   * PDS tells the size in bytes. */
+  const assertBlobCount = async (row) => {
+    const source = await sourceOf(row);
+    let expectedBlobs;
+    try {
+      ({ expectedBlobs } = await userCall(
+        row.did,
+        source,
+        "com.atproto.server.checkAccountStatus",
+      ));
+    } catch {
+      throw uncheckedAccount();
     }
-    return { admit: row };
+    if (!Number.isSafeInteger(expectedBlobs)) throw uncheckedAccount();
+    if (expectedBlobs > maxBlobs)
+      throw error(
+        "MigrationLimitExceeded",
+        `The account has ${expectedBlobs} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, raise migrationMaxBlobs in the service configuration file of every node, then restart the nodes.`,
+        409,
+      );
+  };
+  /** Refuses a DID that is leaving Entryway, or that Entryway cannot sign for.
+   * A failed read refuses as well: the drain worker goes on and retries, but
+   * an administrator's request is made once. */
+  const assertMovableIdentity = async (did) => {
+    let departure, head;
+    try {
+      departure = await accounts.observeDeparture(did, {
+        deferTransientHolds: true,
+      });
+      head = await accounts.plcClient.getLastOp(did);
+    } catch (error_) {
+      // Entryway's own refusal, such as another pending operation.
+      if (error_ instanceof DomainError) throw error_;
+      throw uncheckedAccount();
+    }
+    if (departure.kind === "deferred")
+      throw error(
+        "OperationPending",
+        "A departure of this account is in progress",
+        409,
+      );
+    if (
+      head.type === "plc_tombstone" ||
+      !plc
+        .normalizeOp(head)
+        .rotationKeys.includes(accounts.plcSigner.publicKey())
+    )
+      throw error(
+        "AuthorityNotDelegated",
+        "Entryway's key is not one of the DID's rotation keys, so Entryway cannot sign the move",
+        409,
+      );
+  };
+  /** What to tell an administrator whose move was admitted and then stopped.
+   * The failure's own text can come from a PDS, and would read as if nothing
+   * had been saved. A name that a PDS chose selects no text. */
+  const stoppedMove = async (did, failure) => {
+    // While another node works on the move, its open request is no uncertain
+    // one. Only the ownership store says so, with a DomainError: a PDS can
+    // choose the name of an HttpError.
+    const isWorkedOn =
+      failure instanceof DomainError && failure.code === "OperationPending";
+    if (!isWorkedOn && (await ownership.pendingExternal(did)))
+      return error(
+        "OperationRecoveryRequired",
+        "The move is saved, but the outcome of one of its requests is unknown. Authorize its recovery on the account's page; Entryway then goes on with the move.",
+        409,
+      );
+    const code = overruns.has(failure)
+      ? "MigrationLimitExceeded"
+      : (failure?.error ?? failure?.code);
+    if (isStopCode(code) && !pdsFailures.has(failure))
+      return error(code, STOPPED_MOVE[code], 409);
+    return error(
+      "OperationPending",
+      "The move is saved but not finished, and Entryway keeps trying. The account's page shows its phase and its last error. A move that has not started can be cancelled.",
+      409,
+    );
+  };
+  /** A saved move for administrators. The error's message is left out, and a
+   * code is shown only when it looks like one, because a PDS can choose both. */
+  const moveView = ({ lastError, authorization, ...operation }) => {
+    const isCode = typeof lastError === "string" && errorCode.test(lastError);
+    const shownCode = isCode ? lastError : "MoveFailed";
+    return {
+      transferId: operation.id,
+      did: operation.did,
+      phase: operation.phase,
+      sourceHostId: operation.sourcePdsId,
+      targetHostId: operation.targetPdsId,
+      lastError: lastError ? shownCode : null,
+      updatedAt: operation.updatedAt.getTime(),
+      abandoned: operation.abandoned === true,
+      authorizedBy: authorization?.kind ?? "owner",
+    };
   };
   /** Whether the move saved under an id may be given up: it is still its
    * account's current move, under the authority operation `operationId`; it
@@ -2337,10 +2575,11 @@ export async function createAccountMigration({
     },
     /** Starts or resumes a managed move on a host drain's authority instead of
      * the owner's. Composition passes this only to the drain worker; it is not
-     * a route. The account rule is checked before admission and again inside
-     * the serialized operation. A new move is admitted only while its drain
-     * run admits it under the move's id; a move that already exists is resumed
-     * or replayed without asking. */
+     * a route, and an administrator's move of one account is `moveForAdmin`.
+     * The account rule is checked before admission and again inside the
+     * serialized operation. A new move is admitted only while its drain run
+     * admits it under the move's id; a move that already exists is resumed or
+     * replayed without asking. */
     async moveForDrain(input) {
       const { did, sourcePdsId, targetPdsId, transferId, drainId } =
         input ?? {};
@@ -2366,67 +2605,117 @@ export async function createAccountMigration({
           "A drain move requires departure hold verification",
           409,
         );
-      const early = await planDrainMove({
-        did,
-        sourcePdsId,
-        targetPdsId,
-        transferId,
-      });
+      const request = { did, sourcePdsId, targetPdsId, transferId };
+      const early = await planMove(request, drainRefusal);
       if (early.complete) return drainResult(early.complete);
-      return serial(did, targetPdsId, async () => {
-        try {
-          const plan = await planDrainMove({
-            did,
-            sourcePdsId,
-            targetPdsId,
-            transferId,
-          });
-          if (plan.complete) return drainResult(plan.complete);
-          if (plan.resume) await resume(plan.resume);
-          else {
-            const savedReservation = await placement.read(
-              ownership.currentClaim,
+      return drainResult(
+        await performMove(request, drainRefusal, async () => {
+          // The run must still admit this move.
+          await authorizeDrainMove({ drainId, did, transferId });
+          return { kind: "host-drain", drainId };
+        }),
+      );
+    },
+    /** Starts or resumes a managed move on an administrator's authority, and
+     * answers once the move is complete. `transferId` is the caller's: a repeat
+     * names the same move. The id of an owner's or a drain's move is refused:
+     * their moves are not resumed here. `authorize` (optional) receives
+     * `{ did, sourcePdsId, targetPdsId }` inside the admission transaction and
+     * throws to refuse. The record of who asked is stored in that transaction.
+     * An admitted move that stops is finished by `reconcile`, or given up with
+     * `cancelForAdmin` when it has not started. */
+    async moveForAdmin({ did, targetPdsId, transferId, actor, authorize }) {
+      for (const value of [did, targetPdsId, transferId])
+        if (typeof value !== "string" || !value)
+          throw error(
+            "InvalidRequest",
+            "A move needs did, targetPdsId and transferId",
+          );
+      const request = { did, targetPdsId, transferId, authorizedBy: "admin" };
+      const refusal = {
+        account: (row) =>
+          row.pdsId === targetPdsId && row.status === "active"
+            ? error("InvalidPds", "The account is already on this PDS")
+            : error(
+                "AccountUnavailable",
+                "Only an active account without a takedown or a departure hold can be moved",
+                409,
+              ),
+        spent: () =>
+          error(
+            "PdsLifecycleIneligible",
+            "The destination refused this move, and nothing was moved. The move has ended: start another one, with a new transfer id.",
+            409,
+          ),
+      };
+      const early = await planMove(request, refusal);
+      if (early.complete) return moveView(early.complete);
+      if (early.admit) {
+        await assertEligibleTarget(targetPdsId);
+        await assertMovableIdentity(did);
+        await assertBlobCount(early.admit);
+      }
+      try {
+        return moveView(
+          await performMove(request, refusal, async ({ pdsId }) => {
+            await authorize?.({ did, sourcePdsId: pdsId, targetPdsId });
+            await db.set(
+              "security:events",
+              randomUUID(),
+              adminAuditEvent("admin-move", did, actor, {
+                transferId,
+                sourceHostId: pdsId,
+                targetHostId: targetPdsId,
+              }),
             );
-            const target = await chooseTarget(
-              targetPdsId,
-              savedReservation?.revision,
-            );
-            const sourceHost = await chooseSource({
-              sourcePdsId: plan.admit.pdsId,
-              sourcePdsRevision: plan.admit.pdsRevision,
-              sourcePdsUrl: plan.admit.pdsUrl,
-            });
-            await admit({
-              row: plan.admit,
-              target,
-              sourceHost,
-              authorize: async () => {
-                // The id was free when the plan was read; another account's
-                // move may have taken it since.
-                if (await db.get("migration:history", transferId))
-                  return {
-                    failure: error(
-                      "OperationConflict",
-                      "The transfer id was already used",
-                      409,
-                    ),
-                  };
-                // Asked inside the admission transaction, before the
-                // journal's first row: the run must still admit this move.
-                await authorizeDrainMove({ drainId, did, transferId });
-                return {
-                  id: transferId,
-                  fields: { authorization: { kind: "host-drain", drainId } },
-                };
-              },
-            });
-          }
-          return drainResult(await db.get("migration:history", transferId));
-        } catch (error_) {
-          await releaseUnadmitted(did);
+            return {
+              kind: "admin",
+              actorDid: actor.did,
+              actorRole: actor.role,
+            };
+          }),
+        );
+      } catch (error_) {
+        const saved = await db.get("migration:history", transferId);
+        if (
+          saved?.did !== did ||
+          saved.targetPdsId !== targetPdsId ||
+          saved.authorization?.kind !== "admin"
+        )
           throw error_;
-        }
-      });
+        if (saved.phase === "complete") return moveView(saved);
+        if (saved.phase === "refused")
+          throw saved.placementRefused === true ? refusal.spent() : error_;
+        throw await stoppedMove(did, error_);
+      }
+    },
+    /** The account's current or latest move, whoever authorized it, or null.
+     * For administrators. */
+    async moveStatus(did) {
+      const operation = await read(did);
+      return operation ? moveView(operation) : null;
+    },
+    /** Gives up a move that an administrator started, on the terms of
+     * `abandonUnstarted`. Answers "abandoned", also for a move given up
+     * before, or "kept". */
+    async cancelForAdmin({ did, transferId, actor }) {
+      const saved = await db.get("migration:history", transferId);
+      if (saved?.did !== did || saved.authorization?.kind !== "admin")
+        throw error(
+          "OperationConflict",
+          "The transfer id names no move of this account that an administrator started",
+          409,
+        );
+      const outcome = await this.abandonUnstarted(transferId, () =>
+        db.set(
+          "security:events",
+          randomUUID(),
+          adminAuditEvent("admin-move-cancelled", did, actor, { transferId }),
+        ),
+      );
+      if (outcome === "abandoned") return outcome;
+      const kept = await db.get("migration:history", transferId);
+      return kept.abandoned === true ? "abandoned" : "kept";
     },
     async transferStatus(transferId) {
       const operation = await db.get("migration:history", transferId);
@@ -2453,8 +2742,9 @@ export async function createAccountMigration({
      * operation is taken as `reconcile` takes it, so an abandon never runs
      * beside a resume. Nothing is sent to a PDS or the directory. Answers
      * "abandoned", or "kept" when the move cannot be given up: then nothing
-     * has changed. */
-    async abandonUnstarted(transferId) {
+     * has changed. `record` (optional) runs in the transaction that gives the
+     * move up. */
+    async abandonUnstarted(transferId, record) {
       const saved = await db.get("migration:history", transferId);
       const { did, authorityOperationId, targetPdsId } = saved ?? {};
       if (typeof authorityOperationId !== "string") return "kept";
@@ -2494,6 +2784,7 @@ export async function createAccountMigration({
                   409,
                 );
               await ownership.checkpoint("migration-abandoned", null, false);
+              await record?.();
               return true;
             }),
         );

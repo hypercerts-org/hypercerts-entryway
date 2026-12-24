@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, isNotNull } from "drizzle-orm";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
@@ -163,6 +164,43 @@ test("an action from a browser session records the administrator, not the accoun
       actorRole: "fleet-admin",
     })),
   );
+});
+
+test("a move is offered only towards another host that can take the account, and refused towards any other", async () => {
+  const { did } = await newAccount();
+  const { hostId, move, moveDestinations } = await read(did);
+  const [other] = world.hosts.map(({ id }) => id).filter((id) => id !== hostId);
+  assert.equal(move, null);
+  assert.deepEqual(moveDestinations, [other]);
+  const refusedMove = async (targetHostId, error) => {
+    const { error: name } = await refuse("moveAccount", {
+      did,
+      targetHostId,
+      transferId: randomUUID(),
+    });
+    assert.equal(name, error);
+  };
+  await refusedMove(hostId, "InvalidPds");
+  await refusedMove("elsewhere", "InvalidPds");
+  await world.setHostHealth(false);
+  try {
+    assert.deepEqual((await read(did)).moveDestinations, []);
+    await refusedMove(other, "PdsLifecycleIneligible");
+  } finally {
+    await world.setHostHealth(true);
+  }
+  assert.deepEqual(
+    await refuse("cancelAccountMove", { did, transferId: randomUUID() }),
+    { status: 409, error: "OperationConflict" },
+  );
+  assert.deepEqual(
+    await world.succeeds(`${ADMIN}getAccountMove`, {
+      ...world.asAdmin(),
+      query: { did },
+    }),
+    { move: null },
+  );
+  assert.deepEqual(await auditOf(did), []);
 });
 
 test("the stock administrator methods record the shared password", async () => {

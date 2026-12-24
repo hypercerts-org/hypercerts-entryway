@@ -4,6 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
+import { fleetAdmin } from "../../dist/src/accounts/admin-audit.js";
 import { assertNoPdsHostReferences } from "../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
 import { signupDecoder } from "../../dist/src/database/drizzle/pds-signup-reference-proof.js";
 import { assertOperationsDecoded } from "../../dist/src/database/drizzle/pds-reference-proof.js";
@@ -597,6 +598,106 @@ test("after a drain's move was abandoned following a cancel, with its custody ob
   );
   await assertOnlyThreeIsFree(f);
 });
+
+/** An administrator's move of the account of `one` to `two`, through the real
+ * check for a departure, which leaves an operation of its own. */
+const moveByAdministrator = (f, { actorDid = null, authorize } = {}) =>
+  f.migration.moveForAdmin({
+    did: f.signups.one.did,
+    targetPdsId: "two",
+    transferId: "transfer-admin",
+    actor: fleetAdmin(actorDid),
+    authorize,
+  });
+
+/** The three ends of an administrator's move, each in its own world. */
+const administratorMoveEnds = {
+  completed: async (t) => {
+    const f = await world(t, { moves: {} });
+    await moveByAdministrator(f, { actorDid: OTHER_ACCOUNT });
+    return f;
+  },
+  "refused at admission": async (t) => {
+    const f = await world(t, { moves: {} });
+    await assert.rejects(
+      moveByAdministrator(f, {
+        authorize: () =>
+          f.seeded.lifecycle.transition("two", "drain", 1, 1, "drain-two"),
+      }),
+      { error: "PdsLifecycleIneligible" },
+    );
+    return f;
+  },
+  abandoned: async (t) => {
+    const f = await world(t, { moves: {} });
+    const client = f.accounts.plcClient;
+    const { getLastOp } = client;
+    await assert.rejects(
+      moveByAdministrator(f, {
+        authorize: async () => {
+          client.getLastOp = async () => {
+            throw new Error("failure after the probe");
+          };
+        },
+      }),
+      { error: "OperationPending" },
+    );
+    client.getLastOp = getLastOp;
+    assert.equal(
+      await f.migration.cancelForAdmin({
+        did: f.signups.one.did,
+        transferId: "transfer-admin",
+        actor: fleetAdmin(null),
+      }),
+      "abandoned",
+    );
+    return f;
+  },
+};
+const administratorMoveReferences = {
+  completed: ["placement two", "retention one"],
+  "refused at admission": ["history two", "history one"],
+  abandoned: ["history two", "history one"],
+};
+
+for (const [end, build] of Object.entries(administratorMoveEnds))
+  test(`an administrator's move that was ${end} is read for both of its hosts, and with any other authorization it is unmapped`, async (t) => {
+    const f = await build(t);
+    const facts = await movedFacts(f.db, f.signups.one.did);
+    const { authorization } = facts.history.value;
+    assert.deepEqual(authorization, {
+      kind: "admin",
+      actorDid: end === "completed" ? OTHER_ACCOUNT : null,
+      actorRole: "fleet-admin",
+    });
+    await assertOnlyThreeIsFree(f);
+    assert.deepEqual(
+      (await referencesOf(f))[facts.operationId],
+      administratorMoveReferences[end],
+    );
+
+    const { set } = latestJournal(f.db, facts);
+    // An undefined value is stored as no key at all.
+    const others = {
+      "an unknown kind": { ...authorization, kind: "operator" },
+      "no kind": { ...authorization, kind: undefined },
+      "another key": { ...authorization, scope: "all" },
+      "the key of a drain": { ...authorization, drainId: "drain" },
+      "no actor": { ...authorization, actorDid: undefined },
+      "an actor that is no DID string": { ...authorization, actorDid: 1 },
+      "a role that is no string": { ...authorization, actorRole: null },
+      "a drain with the keys of an administrator": {
+        ...authorization,
+        kind: "host-drain",
+      },
+      "a list": [authorization],
+      null: null,
+    };
+    for (const [name, value] of Object.entries(others))
+      await t.test(name, () =>
+        refusedThen(f, f.proof, set("authorization", value), UNMAPPED),
+      );
+  });
 
 test("after the dead end was abandoned an unrelated host passes", async (t) => {
   for (const when of ["reserve", "probe"])

@@ -50,6 +50,7 @@ export const databaseDomains = {
     "migration-recovery",
     "migration-admission",
     "migration-drain-moves",
+    "migration-admin-moves",
     "migration-payload",
     "synthetic-client",
     "external-workflow",

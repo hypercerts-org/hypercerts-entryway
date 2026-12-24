@@ -33,7 +33,7 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
 - **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
-- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
+- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, move, cancelled move, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -46,7 +46,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | PLC key rotation | `/admin/pds/<hostId>` | `getPdsKeyRotation`, `setPdsRotationKey`, `discardPdsRotationKey` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
-| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `deleteAccount`, `authorizeAccountRecovery` |
+| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
@@ -1173,6 +1173,58 @@ Cancellation is forward-only and bound to the named run:
 - **Moves past reservation.** They finish normally. Nothing moves back.
 - **Host state.** The host stays in `draining`. While a drain run is active, `transitionPdsLifecycle` with `enable` fails with `PdsDrainConflict`.
 - **After cancelling.** `enable` restores placement even while `finishing` moves complete. You can also start a new drain run.
+
+### Move one account to another host
+
+An administrator can move a single account to another host. It needs no drain run, and the source host keeps its lifecycle and its other accounts. Use the **Move to another PDS** form on the account's page (`/admin/accounts/<did>`), which asks you to type the account's handle, or `moveAccount`:
+
+```sh
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data '{"did":"did:plc:…","targetHostId":"pds-new","transferId":"<new lowercase UUID>"}' \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.moveAccount
+```
+
+`transferId` names this move for good. Repeat the same request to resume the move or to read its outcome; use a new UUID for another move. The id of a move that the owner or a drain started answers `OperationConflict`.
+
+Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded.
+
+#### What can be moved
+
+- **Account.** It is `active`, not taken down, and has no departure hold, no departure in progress and no other unfinished move or arrival.
+- **PLC key.** Entryway's PLC rotation key is one of the DID's rotation keys. An imported account that is still waiting for its [PLC key rotation](#track-plc-key-rotation) is refused with `AuthorityNotDelegated`.
+- **Destination.** It is another host, `enabled` and healthy. The form lists only such hosts. The source host can be draining; it must answer.
+- **Blobs.** At most 1,000. An account with more is refused with `MigrationLimitExceeded`, and nothing is changed.
+- **Bytes.** At most 256 MiB for the repository and the blobs together. Entryway learns the size only while it copies, after it has deactivated the account; see `MigrationLimitExceeded` below.
+
+Both limits are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it.
+
+#### What the move does
+
+The owner is not asked. Entryway runs the same steps as for a drain:
+
+- It signs the change of the DID document with its own rotation key. The document then names the destination, with a repository signing key and, if that host has one, an `#atproto_kem` key of the destination.
+- It ends every session and grant and deletes the app passwords, when the source is frozen and again when the move completes. The main password stays. The browser sign-in at Entryway also ends, for every account of the same sign-in identity.
+- It copies the repository and its blobs. [Spaces data is not copied](data-custody.md#spaces-limitation).
+- It leaves the source PDS with an inactive copy of the account, which blocks the retirement of that host until you [release retention](#release-retained-obligations-and-retire-the-host).
+- It leaves the account `active`.
+
+A later independent departure of a moved account is held for operator reconciliation instead of settling by itself; see [Retained source after public departure](data-custody.md#retained-source-after-public-departure).
+
+#### Follow, recover or cancel a move
+
+The request waits for the move. When a proxy ends the request first, the move goes on. The account's page and `getAccountMove` show the account's current or latest move: its phase, both hosts, who authorized it (`owner`, `host-drain` or `admin`), the code of its last error and the time of its last change.
+
+A move that stops after it was saved is one of these cases:
+
+- **`OperationPending`.** Entryway tries again by itself, every 30 seconds.
+- **`OperationRecoveryRequired`.** The outcome of a request to a PDS is unknown. Authorize its recovery with the form on the account's page (see [Supported operator recovery](shared-operations.md#supported-operator-recovery)). Entryway then goes on with the move.
+- **`MigrationLimitExceeded`.** The account has more bytes than a move may copy, and it stays deactivated. Raise the limit as described above. Entryway then goes on with the move by itself.
+- **`PdsLifecycleIneligible`.** The destination stopped accepting accounts. When the phase is `refused`, the move has ended without changing anything: start another one with a new `transferId`. When the move is unfinished, cancel it if it has not started; otherwise it needs operator reconciliation. The latter can happen on a move back to a host that the account had left.
+- **`TargetAccountExists`.** The destination already holds this account, in a state that the move cannot use. Cancel the move if it has not started; otherwise reconcile it.
+- **`IdentityChanged`.** The DID document changed during the move. Cancel the move if it has not started; otherwise reconcile it.
+- **`SourceChanged`.** The account on the source PDS is not as the move left it. Reconcile it.
+
+**Cancel move** on the account's page, or `cancelAccountMove` with `did` and `transferId`, gives up a move while it has reserved, signed and written nothing. It answers `abandoned`, or `kept` when nothing changed: the move has started or ended, Entryway is working on it at that moment, or the outcome of a request to the destination is unknown. In the last case authorize the recovery of that request; the move then goes on. Only a move that an administrator started can be cancelled here; to cancel those of a drain, cancel the drain run.
 
 ### Inspect retirement blockers and reference reconciliation
 

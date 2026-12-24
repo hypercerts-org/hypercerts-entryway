@@ -1,0 +1,101 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.moveAccount",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Move an active account to another managed host without asking its owner. Entryway signs the change of the DID document. Every session and app password of the account ends, and so does the browser sign-in at Entryway of every account of the same sign-in identity. The repository and its blobs are copied; Spaces data is not. The call answers when the move is complete. A move that stops after it was saved goes on by itself: read it with getAccountMove. An audit record names the caller; it is written when the move is saved, so it does not prove that the move completed.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "targetHostId", "transferId"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "targetHostId": {
+              "type": "string",
+              "description": "The destination, one of the account's moveDestinations.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "transferId": {
+              "type": "string",
+              "description": "A new lowercase UUID that names this move for good. Repeat the call with the same id to resume the move or to read its outcome.",
+              "minLength": 36,
+              "maxLength": 36
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "org.hypercerts.entryway.admin.defs#accountMove"
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account."
+        },
+        {
+          "name": "AccountUnavailable",
+          "description": "The account is not active, is taken down or has a departure hold."
+        },
+        {
+          "name": "InvalidPds",
+          "description": "The destination is unknown or not associated, or the account is already on it."
+        },
+        {
+          "name": "PdsLifecycleIneligible",
+          "description": "The destination cannot accept an account: it is not enabled or not healthy, or it refused the move of this transfer id before. When getAccountMove shows the move as refused, it has ended; start another one with a new transfer id. When it shows the move as unfinished, cancel it if it has not started; otherwise it needs operator reconciliation."
+        },
+        {
+          "name": "AuthorityNotDelegated",
+          "description": "Entryway's key is not one of the DID's rotation keys, so it cannot sign the move."
+        },
+        {
+          "name": "MigrationLimitExceeded",
+          "description": "The account is larger than a move may copy. Too many blobs are refused before anything is saved. Too many bytes are found only after the account was deactivated; it stays so until the limit is raised in the service configuration file of every node."
+        },
+        {
+          "name": "TargetAccountExists",
+          "description": "The move is saved, but the destination already holds this account in a state that the move cannot use. Cancel the move if it has not started; otherwise it needs operator reconciliation."
+        },
+        {
+          "name": "OperationPending",
+          "description": "Another move, a departure or another operation of the account is unfinished, or this move is saved but not finished and Entryway keeps trying; the message says which."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The transfer id names another move, also one that the owner or a host drain started, or was already used, or an arrival holds the account."
+        },
+        {
+          "name": "OperationRecoveryRequired",
+          "description": "The outcome of an external request is unknown. Authorize its recovery with authorizeAccountRecovery; a saved move then goes on by itself."
+        },
+        {
+          "name": "IdentityChanged",
+          "description": "The move is saved, but the DID document changed. Cancel the move if it has not started; otherwise it needs operator reconciliation."
+        },
+        {
+          "name": "SourceChanged",
+          "description": "The move is saved, but the source host does not hold the account as the move left it. It needs operator reconciliation."
+        },
+        {
+          "name": "UpstreamUnavailable",
+          "description": "The account's DID or its source PDS could not be checked, and nothing was saved."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

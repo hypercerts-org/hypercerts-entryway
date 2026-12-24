@@ -179,7 +179,9 @@ Managed account moves between registered hosts coordinate through the shared act
 
 ### Active transfer fence and move identity
 
-Managed migration admission claims the shared active DID transfer fence inside the proof and journal transaction, causing incoming migration admissions to conflict with it. The challenge binds a distinct server-side move ID used by snapshots and retained move journals. A pending move retains the claim, and only terminal placement refusal or verified local cutover releases its matching owner. Authenticated retries may select the saved challenge, while an ambiguous tokenless retry is refused.
+A managed move is authorized by the owner's emailed proof, by a drain run of the source host, or by an administrator who [moves one account](pds-registry.md#move-one-account-to-another-host). The journal records which. The authorization is checked inside the admission transaction, and everything after the admission is the same for the three.
+
+Managed migration admission claims the shared active DID transfer fence inside the authorization and journal transaction, causing incoming migration admissions to conflict with it. For the owner's move, the challenge binds a distinct server-side move ID used by snapshots and retained move journals. A pending move retains the claim, and only terminal placement refusal or verified local cutover releases its matching owner. Authenticated retries may select the saved challenge, while an ambiguous tokenless retry is refused.
 
 ### Qualifying managed returns to an existing host
 
@@ -208,7 +210,7 @@ Claim release depends on how far the move progressed:
 
 - **Initial admission refusal.** A lifecycle refusal at initial admission releases the claim before any remote work starts.
 - **Later preflight or target-read refusal.** A later refusal retains the claim because an earlier source action or recovery obligation may already exist, and target-dispatch placement checks alone do not prove release is safe.
-- **Cancelled drain abandon.** A cancelled host drain releases the claim when the move has not started, provided all four conditions hold:
+- **Cancelled drain or administrator's cancel.** A cancelled host drain, or an administrator who cancels the move they or another administrator started, releases the claim when the move has not started, provided all four conditions hold:
   - The move journal holds no signed operation.
   - Its only recorded external attempts are settled `probe-target` reads.
   - Its placement reservation is `reserved` or `refused`.

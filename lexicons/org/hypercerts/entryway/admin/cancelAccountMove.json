@@ -1,0 +1,58 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.cancelAccountMove",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Give up a move that an administrator started, while it has reserved, signed and written nothing on a PDS or in the PLC directory. The account stays on its host and the transfer id is spent. An audit record names the caller when the move is given up.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "transferId"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "transferId": {
+              "type": "string",
+              "description": "The move, as getAccountMove returns it.",
+              "minLength": 36,
+              "maxLength": 36
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": {
+              "type": "string",
+              "description": "abandoned when the move is given up, also by an earlier call. kept when nothing changed, because the move has started or ended, because Entryway is working on it now, or because the outcome of a request to the destination is unknown. In the last case authorize the recovery of that request with authorizeAccountRecovery; the move then goes on.",
+              "knownValues": ["abandoned", "kept"]
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The transfer id names no move of this account that an administrator started. The owner's moves and those of a host drain are not cancelled here."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

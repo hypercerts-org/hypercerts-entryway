@@ -592,6 +592,18 @@ function isSha256Hex(value: unknown): value is string {
   return typeof value === "string" && SHA256_HEX_PATTERN.test(value);
 }
 
+/** The account and the move that a request names. */
+function parseMove(body: unknown): {
+  did: string;
+  transferId: string;
+  targetHostId: unknown;
+} {
+  if (!isObjectRecord(body) || !isUuid(body.transferId))
+    throw invalid("Provide a DID and the move's transferId, a lowercase UUID");
+  const { transferId, targetHostId } = body;
+  return { did: requireDid(body.did), transferId, targetHostId };
+}
+
 function hasOnlyAllowedKeys(
   record: Record<string, unknown>,
   required: readonly string[],
@@ -1641,7 +1653,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           if (attempt) attempts.push(accountAttemptView(resource, attempt));
         }
       }
-      return { ...account, credentials, attempts };
+      const move = (await accountActions?.moveStatus(did)) ?? null;
+      const eligible = (await accountActions?.moveDestinations()) ?? [];
+      const moveDestinations = eligible.filter((id) => id !== account.hostId);
+      return { ...account, credentials, attempts, move, moveDestinations };
     },
 
     async listHostIds(): Promise<string[]> {
@@ -1727,6 +1742,28 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
       await requireAccountActions().deleteAccount(actor, did);
       return {};
+    },
+
+    async moveAccount(body: unknown, actor: AdminActor) {
+      const { did, transferId, targetHostId: rawHostId } = parseMove(body);
+      const targetHostId = assertHostId(rawHostId);
+      const actions = requireAccountActions();
+      await requireAccount(did);
+      return actions.moveAccount(actor, did, { targetHostId, transferId });
+    },
+
+    async getAccountMove(rawDid: unknown) {
+      const did = requireDid(rawDid);
+      const actions = requireAccountActions();
+      await requireAccount(did);
+      return { move: await actions.moveStatus(did) };
+    },
+
+    async cancelAccountMove(body: unknown, actor: AdminActor) {
+      const { did, transferId } = parseMove(body);
+      const actions = requireAccountActions();
+      await requireAccount(did);
+      return { status: await actions.cancelMove(actor, did, transferId) };
     },
 
     async authorizeAccountRecovery(body: unknown, actor: AdminActor) {
