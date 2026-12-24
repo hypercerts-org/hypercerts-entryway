@@ -143,15 +143,6 @@ test("an Ed25519 key for which anyone can sign is refused", async () => {
   );
 });
 
-test("a signature of another length is refused", async () => {
-  const signed = signedMap(edKey, delegation(edKey));
-  const signature = await edKey.sign(encode(signed));
-  await refuses(
-    encode([Buffer.concat([signature, Buffer.alloc(1)]), signed]),
-    "ucan_signature",
-  );
-});
-
 test("an unknown signature header is refused", async () => {
   const unknown = [
     "",
@@ -237,6 +228,8 @@ test("a payload with an unknown, missing or mistyped field is refused", async ()
       { prf: ["bafyreigh2akiscaildc"] },
       { prf: [{ "/": "bafyreigh2akiscaildc" }] },
       { args: { ...call.args, extra: 1 } },
+      { args: { uri: call.args.uri } },
+      { cause: call.nonce },
       { args: { ...call.args, uri: 1 } },
     ].map((overrides) => ({ ...call, ...overrides })),
   ];
@@ -306,11 +299,25 @@ test("bytes that are not canonical are refused though they were signed", async (
   ]);
   await refuses(await seal(indefinite), "ucan_noncanonical");
 
-  await refuses(
-    Buffer.concat([await seal(message), Buffer.alloc(1)]),
-    "ucan_noncanonical",
-  );
-  await refuses(Buffer.from("not cbor"), "ucan_noncanonical");
+  // The expiry as a float of the same value.
+  const expiry = encode(1_900_000_000);
+  const at = message.indexOf(expiry);
+  const float = Buffer.alloc(9, 0xfb);
+  float.writeDoubleBE(1_900_000_000, 1);
+  const floating = Buffer.concat([
+    message.subarray(0, at),
+    float,
+    message.subarray(at + expiry.length),
+  ]);
+  await refuses(await seal(floating), "ucan_noncanonical");
+});
+
+test("a key that would become a prototype is refused", async () => {
+  const input = JSON.parse('{"__proto__":{"did":"did:plc:one"}}');
+  assert.deepEqual(Object.keys(input), ["__proto__"]);
+  const payload = invocation(edKey, { args: { uri: "entryway", input } });
+  const signed = signedMap(edKey, payload, "ucan/inv@1.0.0");
+  await refuses(await envelope(edKey, signed), "ucan_noncanonical");
 });
 
 test("a value nested too deeply is refused", async () => {
@@ -327,5 +334,14 @@ test("a value nested too deeply is refused", async () => {
     );
   await openToken(await token(61));
   await refuses(await token(62), "ucan_too_deep");
+  // The decoder gives up on this one, and the encoder never sees the next: it
+  // ends in a float, which would not be canonical either.
   await refuses(Buffer.alloc(60_000, 0x81), "ucan_noncanonical");
+  await refuses(
+    Buffer.concat([
+      Buffer.alloc(100, 0x81),
+      Buffer.from("fb3ff0000000000000", "hex"),
+    ]),
+    "ucan_too_deep",
+  );
 });

@@ -25,12 +25,13 @@ const pack = (...tokens) => {
   return `C${Buffer.from(content).toString("base64url")}`;
 };
 
-const verify = (bearer, rootDid) =>
+const verify = (bearer, rootDid, expected = {}) =>
   verifyInvocation(bearer, {
     command: COMMAND,
     input,
     now: Date.now(),
     rootDid,
+    ...expected,
   });
 
 const invoke = (iss, sub, prf, overrides = {}) =>
@@ -90,6 +91,28 @@ for (const [name, generate] of Object.entries(signers))
       rootCommand: "/atproto/admin",
     });
   });
+
+test("an Invocation with the lifetime that iso-ucan gives by default verifies though its clock is ahead", async () => {
+  const [root, invoker] = await Promise.all([
+    EdDSASigner.generate(),
+    EdDSASigner.generate(),
+  ]);
+  const delegation = await Delegation.create({
+    iss: root,
+    aud: invoker.did,
+    sub: root.did,
+    cmd: COMMAND,
+    pol: [],
+    exp: now() + 3600,
+  });
+  const invocation = await invoke(invoker, root.did, [delegation], {
+    exp: undefined,
+  });
+  const { invokerDid } = await verify(pack(delegation, invocation), root.did, {
+    now: Date.now() - 30_000,
+  });
+  assert.equal(invokerDid, invoker.did);
+});
 
 test("a root Delegation that this encoder signs validates in iso-ucan and starts a chain there", async () => {
   const root = await Secp256k1Keypair.create();

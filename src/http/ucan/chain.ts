@@ -1,4 +1,4 @@
-import { encode, type LexValue } from "@atproto/lex-cbor";
+import { isDeepStrictEqual } from "node:util";
 import { covers } from "../admin-gateway-commands.js";
 import { readContainer } from "./container.js";
 import {
@@ -15,6 +15,12 @@ import { requirePolicy } from "./policy.js";
 const MAX_INVOCATION_SECONDS = 300;
 const CLOCK_TOLERANCE_SECONDS = 60;
 
+/** How long the caller must remember an Invocation that it accepted. The clock
+ * of its signer can be ahead by the tolerance, and that of another node, which
+ * would accept it again, behind by as much. */
+export const INVOCATION_REPLAY_MS =
+  (MAX_INVOCATION_SECONDS + 2 * CLOCK_TOLERANCE_SECONDS) * 1000;
+
 export interface VerifiedInvocation {
   readonly rootCid: string;
   readonly invocationCid: string;
@@ -27,21 +33,13 @@ export interface VerifiedInvocation {
 interface Expected {
   /** The command that the request needs. */
   readonly command: string;
-  /** The request's own input, which the Invocation must repeat. */
+  /** The very value that the request is answered from, in plain objects. The
+   * Invocation must repeat it, so a value that DAG-CBOR cannot hold, such as a
+   * fraction, refuses. */
   readonly input: unknown;
   /** Epoch milliseconds. */
   readonly now: number;
   readonly rootDid: string;
-}
-
-function isSameInput(claimed: unknown, input: unknown): boolean {
-  try {
-    const expected = encode(input as LexValue);
-    return Buffer.compare(encode(claimed as LexValue), expected) === 0;
-  } catch {
-    // A request that has no canonical encoding, such as one with a fraction.
-    return false;
-  }
 }
 
 function checkInvocation(
@@ -52,14 +50,22 @@ function checkInvocation(
   if (payload.aud !== undefined) throw new UcanError("ucan_audience");
   if (payload.cmd !== command) throw new UcanError("ucan_command");
   const seconds = now / 1000;
-  if (payload.exp === null || payload.exp - seconds > MAX_INVOCATION_SECONDS)
+  // Each comparison is of what is accepted, so a time that is no number refuses.
+  if (
+    payload.exp === null ||
+    !(payload.exp - seconds <= MAX_INVOCATION_SECONDS + CLOCK_TOLERANCE_SECONDS)
+  )
     throw new UcanError("ucan_lifetime");
-  if (seconds > payload.exp) throw new UcanError("ucan_expired");
-  if ((payload.iat ?? 0) - seconds > CLOCK_TOLERANCE_SECONDS)
+  if (!(seconds <= payload.exp)) throw new UcanError("ucan_expired");
+  if (!((payload.iat ?? 0) - seconds <= CLOCK_TOLERANCE_SECONDS))
     throw new UcanError("ucan_not_yet_valid");
-  if (!isSameInput(payload.args.input, input))
+  // The values, and not their encodings: the encoder writes an unpaired
+  // surrogate, a negative zero and an undefined property as something else.
+  if (!isDeepStrictEqual(payload.args.input, input))
     throw new UcanError("ucan_input");
 }
+
+type InvocationToken = Extract<UcanToken, { payload: Invocation }>;
 
 type Proof = { cid: string; payload: Delegation };
 
@@ -100,15 +106,39 @@ function checkChain(
     if (previous && !covers([previous.cmd], payload.cmd))
       throw new UcanError("ucan_widened");
     if (payload.exp === null) throw new UcanError("ucan_lifetime");
-    if (seconds - payload.exp > CLOCK_TOLERANCE_SECONDS)
+    if (!(seconds - payload.exp <= CLOCK_TOLERANCE_SECONDS))
       throw new UcanError("ucan_expired");
-    if ((payload.nbf ?? 0) - seconds > CLOCK_TOLERANCE_SECONDS)
+    if (!((payload.nbf ?? 0) - seconds <= CLOCK_TOLERANCE_SECONDS))
       throw new UcanError("ucan_not_yet_valid");
     previous = payload;
   }
   if (previous?.aud !== invocation.iss) throw new UcanError("ucan_alignment");
   if (!covers([previous.cmd], invocation.cmd))
     throw new UcanError("ucan_widened");
+}
+
+function verifyTokens(
+  invocation: InvocationToken,
+  tokens: readonly UcanToken[],
+  expected: Expected,
+): VerifiedInvocation {
+  checkInvocation(invocation.payload, expected);
+  const chain = proofChain(invocation.payload, tokens);
+  checkChain(chain, invocation.payload, expected);
+  const { args, iss } = invocation.payload;
+  requirePolicy(
+    chain.flatMap(({ payload }) => payload.pol),
+    args,
+  );
+  const [root] = chain;
+  return {
+    rootCid: root.cid,
+    invocationCid: invocation.cid,
+    hostUri: args.uri,
+    invokerDid: iss,
+    rootAudience: root.payload.aud,
+    rootCommand: root.payload.cmd,
+  };
 }
 
 /** Verifies a UCAN 1.0 Invocation and the Delegations that lead to it from
@@ -125,18 +155,12 @@ export async function verifyInvocation(
   const [invocation, ...others] = tokens.filter(isInvocation);
   if (!invocation || others.length > 0)
     throw new UcanError("ucan_invocation_count");
-  checkInvocation(invocation.payload, expected);
-  const chain = proofChain(invocation.payload, tokens);
-  checkChain(chain, invocation.payload, expected);
-  const { args, iss } = invocation.payload;
-  for (const { payload } of chain) requirePolicy(payload.pol, args);
-  const [root] = chain;
-  return {
-    rootCid: root.cid,
-    invocationCid: invocation.cid,
-    hostUri: args.uri,
-    invokerDid: iss,
-    rootAudience: root.payload.aud,
-    rootCommand: root.payload.cmd,
-  };
+  try {
+    return verifyTokens(invocation, tokens, expected);
+  } catch (error) {
+    if (!(error instanceof UcanError)) throw error;
+    const first = String(invocation.payload.prf[0]);
+    const isPresented = tokens.some(({ cid }) => cid === first);
+    throw new UcanError(error.reason, isPresented ? first : undefined);
+  }
 }

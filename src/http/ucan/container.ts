@@ -7,6 +7,7 @@ import { decodeCanonical, isMap, UcanError } from "./envelope.js";
 export const MAX_CONTAINER_LENGTH = 12 * 1024;
 
 const MAX_INFLATED_BYTES = 64 * 1024;
+// An Invocation and a chain of five Delegations.
 const MAX_TOKENS = 6;
 
 const FORMATS = new Map<
@@ -42,6 +43,8 @@ export function readContainer(container: string): Uint8Array[] {
   // The decoder skips what it does not know, so only the exact spelling counts.
   if (body.toString(format.encoding) !== text)
     throw new UcanError("ucan_container_encoding");
+  // The specification asks for plain CBOR. One spelling for each list of tokens
+  // leaves nothing in the container that Entryway would not interpret.
   const content = decodeCanonical(format.gzip ? inflate(body) : body);
   const tokens = isMap(content) ? content["ctn-v1"] : undefined;
   if (

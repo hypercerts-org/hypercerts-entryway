@@ -43,12 +43,18 @@ export type UcanRefusal =
   | "ucan_alignment"
   | "ucan_widened"
   | "ucan_policy"
+  | "ucan_policy_size"
   | "ucan_policy_unsupported";
 
-/** Carries the reason alone. The error it replaces can quote the token, so it
+/** Carries no token content. The error it replaces can quote the token, so it
  * is not kept as a cause. */
 export class UcanError extends Error {
-  public constructor(public readonly reason: UcanRefusal) {
+  public constructor(
+    public readonly reason: UcanRefusal,
+    /** The first proof, once every signature in the request was verified. It
+     * names a presented token and not yet a live grant. */
+    public readonly rootCid?: string,
+  ) {
     super(reason);
     this.name = "UcanError";
   }
@@ -64,24 +70,34 @@ export const isMap = (value: unknown): value is Record<string, unknown> =>
 const MAX_NESTING = 64;
 
 const isWithin = (value: unknown, levels: number): boolean =>
-  (!Array.isArray(value) && !isMap(value)) ||
+  typeof value !== "object" ||
+  value === null ||
+  value instanceof Uint8Array ||
   (levels > 0 &&
     Object.values(value).every((child) => isWithin(child, levels - 1)));
 
-/** Decodes canonical DAG-CBOR. The decoder accepts other spellings of some
- * values, so the bytes must equal what the value encodes to. */
-export function decodeCanonical(bytes: Uint8Array): unknown {
-  let value: LexValue;
-  let canonical: Uint8Array;
+const canonicalOnly = <T>(work: () => T): T => {
   try {
-    value = decode(bytes);
-    canonical = encode(value);
+    return work();
   } catch {
     throw new UcanError("ucan_noncanonical");
   }
-  if (Buffer.compare(canonical, bytes) !== 0)
-    throw new UcanError("ucan_noncanonical");
+};
+
+/** Decodes canonical DAG-CBOR. The decoder accepts other spellings of some
+ * values, and drops a `__proto__` key, so the bytes must equal what the value
+ * encodes to. */
+export function decodeCanonical(bytes: Uint8Array): unknown {
+  const value = canonicalOnly(() => decode(bytes));
+  // Before the encoder, whose time grows with the square of the depth.
   if (!isWithin(value, MAX_NESTING)) throw new UcanError("ucan_too_deep");
+  if (
+    Buffer.compare(
+      canonicalOnly(() => encode(value)),
+      bytes,
+    ) !== 0
+  )
+    throw new UcanError("ucan_noncanonical");
   return value;
 }
 
@@ -119,7 +135,9 @@ function parseDidKey(did: string): { algorithm: Algorithm; key: Uint8Array } {
 
 const bytes = z.instanceof(Uint8Array);
 const seconds = z.int();
-// A command is lower case, starts with a slash and has no empty segment.
+// A command is lower case, starts with a slash and has no empty segment. The
+// specification also has `/`, for every command of every service: Entryway
+// refuses it, because it interprets only its own commands.
 const command = z
   .string()
   .refine((value) => /^(?:\/[^/]+)+$/.test(value))
@@ -145,6 +163,8 @@ const delegationPayload = z.strictObject({
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 
+// The specification also has `meta` and `cause`. Entryway acts on neither, and
+// refuses what it does not interpret instead of ignoring it.
 const invocationPayload = z.strictObject({
   iss: z.string(),
   sub: z.string(),

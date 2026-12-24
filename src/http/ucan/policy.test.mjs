@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { requirePolicy } from "../../../dist/src/http/ucan/policy.js";
+import {
+  MAX_POLICY_STATEMENTS,
+  requirePolicy,
+} from "../../../dist/src/http/ucan/policy.js";
 
 const args = {
   uri: "entryway:pds:host-a",
@@ -53,6 +56,16 @@ test("a pattern matches with wildcards and escaped asterisks", () => {
   fails(["like", ".input.subject.did", "did?plc:one"]);
   fails(["like", ".input.subject.did", "*one*two*"]);
   fails(["like", ".input.count", "*"]);
+  // Text that starts the search again inside a partial match.
+  const holdsIn = (text, pattern) =>
+    requirePolicy([["like", ".", pattern]], text);
+  holdsIn("aabaabaaab", "*aabaaa*b");
+  holdsIn("abababac", "*ababac*");
+  holdsIn("abcabcd", "a*bcd*");
+  assert.throws(() => holdsIn("abababab", "*ababac*"), {
+    reason: "ucan_policy",
+  });
+  assert.throws(() => holdsIn("aba", "*ab*ba*"), { reason: "ucan_policy" });
 });
 
 test("connectives combine what they contain", () => {
@@ -151,4 +164,27 @@ test("a selector outside the subset is refused", () => {
   for (const selector of selectors)
     for (const operator of ["==", "!=", "like"])
       refuses("ucan_policy_unsupported", [operator, selector, "text"]);
+});
+
+test("the statements of a request are counted before any is evaluated", () => {
+  assert.equal(MAX_POLICY_STATEMENTS, 64);
+  const many = (count) => Array.from({ length: count }, () => TRUE);
+  holds(...many(64));
+  refuses("ucan_policy_size", ...many(65));
+  holds(["and", many(63)]);
+  refuses("ucan_policy_size", ["and", many(64)]);
+  refuses("ucan_policy_size", ["not", ["or", many(63)]]);
+  refuses("ucan_policy_size", ["unknown", ".input", 1], ...many(64));
+});
+
+test("a pattern is matched in time linear to the text", () => {
+  // For `indexOf` this takes seconds.
+  const text = "a".repeat(120_000);
+  const half = "a".repeat(30_000);
+  const statement = ["like", ".", `*${half}b${half}*`];
+  const start = performance.now();
+  assert.throws(() => requirePolicy(new Array(10).fill(statement), text), {
+    reason: "ucan_policy",
+  });
+  assert.ok(performance.now() - start < 1000);
 });

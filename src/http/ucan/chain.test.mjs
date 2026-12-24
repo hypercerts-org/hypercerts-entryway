@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForLex, decode } from "@atproto/lex-cbor";
-import { verifyInvocation } from "../../../dist/src/http/ucan/chain.js";
+import {
+  INVOCATION_REPLAY_MS,
+  verifyInvocation,
+} from "../../../dist/src/http/ucan/chain.js";
 import { writeContainer } from "../../../dist/src/http/ucan/container.js";
 import { signToken } from "../../../dist/src/http/ucan/envelope.js";
 
@@ -174,8 +177,9 @@ test("a link outside its time is refused", async () => {
   }
 });
 
-test("an Invocation lives at most 300 seconds", async () => {
-  await refuses("ucan_lifetime", links(), { exp: NOW + 301 });
+test("an Invocation lives at most 300 seconds, by a clock at most 60 seconds ahead", async () => {
+  await accepts(links(), { exp: NOW + 360 });
+  await refuses("ucan_lifetime", links(), { exp: NOW + 361 });
   await refuses("ucan_lifetime", links(), { exp: null });
   await accepts(links(), { exp: NOW });
   await refuses("ucan_expired", links(), { exp: NOW - 1 });
@@ -206,7 +210,6 @@ test("the proofs are one to five Delegations, each presented once", async () => 
     {},
     { prf: ([a, b]) => [a, b, absent] },
   );
-  await refuses("ucan_unreferenced", links(), {}, { prf: ([a, b]) => [a, b] });
   await refuses("ucan_root", links(), {}, { prf: (cids) => cids.toReversed() });
 });
 
@@ -229,12 +232,85 @@ test("the Invocation repeats the input of the request", async () => {
     { ...input, include: ["b", "a"] },
     { ...input, include: "a" },
     { ...input, amount: 1.5 },
+    { ...input, extra: undefined },
     JSON.parse('{"did":"did:plc:one","include":["a","b"],"__proto__":{}}'),
     undefined,
   ])
     await assert.rejects(verify(bearer, { input: other }), {
       reason: "ucan_input",
     });
+});
+
+test("an input that only encodes like the signed one is refused", async () => {
+  for (const [signed, sent] of [
+    ["\ufffd", "\ud800"],
+    [0, -0],
+  ]) {
+    const { bearer } = await sign(links(), {
+      args: { uri: HOST, input: { ...input, q: signed } },
+    });
+    await verify(bearer, { input: { ...input, q: signed } });
+    await assert.rejects(verify(bearer, { input: { ...input, q: sent } }), {
+      reason: "ucan_input",
+    });
+  }
+});
+
+test("a time that is no number refuses", async () => {
+  for (const now of [undefined, Number.NaN, "soon"]) {
+    await refuses("ucan_lifetime", links(), {}, {}, { now });
+    await refuses("ucan_lifetime", links(), { exp: 0 }, {}, { now });
+  }
+});
+
+test("the replay record outlives an Invocation on a node whose clock is behind", async () => {
+  const { bearer } = await sign(links(), { exp: NOW + 360 });
+  await verify(bearer);
+  const later = NOW * 1000 + INVOCATION_REPLAY_MS;
+  await verify(bearer, { now: later - 60_000 });
+  await assert.rejects(verify(bearer, { now: later - 59_999 }), {
+    reason: "ucan_expired",
+  });
+});
+
+test("a refusal names the root only after every signature was verified", async () => {
+  const rootOf = async (bearer, expected) => {
+    try {
+      await verify(bearer, expected);
+    } catch (error) {
+      return [error.reason, error.rootCid];
+    }
+  };
+  const narrow = await sign(altered(2, { pol: [["==", ".input.did", "no"]] }));
+  assert.deepEqual(await rootOf(narrow.bearer), [
+    "ucan_policy",
+    narrow.proofs[0].cid,
+  ]);
+  const good = await sign(links());
+  assert.deepEqual(await rootOf(good.bearer, { command: "/other" }), [
+    "ucan_command",
+    good.proofs[0].cid,
+  ]);
+  const forged = Buffer.from(good.invocation.bytes);
+  forged[10] ^= 1;
+  assert.deepEqual(
+    await rootOf(
+      writeContainer([...good.proofs.map(({ bytes }) => bytes), forged]),
+    ),
+    ["ucan_signature", undefined],
+  );
+  const absent = await cidForLex("absent");
+  const unknown = await sign(links(), {}, { prf: ([, b]) => [absent, b] });
+  assert.deepEqual(await rootOf(unknown.bearer), ["ucan_proofs", undefined]);
+});
+
+test("the policies of a chain share one limit", async () => {
+  const statements = (count) =>
+    Array.from({ length: count }, () => ["==", ".uri", HOST]);
+  const chain = (count) =>
+    links().map((link) => ({ ...link, pol: statements(count) }));
+  await accepts(chain(21));
+  await refuses("ucan_policy_size", chain(22));
 });
 
 test("the policy of every link holds", async () => {

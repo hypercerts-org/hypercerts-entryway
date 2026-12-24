@@ -28,6 +28,31 @@ function literalParts(pattern: unknown): string[] {
     .map((part) => part.replaceAll(String.raw`\*`, "*"));
 }
 
+/** The index after the first `part` in the text from `position`, or -1. It is
+ * the Knuth-Morris-Pratt search, because the time of `indexOf` can grow with
+ * the product of the lengths, and the caller chooses both. */
+function indexAfter(text: string, part: string, position: number): number {
+  if (part === "") return position;
+  // By matched length: the longest shorter match that ends at the same place.
+  const fallback = new Uint32Array(part.length + 1);
+  let matched = 0;
+  const advance = (character: string): void => {
+    while (matched > 0 && part[matched] !== character)
+      matched = fallback[matched] ?? 0;
+    if (part[matched] === character) matched += 1;
+  };
+  for (let index = 1; index < part.length; index += 1) {
+    advance(part.charAt(index));
+    fallback[index + 1] = matched;
+  }
+  matched = 0;
+  for (let index = position; index < text.length; index += 1) {
+    advance(text.charAt(index));
+    if (matched === part.length) return index + 1;
+  }
+  return -1;
+}
+
 function isLike(text: string, parts: readonly string[]): boolean {
   const [first = "", ...rest] = parts;
   const last = rest.pop();
@@ -35,9 +60,8 @@ function isLike(text: string, parts: readonly string[]): boolean {
   if (!text.startsWith(first)) return false;
   let position = first.length;
   for (const part of rest) {
-    const found = text.indexOf(part, position);
-    if (found < 0) return false;
-    position = found + part.length;
+    position = indexAfter(text, part, position);
+    if (position < 0) return false;
   }
   return text.length - last.length >= position && text.endsWith(last);
 }
@@ -89,9 +113,31 @@ function evaluate(statement: unknown, args: unknown): Outcome {
   }
 }
 
-/** Refuses unless every statement of the policy holds for the arguments. A
- * statement outside the accepted subset refuses whatever the others say. */
+/** The most statements that one request can have evaluated. */
+export const MAX_POLICY_STATEMENTS = 64;
+
+/** The statement and those inside it. */
+function countStatements(statement: unknown): number {
+  if (!Array.isArray(statement)) return 1;
+  const [operator, inner] = statement as unknown[];
+  if (operator === "not") return 1 + countStatements(inner);
+  if ((operator === "and" || operator === "or") && Array.isArray(inner))
+    return 1 + countAll(inner);
+  return 1;
+}
+
+const countAll = (statements: readonly unknown[]): number =>
+  statements.reduce<number>(
+    (total, statement) => total + countStatements(statement),
+    0,
+  );
+
+/** Refuses unless every statement holds for the arguments. A statement outside
+ * the accepted subset refuses whatever the others say. Pass the policies of a
+ * whole chain together, because the limit is for the request. */
 export function requirePolicy(policy: readonly unknown[], args: unknown): void {
+  if (countAll(policy) > MAX_POLICY_STATEMENTS)
+    throw new UcanError("ucan_policy_size");
   const outcomes = policy.map((statement) => evaluate(statement, args));
   if (!outcomes.every((outcome) => outcome === true))
     throw new UcanError("ucan_policy");
