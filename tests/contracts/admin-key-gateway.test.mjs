@@ -1094,9 +1094,14 @@ test("20 requests with the keys of one PDS wait for it at the same time, and eac
   t.after(() => {
     world.stock.answer = answer;
   });
-  /** Opens 20 requests that wait for the PDS. `finish` lets it answer them. */
+  /** Opens 20 requests that wait for the PDS, that of the first client before
+   * the others. Each function in `waiting` lets the PDS answer one. */
   const fill = async () => {
     const waiting = [];
+    const untilWaiting = async (count) => {
+      for (let turn = 0; waiting.length < count && turn < 1_000; turn += 1)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    };
     world.stock.answer = (request) =>
       request.query.get("did") === did && request.query.get("blob")
         ? new Promise((resolve) => {
@@ -1107,6 +1112,7 @@ test("20 requests with the keys of one PDS wait for it at the same time, and eac
     const started = Array.from({ length: 20 }, async (_, index) => {
       const client = new AbortController();
       clients.push(client);
+      if (index) await untilWaiting(1);
       return world.request(url, {
         headers: {
           authorization: await authorizationBy(holders[index % 3].secret, {
@@ -1118,8 +1124,7 @@ test("20 requests with the keys of one PDS wait for it at the same time, and eac
       });
     });
     const settled = Promise.allSettled(started);
-    for (let turn = 0; waiting.length < 20 && turn < 1_000; turn += 1)
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    await untilWaiting(20);
     t.after(() => {
       for (const finish of waiting) finish();
     });
