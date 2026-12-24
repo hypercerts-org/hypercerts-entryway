@@ -448,7 +448,7 @@
           {@render hidden("operationId", attempt.operationId)}
           {@render hidden("externalAttemptId", attempt.externalAttemptId)}
           {@render hidden("executionAttemptId", attempt.executionAttemptId)}
-          {@render hidden("target", attempt.target)}
+          {@render hidden("attemptTarget", attempt.target)}
           {#if attempt.authorization}
             {@render hidden(
               "previousAuthorizationId",
@@ -499,6 +499,7 @@
             </option>
           </Select>
           {@render target()}
+          {@render checkedConfirmation("Authorize recovery on this account")}
           <div class="admin-form-actions">
             <Button type="submit">Authorize recovery</Button>
           </div>
@@ -706,6 +707,7 @@
       <input type="hidden" name="did" value={account.did} />
       <input type="hidden" name="applied" value="false" />
       {@render target()}
+      {@render checkedConfirmation("Reverse the takedown of this account")}
       <div class="admin-form-actions">
         <Button type="submit">Reverse takedown</Button>
       </div>
@@ -724,6 +726,7 @@
         placeholder="A case or ticket number"
       />
       {@render target()}
+      {@render checkedConfirmation("Take this account down")}
       <div class="admin-form-actions">
         <Button type="submit">Take down account</Button>
       </div>

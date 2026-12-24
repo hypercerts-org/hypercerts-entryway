@@ -734,10 +734,12 @@ test("an operator changes an account of their PDS, and its person stays signed i
     );
     await expect(theirs.getByTestId("account-shared-email")).toHaveCount(0);
     await expect(theirs.locator("body")).not.toContainText(there.handle);
+    await theirs.getByLabel("Take this account down").check();
     await theirs.getByRole("button", { name: "Take down account" }).click();
     await said("Account taken down.");
     expect((await createSession(config, here)).status).not.toBe(200);
     await expectSignedIn();
+    await theirs.getByLabel("Reverse the takedown of this account").check();
     await theirs.getByRole("button", { name: "Reverse takedown" }).click();
     await said("Takedown reversed.");
     expect((await createSession(config, here)).status).toBe(200);
@@ -765,7 +767,7 @@ test("an operator changes an account of their PDS, and its person stays signed i
     const refused = await theirs.request.post(
       consoleUrl("/admin/accounts/takedown"),
       {
-        form: { csrf, did: there.did, applied: "true" },
+        form: { csrf, did: there.did, target: there.did, applied: "true" },
         headers: { origin: config.issuer },
       },
     );

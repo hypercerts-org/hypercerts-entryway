@@ -1152,8 +1152,14 @@ async function readyFor({ prepare, input, method, form }) {
       ? {
           form: [
             `/admin/accounts/${form}`,
-            // The recovery form has a `target` of its own.
-            { target: did, confirm: handle, ...body },
+            {
+              confirm: handle,
+              ...body,
+              // `target` is the account in every form. The recovery form has
+              // that of the attempt as well.
+              ...(body.target ? { attemptTarget: body.target } : {}),
+              target: did,
+            },
           ],
         }
       : {}),
