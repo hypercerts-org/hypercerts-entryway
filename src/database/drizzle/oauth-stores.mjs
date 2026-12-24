@@ -14,24 +14,26 @@ import {
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
 
+/** The SQLSTATE of the first error in `cause` that carries one. */
+function sqlState(error) {
+  const seen = new Set();
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (typeof current.code === "string" && /^[0-9A-Z]{5}$/.test(current.code))
+      return current.code;
+  }
+  return undefined;
+}
+
 /**
- * The replay key for a nonce. Ordinary nonces up to 2048 UTF-8 bytes keep
- * their plain key, so nodes of the old and the new release agree during an
- * upgrade. A nonce is the caller's own text (a DPoP proof's `jti`), so one
- * that PostgreSQL cannot store in a B-tree key (a NUL, an unpaired surrogate,
- * or enough length to approach the 2704-byte index limit) is replaced by a
- * hash of the whole key.
+ * Fallback replay key when PostgreSQL cannot store the plain key itself
+ * (NUL bytes in text, or a B-tree index tuple exceeding 2704 bytes).
+ * `JSON.stringify` escapes NULs and unpaired surrogates so distinct fallback
+ * keys stay distinct, and the `sha256:` form contains no `/` so it can never
+ * collide with any `${namespace}/${nonce}` plain key.
  */
-function replayKey(namespace, nonce) {
-  const key = `${namespace}/${nonce}`;
-  if (
-    Buffer.byteLength(key, "utf8") <= 2048 &&
-    !key.includes("\u0000") &&
-    key.isWellFormed()
-  )
-    return key;
-  // JSON.stringify escapes what the plain string cannot hold, so distinct keys
-  // stay distinct.
+function hashedReplayKey(key) {
   return `sha256:${createHash("sha256").update(JSON.stringify(key)).digest("base64url")}`;
 }
 
@@ -591,20 +593,47 @@ export function createOAuthStores(db, accounts) {
       try {
         return await transaction(async () => {
           const plainKey = `${namespace}/${nonce}`,
-            key = replayKey(namespace, nonce),
             now = Date.now(),
-            expiresAt = await get("replay", key);
-          if (expiresAt && expiresAt > now) return false;
-          if (
-            key !== plainKey &&
-            !plainKey.includes("\u0000") &&
-            plainKey.isWellFormed() &&
-            Buffer.byteLength(plainKey, "utf8") <= 2704
-          ) {
-            const legacyExpiresAt = await get("replay", plainKey);
-            if (legacyExpiresAt && legacyExpiresAt > now) return false;
+            expiresAt = now + timeFrame;
+          // PostgreSQL refuses NUL bytes in text parameters (22021), so the
+          // previous release could never store or accept a NUL key there; hash
+          // directly. SQLite stores NULs verbatim in TEXT, so keep plainKey
+          // there for full compatibility across upgrades and rollbacks.
+          if (db.backend === "postgresql" && plainKey.includes("\u0000")) {
+            const key = hashedReplayKey(plainKey);
+            const seen = await get("replay", key);
+            if (seen && seen > now) return false;
+            await set("replay", key, expiresAt);
+            return true;
           }
-          await set("replay", key, now + timeFrame);
+          const plainSeen = await get("replay", plainKey);
+          if (plainSeen && plainSeen > now) return false;
+          // Ordinary keys (<= 2048 UTF-8 bytes) always fit PostgreSQL's
+          // 2704-byte B-tree limit, and SQLite has no such limit.
+          if (
+            db.backend !== "postgresql" ||
+            Buffer.byteLength(plainKey, "utf8") <= 2048
+          ) {
+            await set("replay", plainKey, expiresAt);
+            return true;
+          }
+          // Above 2048 UTF-8 bytes on PostgreSQL, keys up to ~2650 bytes and
+          // compressible keys still fit the B-tree, so older nodes can store
+          // and read them as plainKey. Check the fallback hash first so
+          // replays of an oversized incompressible key return false without
+          // triggering 54000 again, then try plainKey inside a savepoint and
+          // fall back to the hash only when PostgreSQL rejects the index row
+          // (54000) — which an older node also refuses.
+          const fallbackKey = hashedReplayKey(plainKey);
+          const fallbackSeen = await get("replay", fallbackKey);
+          if (fallbackSeen && fallbackSeen > now) return false;
+          try {
+            await transaction(() => set("replay", plainKey, expiresAt));
+            return true;
+          } catch (error) {
+            if (sqlState(error) !== "54000") throw error;
+          }
+          await set("replay", fallbackKey, expiresAt);
           return true;
         });
       } catch (error) {
