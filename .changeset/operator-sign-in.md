@@ -10,4 +10,4 @@ Members of an operator group that has a PDS can now sign in to the admin console
 - Every administrative change, made or refused, writes an `admin.action` log line to stdout with the administrator's DID and role, the method or page, the operation ID and the outcome. It holds nothing that was sent. If you alert on unknown log events, add it.
 - `resolveHandle`, `addAdmin` and `addOperatorGroupMember` answer `HandleResolutionFailed` instead of `RequestFailed` when a handle cannot be looked up (status 502, unchanged).
 
-While nodes of the previous release still serve, one of them can refuse an operator or end the operator's session; signing in again on a new node works. Administrators are not affected.
+While nodes of the previous release still serve, one of them can refuse an operator or end the operator's session; signing in again on a new node works. Administrators are not affected. During a mixed-version roll, avoid promoting an active operator to administrator through an old node if you require a fresh sign-in on promotion (old nodes do not clear existing operator sessions when adding a roster entry).
