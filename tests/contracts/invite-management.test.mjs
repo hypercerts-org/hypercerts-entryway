@@ -5,6 +5,7 @@ import {
   createInvites,
   readInviteHost,
 } from "../../dist/src/features/account-registration/invites.mjs";
+import { createAdminInvites } from "../../dist/src/compose-admin-accounts.mjs";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { openTestDatabase } from "../support/database-fixture.mjs";
@@ -283,6 +284,28 @@ test("a caller who may not use the host creates nothing, and is asked before an 
   assert.deepEqual(await db.list(INVITES), []);
   // It was asked inside the transaction of the change.
   assert.deepEqual(await db.list("test:authorize"), []);
+});
+
+test("a host-scoped caller without its check creates and disables no code", async (t) => {
+  const { db, invites, create } = await fixture(t);
+  await create();
+  const before = await db.list(INVITES);
+  const administration = createAdminInvites({
+    db,
+    protocolOperations: invites,
+  });
+  const authorizeChange = async () => {};
+  for (const authority of [
+    { actor: ADMINISTRATOR, hostScoped: true },
+    { actor: { ...ADMINISTRATOR, role: "pds-operator" } },
+    { actor: ADMINISTRATOR, authorizeChange },
+  ])
+    for (const request of [
+      () => administration.create(authority, { useCount: 1 }),
+      () => administration.disable(authority, { accounts: ["admin"] }),
+    ])
+      await assert.rejects(request, { status: 403, error: "Forbidden" });
+  assert.deepEqual(await db.list(INVITES), before);
 });
 
 test("the list is newest first and keeps its place while codes are added", async (t) => {

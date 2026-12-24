@@ -170,6 +170,10 @@ test("a host-scoped caller without its check changes nothing", async (t) => {
   for (const caller of [
     { actor, hostScoped: true },
     { actor: { ...actor, role: "pds-operator" } },
+    { actor, authorizeHosts: async () => {} },
+    { actor, currentHostIds: async () => [alice.pdsId] },
+    // Without the check for the destination of a move.
+    { actor, hostScoped: true, authorizeChange: async () => {} },
   ])
     for (const applied of [true, false])
       await assert.rejects(takedown.set(account.did, { ...caller, applied }), {
@@ -186,10 +190,15 @@ test("a caller who may not act on the account's PDS changes nothing and reaches 
   const { takedown, revoked } = operation(f);
   const asked = [];
   const refusal = new Error("not this PDS");
-  const authorizeChange = async (...args) => {
-    asked.push(args);
-    await f.db.set("test:authorize", "written", true);
-    throw refusal;
+  const authority = {
+    actor,
+    hostScoped: true,
+    authorizeChange: async (...args) => {
+      asked.push(args);
+      await f.db.set("test:authorize", "written", true);
+      throw refusal;
+    },
+    currentHostIds: async () => [],
   };
   const unknown = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
   for (const [did, applied] of [
@@ -198,7 +207,7 @@ test("a caller who may not act on the account's PDS changes nothing and reaches 
     [unknown, true],
   ])
     await assert.rejects(
-      takedown.set(did, { actor, authorizeChange, applied }),
+      takedown.set(did, { ...authority, applied }),
       (error) => error === refusal,
     );
   assert.deepEqual(asked, [

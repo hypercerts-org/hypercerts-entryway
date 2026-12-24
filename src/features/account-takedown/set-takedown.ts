@@ -1,7 +1,7 @@
 import {
   adminAuditEvent,
-  changeCheckOf,
   type AdminAuditEvent,
+  hostCheckOf,
   type AdminAuthority,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
@@ -139,7 +139,7 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
    * PDS operator who does not hold that host waits for the move to end. */
   async function assertStaysInScope(
     did: string,
-    currentHostIds: AdminAuthority["currentHostIds"],
+    currentHostIds: AdminAuthority["currentHostIds"] | null,
   ): Promise<void> {
     if (!currentHostIds) return;
     const target = await deps.unfinishedMoveTarget(did);
@@ -158,20 +158,19 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
     {
       applied,
       ref,
-      actor,
-      authorizeChange,
-      currentHostIds,
-      hostScoped,
+      ...authority
     }: AdminAuthority & {
       applied: boolean;
       ref?: string | undefined;
     },
   ): Promise<TakedownResult> {
     const change = applied ? "admin-takedown" : "admin-takedown-reversed";
-    const authorize = changeCheckOf({ actor, hostScoped, authorizeChange });
+    const { actor, hostScoped } = authority;
+    const authorizeChange = hostCheckOf(authority, "authorizeChange");
+    const currentHostIds = hostCheckOf(authority, "currentHostIds");
     await deps.db.transact(async () => {
       const row = await storage.getByDid(did);
-      await authorize?.(change, did, row?.pdsId);
+      await authorizeChange?.(change, did, row?.pdsId);
       if (!row || row.status === "deleted") throw notFound();
       await assertStaysInScope(did, currentHostIds);
       const taken = isTakenDown(row);

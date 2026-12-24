@@ -1,3 +1,5 @@
+import type { AdminRole } from "../accounts/admin-audit.js";
+
 export interface AdminRecord {
   did: string;
   addedByDid: string | null;
@@ -33,6 +35,10 @@ export interface AdminStore {
   /** The DID's current role, or null without one. An administrator who is also
    * in an operator group is an administrator. Joins the caller's transaction. */
   scopeOf(did: string): Promise<AdminScope | null>;
+  /** The role that protects the DID's account from operators, or null. Unlike
+   * `scopeOf` it also counts a member of a group without a PDS, who may not sign
+   * in yet. It decides nothing else. Joins the caller's transaction. */
+  consoleRoleOf(did: string): Promise<AdminRole | null>;
   /** Ends every session of the DID, so the role needs a new sign-in. */
   addAdmin(did: string, addedByDid: string | null): Promise<AdminRecord>;
   /** Keeps the DID's sessions: the next read of one finds the role that is

@@ -1186,6 +1186,9 @@ test("a host-scoped caller without its check starts and cancels no move", async 
   for (const caller of [
     { hostScoped: true },
     { actor: { ...administrator, role: "pds-operator" } },
+    { authorizeHosts: async () => {} },
+    // Without the check of the two hosts.
+    { hostScoped: true, authorizeChange: async () => {} },
   ])
     for (const request of [
       f.migration.moveForAdmin(adminMove(f, caller)),

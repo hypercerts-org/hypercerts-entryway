@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent, changeCheckOf } from "../accounts/admin-audit.js";
+import { adminAuditEvent, hostCheckOf } from "../accounts/admin-audit.js";
 import { fail } from "../accounts/input.mjs";
 import { htmlToPlainText, looksLikeHtml } from "./html-text.js";
 
@@ -59,7 +59,7 @@ export async function createAdminMessage({ mail, db, config, accounts }) {
    * checked as the stock method checks it; without one the actor is the sender.
    * `scope` is the rest of the authority of a host-scoped actor. */
   const sendAdminEmail = async (actor, did, input, scope) => {
-    const authorize = changeCheckOf({ ...scope, actor });
+    const authorize = hostCheckOf({ ...scope, actor }, "authorizeChange");
     const message = await db.transact(async () => {
       const found = await accounts.get(did);
       await authorize?.("admin-mail", did, found?.pdsId);

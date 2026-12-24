@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import { SHARED_PASSWORD_ACTOR } from "../../accounts/admin-audit.js";
+import {
+  SHARED_PASSWORD_ACTOR,
+  hostCheckOf,
+} from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
 
 const INVITES = "entryway:invites";
@@ -102,15 +105,17 @@ export async function createInvites({ db, config, accounts }) {
       fail("AccountNotFound", "Account not found");
   };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
-   * `authorizeHosts` is given for a PDS operator, who must administer it. */
+   * `authority` is the actor, with the checks of a host-scoped one, who must
+   * administer that host. */
   const createInviteCodes = async ({
     codeCount = 1,
     useCount,
     forAccounts = ["admin"],
     hostId = null,
-    actor,
-    authorizeHosts,
+    ...authority
   }) => {
+    const { actor } = authority;
+    const authorizeHosts = hostCheckOf(authority, "authorizeHosts", "pds");
     if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
     if (!integerBetween(codeCount, 1, MAX_CODES_PER_ACCOUNT))

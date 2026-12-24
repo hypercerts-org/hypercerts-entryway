@@ -9,7 +9,7 @@ import type {
   AdminSession,
   AdminStore,
 } from "../admin-store.port.js";
-import { readAdminScope } from "./admin-scope.js";
+import { readAdminScope, readConsoleRole } from "./admin-scope.js";
 import { holdsAccount, mustSignInHere } from "./admin-sign-in.js";
 
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60_000;
@@ -162,6 +162,8 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
     },
 
     scopeOf: (did) => readAdminScope(db, did),
+
+    consoleRoleOf: (did) => readConsoleRole(db, did),
 
     async addAdmin(
       did: string,

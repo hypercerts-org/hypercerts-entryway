@@ -7074,6 +7074,12 @@ test("an operator's page of an account with a role in the console says why it ha
   assertOffers(await h.page(accountPath(did)), all);
   await h.xrpc("removeAdmin", { did });
   assertOffers(await seen(), all);
+  // A group without a PDS gives no access yet.
+  const { group } = await h.xrpc("createOperatorGroup", { name: "Later" });
+  await h.xrpc("addOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), rest);
+  await h.xrpc("removeOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), all);
   // The same PDSes as the reader's own.
   await h.xrpc("addOperatorGroupMember", { groupId: h.groupId, did });
   assertOffers(await seen(), rest);
@@ -7134,6 +7140,21 @@ test("on a node that does not serve accounts, an account that the operator does 
       );
     assert.equal((await ask(own)).status, 503, name);
   }
+
+  const createCode = async (hostId) => {
+    const { status, body } = await h.operator.call("createInviteCodes", {
+      useCount: 1,
+      ...(hostId && { hostId }),
+    });
+    return [status, body.message];
+  };
+  for (const hostId of ["pds-b", "pds-z"])
+    assert.deepEqual(await createCode(hostId), [
+      403,
+      "That PDS is not one you administer",
+    ]);
+  assert.equal((await createCode())[0], 403);
+  assert.equal((await createCode("pds-a"))[0], 503);
 
   // Such a page asks for the restart, also about an account with a role.
   await activate(h);

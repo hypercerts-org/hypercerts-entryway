@@ -47,12 +47,14 @@ export const hasConsoleAccess = (): HttpError =>
   new HttpError(403, "Forbidden", HAS_CONSOLE_ACCESS);
 
 /** Throws when the change is protected and the account has a role in the admin
- * console, which `scopeOf` reads on the caller's transaction. A change that is
- * not known counts as protected, because not every caller is type-checked.
+ * console. `scopeOf` reads that on the caller's transaction: pass the admin
+ * store's `consoleRoleOf`, which also counts a role that is still to come. A
+ * change that is not known counts as protected, because not every caller is
+ * type-checked.
  *
- * Every host-scoped caller asks this in its `AuthorizeChange`, whatever its own
- * role, and after the check of the host, so that nothing is said about an
- * account elsewhere. */
+ * Every host-scoped caller asks this in its `AuthorizeChange`, also one who got
+ * a higher role during the request, and after the check of the host, so that
+ * nothing is said about an account elsewhere. */
 export async function refuseConsoleAccount(
   change: AdminAuditType,
   did: string,
@@ -117,20 +119,32 @@ interface HostScopedAuthority {
 /** On whose behalf a change is made. */
 export type AdminAuthority = FleetWideAuthority | HostScopedAuthority;
 
-/** What to ask before a change, or null for a caller who may change every
- * account. Refuses a host-scoped caller that comes without its check, because
- * not every caller is type-checked. */
-export function changeCheckOf({
-  actor,
-  hostScoped,
-  authorizeChange,
-}: {
-  readonly actor: AdminActor;
-  readonly hostScoped?: boolean | undefined;
-  readonly authorizeChange?: AuthorizeChange | undefined;
-}): AuthorizeChange | null {
-  if (authorizeChange) return authorizeChange;
-  if (hostScoped || actor.role !== "fleet-admin") throw outOfScope("account");
+type HostChecks = Pick<
+  HostScopedAuthority,
+  "authorizeChange" | "authorizeHosts" | "currentHostIds"
+>;
+
+/** The named check of a host-scoped caller, or null for a caller who may change
+ * every account. Because not every caller is type-checked, it refuses one that
+ * is limited to hosts in any way and comes without the check. */
+export function hostCheckOf<Name extends keyof HostChecks>(
+  authority: {
+    readonly actor: AdminActor;
+    readonly hostScoped?: boolean | undefined;
+  } & Partial<HostChecks>,
+  name: Name,
+  subject: keyof typeof OUT_OF_SCOPE = "account",
+): HostChecks[Name] | null {
+  const check: Partial<HostChecks>[Name] = authority[name];
+  if (check) return check;
+  if (
+    authority.hostScoped ||
+    authority.actor.role !== "fleet-admin" ||
+    authority.authorizeChange ||
+    authority.authorizeHosts ||
+    authority.currentHostIds
+  )
+    throw outOfScope(subject);
   return null;
 }
 
