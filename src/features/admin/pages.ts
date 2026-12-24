@@ -12,6 +12,7 @@ import {
   renderAuthorityPage,
   renderClientsSettingsPage,
   renderFleetOverview,
+  renderInvitesPage,
   renderPdsDetail,
   renderPdsStageForm,
 } from "#entryway-ssr/admin";
@@ -154,6 +155,7 @@ export function mountAdminPages(options: {
   app: Express;
   auth: AdminAuth;
   operations: AdminOperations;
+  inviteCodeRequired: boolean;
   handleDomains?: string[];
 }): void {
   const { app, auth, operations } = options;
@@ -229,7 +231,8 @@ export function mountAdminPages(options: {
     opts: {
       title: string;
       heading: string;
-      section: "fleet" | "accounts" | "authority" | "clients" | "admins";
+      section:
+        "fleet" | "accounts" | "invites" | "authority" | "clients" | "admins";
       content: string;
       backHref?: string;
       backLabel?: string;
@@ -1264,6 +1267,84 @@ export function mountAdminPages(options: {
       );
       return "Recovery authorized. Retry the saved operation.";
     }),
+  );
+
+  // --- Invite codes ---
+  // An unused code is a secret: it is posted and shown in the list, and never
+  // part of a notice or a redirect, which are URLs.
+  app.get(
+    "/admin/invites",
+    adminPageRateLimit,
+    requireAdminPage(async (req, res, session) => {
+      const available = operations.invitesAvailable;
+      const { hostId, cursor } = req.query;
+      const listed = available
+        ? await operations.listInviteCodes({ hostId, cursor })
+        : { codes: [] };
+      const filter = typeof hostId === "string" ? hostId : "";
+      const hostIds = await operations.listHostIds();
+      const next = new URLSearchParams({
+        ...(filter ? { hostId: filter } : {}),
+        cursor: listed.cursor ?? "",
+      });
+      const content = renderInvitesPage({
+        csrf: session.csrf,
+        available,
+        required: options.inviteCodeRequired,
+        filter,
+        hostIds:
+          !filter || hostIds.includes(filter) ? hostIds : [...hostIds, filter],
+        bindableHostIds: await operations.listInviteHostIds(),
+        codes: listed.codes,
+        nextHref: listed.cursor ? `/admin/invites?${next.toString()}` : null,
+      }).body;
+      await renderShell(req, res, session, {
+        title: "Invites · Admin",
+        heading: "Invites",
+        section: "invites",
+        content,
+      });
+    }),
+  );
+
+  app.post(
+    "/admin/invites/create",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/invites",
+      async (_req, _res, session, body) => {
+        const hostId = stringField(body, "hostId");
+        const account = stringField(body, "forAccount");
+        const { codes } = await operations.createInviteCodes(
+          {
+            codeCount: intField(body, "codeCount"),
+            useCount: intField(body, "useCount"),
+            ...(hostId ? { hostId } : {}),
+            ...(account ? { forAccounts: [account] } : {}),
+          },
+          fleetAdmin(session.did),
+        );
+        const count = codes.reduce((sum, item) => sum + item.codes.length, 0);
+        return count === 1 ? "1 code created." : `${count} codes created.`;
+      },
+    ),
+  );
+
+  app.post(
+    "/admin/invites/disable",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      () => "/admin/invites",
+      async (_req, _res, session, body) => {
+        await operations.disableInviteCodes(
+          { codes: [stringField(body, "code")] },
+          fleetAdmin(session.did),
+        );
+        return "The code can no longer start a sign-up. A sign-up that already started with it can still finish.";
+      },
+    ),
   );
 
   // --- Administrator Roster ---

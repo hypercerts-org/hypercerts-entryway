@@ -61,16 +61,16 @@ function accountsFixture({
 }
 
 // The flow records the way the database keeps them: every read is a copy.
-function flowStore(reservation) {
+function flowStore(reservation, invite) {
   const stored = new Map();
   return {
     stored,
     db: {
-      async get() {
-        return reservation;
+      async get(namespace) {
+        return namespace === "entryway:invites" ? invite : reservation;
       },
-      async list() {
-        return [];
+      async has() {
+        return false;
       },
       async transact(operation) {
         return await operation();
@@ -96,6 +96,7 @@ function provisioner(options = {}, overrides = {}) {
   });
   const store = flowStore(
     overrides.reservedInvite ? { code: overrides.reservedInvite } : undefined,
+    overrides.invite,
   );
   const run = createRandomHandleProvisioner({
     db: store.db,
@@ -147,13 +148,50 @@ test("a random-mode signup that needs no input creates the account with a genera
   );
 });
 
-test("an invite already reserved for the email is carried into the creation", async () => {
-  const { created, provision } = provisioner(
-    {},
-    { reservedInvite: "invite-1" },
+test("an invite already reserved for the email is carried into the creation, on its host", async () => {
+  const createdWith = async (invite) => {
+    const { created, provision } = provisioner(
+      {},
+      { reservedInvite: "invite-1", invite },
+    );
+    await provision({ flow: randomFlow(), identity });
+    return [created[0].inviteCode, created[0].pdsId];
+  };
+  assert.deepEqual(await createdWith({ hostId: null }), ["invite-1", "pds-a"]);
+  assert.deepEqual(await createdWith({ hostId: "pds-b" }), [
+    "invite-1",
+    "pds-b",
+  ]);
+  // A disabled one is left out: the user presented no code, and none is needed.
+  for (const invite of [{ hostId: "pds-b", disabled: true }, undefined])
+    assert.deepEqual(await createdWith(invite), [undefined, "pds-a"]);
+});
+
+test("the form offers a code left by a failed sign-up and lets the user replace it", async () => {
+  const field = async ({ pending = null, invite }) => {
+    const { accounts } = accountsFixture({ pending });
+    const store = flowStore({ code: "invite-1" }, invite);
+    store.stored.set("flow", randomFlow());
+    const page = await createSignupForm({
+      db: store.db,
+      flows: store.flows,
+      config: { ...config, inviteCodeRequired: true },
+      accounts,
+    })(randomFlow({ handleMode: "picker" }), { csrf: "csrf" });
+    const [input] = /<input[^>]*id="inviteCode"[^>]*>/.exec(page.body);
+    return [/value="([^"]*)"/.exec(input)?.[1] ?? "", /readonly/.test(input)];
+  };
+  assert.deepEqual(await field({ invite: {} }), ["invite-1", false]);
+  assert.deepEqual(await field({ invite: { disabled: true } }), ["", false]);
+  assert.deepEqual(await field({}), ["", false]);
+  // A saved setup is tied to its code.
+  assert.deepEqual(
+    await field({
+      pending: { handle: "a.entryway.example.test" },
+      invite: { disabled: true },
+    }),
+    ["invite-1", true],
   );
-  await provision({ flow: randomFlow(), identity });
-  assert.equal(created[0].inviteCode, "invite-1");
 });
 
 test("the Admin default decides a flow with no stored mode, and a stored mode beats it", async () => {

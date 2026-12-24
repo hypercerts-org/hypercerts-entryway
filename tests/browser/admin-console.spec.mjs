@@ -5,6 +5,7 @@ import {
   accountLabel,
   createSession,
   hostsHolding,
+  prepareXrpcSignup,
 } from "../support/helpers/registry-gates.mjs";
 import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
@@ -341,6 +342,52 @@ test("a moved account is on the other PDS, and its user signs in again and write
     token: after.accessJwt,
     text: "written after the move",
   });
+});
+
+test("a code for one PDS places its account there until it is disabled", async () => {
+  const [first, second] = config.pds;
+  const signUp = async (inviteCode, pdsId) => {
+    const prepared = await prepareXrpcSignup(config, access, {
+      label: accountLabel("inv"),
+    });
+    return await prepared.submit({ inviteCode, pdsId });
+  };
+  await page.goto(consoleUrl(`/admin/pds/${second.id}`));
+  await page.getByRole("link", { name: "Invite codes for this PDS" }).click();
+  const create = page.getByTestId("invites-create");
+  await expect(create.getByLabel("PDS", { exact: true })).toHaveValue(
+    second.id,
+  );
+  await create.getByLabel(/^Uses per code/).fill("3");
+  await create.getByRole("button", { name: "Create codes" }).click();
+  await notice("1 code created.");
+  const code = await page
+    .getByTestId("invites-table")
+    .locator("tbody code")
+    .first()
+    .innerText();
+  expect(page.url().includes(code), "the code is in the URL").toBe(false);
+
+  const elsewhere = await signUp(code, first.id);
+  expect(elsewhere.error).toBe("InvalidInviteCode");
+  // Without a named PDS the default would be the first one.
+  const created = await signUp(code);
+  expect({ status: created.status, error: created.error }).toEqual({
+    status: 200,
+    error: null,
+  });
+  expect(await hostsHolding(config, created.body.did)).toEqual([second.id]);
+
+  const row = page.getByTestId(`invite-row-${code}`);
+  await page.reload();
+  await expect(row).toContainText("1 of 3");
+  await row.getByText("Accounts").click();
+  await expect(row.getByRole("link", { name: created.body.did })).toBeVisible();
+  await row.getByRole("button", { name: "Disable" }).click();
+  await notice(/^The code can no longer start a sign-up\./);
+  await expect(row).toContainText("disabled");
+  await expect(row.getByRole("button")).toHaveCount(0);
+  expect((await signUp(code)).error).toBe("InvalidInviteCode");
 });
 
 test("a deleted account is gone from its PDS and cannot sign in", async () => {

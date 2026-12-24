@@ -1,6 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { adminAuditEvent } from "./accounts/admin-audit.js";
 
+/** An administrator's work on invite codes.
+ * @returns {import("./features/admin/types.js").AdminInvites} */
+export function createAdminInvites({ protocolOperations }) {
+  return {
+    create: (actor, input) =>
+      protocolOperations.createInviteCodes({ ...input, actor }),
+    list: (query) => protocolOperations.listInviteCodes(query),
+    disable: (actor, input) =>
+      protocolOperations.disableInviteCodes({ ...input, actor }),
+  };
+}
+
 /** An administrator's account actions, each handed to the operation that owns
  * the change together with who asked for it.
  * @returns {import("./features/admin/types.js").AdminAccountActions} */

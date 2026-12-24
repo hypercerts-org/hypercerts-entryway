@@ -34,7 +34,11 @@ import type {
 import type { createOperationOwnership } from "../../accounts/operation-ownership.js";
 import type { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
 interface ProvisionPolicy {
-  reserve(inviteCode: string | undefined, email: string): Promise<void>;
+  reserve(
+    inviteCode: string | undefined,
+    email: string,
+    options: { hostId: string; operationId: string },
+  ): Promise<void>;
   complete(row: AccountRow): Promise<void>;
 }
 interface RegistrationIdentity {
@@ -543,7 +547,10 @@ export function createRegistration({
               descriptor,
             );
             if (outcome.kind === "dispatched")
-              await provisionPolicy?.reserve(inviteCode, email);
+              await provisionPolicy?.reserve(inviteCode, email, {
+                hostId: pdsId,
+                operationId: claim.operationId,
+              });
             // A refusal sent nothing: it ends the signup in this transaction.
             if (outcome.kind === "refused") {
               await db.delete("registration:intents", email);

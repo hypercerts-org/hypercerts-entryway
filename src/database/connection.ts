@@ -1308,6 +1308,14 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     }
     return matched;
   };
+  /** Whether the namespace has any row, without reading the rows. */
+  const has = async (namespace: string): Promise<boolean> =>
+    (
+      await executor.read("key_value_state", {
+        where: eq(tables.key_value_state.namespace, namespace),
+        limit: 1,
+      })
+    ).length > 0;
   // Better Auth's public adapter factory is wrapped at the database boundary.
   // Its operations and transaction callback use the identical connection gate
   // and transaction-scoped Drizzle object as authority mutations.
@@ -1393,6 +1401,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     deviceAccountMemberships: createDeviceAccountMemberships(executor),
     get,
     getMany,
+    has,
     list,
     listWhereField,
     async set(namespace: string, key: unknown, value: unknown) {

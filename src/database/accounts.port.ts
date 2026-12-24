@@ -38,6 +38,13 @@ export interface AccountReader {
   getVerifiedBinding(did: string): Promise<VerifiedBinding | null>;
   getVerifiedOwner(input: OwnerSession): Promise<VerifiedOwner | null>;
   hasPendingExternalMigration(did: string): Promise<boolean>;
+  /** Whether a sign-up for this email or an accepted arrival to it can still
+   * finish. `ownOperationId` is the sign-up or arrival that asks; it does not
+   * count. */
+  hasUnfinishedCreation(
+    email: string,
+    ownOperationId?: string,
+  ): Promise<boolean>;
   /** Observation only: whether this DID already has a saved published PLC operation. */
   hadPublishedPlcOperation(did: string): Promise<boolean>;
   listAccounts(): Promise<AccountRow[]>;

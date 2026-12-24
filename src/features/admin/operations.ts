@@ -69,6 +69,7 @@ import type {
   AdminAccountCredentialCounts,
   AdminAccountDetail,
   AdminAccountListItem,
+  AdminInvites,
   VerifierPolicyAction,
 } from "./types.js";
 import { MailDeliveryError } from "../../mail/create-mail.js";
@@ -482,6 +483,36 @@ function oneOf<T extends string>(
   if (found === undefined) throw invalid(message);
   return found;
 }
+
+const MAX_DISABLED_INVITES = 500;
+
+function textList(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_DISABLED_INVITES ||
+    !value.every((item) => typeof item === "string")
+  )
+    throw invalid("Provide codes and accounts as lists of at most 500 strings");
+  return value;
+}
+
+/** `admin` owns the codes that belong to no account. */
+function assertInviteOwners(accounts: readonly unknown[]): void {
+  if (
+    !accounts.every(
+      (account) =>
+        account === "admin" ||
+        (typeof account === "string" && isValidDid(account)),
+    )
+  )
+    throw invalid("Name each account by its DID");
+}
+
+/** Whether a code can be bound to the host. A disabled or draining host may
+ * serve new accounts later; a retired one never does. */
+const canBindInvite = (host: PdsHost | undefined): boolean =>
+  host?.association === "associated" && host.lifecycle !== "retired";
 
 /** Where an operation on the account is admitted. A sign-up is admitted under
  * its email address as well, but accounts can share an address and a sign-up
@@ -927,6 +958,8 @@ export interface AdminOperationsDependencies {
   handleDomainUsage?: HandleDomainUsage;
   /** Present where accounts are served. */
   accountActions?: AdminAccountActions;
+  /** Present where accounts are served. */
+  invites?: AdminInvites;
   accountDirectory: AccountDirectory;
   /** Present where accounts are served. */
   accountCredentials?: (did: string) => Promise<AdminAccountCredentialCounts>;
@@ -1066,6 +1099,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     keyRotation,
     handleDomainUsage,
     accountActions,
+    invites,
     accountDirectory,
     accountCredentials,
     pendingExternalAttempt,
@@ -1105,6 +1139,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         "Account actions are unavailable",
       );
     return accountActions;
+  }
+
+  function requireInvites(): AdminInvites {
+    if (!invites)
+      throw new HttpError(
+        503,
+        "InvalidRequest",
+        "Invite codes are unavailable until the authority is activated",
+      );
+    return invites;
   }
 
   async function requireAccount(did: string) {
@@ -1825,6 +1869,82 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         applied: body.applied,
         ...(body.ref !== undefined ? { ref: body.ref } : {}),
       });
+    },
+
+    invitesAvailable: invites !== undefined,
+
+    async listInviteHostIds(): Promise<string[]> {
+      return (await registry.listHosts())
+        .filter(canBindInvite)
+        .map((host) => host.hostId);
+    },
+
+    async createInviteCodes(body: unknown, actor: AdminActor) {
+      // An ignored key would widen the request: a code meant for one host
+      // would admit onto any.
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(
+          body,
+          ["useCount"],
+          ["codeCount", "forAccounts", "hostId"],
+        )
+      )
+        throw invalid(
+          "Provide useCount and optionally codeCount, forAccounts and hostId",
+        );
+      const { codeCount, useCount, forAccounts } = body;
+      if (forAccounts !== undefined) {
+        if (!Array.isArray(forAccounts))
+          throw invalid("Provide forAccounts as a list of DIDs");
+        assertInviteOwners(forAccounts);
+      }
+      const hostId =
+        body.hostId === undefined ? undefined : assertHostId(body.hostId);
+      const store = requireInvites();
+      if (
+        hostId !== undefined &&
+        !canBindInvite(await registry.readHost(hostId))
+      )
+        throw new HttpError(404, "NotFound", "Unknown PDS host");
+      return store.create(actor, {
+        useCount,
+        ...(codeCount === undefined ? {} : { codeCount }),
+        ...(forAccounts === undefined
+          ? {}
+          : { forAccounts: forAccounts as string[] }),
+        ...(hostId === undefined ? {} : { hostId }),
+      });
+    },
+
+    async listInviteCodes(rawQuery: unknown) {
+      if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
+      const hostId = queryText(rawQuery, "hostId");
+      const limit = queryText(rawQuery, "limit");
+      const cursor = queryText(rawQuery, "cursor");
+      return requireInvites().list({
+        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+        // Anything but plain digits is out of the store's bounds.
+        ...(limit === undefined
+          ? {}
+          : { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : 0 }),
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+    },
+
+    async disableInviteCodes(body: unknown, actor: AdminActor) {
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(body, [], ["codes", "accounts"])
+      )
+        throw invalid("Provide codes, accounts or both, and nothing else");
+      const codes = textList(body.codes);
+      const accounts = textList(body.accounts);
+      if (!codes.length && !accounts.length)
+        throw invalid("Provide at least one code or account");
+      assertInviteOwners(accounts);
+      await requireInvites().disable(actor, { codes, accounts });
+      return {};
     },
 
     async startPdsImport(body: unknown) {

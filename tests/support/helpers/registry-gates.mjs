@@ -58,7 +58,7 @@ export async function prepareXrpcSignup(
     email,
     handle,
     password,
-    async submit({ pdsId } = {}) {
+    async submit({ pdsId, inviteCode } = {}) {
       const response = await fetch(
         new URL("/xrpc/com.atproto.server.createAccount", config.issuer),
         {
@@ -71,6 +71,7 @@ export async function prepareXrpcSignup(
             verificationCode: code,
             ...(pdsId === undefined ? {} : { pdsId }),
             ...inviteForm,
+            ...(inviteCode === undefined ? {} : { inviteCode }),
           }),
           redirect: "error",
           signal: AbortSignal.timeout(60_000),

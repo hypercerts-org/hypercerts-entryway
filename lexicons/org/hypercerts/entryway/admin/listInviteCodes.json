@@ -1,0 +1,52 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listInviteCodes",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List invite codes, newest first, one page at a time. Used and disabled codes are included.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Only codes bound to this host. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100
+          },
+          "cursor": {
+            "type": "string",
+            "description": "The cursor of the previous page. Opaque; it does not contain a code.",
+            "maxLength": 96
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["codes"],
+          "properties": {
+            "codes": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#inviteCode"
+              }
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Present when a further page exists."
+            }
+          }
+        }
+      }
+    }
+  }
+}

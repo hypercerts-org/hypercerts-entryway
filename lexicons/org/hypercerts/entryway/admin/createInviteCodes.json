@@ -1,0 +1,77 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.createInviteCodes",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create invite codes, all or none. A code bound to a host puts the new account on that host and is refused for any other. Binding does not make the host eligible. The answer holds the codes, which are secrets until they are used.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["useCount"],
+          "properties": {
+            "codeCount": {
+              "type": "integer",
+              "description": "How many codes to create for each account. One call creates at most 1000 codes in all.",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 1
+            },
+            "useCount": {
+              "type": "integer",
+              "description": "How many accounts each code can create.",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "forAccounts": {
+              "type": "array",
+              "description": "The DIDs of the accounts that the codes belong to, or admin for codes that belong to no account. Without it, the codes belong to admin. For bound codes, each account must be on that host.",
+              "minLength": 1,
+              "maxLength": 100,
+              "items": {
+                "type": "string"
+              }
+            },
+            "hostId": {
+              "type": "string",
+              "description": "Bind the codes to this associated host, which must not be retired. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["codes"],
+          "properties": {
+            "codes": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#accountInviteCodes"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host, or it is not associated or is retired."
+        },
+        {
+          "name": "AccountNotFound",
+          "description": "An account in forAccounts does not exist, is deleted or departed, or is not on the given host."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

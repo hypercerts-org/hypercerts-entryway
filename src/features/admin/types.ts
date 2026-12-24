@@ -137,6 +137,47 @@ export interface AdminAccountActions {
   ): Promise<void>;
 }
 
+/** An invite code as administrators see it. */
+export interface AdminInviteCode {
+  code: string;
+  /** How many accounts the code can create in all. */
+  available: number;
+  /** How many more it can create. A started sign-up holds one. */
+  remaining: number;
+  disabled: boolean;
+  /** The DID of the account the code belongs to, or `admin`. */
+  forAccount: string;
+  createdBy: string;
+  createdAt: string;
+  uses: { usedBy: string; usedAt: string }[];
+  /** The one host the code admits onto. Null admits onto any host. */
+  hostId: string | null;
+  /** Null for the shared administrator password, and for an older code. */
+  createdByDid: string | null;
+}
+
+/** Checks the bounds of its input and refuses with `InvalidRequest`. */
+export interface AdminInvites {
+  create(
+    actor: AdminActor,
+    input: {
+      codeCount?: unknown;
+      useCount: unknown;
+      forAccounts?: string[];
+      hostId?: string;
+    },
+  ): Promise<{ codes: { account: string; codes: string[] }[] }>;
+  list(query: {
+    hostId?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ codes: AdminInviteCode[]; cursor?: string }>;
+  disable(
+    actor: AdminActor,
+    input: { codes: string[]; accounts: string[] },
+  ): Promise<unknown>;
+}
+
 export interface AdminFlashMessage {
   kind: "success" | "error";
   text: string;

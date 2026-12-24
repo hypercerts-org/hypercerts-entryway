@@ -41,6 +41,7 @@ export const databaseDomains = {
     "service-auth",
     "experience",
     "entryway-extras",
+    "invite-management",
     "xrpc-security",
   ],
   migration: [
@@ -56,6 +57,7 @@ export const databaseDomains = {
     "external-workflow",
     "migration-boundary",
     "migration-custody",
+    "incoming-arrival-admission",
     "incoming-arrival-storage",
     "incoming-arrival-storage-claims",
     "incoming-arrival-storage-journal",

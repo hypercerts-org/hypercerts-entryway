@@ -38,7 +38,10 @@ import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
-import { createAdminAccountActions } from "./compose-admin-accounts.mjs";
+import {
+  createAdminAccountActions,
+  createAdminInvites,
+} from "./compose-admin-accounts.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
@@ -468,6 +471,7 @@ export async function createApp({
       migration,
       pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
+    invites: createAdminInvites({ protocolOperations }),
     accountDirectory: createAccountDirectory(db),
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([

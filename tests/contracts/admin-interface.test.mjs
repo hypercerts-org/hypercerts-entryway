@@ -46,6 +46,8 @@ import {
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 import { canonicalJson } from "../../dist/src/plc/canonical.js";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
+import { createAdminInvites } from "../../dist/src/compose-admin-accounts.mjs";
+import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
 import { mountAdminFeature } from "../../dist/src/features/admin/index.js";
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
@@ -107,6 +109,8 @@ async function createAdminHarness(
     accountActions,
     accountCredentials,
     pendingExternalAttempt,
+    servesInvites = false,
+    inviteCodeRequired,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -124,6 +128,7 @@ async function createAdminHarness(
     adminPassword: "global-admin-password",
     adminSeedDid: seedDid,
     handleDomains: [".certified.test"],
+    ...(inviteCodeRequired === undefined ? {} : { inviteCodeRequired }),
   };
 
   const keyring = parsePdsRegistryKeyring({
@@ -224,16 +229,33 @@ async function createAdminHarness(
     resolve: async (handle) => handles.get(handle),
   };
 
+  const accountDirectory = createAccountDirectory(db);
+  const invites = servesInvites
+    ? createAdminInvites({
+        protocolOperations: await createInvites({
+          db,
+          config,
+          accounts: {
+            get: async (did) => {
+              const account = await accountDirectory.read(did);
+              return account && { ...account, pdsId: account.hostId };
+            },
+          },
+        }),
+      })
+    : undefined;
+
   const app = express();
   mountAdminFeature({
     app,
     config,
+    ...(invites ? { invites } : {}),
     adminStore,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
     handleDomainUsage: createHandleDomainUsage(db),
-    accountDirectory: createAccountDirectory(db),
+    accountDirectory,
     ...(accountActions ? { accountActions } : {}),
     ...(accountCredentials ? { accountCredentials } : {}),
     ...(pendingExternalAttempt ? { pendingExternalAttempt } : {}),
@@ -2456,6 +2478,29 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const aDigest = manifestDigestFor(aAccounts);
 
   // An empty host is enrolled first: once accounts exist, empty enrollment is refused.
+  // The bootstrap composition itself, not a harness without the dependency.
+  const invitesOf = async (server, { jar, csrf }) => {
+    const headers = { cookie: cookieHeader(jar) };
+    const shown = await requestHost(server, {
+      path: "/admin/invites",
+      headers,
+    });
+    const created = await xrpcCall(server, "POST", "createInviteCodes", {
+      cookie: headers.cookie,
+      csrf,
+      body: { useCount: 1 },
+    });
+    return {
+      offered: shown.text.includes('action="/admin/invites/create"'),
+      status: created.status,
+    };
+  };
+  assert.deepEqual(await invitesOf(bootstrapServer, bootstrapSession), {
+    offered: false,
+    status: 503,
+  });
+  assert.deepEqual(await db.list("entryway:invites"), []);
+
   const emptyStaged = await xrpcCall(bootstrapServer, "POST", "stagePdsHost", {
     auth: basic,
     body: {
@@ -3212,6 +3257,10 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   });
   const servingServer = await listenServer(servingExpress);
   const servingSession = await loginOnServer(servingServer);
+  assert.deepEqual(await invitesOf(servingServer, servingSession), {
+    offered: true,
+    status: 200,
+  });
 
   await assertBrandAssetsServed(servingServer);
   assert.deepEqual(await readImported(servingServer), {
@@ -5307,4 +5356,303 @@ test("account detail page keeps takedown controls when diagnostics fail and trim
     },
   );
   assert.equal(tooLong.status, 400);
+});
+
+const inviteUrl = "/admin/invites";
+const listedCodes = (html) =>
+  [...html.matchAll(/data-testid="invite-row-([^"]+)"/g)].map(
+    ([, code]) => code,
+  );
+
+/** A console that serves invite codes, with an account on pds-a. pds-b is
+ * staged only, so no code can be bound to it. */
+async function inviteHarness(t, options) {
+  const h = await createPolicyHarness(t, { servesInvites: true, ...options });
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await h.stage("pds-b");
+  await activate(h);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
+  const call = async (name, body, headers) => {
+    const response = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.${name}`,
+      {
+        ...(body === undefined
+          ? {}
+          : { method: "POST", body: JSON.stringify(body) }),
+        headers: { "content-type": "application/json", ...headers },
+      },
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  const basic = Buffer.from(`admin:${h.config.adminPassword}`).toString(
+    "base64",
+  );
+  return {
+    ...h,
+    did,
+    csrf,
+    call,
+    asPassword: { authorization: `Basic ${basic}` },
+    asSession: { cookie: cookieHeader(h.jar), "x-admin-csrf": csrf },
+  };
+}
+
+test("the invites page creates, filters, pages and disables codes, and puts none in a URL", async (t) => {
+  const h = await inviteHarness(t, { inviteCodeRequired: true });
+  const { csrf, did } = h;
+  assert.match(await h.page(inviteUrl), /A new account needs an invite code/);
+  assert.match(await h.page(inviteUrl), /data-testid="invites-empty"/);
+
+  const locations = [];
+  const post = async (action, fields) => {
+    const location = await h.post(`${inviteUrl}/${action}`, {
+      csrf,
+      ...fields,
+    });
+    locations.push(location.href);
+    return location;
+  };
+  const one = await post("create", {
+    hostId: "pds-a",
+    codeCount: "1",
+    useCount: "2",
+    forAccount: did,
+  });
+  assert.equal(one.pathname, inviteUrl);
+  assert.equal(one.searchParams.get("notice"), "1 code created.");
+  const [bound] = listedCodes(await h.page(inviteUrl));
+  assert.deepEqual(
+    (({ hostId, forAccount, createdByDid, available }) => ({
+      hostId,
+      forAccount,
+      createdByDid,
+      available,
+    }))(await h.db.get("entryway:invites", bound)),
+    { hostId: "pds-a", forAccount: did, createdByDid: SEED_DID, available: 2 },
+  );
+  for (let batch = 0; batch < 2; batch += 1)
+    assert.equal(
+      (
+        await post("create", {
+          hostId: "",
+          codeCount: "60",
+          useCount: "1",
+          forAccount: "",
+        })
+      ).searchParams.get("notice"),
+      "60 codes created.",
+    );
+
+  // 121 codes: a page of 100 and the rest.
+  const first = await h.page(inviteUrl);
+  const next = /href="([^"]+)" data-testid="invites-next"/
+    .exec(first)[1]
+    .replaceAll("&amp;", "&");
+  locations.push(next);
+  const second = await h.page(next);
+  assert.doesNotMatch(second, /data-testid="invites-next"/);
+  const all = [...listedCodes(first), ...listedCodes(second)];
+  assert.equal(listedCodes(first).length, 100);
+  assert.equal(new Set(all).size, 121);
+  assert.equal(all.at(-1), bound);
+  assert.deepEqual(listedCodes(await h.page(`${inviteUrl}?hostId=pds-a`)), [
+    bound,
+  ]);
+
+  const disabled = await post("disable", { code: bound });
+  assert.equal(
+    disabled.searchParams.get("notice"),
+    "The code can no longer start a sign-up. A sign-up that already started with it can still finish.",
+  );
+  assert.equal((await h.db.get("entryway:invites", bound)).disabled, true);
+  const after = await h.page(`${inviteUrl}?hostId=pds-a`);
+  assert.match(after, />disabled</);
+  assert.doesNotMatch(after, /action="\/admin\/invites\/disable"/);
+
+  // A refusal carries no code either.
+  const logged = [];
+  t.mock.method(console, "error", (...line) => logged.push(line.join(" ")));
+  for (const [action, fields] of [
+    ["create", { codeCount: "101", useCount: "1" }],
+    ["create", { codeCount: "1", useCount: "1", hostId: "pds-b" }],
+    ["create", { codeCount: "1", useCount: "1", forAccount: all[0] }],
+    ["disable", { code: all[0], csrf: "wrong" }],
+    ["create", { codeCount: "1", useCount: "1", csrf: "" }],
+  ])
+    assert.ok(
+      (await post(action, fields)).searchParams.get("error"),
+      JSON.stringify(fields),
+    );
+  assert.equal(logged.length, 5);
+  assert.equal((await h.db.list("entryway:invites")).length, 121);
+  assert.equal((await h.db.get("entryway:invites", all[0])).disabled, false);
+  for (const code of all) {
+    assert.ok(!locations.some((location) => location.includes(code)));
+    assert.ok(!logged.join("\n").includes(code));
+  }
+});
+
+test("the invites page says when no code is needed, and a PDS page links to its codes", async (t) => {
+  const h = await inviteHarness(t);
+  const page = await h.page(`${inviteUrl}?hostId=pds-a`);
+  assert.match(page, /A new account does not need an invite code/);
+  const createForm = page.slice(
+    page.indexOf('data-testid="invites-create"'),
+    page.indexOf('data-testid="invites-filter"'),
+  );
+  assert.match(createForm, /<option value="pds-a"/);
+  assert.doesNotMatch(createForm, /<option value="pds-b"/);
+  assert.ok(
+    (await h.page("/admin/pds/pds-a")).includes(
+      'href="/admin/invites?hostId=pds-a"',
+    ),
+  );
+  const refused = await readPage(h, `${inviteUrl}?cursor=secret-code`);
+  assert.equal(refused.status, 400);
+  assert.doesNotMatch(refused.html, /secret-code/);
+  const visitor = await fetch(`${h.origin}${inviteUrl}`, {
+    redirect: "manual",
+  });
+  assert.equal(visitor.status, 303);
+  assert.equal(visitor.headers.get("location"), "/admin/login");
+});
+
+test("the invite procedures name their caller, refuse unfit hosts and need a session token", async (t) => {
+  const h = await inviteHarness(t);
+  const { did } = h;
+  for (const [credentials, actorDid] of [
+    [h.asPassword, null],
+    [h.asSession, SEED_DID],
+  ]) {
+    const created = await h.call(
+      "createInviteCodes",
+      {
+        codeCount: 2,
+        useCount: 1,
+        forAccounts: ["admin", did],
+        hostId: "pds-a",
+      },
+      credentials,
+    );
+    assert.equal(created.status, 200, created.body.message);
+    assert.deepEqual(
+      created.body.codes.map(({ account, codes }) => [account, codes.length]),
+      [
+        ["admin", 2],
+        [did, 2],
+      ],
+    );
+    const { codes } = created.body.codes[0];
+    const listed = await h.call(
+      "listInviteCodes?hostId=pds-a&limit=4",
+      undefined,
+      credentials,
+    );
+    assert.equal(listed.status, 200);
+    assert.deepEqual(
+      listed.body.codes.map(({ createdByDid }) => createdByDid),
+      Array(4).fill(actorDid),
+    );
+    const disabled = await h.call(
+      "disableInviteCodes",
+      { codes: [codes[0], "spike-unknown"], accounts: [did] },
+      credentials,
+    );
+    assert.deepEqual(disabled, { status: 200, body: {} });
+    const row = await h.db.get("entryway:invites", codes[0]);
+    assert.deepEqual([row.disabled, row.disabledByDid], [true, actorDid]);
+    assert.equal(
+      (await h.db.get("entryway:invites", codes[1])).disabled,
+      false,
+    );
+  }
+
+  const before = await h.db.list("entryway:invites");
+  const { cookie } = h.asSession;
+  for (const [name, body] of [
+    ["createInviteCodes", { useCount: 1 }],
+    ["disableInviteCodes", { accounts: [did] }],
+  ]) {
+    assert.equal((await h.call(name, body, { cookie })).status, 403);
+    assert.equal((await h.call(name, body, {})).status, 401);
+  }
+  assert.equal((await h.call("listInviteCodes", undefined, {})).status, 401);
+
+  await h.db.update(
+    "pds_hosts",
+    { lifecycle: "retired" },
+    eq(h.db.tables.pds_hosts.id, "pds-a"),
+  );
+  for (const [body, status, error] of [
+    [{ useCount: 1, hostId: "pds-a" }, 404, "NotFound"],
+    [{ useCount: 1, hostId: "pds-b" }, 404, "NotFound"],
+    [{ useCount: 1, hostId: "pds-unknown" }, 404, "NotFound"],
+    [{ useCount: 1, hostId: "../pds-a" }, 400, "InvalidRequest"],
+    [{ useCount: 1, hostId: null }, 400, "InvalidRequest"],
+    [{ useCount: 0 }, 400, "InvalidRequest"],
+    [{ useCount: 1, pdsId: "pds-a" }, 400, "InvalidRequest"],
+    [{ useCount: 1, forAccounts: ["carol"] }, 400, "InvalidRequest"],
+    [{ useCount: 1, forAccounts: did }, 400, "InvalidRequest"],
+    [{ useCount: 1, forAccounts: ["did:plc:unknown"] }, 400, "AccountNotFound"],
+  ]) {
+    const refused = await h.call("createInviteCodes", body, h.asPassword);
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [status, error],
+      JSON.stringify(body),
+    );
+  }
+  for (const body of [
+    {},
+    { codes: [] },
+    { codes: "spike" },
+    { codes: [1] },
+    { accounts: ["admin"] },
+    { accounts: [did], hostId: "pds-a" },
+    { accounts: ["carol"] },
+    { codes: Array(501).fill("spike") },
+  ])
+    assert.equal(
+      (await h.call("disableInviteCodes", body, h.asPassword)).status,
+      400,
+      JSON.stringify(body),
+    );
+  for (const query of ["limit=0", "limit=501", "limit=1e2", "cursor=x"])
+    assert.equal(
+      (await h.call(`listInviteCodes?${query}`, undefined, h.asPassword))
+        .status,
+      400,
+      query,
+    );
+  assert.deepEqual(await h.db.list("entryway:invites"), before);
+});
+
+test("a node that does not serve accounts has no invite codes to offer", async (t) => {
+  const h = await createPolicyHarness(t);
+  const page = await h.page(inviteUrl);
+  assert.match(page, /Invite codes are available after the authority/);
+  assert.doesNotMatch(page, /action="\/admin\/invites/);
+  const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
+  for (const [action, fields] of [
+    ["create", { codeCount: "1", useCount: "1" }],
+    ["disable", { code: "spike-unknown" }],
+  ])
+    assert.equal(
+      (
+        await h.post(`${inviteUrl}/${action}`, { csrf, ...fields })
+      ).searchParams.get("error"),
+      "Invite codes are unavailable until the authority is activated",
+    );
+  const { config, origin } = h;
+  const basic = Buffer.from(`admin:${config.adminPassword}`).toString("base64");
+  const listed = await fetch(
+    `${origin}/xrpc/org.hypercerts.entryway.admin.listInviteCodes`,
+    { headers: { authorization: `Basic ${basic}` } },
+  );
+  assert.equal(listed.status, 503);
 });

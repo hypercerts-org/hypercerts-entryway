@@ -29,6 +29,7 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
       return value;
     };
   mountAccountRegistrationXrpc({
+    db,
     config: {},
     accounts: {
       placement,
@@ -121,4 +122,41 @@ test("createAccount rejects JSON email coercion before signup, invite or provisi
     calls.find(({ name }) => name === "create").args[0].pdsSelection,
     undefined,
   );
+
+  // A code bound to a host places a new sign-up there. It moves neither a
+  // saved sign-up nor a host that the caller names.
+  await db.set("entryway:invites", "bound", { code: "bound", hostId: "pds2" });
+  const placed = async (extra) => {
+    calls.length = 0;
+    assert.equal((await request("alice@example.com", extra)).status, 200);
+    const [input] = calls.find(({ name }) => name === "create").args;
+    return [input.pdsId, input.pdsSelection];
+  };
+  assert.deepEqual(await placed({ inviteCode: "bound" }), [
+    "old-host",
+    undefined,
+  ]);
+  saved = null;
+  assert.deepEqual(await placed({ inviteCode: "bound" }), ["pds2", "implicit"]);
+  assert.deepEqual(await placed({ inviteCode: "bound", pdsId: "pds1" }), [
+    "pds1",
+    "explicit",
+  ]);
+  for (const inviteCode of [undefined, "unknown", "a\0b", { code: "bound" }])
+    assert.deepEqual(await placed({ inviteCode }), ["pds1", "implicit"]);
+  // Without a code, the one held for the address decides, unless disabled.
+  await db.set("entryway:invite-reservations", "alice@example.com", {
+    code: "bound",
+  });
+  assert.deepEqual(await placed({}), ["pds2", "implicit"]);
+  assert.deepEqual(await placed({ inviteCode: "unknown" }), [
+    "pds1",
+    "implicit",
+  ]);
+  await db.set("entryway:invites", "bound", {
+    code: "bound",
+    hostId: "pds2",
+    disabled: true,
+  });
+  assert.deepEqual(await placed({}), ["pds1", "implicit"]);
 });
