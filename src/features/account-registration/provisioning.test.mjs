@@ -73,7 +73,7 @@ test("a handle domain stored in settings applies without rebuilding accounts", a
     null,
   );
   await assert.rejects(accounts.validateHandle(alice.handle), {
-    error: "InvalidHandle",
+    error: "UnsupportedDomain",
   });
   await accounts.validateHandle("alice.new.example.org");
   const row = await accounts.create({
@@ -619,17 +619,17 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
     signatures++;
     throw new Error("Unexpected signing");
   };
-  for (const handle of [
-    "ab.entryway.atmosbox.test",
-    `${"a".repeat(19)}.entryway.atmosbox.test`,
-    "a.b.entryway.atmosbox.test",
-    "Alice.entryway.atmosbox.test",
-    "-alice.entryway.atmosbox.test",
-    "alice.other.test",
+  for (const [handle, error] of [
+    ["ab.entryway.atmosbox.test", "InvalidHandle"],
+    [`${"a".repeat(19)}.entryway.atmosbox.test`, "InvalidHandle"],
+    ["a.b.entryway.atmosbox.test", "InvalidHandle"],
+    ["Alice.entryway.atmosbox.test", "InvalidHandle"],
+    ["-alice.entryway.atmosbox.test", "InvalidHandle"],
+    ["alice.other.test", "UnsupportedDomain"],
   ]) {
     await assert.rejects(f.accounts.create({ ...alice, handle }), {
       status: 400,
-      error: "InvalidHandle",
+      error,
     });
   }
   assert.equal(signatures, 0);
@@ -708,18 +708,18 @@ for (const domain of [".entryway.atmosbox.test", "entryway.atmosbox.test"]) {
       signatures++;
       throw new Error("Unexpected signing");
     };
-    for (const handle of [
-      "aliceentryway.atmosbox.test",
-      "alice-entryway.atmosbox.test",
-      "entryway.atmosbox.test",
-      "ab.entryway.atmosbox.test",
-      `${"a".repeat(19)}.entryway.atmosbox.test`,
-      "a.b.entryway.atmosbox.test",
-      "alice.entryway.atmosbox.test.other.test",
+    for (const [handle, error] of [
+      ["aliceentryway.atmosbox.test", "UnsupportedDomain"],
+      ["alice-entryway.atmosbox.test", "UnsupportedDomain"],
+      ["entryway.atmosbox.test", "UnsupportedDomain"],
+      ["ab.entryway.atmosbox.test", "InvalidHandle"],
+      [`${"a".repeat(19)}.entryway.atmosbox.test`, "InvalidHandle"],
+      ["a.b.entryway.atmosbox.test", "InvalidHandle"],
+      ["alice.entryway.atmosbox.test.other.test", "UnsupportedDomain"],
     ]) {
       await assert.rejects(f.accounts.create({ ...alice, handle }), {
         status: 400,
-        error: "InvalidHandle",
+        error,
       });
     }
     assert.equal(signatures, 0);

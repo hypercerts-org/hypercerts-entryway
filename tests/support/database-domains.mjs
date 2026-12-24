@@ -29,8 +29,10 @@ export const databaseDomains = {
   ],
   protocol: [
     "oauth-stores",
+    "oauth-protocol",
     "oauth-request-limits",
     "par-liveness",
+    "protocol-methods",
     "database-boundary",
     "schema-migrations",
     "lifecycle",

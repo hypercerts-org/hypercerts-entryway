@@ -200,7 +200,10 @@ export function mountSignupRoutes({
       // reply says nothing about whose account holds one.
       if (error?.error === "HandleNotAvailable")
         return res.json({ available: false, reason: "unavailable" });
-      if (error?.error === "InvalidHandle")
+      if (
+        error?.error === "InvalidHandle" ||
+        error?.error === "UnsupportedDomain"
+      )
         return res.json({ available: false, reason: "invalid" });
       return next(error);
     }
@@ -346,7 +349,11 @@ export function mountSignupRoutes({
           // The domain list changed after the page showed this handle: it is
           // replaced, and the form shows the replacement before anything is
           // created under it.
-          if (assignedHandle && error?.error === "InvalidHandle") {
+          if (
+            assignedHandle &&
+            (error?.error === "InvalidHandle" ||
+              error?.error === "UnsupportedDomain")
+          ) {
             try {
               await assignHandle({ ...assignment, replacing: assignedHandle });
             } catch (failure) {
