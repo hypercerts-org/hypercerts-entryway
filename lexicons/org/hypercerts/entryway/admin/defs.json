@@ -2077,6 +2077,7 @@
         "operationId",
         "externalAttemptId",
         "executionAttemptId",
+        "workerId",
         "step",
         "method",
         "target",
@@ -2100,6 +2101,10 @@
         },
         "executionAttemptId": {
           "type": "string"
+        },
+        "workerId": {
+          "type": "string",
+          "description": "Per-boot identifier of the Entryway dispatcher that started this attempt."
         },
         "step": {
           "type": "string"

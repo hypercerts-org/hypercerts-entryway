@@ -223,6 +223,8 @@
         <dd><code>{attempt.externalAttemptId}</code></dd>
         <dt>Execution attempt ID</dt>
         <dd><code>{attempt.executionAttemptId}</code></dd>
+        <dt>Worker ID</dt>
+        <dd><code>{attempt.workerId}</code></dd>
       </dl>
       {#if attempt.authorization?.action === "retry-if-safe"}
         <p>Recovery is authorized. Retry the saved operation.</p>

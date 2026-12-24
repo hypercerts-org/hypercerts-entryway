@@ -40,6 +40,7 @@ export interface AdminAccountAttempt {
   operationId: string;
   externalAttemptId: string;
   executionAttemptId: string;
+  workerId: string;
   step: string;
   method: string;
   target: string;

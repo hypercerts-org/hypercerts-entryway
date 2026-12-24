@@ -485,6 +485,7 @@ function accountAttemptView(
     operationId: attempt.operationId,
     externalAttemptId: attempt.id,
     executionAttemptId: attempt.executionAttemptId,
+    workerId: attempt.workerId,
     step: attempt.step,
     method: attempt.method,
     target: attempt.target,

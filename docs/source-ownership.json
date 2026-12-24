@@ -62,6 +62,11 @@
       "kind": "preserved/extracted MJS; checkJs remains false"
     },
     {
+      "path": "src/compose-admin-accounts.mjs",
+      "owner": "application composition/lifecycle",
+      "kind": "new MJS composition; checkJs remains false"
+    },
+    {
       "path": "src/compose-authentication.mjs",
       "owner": "application composition/lifecycle",
       "kind": "preserved/extracted MJS; checkJs remains false"
