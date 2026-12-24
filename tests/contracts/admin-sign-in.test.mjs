@@ -61,6 +61,17 @@ async function fixture(t, { host = {}, urls = [FLEET_PDS] } = {}) {
   await adminStore.addAdmin(DID, null);
   const network = createSignInNetwork(config);
   const { accounts } = db.tables;
+  // However a sign-in ends, its tokens are not stored, not even for a moment.
+  const inserts = t.mock.method(db, "insert").mock;
+  t.after(() =>
+    assert.deepEqual(
+      inserts.calls
+        .filter(({ arguments: [table] }) => table === "admin_oauth_store")
+        .map(({ arguments: [, row] }) => row.kind)
+        .filter((kind) => kind !== "state"),
+      [],
+    ),
+  );
   const f = {
     db,
     adminStore,
@@ -86,26 +97,55 @@ async function fixture(t, { host = {}, urls = [FLEET_PDS] } = {}) {
       network.documents.set(DID, pds);
       network.namedBy.set(pds, server);
     },
-    signIn: (store = adminStore, handle) =>
-      signInToConsole({ network, config, adminStore: store, did: DID, handle }),
+    signIn: (store = adminStore, options) =>
+      signInToConsole({
+        network,
+        config,
+        adminStore: store,
+        did: DID,
+        ...options,
+      }),
+    /** Takes the role of the DID away. */
+    async dropRole() {
+      await adminStore.addAdmin(OTHER_DID, null);
+      await adminStore.removeAdmin(DID);
+    },
+    /** A store that runs `before` right before the transaction that stores the
+     * session. */
+    storeAfter: (before) => ({
+      ...adminStore,
+      async createSession(input) {
+        await before();
+        return adminStore.createSession(input);
+      },
+    }),
     sessions: () => db.read("admin_sessions"),
     async assertRefused(signIn = f.signIn()) {
       await assert.rejects(signIn, REFUSED);
       assert.deepEqual(await f.sessions(), []);
-      assert.deepEqual(
-        (await db.read("admin_oauth_store")).filter(
-          ({ kind }) => kind === "session",
-        ),
-        [],
-      );
     },
-    async assertSignedIn(signIn = f.signIn()) {
+    /** Waits for the revocation that follows a sign-in, and checks that it is
+     * the only one since the last check. */
+    async assertRevoked(server) {
+      await t.waitFor(
+        () => assert.deepEqual(network.revoked, [`${server} for ${DID}`]),
+        { interval: 5, timeout: 5_000 },
+      );
+      network.revoked.length = 0;
+    },
+    /** Also checks that only the tokens of this sign-in are revoked, and at the
+     * server that signed the DID in. */
+    async assertSignedIn(
+      signIn = f.signIn(),
+      server = network.namedBy.get(network.documents.get(DID)),
+    ) {
       const { authorized, session, cookies } = await signIn;
       assert.equal(authorized, true);
       assert.equal(session.did, DID);
       assert.equal(cookies.get(ADMIN_SESSION_COOKIE), session.id);
       assert.equal((await f.sessions()).length, 1);
       await adminStore.deleteSession(session.id);
+      await f.assertRevoked(server);
     },
   };
   // The page of the rogue server looks like one of Entryway to the check at the
@@ -122,7 +162,6 @@ test("a server that the PDS of an account names cannot sign it in, and Entryway 
       if (status === "taken down") await f.takeDown();
       f.publish(FLEET_PDS, ROGUE);
       await f.assertRefused();
-      assert.deepEqual(f.network.revoked, []);
 
       // Also when the document names a PDS outside: the account decides first.
       f.publish(OUTSIDE_PDS, ROGUE);
@@ -141,7 +180,7 @@ test("a person is not sent to the page of another server for an account of Entry
   let tokens = 0;
   f.network.beforeToken = () => (tokens += 1);
   await f.assertRefused();
-  await f.assertRefused(f.signIn(f.adminStore, HANDLE));
+  await f.assertRefused(f.signIn(f.adminStore, { handle: HANDLE }));
   assert.equal(tokens, 0);
 });
 
@@ -150,7 +189,7 @@ test("a handle that a deleted account had does not stop the DID that has it now"
   f.network.pages.clear();
   await f.hold("deleted", OTHER_DID);
   f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
-  await f.assertSignedIn(f.signIn(f.adminStore, HANDLE));
+  await f.assertSignedIn(f.signIn(f.adminStore, { handle: HANDLE }));
 });
 
 test("an administrator with an account elsewhere signs in there", async (t) => {
@@ -165,13 +204,31 @@ test("an administrator with an account elsewhere signs in there", async (t) => {
 
 test("a DID without a role is signed out of any server and gets no session", async (t) => {
   const f = await fixture(t);
-  await f.adminStore.addAdmin(OTHER_DID, null);
-  await f.adminStore.removeAdmin(DID);
+  await f.dropRole();
   f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
   const { authorized, did } = await f.signIn();
   assert.deepEqual([authorized, did], [false, DID]);
   assert.deepEqual(await f.sessions(), []);
-  assert.deepEqual(f.network.revoked, [`${OUTSIDE_PDS} for ${DID}`]);
+  await f.assertRevoked(OUTSIDE_PDS);
+});
+
+test("a server that is refused does not learn whether the DID has a role", async (t) => {
+  for (const status of ["active", null])
+    await t.test(String(status), async (sub) => {
+      const f = await fixture(sub);
+      await f.dropRole();
+      if (status) await f.hold(status);
+      f.publish(FLEET_PDS, ROGUE);
+      await f.assertRefused(
+        f.signIn(f.storeAfter(() => (f.network.requested.length = 0))),
+      );
+      assert.deepEqual(f.network.requested, []);
+      // A request that came late would show up here.
+      f.publish(FLEET_PDS, ENTRYWAY);
+      assert.equal((await f.signIn()).authorized, false);
+      await f.assertRevoked(ENTRYWAY);
+      assert.ok(!f.network.requested.includes(ROGUE));
+    });
 });
 
 test("the DID document decides for an arrival, for an account that left and for a DID that Entryway does not know", async (t) => {
@@ -208,14 +265,7 @@ test("a PDS that was staged by mistake and corrected is not one of this Entryway
 });
 
 test("an account that arrives or leaves during the sign-in is judged when the session is stored", async (t) => {
-  // Right before the transaction that stores the session.
-  const meanwhile = (f, status) => ({
-    ...f.adminStore,
-    createSession: async (input) => {
-      await f.hold(status);
-      return f.adminStore.createSession(input);
-    },
-  });
+  const meanwhile = (f, status) => f.storeAfter(() => f.hold(status));
   await t.test("arrives", async (sub) => {
     const f = await fixture(sub);
     await f.hold("provisioning");
@@ -232,92 +282,93 @@ test("an account that arrives or leaves during the sign-in is judged when the se
   });
 });
 
-test("a server that is refused gets no request after the refusal", async (t) => {
-  const f = await fixture(t);
-  await f.hold("active");
-  f.publish(FLEET_PDS, ROGUE);
-  await f.assertRefused(
-    f.signIn({
-      ...f.adminStore,
-      async createSession(input) {
-        assert.ok(f.network.requested.includes(ROGUE));
-        f.network.requested.length = 0;
-        return f.adminStore.createSession(input);
-      },
-    }),
-  );
-  assert.deepEqual(f.network.requested, []);
-  // Nor when the DID signs in again: that revokes the tokens that are stored.
-  f.publish(FLEET_PDS, ENTRYWAY);
-  await f.assertSignedIn();
-  assert.ok(!f.network.requested.includes(ROGUE));
-});
-
-test("a callback from another browser leaves no tokens, so its server gets no request when the DID signs in", async (t) => {
-  const f = await fixture(t);
-  await f.hold("active");
-  f.publish(FLEET_PDS, ROGUE);
-  await assert.rejects(
-    signInToConsole({
-      network: f.network,
-      config,
-      adminStore: f.adminStore,
-      did: DID,
-      sameBrowser: false,
-    }),
-    { status: 400, error: "InvalidOAuthState" },
-  );
-  assert.ok(f.network.requested.includes(ROGUE));
-  f.network.requested.length = 0;
-  f.publish(FLEET_PDS, ENTRYWAY);
-  await f.assertSignedIn();
-  assert.ok(!f.network.requested.includes(ROGUE));
-});
-
-test("a sign-in keeps to its own tokens when another one as the DID replaces them", async (t) => {
-  // The client stores one token set for each DID. The other sign-in stores its
-  // own right after this one did.
-  const others = "tokens of another sign-in";
-  const replacedBy = (f, tokens) => ({
-    ...f.adminStore,
-    oauthSessionStore() {
-      const store = f.adminStore.oauthSessionStore();
-      return {
-        ...store,
-        set: (key, value) =>
-          store.set(key, {
-            ...value,
-            tokenSet: { ...value.tokenSet, access_token: others, ...tokens },
-          }),
-      };
+test("a sign-in that does not succeed sends nothing more to any server, also while the DID signs in", async (t) => {
+  // `isLast` when nothing is left to ask after the other sign-in.
+  const cases = {
+    "is refused": {
+      isLast: true,
+      signIn: (f, another) => f.signIn(f.storeAfter(another)),
+      error: REFUSED,
     },
-  });
-  const assertOthersKept = async (f) => {
-    const { tokenSet } = await f.adminStore.oauthSessionStore().get(DID);
-    assert.equal(tokenSet.access_token, others);
+    "ends in a database error": {
+      isLast: true,
+      signIn: (f, another) =>
+        f.signIn(
+          f.storeAfter(async () => {
+            await another();
+            throw new Error("AuthorityBusy");
+          }),
+        ),
+      error: { message: "AuthorityBusy" },
+    },
+    "comes back in another browser": {
+      signIn(f, another) {
+        f.network.beforeToken = async () => {
+          await another();
+          f.publish(FLEET_PDS, ROGUE);
+        };
+        return f.signIn(f.adminStore, { sameBrowser: false });
+      },
+      error: { status: 400, error: "InvalidOAuthState" },
+    },
+    // The other sign-in leaves the PDS with Entryway as its server.
+    "is rejected by the OAuth client": {
+      signIn(f, another) {
+        f.network.beforeToken = another;
+        return f.signIn();
+      },
+      error: { status: 400, error: "OAuthCallbackFailed" },
+    },
   };
-  for (const [name, status, tokens] of [
-    ["of Entryway", "active", { iss: ENTRYWAY }],
-    ["of another PDS", "provisioning", { iss: OUTSIDE_PDS, aud: OUTSIDE_PDS }],
-    ["of another PDS with the same server", null, { aud: OUTSIDE_PDS }],
-  ])
-    await t.test(`${name}, and is refused`, async (sub) => {
+  for (const [name, { isLast, signIn, error }] of Object.entries(cases))
+    await t.test(name, async (sub) => {
       const f = await fixture(sub);
-      if (status) await f.hold(status);
+      await f.hold("active");
       f.publish(FLEET_PDS, ROGUE);
-      await assert.rejects(f.signIn(replacedBy(f, tokens)), REFUSED);
-      assert.deepEqual(await f.sessions(), []);
+      const another = async () => {
+        f.network.beforeToken = null;
+        f.publish(FLEET_PDS, ENTRYWAY);
+        await f.assertSignedIn();
+        f.network.requested.length = 0;
+      };
+      await assert.rejects(signIn(f, another), error);
       assert.deepEqual(f.network.revoked, []);
-      await assertOthersKept(f);
+      if (isLast) assert.deepEqual(f.network.requested, []);
+      assert.deepEqual(await f.sessions(), []);
+      // Nor when the DID signs in again, which also shows a request that is late.
+      f.publish(FLEET_PDS, ENTRYWAY);
+      f.network.requested.length = 0;
+      await f.assertSignedIn();
+      assert.ok(!f.network.requested.includes(ROGUE));
     });
-  await t.test("and has no role", async (sub) => {
-    const f = await fixture(sub);
-    await f.adminStore.addAdmin(OTHER_DID, null);
-    await f.adminStore.removeAdmin(DID);
-    f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
-    const { authorized } = await f.signIn(replacedBy(f, { iss: ENTRYWAY }));
-    assert.equal(authorized, false);
-    assert.deepEqual(f.network.revoked, [`${OUTSIDE_PDS} for ${DID}`]);
-    await assertOthersKept(f);
-  });
+});
+
+test("two sign-ins as the DID each revoke their own tokens", async (t) => {
+  const f = await fixture(t);
+  f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
+  await f.assertSignedIn(
+    f.signIn(
+      f.storeAfter(async () => {
+        f.publish(FLEET_PDS, ENTRYWAY);
+        await f.assertSignedIn();
+      }),
+    ),
+    OUTSIDE_PDS,
+  );
+});
+
+test("a server that does not revoke the tokens neither delays nor fails the sign-in", async (t) => {
+  for (const [name, beforeRevoked] of [
+    ["never answers", () => new Promise(() => {})],
+    ["fails", () => Promise.reject(new Error("ConnectionReset"))],
+  ])
+    await t.test(name, { timeout: 10_000 }, async (sub) => {
+      const f = await fixture(sub);
+      f.network.beforeRevoked = beforeRevoked;
+      f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
+      await f.assertSignedIn();
+      await f.dropRole();
+      assert.equal((await f.signIn()).authorized, false);
+      await f.assertRevoked(OUTSIDE_PDS);
+    });
 });
