@@ -372,7 +372,7 @@ export function createAccountSettingsSecurity({
             );
           if (!resumed && row.status === status) throw unchanged;
           if (!deactivating) await assertMayReactivate(row);
-          if (!resumed) await recordPending();
+          await recordPending();
           // The worker can finish the operation, and it ends no session.
           if (deactivating) await revokeAccount(did);
           // One record for each operation, also when the account's user began it
