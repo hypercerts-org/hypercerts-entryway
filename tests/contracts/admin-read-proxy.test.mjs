@@ -10,9 +10,12 @@ import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import { commandOf } from "../../dist/src/http/admin-gateway-commands.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 import { REPOSITORY_READS } from "../../dist/src/http/admin-repository-reads.js";
 import { createRepositoryReader } from "../../dist/src/pds/repository-reader.js";
 import { createProtocolWorld, protocol } from "../support/protocol-world.mjs";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 
 // The repository reads that Entryway forwards. The application, both HTTP
 // connections of a read and the TLS check of the PDS are real; only the port
@@ -130,6 +133,9 @@ before(async () => {
   const { request } = https;
   world = await createProtocolWorld({
     configuration: { migrationMaxBytes: MAX_BYTES },
+    adminUcanSigner: await UcanRootSigner.fromHex(
+      randomBytes(32).toString("hex"),
+    ),
   });
   const stubbed = https.request;
   https.request = (url, options, callback) =>
@@ -319,6 +325,49 @@ test("each read goes to the account's PDS alone, with the password of that PDS a
       }
       await place(account.did, HERE);
     });
+});
+
+test("a delegate reads what its chain allows with one signed request for each read", async () => {
+  const delegate = await newDelegate();
+  const created = await world.succeeds(`${ADMIN}createAdminKey`, {
+    ...world.asAdmin(),
+    body: {
+      hostId: HERE,
+      label: "a backup",
+      preset: "read",
+      expiresAt: Date.now() + 3_600_000,
+      audienceDid: delegate.did,
+    },
+  });
+  const holder = await openGrant(delegate, created);
+  const { did } = account;
+  const reader = await holder.delegate(await newDelegate(), {
+    cmd: "/atproto/admin/read/sync",
+    pol: [["==", ".input.did", did]],
+  });
+  const headersFor = async (nsid, input) => ({
+    authorization: await reader.authorize({ command: commandOf(nsid), input }),
+  });
+  for (const nsid of [GET_REPO, "com.atproto.sync.listBlobs"]) {
+    const query = queries[nsid](did);
+    const headers = await headersFor(nsid, query);
+    const answer = await read(null, nsid, query, { headers });
+    assert.equal(answer.status, 200);
+    assert.equal(String(answer.body), "content");
+    const [status] = await refusal(null, nsid, query, { headers });
+    assert.equal(status, 401);
+  }
+  assert.equal(pds.requests.length, 2);
+  const listing = "com.atproto.space.listRecords";
+  for (const [nsid, query] of [
+    [GET_REPO, { did: (await newAccount()).did }],
+    [listing, queries[listing](did)],
+  ]) {
+    const headers = await headersFor(nsid, query);
+    const [status] = await refusal(null, nsid, query, { headers });
+    assert.equal(status, 403, nsid);
+  }
+  assert.equal(pds.requests.length, 2);
 });
 
 test("an answer cannot act as a page or a script of Entryway, whatever the PDS sends", async () => {

@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods and revokeAccountSessions at Entryway as HTTP Basic admin:<key>. The answer is the only place where the key is given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
+      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods and revokeAccountSessions at Entryway. Without audienceDid the key has a secret and is used as HTTP Basic admin:<key>. With audienceDid it has none: the holder of that did:key signs each request as a UCAN 1.0 Invocation, and can delegate less to others. The answer is the only place where the secret or the delegations are given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -46,6 +46,11 @@
               "type": "integer",
               "description": "When the key stops, in Unix epoch milliseconds. At most 366 days ahead.",
               "minimum": 0
+            },
+            "audienceDid": {
+              "type": "string",
+              "format": "did",
+              "description": "The did:key of an Ed25519, P-256 or secp256k1 key, without a fragment, to create a grant for instead of a secret."
             }
           }
         }
@@ -54,7 +59,6 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["key", "secret"],
           "properties": {
             "key": {
               "type": "ref",
@@ -63,8 +67,21 @@
             "secret": {
               "type": "string",
               "description": "The whole key, to be used as the Basic password. Entryway stores only its digest and never gives it again."
+            },
+            "keys": {
+              "type": "array",
+              "description": "One key for each command, because a UCAN Delegation has one. Each is revoked on its own.",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+              }
+            },
+            "delegations": {
+              "type": "string",
+              "description": "The root Delegations as a UCAN Container in base64url. They are not secret, but Entryway does not store them. A request carries only the one that it needs."
             }
-          }
+          },
+          "description": "key and secret without audienceDid; keys and delegations with it."
         }
       },
       "errors": [
@@ -75,6 +92,10 @@
         {
           "name": "OperationConflict",
           "description": "The host is not associated or is retired, or it has 100 keys that are neither revoked nor expired."
+        },
+        {
+          "name": "ConfigurationRequired",
+          "description": "audienceDid was given, and Entryway has no UCAN signing key."
         },
         {
           "name": "InvalidCsrf",

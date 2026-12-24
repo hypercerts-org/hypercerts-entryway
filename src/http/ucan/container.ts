@@ -20,6 +20,11 @@ const FORMATS = new Map<
   ["P", { encoding: "base64url", gzip: true }],
 ]);
 
+/** Whether a Bearer credential is meant as a container. The first character of
+ * a JWT is always `e`. */
+export const isContainer = (credential: string): boolean =>
+  FORMATS.has(credential.charAt(0));
+
 function inflate(body: Uint8Array): Uint8Array {
   try {
     return gunzipSync(body, { maxOutputLength: MAX_INFLATED_BYTES });

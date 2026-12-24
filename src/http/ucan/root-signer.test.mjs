@@ -98,7 +98,7 @@ test("each Delegation of a packed grant starts a chain for its own command and P
   assert.equal(verified.hostUri, pdsUri("host-a"));
   await assert.rejects(invoke(COMMAND, "host-b"), { reason: "ucan_policy" });
   await assert.rejects(invoke(commands[1], "host-a"), {
-    reason: "ucan_widened",
+    reason: "ucan_not_covered",
   });
 });
 

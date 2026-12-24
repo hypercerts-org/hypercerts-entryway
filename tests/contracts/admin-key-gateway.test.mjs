@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import { commandOf } from "../../dist/src/http/admin-gateway-commands.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 import { createAdminKeyStore } from "../../dist/src/database/drizzle/admin-keys.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
@@ -12,9 +14,11 @@ import {
   createProtocolWorld,
   password as userPassword,
 } from "../support/protocol-world.mjs";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 
-// Delegated admin keys on the stock methods of the real application. What the
-// store decides is in `admin-keys.test.mjs`, and that no other route takes a
+// Delegated admin keys on the stock methods of the real application, with a
+// secret and for a `did:key`. What only the second kind has is in
+// `admin-ucan.test.mjs`. What the store decides is in `admin-keys.test.mjs`, and that no other route takes a
 // key is in `xrpc-security.test.mjs`.
 
 const ADMIN = "org.hypercerts.entryway.admin.";
@@ -57,7 +61,11 @@ let world, admins, groups, keys;
 let forgetRequests, auditOf, everything, watchPds, place, interrupted;
 let counter = 0;
 before(async () => {
-  world = await createProtocolWorld();
+  world = await createProtocolWorld({
+    adminUcanSigner: await UcanRootSigner.fromHex(
+      randomBytes(32).toString("hex"),
+    ),
+  });
   ({ forgetRequests, auditOf, everything, watchPds, place, interrupted } =
     createChangeProbes(world));
   admins = createAdminStore(world.db);
@@ -77,11 +85,18 @@ const run = (name, body) =>
   world.succeeds(`${ADMIN}${name}`, { ...world.asAdmin(), body });
 const basic = (password) =>
   `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
-/** What a request answers, without its headers. */
-const ask = async (password, { nsid, ...options }) => {
+/** What a request answers, without its headers. The credential is a password, or
+ * a function that signs the request. */
+const ask = async (credential, { nsid, ...options }) => {
   const { status, body } = await world.call(nsid, {
     ...options,
-    authorization: basic(password),
+    authorization:
+      typeof credential === "string"
+        ? basic(credential)
+        : await credential({
+            command: commandOf(nsid),
+            input: options.body ?? options.query ?? {},
+          }),
   });
   return { status, body };
 };
@@ -96,14 +111,31 @@ const newKey = async ({ hostId = HERE, preset = "full" } = {}) => {
   });
   return { ...key, secret };
 };
-/** A key made in the browser session of `did`. */
-const newKeyOf = async (did) => {
+/** What a tool has of the key that `create` makes for its `did:key`. */
+const grantBy = async (create) => {
+  const delegate = await newDelegate();
+  const created = await create({ audienceDid: delegate.did });
+  const { authorize } = await openGrant(delegate, created);
+  return { ...created.keys[0], secret: authorize };
+};
+/** The same key as `newKey` makes, for a `did:key`. */
+const newGrant = () =>
+  grantBy((audience) =>
+    run("createAdminKey", {
+      hostId: HERE,
+      label: "a tool that signs",
+      preset: "full",
+      expiresAt: Date.now() + DAY,
+      ...audience,
+    }),
+  );
+const createAs = async (did, audience = {}) => {
   const session = await admins.createSession({
     did,
     byEntryway: true,
     pdsUrl: "https://pds-a.example.org/",
   });
-  const { key, secret } = await world.succeeds(`${ADMIN}createAdminKey`, {
+  return world.succeeds(`${ADMIN}createAdminKey`, {
     headers: {
       cookie: `entryway_admin_session=${session.id}`,
       "x-admin-csrf": session.csrf,
@@ -113,10 +145,16 @@ const newKeyOf = async (did) => {
       label: "a tool",
       preset: "full",
       expiresAt: Date.now() + DAY,
+      ...audience,
     },
   });
+};
+/** A key made in the browser session of `did`. */
+const newKeyOf = async (did) => {
+  const { key, secret } = await createAs(did);
   return { ...key, secret };
 };
+const newGrantOf = (did) => grantBy((audience) => createAs(did, audience));
 /** An operator of `HERE`, alone in a group. */
 const newOperator = async () => {
   const did = `did:plc:operator${(counter += 1)}`;
@@ -394,54 +432,59 @@ test("a key does each thing to an account of its PDS, and the record names the k
   for (const [creator, key] of [
     [null, await newKey()],
     [operator.did, await newKeyOf(operator.did)],
+    [null, await newGrant()],
+    [operator.did, await newGrantOf(operator.did)],
   ])
     for (const [name, request] of Object.entries(requests))
-      await t.test(`${name}, key of ${creator ?? "the password"}`, async () => {
-        const { about, isDone, record } = request;
-        const account = await accountFor(request);
-        const recorded = async () =>
-          (await auditOf(account.did)).map(
-            ({ type, actorDid, actorRole, keyId }) => ({
-              type,
-              actorDid,
-              actorRole,
-              keyId,
-            }),
-          );
-        const prepared = await recorded();
-        const answer = await ask(key.secret, about(account.did));
-        assert.equal(answer.status, 200, JSON.stringify(answer.body));
-        if (isDone) assert.ok(await isDone(account));
-        const by = {
-          actorDid: creator,
-          actorRole: "delegated-key",
-          keyId: key.id,
-        };
-        assert.deepEqual(await recorded(), [
-          ...prepared,
-          ...(record ? [{ type: record, ...by }] : []),
-        ]);
-        if (name === "invite code") {
-          const [code] = await codesOf(account.did);
-          assert.deepEqual(
-            [code.createdByDid, code.createdByRole, code.createdByKeyId],
-            [creator, by.actorRole, key.id],
-          );
-          const { codes } = await world.succeeds(`${ADMIN}listInviteCodes`, {
-            ...world.asAdmin(),
-            query: { hostId: HERE },
-          });
-          const listed = codes.find(
-            ({ forAccount }) => forAccount === account.did,
-          );
-          assert.equal(listed.createdByKeyId, key.id);
-        }
-        if (name === "email change") await releaseAddress(account.did);
-      });
+      await t.test(
+        `${name}, ${key.label} of ${creator ?? "the password"}`,
+        async () => {
+          const { about, isDone, record } = request;
+          const account = await accountFor(request);
+          const recorded = async () =>
+            (await auditOf(account.did)).map(
+              ({ type, actorDid, actorRole, keyId }) => ({
+                type,
+                actorDid,
+                actorRole,
+                keyId,
+              }),
+            );
+          const prepared = await recorded();
+          const answer = await ask(key.secret, about(account.did));
+          assert.equal(answer.status, 200, JSON.stringify(answer.body));
+          if (isDone) assert.ok(await isDone(account));
+          const by = {
+            actorDid: creator,
+            actorRole: "delegated-key",
+            keyId: key.id,
+          };
+          assert.deepEqual(await recorded(), [
+            ...prepared,
+            ...(record ? [{ type: record, ...by }] : []),
+          ]);
+          if (name === "invite code") {
+            const [code] = await codesOf(account.did);
+            assert.deepEqual(
+              [code.createdByDid, code.createdByRole, code.createdByKeyId],
+              [creator, by.actorRole, key.id],
+            );
+            const { codes } = await world.succeeds(`${ADMIN}listInviteCodes`, {
+              ...world.asAdmin(),
+              query: { hostId: HERE },
+            });
+            const listed = codes.find(
+              ({ forAccount }) => forAccount === account.did,
+            );
+            assert.equal(listed.createdByKeyId, key.id);
+          }
+          if (name === "email change") await releaseAddress(account.did);
+        },
+      );
 });
 
 test("an account elsewhere and an unknown one get one refusal from a key, and nothing changes", async (t) => {
-  const key = await newKey();
+  const [key, grant] = [await newKey(), await newGrant()];
   for (const [name, request] of Object.entries(requests))
     await t.test(name, async (sub) => {
       const { about, unknown: missing = "AccountNotFound" } = request;
@@ -452,7 +495,8 @@ test("an account elsewhere and an unknown one get one refusal from a key, and no
       const names = [did, UNKNOWN];
       if (name === "email change") names.push(handle, "nobody.example.test");
       for (const named of names)
-        assert.deepEqual(await ask(key.secret, about(named)), NOT_YOURS, named);
+        for (const { secret } of [key, grant])
+          assert.deepEqual(await ask(secret, about(named)), NOT_YOURS, named);
       assert.deepEqual(calls, []);
       assert.deepEqual(await everything(), before);
       // The shared password still learns that the account does not exist.
@@ -513,6 +557,10 @@ const losses = {
     const key = await newKey();
     return { key, lose: () => run("revokeAdminKey", { keyId: key.id }) };
   },
+  "a revoked key of a did:key": async () => {
+    const key = await newGrant();
+    return { key, lose: () => run("revokeAdminKey", { keyId: key.id }) };
+  },
   "an expired key": async () => {
     const key = await newKey();
     const table = world.db.tables.delegated_admin_keys;
@@ -543,6 +591,13 @@ const losses = {
   "a deleted group": async () => {
     const { did, group } = await newOperator();
     return { key: await newKeyOf(did), lose: () => groups.remove(group, null) };
+  },
+  "a deleted group, for a key of a did:key": async () => {
+    const { did, group } = await newOperator();
+    return {
+      key: await newGrantOf(did),
+      lose: () => groups.remove(group, null),
+    };
   },
   "a removed fleet administrator": async () => {
     const did = `did:plc:formeradmin${(counter += 1)}`;
@@ -636,6 +691,7 @@ const isProtected = ([name]) =>
 /** The keys that could do it, whoever made them. */
 const makers = {
   "the password": () => newKey(),
+  "the password, for a did:key": () => newGrant(),
   "a fleet administrator": () => newKeyOf(FLEET),
   "an operator": async () => newKeyOf((await newOperator()).did),
 };

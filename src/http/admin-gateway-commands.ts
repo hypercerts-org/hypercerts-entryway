@@ -55,6 +55,15 @@ export const isGatewayMethod = (nsid: string): nsid is GatewayMethod =>
 
 export const commandOf = (nsid: GatewayMethod): string => COMMANDS[nsid];
 
+/** The command of every method that takes a key. */
+export const GATEWAY_COMMANDS: readonly string[] = Object.values(COMMANDS);
+
+/** Every method that takes a key, with its command. */
+export const GATEWAY_METHODS: readonly (readonly [
+  method: string,
+  command: string,
+])[] = Object.entries(COMMANDS);
+
 /** What a key can be created with by name. */
 export const KEY_PRESETS = {
   full: ["/atproto/admin"],
@@ -82,4 +91,4 @@ export const covers = (granted: readonly string[], needed: string): boolean =>
  * nothing beside the administrator methods. */
 export const isGrantable = (command: string): boolean =>
   covers(KEY_PRESETS.full, command) &&
-  Object.values(COMMANDS).some((needed) => covers([command], needed));
+  GATEWAY_COMMANDS.some((needed) => covers([command], needed));

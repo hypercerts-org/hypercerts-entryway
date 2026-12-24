@@ -34,6 +34,7 @@ const safeCodes = new Set([
   "BlobNotFound",
   "BlockNotFound",
   "ClientClosed",
+  "ConfigurationRequired",
   "CustodyConflict",
   "BackupLimitExceeded",
   "DatabaseStatementTimeout",

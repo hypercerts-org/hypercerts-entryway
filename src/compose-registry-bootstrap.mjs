@@ -82,7 +82,7 @@ export function createRegistryBootstrap({
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
   application = readApplicationIdentity({}),
-  adminUcanDid = null,
+  adminUcanSigner,
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   let trust;
@@ -109,7 +109,7 @@ export function createRegistryBootstrap({
     verifier: registryTargets,
     trust,
     plcRecoveryKeyDid: config.plcRecoveryKeyDid,
-    adminUcanDid,
+    adminUcanDid: adminUcanSigner?.did() ?? null,
     secretChecks: {
       dpop: secretCheckValue("dpop", config.dpopSecret),
       session: secretCheckValue("session", config.betterAuthSecret),
@@ -284,6 +284,7 @@ export function createRegistryBootstrap({
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
     adminKeys: createAdminKeyStore(db),
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, registryKeyring),
     trust: () => pdsPublicTrust(config),

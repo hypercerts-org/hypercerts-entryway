@@ -20,6 +20,8 @@ import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createAdminKeyStore } from "../../dist/src/database/drizzle/admin-keys.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
@@ -291,6 +293,7 @@ async function createAdminHarness(
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
     adminKeys: createAdminKeyStore(db),
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
@@ -6374,6 +6377,7 @@ const operatorRoutes = [
   "GET /xrpc/org.hypercerts.entryway.admin.getPdsHostStatus",
   "GET /xrpc/org.hypercerts.entryway.admin.listInviteCodes",
   "GET /xrpc/org.hypercerts.entryway.admin.listAdminKeys",
+  "GET /xrpc/org.hypercerts.entryway.admin.getAdminKeyService",
 ];
 const operatorChanges = [
   "POST /admin/accounts/takedown",
@@ -7760,6 +7764,9 @@ test("a PDS operator with no bindable PDS sees no invite create form", async (t)
   assert.doesNotMatch(html, /data-testid="invites-create"/);
 });
 
+const adminUcanSigner = await UcanRootSigner.fromHex(
+  randomBytes(32).toString("hex"),
+);
 const KEY_TEXT = /ewk1\.[\w-]{22}\.[\w-]{43}/g;
 const inAnHour = () => Date.now() + 60 * 60_000;
 
@@ -7805,6 +7812,7 @@ test("an admin key is given once, by its creation, and never listed", async (t) 
       hostId: "pds-a",
       groupId,
       createdByDid,
+      audienceDid: null,
       capabilities: made.length
         ? [
             "/atproto/admin/moderation",
@@ -7920,6 +7928,7 @@ test("the admin key methods need a credential and refuse malformed input", async
     preset: "read",
     expiresAt: inAnHour(),
   };
+  const { did: delegate } = await newDelegate();
   const { body: made } = await call("createAdminKey", valid, asPassword);
   const before = await h.db.read("delegated_admin_keys");
   for (const [name, body] of [
@@ -7948,6 +7957,23 @@ test("the admin key methods need a credential and refuse malformed input", async
     ["createAdminKey", { ...valid, expiresAt: Date.now() - 1 }],
     ["createAdminKey", { ...valid, expiresAt: Date.now() + 367 * day }],
     ["createAdminKey", { ...valid, expiresAt: "tomorrow" }],
+    ...[
+      "",
+      null,
+      "did:plc:delegate",
+      "did:web:example.com",
+      `${delegate}#${delegate.slice("did:key:".length)}`,
+      `${delegate} `,
+      [delegate],
+    ].map((audienceDid) => ["createAdminKey", { ...valid, audienceDid }]),
+    [
+      "createAdminKey",
+      { ...valid, hostId: "pds-c", audienceDid: delegate },
+      409,
+      "OperationConflict",
+    ],
+    ["revokeAdminKey", { keyId: `bafyrei${"a".repeat(51)}` }],
+    ["revokeAdminKey", { keyId: `bafyrei${"a".repeat(52)}` }, 404, "NotFound"],
     ...[
       [],
       "/atproto/admin/read",
@@ -8047,6 +8073,122 @@ test("the PDS page shows a new key once, in the answer to its form, and ends key
     const after = rowOf(await (await open(pdsUrl)).text());
     assert.match(after, /revoked/);
     assert.doesNotMatch(after, /<form/);
+  }
+});
+
+test("a key for a did:key is given once as delegations, by the method and the form, and listed with its delegate", async (t) => {
+  const h = await operatorHarness(t);
+  const { asPassword, call } = await xrpcCallers(h);
+  const service = await call("getAdminKeyService", undefined, asPassword);
+  assert.equal(service.body.did, adminUcanSigner.did());
+  assert.deepEqual(
+    (await h.operator.call("getAdminKeyService")).body,
+    service.body,
+  );
+
+  const delegate = await newDelegate();
+  const { status, body } = await h.operator.call("createAdminKey", {
+    hostId: "pds-a",
+    label: "Signer",
+    preset: "moderation",
+    expiresAt: inAnHour(),
+    audienceDid: delegate.did,
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(Object.keys(body), ["keys", "delegations"]);
+  // Another program reads them, and names them as Entryway does.
+  await openGrant(delegate, body);
+  const rows = await h.db.read("delegated_admin_keys");
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.audience_did, row.secret_hash]).sort(),
+    body.keys.map(({ id }) => [id, delegate.did, null]).sort(),
+  );
+  assert.ok(!JSON.stringify(rows).includes(body.delegations));
+
+  const pdsUrl = "/admin/pds/pds-a";
+  const create = (audienceDid) =>
+    h.operator.open(`${pdsUrl}/keys/create`, {
+      method: "POST",
+      body: new URLSearchParams({
+        csrf: h.operator.csrf,
+        label: "From the form",
+        preset: "read",
+        expiresOn: new Date(Date.now() + 48 * 60 * 60_000)
+          .toISOString()
+          .slice(0, 10),
+        audienceDid,
+      }),
+    });
+  const response = await create(` ${delegate.did} `);
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("location"), null);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.doesNotMatch(html, KEY_TEXT);
+  assert.match(html, /Copy them now; they are not shown again\./);
+  const [, delegations] = html.match(/value="(C[\w-]{100,})"/);
+  await openGrant(delegate, { keys: [{ hostId: "pds-a" }], delegations });
+
+  const again = await (await h.operator.open(pdsUrl)).text();
+  assert.ok(!again.includes(delegations));
+  assert.doesNotMatch(again, /not shown again/);
+  assert.equal(again.split(`for <code>${delegate.did}</code>`).length, 4);
+
+  const refused = await create("did:plc:delegate");
+  const { searchParams } = new URL(refused.headers.get("location"), h.origin);
+  assert.match(
+    searchParams.get("error"),
+    /^Provide the delegate as the did:key/,
+  );
+  assert.equal((await h.db.read("delegated_admin_keys")).length, 3);
+});
+
+test("the form makes a key for single methods, under the rules of the method", async (t) => {
+  const h = await operatorHarness(t);
+  const pdsUrl = "/admin/pds/pds-a";
+  const html = await (await h.operator.open(pdsUrl)).text();
+  const offered = [
+    ...html.matchAll(/name="capabilities" value="([^"]+)"/g),
+  ].map(([, command]) => command);
+  const { body: service } = await h.operator.call("getAdminKeyService");
+  assert.deepEqual(offered, service.commands);
+  const create = async (preset, capabilities) => {
+    const body = new URLSearchParams({
+      csrf: h.operator.csrf,
+      label: "Chosen",
+      preset,
+      expiresOn: new Date(Date.now() + 48 * 60 * 60_000)
+        .toISOString()
+        .slice(0, 10),
+    });
+    for (const command of capabilities) body.append("capabilities", command);
+    return h.operator.open(`${pdsUrl}/keys/create`, { method: "POST", body });
+  };
+  const stored = async () =>
+    (await h.db.read("delegated_admin_keys")).map(({ capabilities }) =>
+      JSON.parse(capabilities),
+    );
+  for (const [preset, capabilities] of [
+    ["", []],
+    ["read", offered.slice(0, 1)],
+    ["", ["/atproto"]],
+    ["", [offered[0], "/other"]],
+    ["", offered.slice(0, 21)],
+  ]) {
+    const refused = await create(preset, capabilities);
+    const { searchParams } = new URL(refused.headers.get("location"), h.origin);
+    assert.match(
+      searchParams.get("error"),
+      /^Provide either a preset, or capabilities/,
+    );
+  }
+  assert.deepEqual(await stored(), []);
+  for (const chosen of [offered.slice(0, 1), offered.slice(0, 20)]) {
+    const created = await create("", chosen);
+    assert.equal(created.status, 200);
+    assert.equal((await created.text()).match(KEY_TEXT).length, 1);
+    const longest = (await stored()).sort((a, b) => a.length - b.length).at(-1);
+    assert.deepEqual(longest, chosen);
   }
 });
 

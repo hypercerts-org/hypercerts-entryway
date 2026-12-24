@@ -42,6 +42,7 @@ export type UcanRefusal =
   | "ucan_root"
   | "ucan_alignment"
   | "ucan_widened"
+  | "ucan_not_covered"
   | "ucan_policy"
   | "ucan_policy_size"
   | "ucan_policy_unsupported";
@@ -131,6 +132,17 @@ function parseDidKey(did: string): { algorithm: Algorithm; key: Uint8Array } {
   );
   if (algorithm === undefined) throw new UcanError("ucan_did");
   return { algorithm, key: bytes.subarray(2) };
+}
+
+/** Whether Entryway can delegate to the text: a `did:key` of one of the three
+ * key types. */
+export function isSupportedDidKey(value: string): boolean {
+  try {
+    parseDidKey(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const bytes = z.instanceof(Uint8Array);

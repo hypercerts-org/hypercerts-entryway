@@ -16,13 +16,15 @@ import {
   refuseConsoleAccount,
 } from "../accounts/admin-audit.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
-import { adminKeyDigest, parseAdminKey } from "../database/admin-key-digest.js";
+import { adminKeyDigest } from "../database/admin-key-digest.js";
 import { adminActionEvent } from "../logging/admin-action-event.js";
+import { signedInput, suppliedAdminKey } from "./admin-credential.js";
 import {
   commandOf,
   covers,
   isGatewayMethod,
 } from "./admin-gateway-commands.js";
+import { createGrantAuthentication } from "./admin-grants.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
 const directoryUnavailable = () =>
@@ -131,17 +133,6 @@ export function refuseOAuthAccountMethod(method, permissions) {
 const administratorRequired = () =>
   new HttpError(401, "AuthRequired", "Administrator credentials required");
 
-/** The delegated key in the request's Basic credential, or null when it holds
- * anything else. */
-function suppliedAdminKey(req) {
-  const credential = schemeCredential(req.headers.authorization, "Basic");
-  if (credential === undefined) return null;
-  const decoded = Buffer.from(credential, "base64").toString("utf8");
-  return decoded.startsWith("admin:")
-    ? parseAdminKey(decoded.slice("admin:".length))
-    : null;
-}
-
 const REFUSED_KEYS = 60;
 const REFUSED_KEY_WINDOW_MS = 15 * 60_000;
 
@@ -200,6 +191,7 @@ export async function createProtocolRouting({
   oauth,
   legacy,
   adminKeys,
+  adminUcanSigner,
   consoleRoleOf,
 }) {
   const fullLegacy = new Set([
@@ -598,27 +590,61 @@ export async function createProtocolRouting({
       admin: SHARED_PASSWORD_ACTOR,
     };
   };
+  const authenticateGrant = createGrantAuthentication({
+    rootDid: adminUcanSigner?.did(),
+    adminKeys,
+    recordOnce: (nonce, timeFrame) =>
+      oauth.stores.unique("ucan-invocation", nonce, timeFrame),
+  });
+  /** The valid key that was supplied, and by what the request exceeds it, or
+   * null. */
+  const authenticateKey = async (req, supplied, nsid) => {
+    if (supplied.container === undefined) {
+      const key = await adminKeys.authenticate(
+        supplied.id,
+        adminKeyDigest(supplied),
+      );
+      return (
+        key && {
+          key,
+          exceeded: covers(key.capabilities, commandOf(nsid)) ? null : "method",
+        }
+      );
+    }
+    const outcome = await authenticateGrant(supplied.container, {
+      command: commandOf(nsid),
+      input: signedInput(req),
+    });
+    if (!outcome.refused) return outcome;
+    const { operationId } = req.res.locals;
+    console.info(
+      JSON.stringify({
+        event: "admin.key_refused",
+        ...outcome.refused,
+        operationId,
+      }),
+    );
+    return null;
+  };
   /** The valid delegated key in the request, for its own PDS only, or null.
    * `assertCovers` comes before anything that it does. */
-  const keyCaller = async (req) => {
+  const keyCaller = async (req, nsid) => {
     const supplied = suppliedAdminKey(req);
     if (!supplied) return null;
     const address = refusedKeyAddress(req);
-    const key = await adminKeys.authenticate(
-      supplied.id,
-      adminKeyDigest(supplied),
-    );
-    if (!key) {
+    const authenticated = await authenticateKey(req, supplied, nsid);
+    if (!authenticated) {
       await refusedKeys.count(address);
       return null;
     }
+    const { key, exceeded } = authenticated;
     req.adminKey = key;
-    const assertCovers = (nsid) => {
-      if (!covers(key.capabilities, commandOf(nsid)))
+    const assertCovers = () => {
+      if (exceeded)
         throw new HttpError(
           403,
           "Forbidden",
-          "This key does not allow that method",
+          `This key does not allow that ${exceeded}`,
         );
     };
     // On the transaction it is called in, where the key can be revoked since.
@@ -679,9 +705,9 @@ export async function createProtocolRouting({
    * shared password, for every PDS, or a key whose capabilities cover the
    * method. Nothing tells why a key is refused. */
   const adminCaller = async (req, nsid) => {
-    const caller = await keyCaller(req);
+    const caller = await keyCaller(req, nsid);
     if (caller) {
-      caller.assertCovers(nsid);
+      caller.assertCovers();
       return caller;
     }
     const principal = await admin(req);
@@ -698,9 +724,9 @@ export async function createProtocolRouting({
   const adminKeyAccess = {
     limit: refusedKeys.limit,
     /** Null when the request holds something other than a key. */
-    async authenticate(req) {
+    async authenticate(req, nsid) {
       if (!suppliedAdminKey(req)) return null;
-      const caller = await keyCaller(req);
+      const caller = await keyCaller(req, nsid);
       if (!caller) throw administratorRequired();
       return caller;
     },

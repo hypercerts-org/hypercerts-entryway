@@ -84,10 +84,14 @@ import type {
   AdminKeyStore,
 } from "../../database/admin-keys.port.js";
 import {
+  GATEWAY_COMMANDS,
   KEY_PRESETS,
   isGrantable,
   isKeyPreset,
 } from "../../http/admin-gateway-commands.js";
+import { writeContainer } from "../../http/ucan/container.js";
+import { isSupportedDidKey } from "../../http/ucan/envelope.js";
+import type { UcanRootSigner } from "../../http/ucan/root-signer.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -106,6 +110,7 @@ import type {
   AdminIncidentSummary,
   AdminInvites,
   AdminKeyView,
+  CreatedAdminKey,
   AdminPdsHostStatus,
   VerifierPolicyAction,
 } from "./types.js";
@@ -129,7 +134,8 @@ const RELEASE_NOTE =
 
 const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
-const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+// Of a key with a secret, or the CID of a root Delegation.
+const KEY_ID_PATTERN = /^(?:[A-Za-z0-9_-]{22}|bafyrei[a-z2-7]{52})$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_IMPORT_BATCH_SIZE = 50;
 
@@ -671,6 +677,14 @@ function parseKeyLabel(value: unknown): string {
   return label;
 }
 
+function parseDelegate(value: unknown): string {
+  if (typeof value !== "string" || !isSupportedDidKey(value))
+    throw invalid(
+      "Provide the delegate as the did:key of an Ed25519, P-256 or secp256k1 key",
+    );
+  return value;
+}
+
 function parseKeyExpiry(value: unknown): number {
   const now = Date.now();
   if (
@@ -686,10 +700,7 @@ function parseKeyExpiry(value: unknown): number {
 
 /** A key as the caller may see it. Who the other administrators are, and their
  * groups, is not a PDS operator's to know. */
-function adminKeyView(
-  { audienceDid: _audienceDid, ...key }: AdminKey,
-  { did, role }: AdminCaller,
-): AdminKeyView {
+function adminKeyView(key: AdminKey, { did, role }: AdminCaller): AdminKeyView {
   if (role === "fleet-admin") return key;
   const isOwn = key.createdByDid === did;
   return {
@@ -1161,6 +1172,8 @@ export interface AdminOperationsDependencies {
   adminStore: AdminStore;
   operatorGroups: OperatorGroupStore;
   adminKeys: AdminKeyStore;
+  /** Absent on a node without a UCAN signing key. */
+  adminUcanSigner?: UcanRootSigner | undefined;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
   keyRotation?: PdsKeyRotationStore;
@@ -1289,6 +1302,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     adminStore,
     operatorGroups,
     adminKeys,
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
@@ -1395,6 +1409,47 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       async currentHostIds() {
         return [...(await operatorScope("pds")).allowedHostIds];
       },
+    };
+  }
+
+  async function createGrant(
+    input: {
+      hostId: string;
+      label: string;
+      expiresAt: number;
+      audienceDid: string;
+    },
+    commands: readonly string[],
+    caller: AdminCaller,
+  ): Promise<CreatedAdminKey> {
+    if (!adminUcanSigner)
+      throw new HttpError(
+        409,
+        "ConfigurationRequired",
+        "Entryway needs ADMIN_UCAN_SIGNING_KEY to create a key for a did:key",
+      );
+    const { audienceDid, hostId, expiresAt } = input;
+    // A Delegation has one command, so each command gets its own.
+    const created = await adminKeys.createGrant(
+      input,
+      (groupId) =>
+        Promise.all(
+          commands.map(async (command) => ({
+            command,
+            ...(await adminUcanSigner.signRootDelegation({
+              audienceDid,
+              command,
+              hostId,
+              groupId,
+              expiresAt,
+            })),
+          })),
+        ),
+      caller.did,
+    );
+    return {
+      keys: created.map(({ key }) => adminKeyView(key, caller)),
+      delegations: writeContainer(created.map(({ root }) => root.bytes)),
     };
   }
 
@@ -2887,34 +2942,54 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return {};
     },
 
-    /** `secret` is the whole key, and leaves Entryway here only. */
+    /** What delegates of this Entryway need to know. */
+    getAdminKeyService() {
+      return {
+        did: adminUcanSigner?.did() ?? null,
+        commands: [...GATEWAY_COMMANDS],
+      };
+    },
+
+    /** The secret or the Delegations leave Entryway here only. */
     async createAdminKey(
       body: unknown,
       caller: AdminCaller,
-    ): Promise<{ key: AdminKeyView; secret: string }> {
+    ): Promise<CreatedAdminKey> {
       // An ignored key would hide that the request asked for less.
       if (
         !isObjectRecord(body) ||
         !hasOnlyAllowedKeys(
           body,
           ["hostId", "label", "expiresAt"],
-          ["preset", "capabilities"],
+          ["preset", "capabilities", "audienceDid"],
         )
       )
         throw invalid(
-          "Provide hostId, label, expiresAt and either preset or capabilities, and nothing else",
+          "Provide hostId, label, expiresAt, either preset or capabilities, and optionally audienceDid, and nothing else",
         );
       const hostId = assertHostId(body.hostId);
       assertAdministers(caller, hostId);
       const input = {
         hostId,
         label: parseKeyLabel(body.label),
-        capabilities: parseKeyCapabilities(body),
         expiresAt: parseKeyExpiry(body.expiresAt),
       };
+      const capabilities = parseKeyCapabilities(body);
+      const { audienceDid } = body;
+      if (audienceDid !== undefined)
+        return createGrant(
+          { ...input, audienceDid: parseDelegate(audienceDid) },
+          capabilities,
+          caller,
+        );
       const created = newAdminKey();
       const key = await adminKeys.create(
-        { ...input, id: created.id, secretDigest: adminKeyDigest(created) },
+        {
+          ...input,
+          capabilities,
+          id: created.id,
+          secretDigest: adminKeyDigest(created),
+        },
         caller.did,
       );
       return { key: adminKeyView(key, caller), secret: created.key };

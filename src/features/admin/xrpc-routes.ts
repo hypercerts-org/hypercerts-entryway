@@ -32,10 +32,13 @@ export interface AdminKeyAccess {
   limit: RequestHandler;
   /** Null for a request without a key. Refuses one with a key that is not
    * valid. */
-  authenticate(req: Request): Promise<{
+  authenticate(
+    req: Request,
+    method: GatewayMethod,
+  ): Promise<{
     authority: AdminAuthority;
-    /** Refuses a key whose capabilities do not cover the method. */
-    assertCovers(method: GatewayMethod): void;
+    /** Refuses a key that does not allow the request. */
+    assertCovers(): void;
   } | null>;
 }
 
@@ -220,11 +223,11 @@ export function mountAdminXrpcRoutes(options: {
     { method, change }: NonNullable<ProcedureOptions["forKeys"]>,
   ): Promise<RequestedChange | null> => {
     if (parseCookies(req.headers.cookie).has(ADMIN_SESSION_COOKIE)) return null;
-    const key = await adminKeyAccess?.authenticate(req);
+    const key = await adminKeyAccess?.authenticate(req, method);
     return key
       ? {
           actor: key.authority.actor,
-          assertAllowed: () => key.assertCovers(method),
+          assertAllowed: () => key.assertCovers(),
           make: (body) => change(body, key.authority),
         }
       : null;
@@ -475,6 +478,11 @@ export function mountAdminXrpcRoutes(options: {
   );
 
   // Delegated admin keys
+  query(
+    "getAdminKeyService",
+    async () => operations.getAdminKeyService(),
+    OPEN_TO_OPERATORS,
+  );
   accountAction("createAdminKey", (body, caller) =>
     operations.createAdminKey(body, caller),
   );

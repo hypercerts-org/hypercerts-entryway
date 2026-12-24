@@ -323,6 +323,79 @@ test("a retirement that is refused ends no key, and a retired PDS gets none", as
   await assert.rejects(f.create(null), { message: "AdminKeyHostUnfit" });
 });
 
+test("a grant is stored as one key for each root, for the group of its maker, and never as a secret", async (t) => {
+  const f = await openFixture(t);
+  const input = {
+    label: "a signer",
+    hostId: "pds-a",
+    audienceDid: "did:key:zDelegate",
+    expiresAt: Date.now() + DAY,
+  };
+  const roots = ["one", "two"].map((name) => ({
+    cid: `cid-${name}`,
+    command: `/atproto/admin/${name}`,
+  }));
+  const groupsSeen = [];
+  const sign = async (groupId) => {
+    groupsSeen.push(groupId);
+    return roots;
+  };
+  const created = await f.store.createGrant(input, sign, BOB);
+  assert.deepEqual(groupsSeen, [f.shared]);
+  assert.deepEqual(
+    created.map(({ root }) => root),
+    roots,
+  );
+  for (const { key, root } of created) {
+    assert.deepEqual(
+      [key.id, key.capabilities, key.audienceDid, key.groupId],
+      [root.cid, [root.command], input.audienceDid, f.shared],
+    );
+    assert.deepEqual(await f.store.readGrant(root.cid), key);
+    // No secret opens it, not even the one that stands for a missing digest.
+    for (const digest of [Buffer.alloc(32), Buffer.alloc(0)])
+      assert.equal(await f.store.authenticate(root.cid, digest), null);
+  }
+  const { id } = await f.create(BOB);
+  assert.equal(await f.store.readGrant(id), null);
+  assert.equal(await f.store.readGrant("cid-none"), null);
+
+  const [{ key }] = created;
+  await f.store.recordUse(key);
+  const used = await f.store.readGrant(key.id);
+  assert.ok(used.lastUsedAt);
+  await f.store.recordUse(used);
+  assert.deepEqual(await f.store.readGrant(key.id), used);
+
+  await f.groups.removeMember(f.shared, BOB, ADMIN);
+  for (const { cid } of roots) assert.equal(await f.store.readGrant(cid), null);
+  await assert.rejects(f.store.createGrant(input, sign, BOB), {
+    message: "PdsNotAdministered",
+  });
+  assert.equal(groupsSeen.length, 1);
+});
+
+test("a grant that exceeds the limit of a PDS stores none of its keys", async (t) => {
+  const f = await openFixture(t);
+  const grant = (names) =>
+    f.store.createGrant(
+      {
+        label: "a signer",
+        hostId: "pds-a",
+        audienceDid: "did:key:zDelegate",
+        expiresAt: Date.now() + DAY,
+      },
+      async () => names.map((cid) => ({ cid, command: "/atproto/admin/read" })),
+      null,
+    );
+  await grant(Array.from({ length: 99 }, (_, index) => `cid-${index}`));
+  await assert.rejects(grant(["one", "two"]), {
+    message: "AdminKeyLimitReached",
+  });
+  assert.equal((await f.store.listForHost("pds-a")).length, 99);
+  await grant(["one"]);
+});
+
 test("a PDS has at most 100 usable keys, and the ended ones make room", async (t) => {
   const f = await openFixture(t);
   const now = await f.db.databaseTime();

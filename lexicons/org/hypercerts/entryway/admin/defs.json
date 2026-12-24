@@ -2527,13 +2527,14 @@
     },
     "adminKey": {
       "type": "object",
-      "description": "A delegated admin key without its secret.",
+      "description": "A delegated admin key without its secret or its delegation.",
       "required": [
         "id",
         "label",
         "hostId",
         "groupId",
         "createdByDid",
+        "audienceDid",
         "capabilities",
         "createdAt",
         "expiresAt",
@@ -2544,6 +2545,7 @@
       "nullable": [
         "groupId",
         "createdByDid",
+        "audienceDid",
         "lastUsedAt",
         "revokedAt",
         "revokedByDid"
@@ -2551,7 +2553,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "The public part of the key. Audit records and log lines name the key by it."
+          "description": "The public part of the key, or the CID of its root Delegation. Audit records and log lines name the key by it."
         },
         "label": {
           "type": "string"
@@ -2567,6 +2569,11 @@
           "type": "string",
           "format": "did",
           "description": "The administrator who created the key. Null for the shared administrator password, and in the answer to a PDS operator who did not create the key."
+        },
+        "audienceDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The did:key that the key was made for. Null for a key with a secret."
         },
         "capabilities": {
           "type": "array",

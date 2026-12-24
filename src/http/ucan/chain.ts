@@ -113,8 +113,9 @@ function checkChain(
     previous = payload;
   }
   if (previous?.aud !== invocation.iss) throw new UcanError("ucan_alignment");
+  // Everything else in the chain is sound here, unlike for a widened link.
   if (!covers([previous.cmd], invocation.cmd))
-    throw new UcanError("ucan_widened");
+    throw new UcanError("ucan_not_covered");
 }
 
 function verifyTokens(

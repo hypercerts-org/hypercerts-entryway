@@ -28,6 +28,7 @@ export const databaseDomains = {
     "admin-delete-account",
     "admin-account-actions",
     "admin-key-gateway",
+    "admin-ucan",
     "src/features/account-takedown/set-takedown.test.mjs",
     "src/mail/admin-message.test.mjs",
   ],

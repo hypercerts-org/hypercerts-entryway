@@ -71,10 +71,12 @@ import {
   mapAdminHttpError,
   type createAdminOperations,
 } from "./operations.js";
+import { GATEWAY_METHODS } from "../../http/admin-gateway-commands.js";
 import type {
   AdminCaller,
   AdminFlashMessage,
   AdminPdsHostStatus,
+  CreatedAdminKey,
 } from "./types.js";
 import { logAdminAction } from "./xrpc-routes.js";
 
@@ -657,8 +659,9 @@ export function mountAdminPages(options: {
   const DAY_MS = 24 * 60 * 60_000;
   const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
-  /** What the panel of admin keys shows. `newKey` is a key that was just made:
-   * it goes into the answer to the request that made it, and nowhere else. */
+  /** What the panel of admin keys shows. `created` was just made: its secret or
+   * its Delegations go into the answer to the request that made it, and nowhere
+   * else. */
   const adminKeysPanel = async (
     session: AdminSession,
     {
@@ -666,7 +669,7 @@ export function mountAdminPages(options: {
       association,
       lifecycle,
     }: Pick<AdminPdsHostStatus, "hostId" | "association" | "lifecycle">,
-    newKey: string | null,
+    created: CreatedAdminKey | null,
   ) => {
     const { keys } = await operations.listAdminKeys(hostId, callerOf(session));
     const now = Date.now();
@@ -676,7 +679,11 @@ export function mountAdminPages(options: {
       role: session.scope.role,
       keys,
       now,
-      newKey,
+      newKey: created && "secret" in created ? created.secret : null,
+      newDelegations:
+        created && "delegations" in created ? created.delegations : null,
+      methods: GATEWAY_METHODS,
+      canDelegate: operations.getAdminKeyService().did !== null,
       canCreate: association === "associated" && lifecycle !== "retired",
       maxLabel: MAX_KEY_LABEL,
       firstDay: isoDay(now + DAY_MS),
@@ -688,7 +695,7 @@ export function mountAdminPages(options: {
     req: Request,
     res: Response,
     session: AdminSession,
-    newKey: string | null = null,
+    created: CreatedAdminKey | null = null,
   ) => {
     const hostId = hostParam(req);
     if (session.scope.role === "pds-operator") {
@@ -700,7 +707,7 @@ export function mountAdminPages(options: {
         backHref: "/admin",
         content: renderPdsOperatorView({
           host,
-          adminKeys: await adminKeysPanel(session, host, newKey),
+          adminKeys: await adminKeysPanel(session, host, created),
         }).body,
       });
     }
@@ -746,7 +753,7 @@ export function mountAdminPages(options: {
       drainTargets,
       importStatus: detail.importStatus,
       keyRotation,
-      adminKeys: await adminKeysPanel(session, detail.host, newKey),
+      adminKeys: await adminKeysPanel(session, detail.host, created),
     }).body;
     await renderShell(req, res, session, {
       title: `${detail.host.hostId} · Admin`,
@@ -777,27 +784,37 @@ export function mountAdminPages(options: {
     requireAdminPost(
       hostRedirect,
       async (req, res, session, body) => {
-        const { key, secret } = await operations.createAdminKey(
+        const audienceDid = stringField(body, "audienceDid");
+        const preset = stringField(body, "preset");
+        const capabilities = [body.capabilities ?? []].flat();
+        const created = await operations.createAdminKey(
           {
             hostId: hostParam(req),
             label: stringField(body, "label"),
-            preset: stringField(body, "preset"),
+            ...(preset ? { preset } : {}),
+            ...(capabilities.length ? { capabilities } : {}),
             expiresAt: Date.parse(
               `${stringField(body, "expiresOn")}T00:00:00.000Z`,
             ),
+            ...(audienceDid ? { audienceDid } : {}),
           },
           callerOf(session),
         );
         try {
-          await renderPdsPage(req, res, session, secret);
+          await renderPdsPage(req, res, session, created);
         } catch (error) {
           // The key exists, so this must not read as a refusal of the request.
           logRejection(res, error);
+          const [keys, content] =
+            "keys" in created
+              ? [created.keys, "delegation"]
+              : [[created.key], "secret"];
+          const ids = keys.map(({ id }) => `<code>${id}</code>`).join(" and ");
           await renderShell(req, res, session, {
             title: "Key created · Admin",
             heading: "Key created",
             section: "fleet",
-            content: `<p role="alert">The key <code>${key.id}</code> was created, but Entryway could not show it. Its secret cannot be shown again. Revoke this key on the page of the PDS, and create another one.</p><p><a href="${hostRedirect(req)}">Go to the page of the PDS</a></p>`,
+            content: `<p role="alert">The key ${ids} was created, but Entryway could not show it. Its ${content} cannot be shown again. Revoke this key on the page of the PDS, and create another one.</p><p><a href="${hostRedirect(req)}">Go to the page of the PDS</a></p>`,
             flash: null,
           });
         }

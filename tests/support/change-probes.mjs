@@ -47,6 +47,8 @@ export function createChangeProbes(world) {
     const state = {};
     for (const table of STATE)
       state[table] = (await world.db.read(table))
+        // That a signed request was used is kept, also when it is refused.
+        .filter(({ namespace }) => namespace !== "oauth:replay")
         .map((row) => JSON.stringify(row))
         .sort((left, right) => left.localeCompare(right));
     return {

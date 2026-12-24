@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "End an admin key for good. It is refused at its next request. A key that is already revoked keeps its first time and administrator. A PDS operator can revoke any key of its own hosts, and gets Forbidden for any other id, also for one that does not exist.",
+      "description": "End an admin key for good. It is refused at its next request, and so is everything that was delegated from it. A key that is already revoked keeps its first time and administrator. A PDS operator can revoke any key of its own hosts, and gets Forbidden for any other id, also for one that does not exist.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -13,9 +13,9 @@
           "properties": {
             "keyId": {
               "type": "string",
-              "description": "The id of the key, not the key itself.",
+              "description": "The id of the key, not the key itself: 22 characters, or a CID for a key that was made for a did:key.",
               "minLength": 22,
-              "maxLength": 22
+              "maxLength": 59
             }
           }
         }

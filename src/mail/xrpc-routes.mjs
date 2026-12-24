@@ -1,5 +1,5 @@
 import { HttpError } from "../http/http-error.mjs";
-import { schemeCredential } from "../http/authorization-scheme.js";
+import { isAdminRequest } from "../http/admin-credential.js";
 import { mailRecipient } from "./admin-message.mjs";
 
 export function mountMailXrpc({
@@ -10,7 +10,7 @@ export function mountMailXrpc({
 }) {
   route("post", "admin.sendEmail", async (req) => {
     const { recipientDid, subject, content, senderDid } = req.body;
-    if (schemeCredential(req.headers.authorization, "Basic") !== undefined) {
+    if (isAdminRequest(req)) {
       const caller = await adminCaller(req, "com.atproto.admin.sendEmail");
       const { actor, ...scope } = caller.authority;
       return await protocolOperations.sendAdminEmail(

@@ -24,7 +24,8 @@ export const applicationIssuer = "https://entryway.example.test";
  * lifecycle's readiness probe, which by default asks the database. Returns the pieces
  * a test needs, and `listen(app)` to serve an Express app on a free port.
  * `configuration` is spread last into the process configuration, so a test can
- * override any setting.
+ * override any setting. `startNode` assembles the application once more on the
+ * same database, as another node of the deployment does.
  */
 export async function assembleApplication({
   cleanup,
@@ -33,6 +34,7 @@ export async function assembleApplication({
   seedOptions = {},
   instanceLocator,
   configuration = {},
+  adminUcanSigner,
 }) {
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const offline = await Secp256k1Keypair.create();
@@ -82,29 +84,41 @@ export async function assembleApplication({
     configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
-  const runtime = createRegistryBootstrap({
-    config,
-    db,
-    lifecycle,
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-    instanceLocator,
-  });
-  const { app } = await createApp({
-    registryKeyring: seeded.keyring,
-    registryTargets: seeded.verifier,
-    registryRuntime: runtime,
-    config,
-    db,
-    mail,
-    lifecycle,
-    instanceLocator,
-  });
+  const startNode = async () => {
+    const shared = {
+      config,
+      db,
+      lifecycle,
+      registryKeyring: seeded.keyring,
+      registryTargets: seeded.verifier,
+      instanceLocator,
+      adminUcanSigner,
+    };
+    const runtime = createRegistryBootstrap(shared);
+    const { app } = await createApp({
+      ...shared,
+      mail,
+      registryRuntime: runtime,
+    });
+    return { app, runtime };
+  };
+  const { app, runtime } = await startNode();
   const listen = async (served) => {
     const server = served.listen(0, "127.0.0.1");
     cleanup(() => new Promise((resolve) => server.close(resolve)));
     await once(server, "listening");
     return server;
   };
-  return { app, runtime, config, hosts, db, seeded, mail, lifecycle, listen };
+  return {
+    app,
+    runtime,
+    config,
+    hosts,
+    db,
+    seeded,
+    mail,
+    lifecycle,
+    listen,
+    startNode,
+  };
 }

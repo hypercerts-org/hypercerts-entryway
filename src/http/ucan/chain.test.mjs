@@ -158,7 +158,7 @@ test("a command wider than or beside the one before it is refused", async () => 
       expected,
     );
     await refuses(
-      "ucan_widened",
+      "ucan_not_covered",
       [{ ...read, aud: invoker.did() }],
       call,
       {},

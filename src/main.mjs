@@ -69,7 +69,7 @@ let app,
     workerId: lifecycle.instanceId,
     instanceLocator,
     application: readApplicationIdentity(process.env),
-    adminUcanDid: adminUcanSigner?.did(),
+    adminUcanSigner,
   });
   ({ sampleHealth, processHealthNotices, sweepHealth, checkRegistryKeys } =
     runtime);

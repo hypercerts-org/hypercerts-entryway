@@ -80,7 +80,6 @@ export async function createApp({
   adminOAuthAdapter,
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
-  // eslint-disable-next-line no-unused-vars -- no route here takes UCAN grants.
   adminUcanSigner,
 }) {
   if (
@@ -475,6 +474,7 @@ export async function createApp({
       readInviteFacts: protocolOperations.readInviteFacts,
     }),
     adminKeys,
+    adminUcanSigner,
     consoleRoleOf: (did) => adminStore.consoleRoleOf(did),
     reconcile,
   });
@@ -494,6 +494,7 @@ export async function createApp({
     operatorGroups: createOperatorGroupStore(db),
     adminKeys,
     adminKeyAccess,
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),

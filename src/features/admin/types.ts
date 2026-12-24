@@ -33,7 +33,15 @@ export type {
 
 /** A delegated admin key as administrators see it. For a PDS operator, the group
  * and who made or revoked it are null unless that was the operator. */
-export type AdminKeyView = Omit<AdminKey, "audienceDid">;
+export type AdminKeyView = AdminKey;
+
+/** What was created, with the one thing that Entryway does not show again. */
+export type CreatedAdminKey =
+  /** `secret` is the whole key. */
+  | { key: AdminKeyView; secret: string }
+  /** One key for each command. `delegations` is a UCAN container with their
+   * root Delegations. */
+  | { keys: AdminKeyView[]; delegations: string };
 
 /** Who asks for a change, and for which hosts. The hosts were read when the
  * request was authenticated, so the change itself reads them again. */

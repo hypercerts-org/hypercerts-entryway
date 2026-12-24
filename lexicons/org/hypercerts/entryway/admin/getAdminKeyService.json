@@ -1,0 +1,32 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getAdminKeyService",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read what the holder of a key for a did:key needs to sign requests to this Entryway. Every administrator can call it.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "commands"],
+          "nullable": ["did"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The did:key of Entryway: the subject of every delegation and invocation. Null when Entryway has no UCAN signing key."
+            },
+            "commands": {
+              "type": "array",
+              "description": "The command of each method that takes a key.",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

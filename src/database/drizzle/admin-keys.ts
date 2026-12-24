@@ -84,8 +84,12 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
     return grant.group_id;
   };
 
-  const recordUse = (id: string, now: number) =>
-    db.transact(() =>
+  const recordUse = async (
+    { id, lastUsedAt }: Pick<AdminKey, "id" | "lastUsedAt">,
+    now: number,
+  ) => {
+    if (lastUsedAt !== null && lastUsedAt > now - USE_WINDOW_MS) return;
+    await db.transact(() =>
       db.update(
         "delegated_admin_keys",
         { last_used_at: now },
@@ -99,51 +103,98 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
         )!,
       ),
     );
+  };
 
-  return {
-    create: (
-      { id, label, hostId, capabilities, expiresAt, secretDigest },
-      actorDid,
-    ) =>
-      db.transact(async () => {
-        const groupId = await groupFor(actorDid, hostId);
-        const [host] = await db.read("pds_hosts", {
-          where: eq(db.tables.pds_hosts.id, hostId),
-          limit: 1,
-        });
-        if (!host) throw new Error("NotFound");
-        if (host.association !== "associated" || host.lifecycle === "retired")
-          throw new Error("AdminKeyHostUnfit");
-        const now = await db.databaseTime();
-        const usable = await db.countBy(
-          "delegated_admin_keys",
-          keys.host_id,
-          and(
-            eq(keys.host_id, hostId),
-            isNull(keys.revoked_at),
-            gt(keys.expires_at, now),
-          )!,
-        );
-        if ((usable.get(hostId) ?? 0) >= MAX_USABLE_KEYS)
-          throw new Error("AdminKeyLimitReached");
-        const row = {
+  /** Stores the rows that `credentials` names for the group of the actor, in one
+   * transaction with every check of the actor and the host. */
+  const createRows = <Credential extends object>(
+    {
+      label,
+      hostId,
+      expiresAt,
+    }: Pick<AdminKey, "label" | "hostId" | "expiresAt">,
+    credentials: (groupId: string | null) => Promise<
+      (Credential & {
+        id: string;
+        capabilities: string[];
+        audience_did: string | null;
+        secret_hash: string | null;
+      })[]
+    >,
+    actorDid: string | null,
+  ) =>
+    db.transact(async () => {
+      const groupId = await groupFor(actorDid, hostId);
+      const [host] = await db.read("pds_hosts", {
+        where: eq(db.tables.pds_hosts.id, hostId),
+        limit: 1,
+      });
+      if (!host) throw new Error("NotFound");
+      if (host.association !== "associated" || host.lifecycle === "retired")
+        throw new Error("AdminKeyHostUnfit");
+      const now = await db.databaseTime();
+      const usable = await db.countBy(
+        "delegated_admin_keys",
+        keys.host_id,
+        and(
+          eq(keys.host_id, hostId),
+          isNull(keys.revoked_at),
+          gt(keys.expires_at, now),
+        )!,
+      );
+      const created = await credentials(groupId);
+      if ((usable.get(hostId) ?? 0) + created.length > MAX_USABLE_KEYS)
+        throw new Error("AdminKeyLimitReached");
+      const rows = created.map(
+        ({ id, capabilities, audience_did, secret_hash }) => ({
           id,
           label,
           host_id: hostId,
           group_id: groupId,
           created_by_did: actorDid,
-          audience_did: null,
+          audience_did,
           capabilities: JSON.stringify(capabilities),
-          secret_hash: secretDigest.toString("base64"),
+          secret_hash,
           created_at: now,
           expires_at: expiresAt,
           last_used_at: null,
           revoked_at: null,
           revoked_by_did: null,
-        };
-        await db.insert("delegated_admin_keys", row);
-        return toKey(row);
-      }),
+        }),
+      );
+      await db.insert("delegated_admin_keys", rows);
+      return rows.map((row, index) => ({
+        key: toKey(row),
+        credential: created[index]!,
+      }));
+    });
+
+  return {
+    async create({ id, capabilities, secretDigest, ...input }, actorDid) {
+      const secret_hash = secretDigest.toString("base64");
+      const [created] = await createRows(
+        input,
+        async () => [{ id, capabilities, audience_did: null, secret_hash }],
+        actorDid,
+      );
+      return created!.key;
+    },
+
+    async createGrant({ audienceDid, ...input }, sign, actorDid) {
+      const created = await createRows(
+        input,
+        async (groupId) =>
+          (await sign(groupId)).map((root) => ({
+            root,
+            id: root.cid,
+            capabilities: [root.command],
+            audience_did: audienceDid,
+            secret_hash: null,
+          })),
+        actorDid,
+      );
+      return created.map(({ key, credential: { root } }) => ({ key, root }));
+    },
 
     listForHost: async (hostId) =>
       (
@@ -161,10 +212,18 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
       if (!equalPdsDigest(stored, digest) || !row?.secret_hash) return null;
       const now = await db.databaseTime();
       if (!isUsable(row, now)) return null;
-      if (row.last_used_at === null || row.last_used_at <= now - USE_WINDOW_MS)
-        await recordUse(id, now);
-      return toKey(row);
+      const key = toKey(row);
+      await recordUse(key, now);
+      return key;
     },
+
+    async readGrant(rootCid) {
+      const row = await readRow(rootCid);
+      if (!row?.audience_did || row.secret_hash !== null) return null;
+      return isUsable(row, await db.databaseTime()) ? toKey(row) : null;
+    },
+
+    recordUse: async (key) => recordUse(key, await db.databaseTime()),
 
     async assertUsable(id) {
       const row = await readRow(id);

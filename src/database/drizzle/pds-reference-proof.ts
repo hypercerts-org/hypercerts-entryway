@@ -615,7 +615,7 @@ export const hostFreeState = {
   },
   prefixes: {
     "oauth:":
-      "OAuth provider storage; the account's host is read live from placement for every token, never from a row.",
+      "OAuth provider storage, and which admin Invocations were used; the account's host is read live from placement for every token, never from a row.",
     "legacy:":
       "Password-session storage; a family's service DID is compared with the account's current host on every use.",
     "client:":

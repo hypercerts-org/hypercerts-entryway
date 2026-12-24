@@ -38,9 +38,10 @@ export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
  * registry transport, and the PLC directory through the directory client's
  * four reads and its one write; nothing else is stubbed but outbound mail
  * delivery. `conformance` (optional) is the lexicon check of the caller;
- * `configuration` overrides application settings.
+ * `configuration` overrides application settings, and `adminUcanSigner` lets
+ * administrators make keys for a `did:key`.
  */
-export async function createProtocolWorld({ conformance, configuration } = {}) {
+export async function createProtocolWorld(options = {}) {
   const closers = [];
   const closeAll = async () => {
     let firstError;
@@ -54,11 +55,7 @@ export async function createProtocolWorld({ conformance, configuration } = {}) {
     if (firstError !== undefined) throw firstError;
   };
   try {
-    return await assembleWorld(
-      { conformance, configuration },
-      closers,
-      closeAll,
-    );
+    return await assembleWorld(options, closers, closeAll);
   } catch (error) {
     await closeAll();
     throw error;
@@ -66,16 +63,17 @@ export async function createProtocolWorld({ conformance, configuration } = {}) {
 }
 
 async function assembleWorld(
-  { conformance, configuration },
+  { conformance, configuration, adminUcanSigner },
   closers,
   closeAll,
 ) {
   // Outbound mail: every message is kept so a test can read its code.
   const mails = [];
-  const { app, config, hosts, db, seeded, mail, lifecycle, listen } =
+  const { app, config, hosts, db, seeded, mail, lifecycle, listen, startNode } =
     await assembleApplication({
       cleanup: (close) => closers.push(close),
       configuration,
+      adminUcanSigner,
       transport: {
         async deliver(message) {
           mails.push(message);
@@ -193,13 +191,15 @@ async function assembleWorld(
         );
   };
 
-  /** One HTTP request to the application, with a string body. */
+  /** One HTTP request to the application, with a string body. `port` is that of
+   * another node. */
   const request = async (
     path,
     {
       method = "GET",
       headers = {},
       body,
+      port = server.address().port,
       signal = AbortSignal.timeout(15_000),
     } = {},
   ) => {
@@ -212,7 +212,7 @@ async function assembleWorld(
       const outgoing = http.request(
         {
           host: "127.0.0.1",
-          port: server.address().port,
+          port,
           path,
           method,
           headers: { host: new URL(issuer).host, ...headers },
@@ -268,7 +268,7 @@ async function assembleWorld(
 
   const call = async (
     nsid,
-    { method, query, body, authorization, headers = {} } = {},
+    { method, query, body, authorization, port, headers = {} } = {},
   ) => {
     if (
       nsid === "com.atproto.server.createAccount" ||
@@ -284,6 +284,7 @@ async function assembleWorld(
         ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      port,
     });
     return { ...response, body: text ? JSON.parse(text) : undefined };
   };
@@ -370,6 +371,11 @@ async function assembleWorld(
     seeded,
     lifecycle,
     port: server.address().port,
+    /** Serves the application from another node, and answers with its port. */
+    addNode: async () => {
+      const node = await startNode();
+      return (await listen(node.app)).address().port;
+    },
     mail,
     mails,
     stock,
