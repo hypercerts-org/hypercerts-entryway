@@ -171,7 +171,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 | Preset | Commands | Methods now | Later releases add |
 | --- | --- | --- | --- |
-| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` for accounts, records and blobs, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and the fourteen methods under [Read repositories](#read-repositories) | None known yet |
+| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` for accounts, records and blobs, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and the fifteen methods under [Read repositories](#read-repositories) | None known yet |
 | `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown of accounts, records and blobs, and deactivation of accounts), `com.atproto.admin.getSubjectStatus` | None known yet |
 | `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions` | None known yet |
 | `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode` and `createInviteCodes`, whose codes are bound to the key's PDS, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites` | None known yet |
@@ -220,7 +220,7 @@ What a key changes counts as a change by an operator: it leaves the person's bro
 Entryway passes these reads on to the PDS of the account, with `ADMIN_PASSWORD` for every PDS or with a key that allows `read` for its own. They work for every account that is on a PDS, also one that is taken down or deactivated:
 
 - **`com.atproto.sync`**, with the account in `did`: `getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, and the deprecated `getCheckout` and `getHead`.
-- **`com.atproto.space`**, with the account in `repo`: `getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs` and `listRecords`.
+- **`com.atproto.space`**, with the account in `repo`: `getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` and `listRepoOps`.
 
 ```sh
 curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -o repo.car \

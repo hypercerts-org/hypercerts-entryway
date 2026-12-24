@@ -6,7 +6,7 @@ Administrators can create **admin keys** for one PDS, so a script or a stock adm
 
 - **Use.** Point the tool at Entryway's URL, not the PDS's, with the user name `admin` and the key as the password. A key has the form `ewk1.<id>.<secret>`. Entryway shows it once and stores only a digest.
 - **Methods.** Depending on its capabilities, a key can call, for the accounts on its PDS only:
-  - `read`: `com.atproto.admin.getSubjectStatus`, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and fourteen reads of `com.atproto.sync` and `com.atproto.space`. **This includes the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated.**
+  - `read`: `com.atproto.admin.getSubjectStatus`, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and fifteen reads of `com.atproto.sync` and `com.atproto.space`. **This includes the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated.**
   - `moderation`: `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus`, for accounts, records and blobs.
   - `account-write`: `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions`.
   - `invite`: `com.atproto.server.createInviteCode` and `createInviteCodes`, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites`.

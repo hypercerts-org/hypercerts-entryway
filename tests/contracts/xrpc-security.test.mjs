@@ -894,6 +894,7 @@ const keyRoutes = new Map([
   ["GET /xrpc/com.atproto.space.getRecord", 400],
   ["GET /xrpc/com.atproto.space.listBlobs", 400],
   ["GET /xrpc/com.atproto.space.listRecords", 400],
+  ["GET /xrpc/com.atproto.space.listRepoOps", 400],
 ]);
 
 test("a delegated admin key opens its own methods and no other mounted route", async (t) => {

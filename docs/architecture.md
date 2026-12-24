@@ -456,7 +456,7 @@ Entryway forwards these methods to the PDS of the account, with the PDS admin pa
 | --- | --- | --- |
 | `com.atproto.admin.updateSubjectStatus`, `getSubjectStatus` for a record (`com.atproto.repo.strongRef`) or a blob (`com.atproto.admin.defs#repoBlobRef`) | Stock; the update answers what the PDS confirmed | `400 InvalidRequest`, `NotFound`; `409 AccountUnavailable`, and `MigrationPending` for the takedown of a blob during a move; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
 | `com.atproto.sync.getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, `getCheckout`, `getHead` | The bytes and the media type of the PDS, as they arrive | `400 InvalidRequest`, `RepoNotFound` and the names of the lexicon; `409 AccountUnavailable`; `429 RateLimitExceeded`; `503 UpstreamUnavailable`, `ServiceUnavailable`; `502 AccountUnavailable` |
-| `com.atproto.space.getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` | As above | As above |
+| `com.atproto.space.getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords`, `listRepoOps` | As above | As above |
 
 An answer that fails after it has begun closes the connection. See [Read repositories](pds-registry.md#read-repositories) for the limits and [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator) for what keeps the content of a PDS from acting as a page of Entryway.
 

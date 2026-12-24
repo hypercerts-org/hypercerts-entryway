@@ -24,6 +24,7 @@ const COMMANDS = {
   "com.atproto.space.getRecord": "/atproto/admin/read/space/get-record",
   "com.atproto.space.listBlobs": "/atproto/admin/read/space/list-blobs",
   "com.atproto.space.listRecords": "/atproto/admin/read/space/list-records",
+  "com.atproto.space.listRepoOps": "/atproto/admin/read/space/list-repo-ops",
   "com.atproto.admin.updateAccountEmail":
     "/atproto/admin/account/write/update-account-email",
   "com.atproto.admin.updateAccountPassword":

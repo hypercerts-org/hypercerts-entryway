@@ -361,7 +361,7 @@ An administrator, or a delegated key with `moderation`, takes down or restores o
 
 ### Repository reads by an administrator
 
-A PDS shows its own administrator the content of every account, also of one that is taken down or deactivated, and also what is not public. Entryway passes these reads on, for the shared admin password and for a delegated key with `read`: eight methods of `com.atproto.sync` and six of `com.atproto.space`, listed under [Read repositories](pds-registry.md#read-repositories).
+A PDS shows its own administrator the content of every account, also of one that is taken down or deactivated, and also what is not public. Entryway passes these reads on, for the shared admin password and for a delegated key with `read`: eight methods of `com.atproto.sync` and seven of `com.atproto.space`, listed under [Read repositories](pds-registry.md#read-repositories).
 
 - **The caller never holds the PDS admin password.** Entryway replaces the caller's credential with the stored one and sends no other header of the caller.
 - **The answer is content that Entryway does not vouch for.** Whoever runs the PDS chooses its bytes and its media type. Entryway copies only a valid `Content-Type` and, for `HEAD`, the size, follows no redirect, and adds `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Disposition: attachment` and `Cache-Control: private, no-store`. So a browser neither shows nor stores it as a page of Entryway's origin.

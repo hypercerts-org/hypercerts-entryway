@@ -77,6 +77,13 @@ const queries = {
     cursor: "any text & more",
     excludeValues: "true",
   }),
+  "com.atproto.space.listRepoOps": (did) => ({
+    ...inSpace(did),
+    since: TID,
+    limit: "50",
+    cursor: `${TID}/3`,
+    excludeValues: "false",
+  }),
 };
 
 let world, pds, account;
@@ -241,7 +248,7 @@ test("the forwarded methods, their parameters and their errors are those of the 
     Object.keys(REPOSITORY_READS).sort(),
     Object.keys(queries).sort(),
   );
-  assert.equal(Object.keys(queries).length, 14);
+  assert.equal(Object.keys(queries).length, 15);
   for (const [nsid, { parameters, errors }] of Object.entries(
     REPOSITORY_READS,
   )) {
@@ -575,7 +582,8 @@ test("no other method is forwarded, and none for a change", async () => {
   for (const [method, nsid] of [
     ["GET", "com.atproto.sync.listRepos"],
     ["GET", "com.atproto.sync.getRepoStatus"],
-    ["GET", "com.atproto.space.listRepoOps"],
+    ["GET", "com.atproto.space.listSpaces"],
+    ["GET", "com.atproto.space.listWriters"],
     ["GET", "com.atproto.repo.getRecord"],
     ["GET", "com.atproto.sync.getRepo/../../admin"],
     ["POST", "com.atproto.space.createRecord"],
@@ -1051,7 +1059,7 @@ test("reads are limited for each key, and by address for the password", async ()
     pds.requests.length = 0;
     for (let turn = 0; turn < 60; turn += 1)
       assert.equal((await get(password)).status, 200);
-    // All fourteen share the limit.
+    // All fifteen share the limit.
     const { status, headers, body } = await read(
       password,
       "com.atproto.space.getRepo",

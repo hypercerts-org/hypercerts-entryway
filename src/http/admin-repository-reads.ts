@@ -137,6 +137,11 @@ export const REPOSITORY_READS = {
     },
     errors: ["InvalidCursor", ...SPACE_UNAVAILABLE],
   },
+  "com.atproto.space.listRepoOps": {
+    account: "repo",
+    parameters: { space, repo: did, since, limit, cursor, excludeValues: flag },
+    errors: ["InvalidCursor", "InvalidSpaceMac", ...SPACE_UNAVAILABLE],
+  },
 } as const satisfies Partial<Record<GatewayMethod, RepositoryRead>>;
 
 /** How many reads one process keeps open to one PDS. A read can stay open for
