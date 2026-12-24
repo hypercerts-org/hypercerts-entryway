@@ -543,6 +543,10 @@ main[data-layout="account"] .account-main > :not(header) {
   display: grid;
   gap: 20px;
 }
+/* Lets a wide table scroll in its own container instead of widening the page. */
+.admin-content > * {
+  min-width: 0;
+}
 .admin-page-header {
   display: flex;
   align-items: flex-start;

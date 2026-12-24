@@ -152,6 +152,14 @@ test("each attention filter returns its own accounts and each row lists its own 
     takedown_sync_pending: true,
   });
   await admit(several);
+  // An arrival's operation is admitted under `arrival:<did>`.
+  const arrivalOperating = await add("arrivaloperating", {
+    status: "provisioning",
+  });
+  await admit(`arrival:${arrivalOperating}`);
+  // Admissions of a DID without an account and of no DID flag no account.
+  await admit(`arrival:${didOf("stranger")}`);
+  await admit("email:plain@example.test");
 
   const { accounts } = await directory.list({ limit: 100 });
   assert.deepEqual(
@@ -167,6 +175,7 @@ test("each attention filter returns its own accounts and each row lists its own 
       [arriving]: ["arrival"],
       [operating]: ["operation"],
       [several]: ["takenDown", "takedownPending", "operation"],
+      [arrivalOperating]: ["operation"],
     },
   );
   for (const [attention, expected] of Object.entries({
@@ -175,7 +184,7 @@ test("each attention filter returns its own accounts and each row lists its own 
     departureHold: [held],
     transfer: [moving],
     arrival: [arriving],
-    operation: [several, operating],
+    operation: [arrivalOperating, several, operating],
   }))
     assert.deepEqual(
       didsOf(await directory.list({ limit: 100, attention })),
@@ -324,6 +333,10 @@ test("an account's detail reports each part of its authority state", async (t) =
   assert.equal(unbound.transfer, null);
   assert.equal(unbound.departureHold, null);
   assert.equal(unbound.operationPending, false);
+
+  await admit(`arrival:${siblingOne}`);
+  assert.equal((await directory.read(siblingOne)).operationPending, true);
+  assert.equal((await directory.read(siblingTwo)).operationPending, false);
 });
 
 test("an account's detail lists at most 50 accounts that share its address", async (t) => {

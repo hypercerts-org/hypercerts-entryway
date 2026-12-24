@@ -22,6 +22,11 @@ import type { DatabaseExecutor, StoredRow } from "../executor.js";
 
 const SHARED_EMAIL_LIMIT = 50;
 
+// An operation on an account is admitted under its DID, or under this prefix
+// and its DID while the account is an incoming arrival.
+const ARRIVAL_PREFIX = "arrival:";
+const admissionResources = (did: string) => [did, `${ARRIVAL_PREFIX}${did}`];
+
 /** The only payload fields that leave this adapter. */
 function payloadFields(row: StoredRow<"accounts">) {
   const payload = JSON.parse(row.data) as Record<string, unknown>;
@@ -47,14 +52,23 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
   const emailKey = sql`lower(${accounts.email})`;
   const handleKey = sql`lower(${accounts.handle})`;
 
+  // The DID an admission is for: the inverse of `admissionResources`. Computed on
+  // the admission, so `did IN (…)` stays one pass over that small table.
+  const arrivalPattern = `${ARRIVAL_PREFIX}%`;
+  const admittedDid = sql`CASE WHEN ${admissions.resource} LIKE ${arrivalPattern}
+    THEN substr(${admissions.resource}, ${sql.raw(String(ARRIVAL_PREFIX.length + 1))})
+    ELSE ${admissions.resource} END`;
+
   const matches = (search: AccountSearch): SQL => {
     switch (search.by) {
       case "did":
         return eq(accounts.did, search.did);
       case "email":
         return eq(emailKey, search.email);
-      case "handle":
-        return sql`${handleKey} LIKE ${`${search.prefix}%`}`;
+      case "handle": {
+        const pattern = `${search.prefix}%`;
+        return sql`${handleKey} LIKE ${pattern}`;
+      }
     }
   };
 
@@ -77,7 +91,7 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
       case "arrival":
         return transferOf("incoming");
       case "operation":
-        return sql`${accounts.did} IN (SELECT ${admissions.resource} FROM ${admissions})`;
+        return sql`${accounts.did} IN (SELECT ${admittedDid} FROM ${admissions})`;
     }
   };
 
@@ -101,7 +115,7 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
     const admitted = new Set(
       (
         await db.read("operation_admissions", {
-          where: inArray(admissions.resource, dids),
+          where: inArray(admissions.resource, dids.flatMap(admissionResources)),
         })
       ).map((row) => row.resource),
     );
@@ -112,7 +126,9 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
         departureHold: held.has(`${row.hosting_generation} ${row.did}`),
         transfer: kinds.get(row.did) === "managed",
         arrival: kinds.get(row.did) === "incoming",
-        operation: admitted.has(row.did),
+        operation: admissionResources(row.did).some((resource) =>
+          admitted.has(resource),
+        ),
       };
       return ACCOUNT_ATTENTION.filter((state) => holdsFor[state]);
     };
@@ -185,7 +201,7 @@ export function createAccountDirectory(db: DatabaseExecutor): AccountDirectory {
           limit: 1,
         });
         const [admission] = await db.read("operation_admissions", {
-          where: eq(admissions.resource, did),
+          where: inArray(admissions.resource, admissionResources(did)),
           limit: 1,
         });
         // Counted in the database so that no session token is loaded.
