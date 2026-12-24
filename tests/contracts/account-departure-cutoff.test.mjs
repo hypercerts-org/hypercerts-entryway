@@ -19,6 +19,7 @@ import { createDeletion } from "../../dist/src/features/account-deletion/delete-
 import { createAccountRecovery } from "../../dist/src/features/account-recovery/recover-account.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
 import { createStatusChange } from "../../dist/src/features/account-settings/change-status.mjs";
+import { createAdminMessage } from "../../dist/src/mail/admin-message.mjs";
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 import { createPlcOperations } from "../../dist/src/plc/operations.js";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
@@ -1138,9 +1139,20 @@ test("service-auth JWT, DPoP, and remote-PDS/mail/invite/recovery handlers refus
       async submitPlcOperation(a, body) {
         sideEffects.push({ kind: "submitPlcOperation", did: a.did, body });
       },
-      async sendEmail(a, body) {
-        sideEffects.push({ kind: "sendEmail", did: a.did, body });
-      },
+      ...(await createAdminMessage({
+        mail: {
+          async sendAdmin(message) {
+            sideEffects.push({ kind: "sendEmail", message });
+          },
+        },
+        db: {
+          async set(namespace, _key, value) {
+            sideEffects.push({ kind: "record", namespace, value });
+          },
+        },
+        config: xrpcConfig,
+        accounts: xrpcAccounts,
+      })),
       async checkAccountStatus(a) {
         sideEffects.push({ kind: "checkAccountStatus", did: a.did });
         return {};

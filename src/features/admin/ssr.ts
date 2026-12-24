@@ -1,5 +1,6 @@
 import { createRawSnippet, type ComponentProps } from "svelte";
 import { render } from "svelte/server";
+import AccountDetail from "./AccountDetail.svelte";
 import AccountsPage from "./AccountsPage.svelte";
 import AdminLogin from "./AdminLogin.svelte";
 import AdminShell from "./AdminShell.svelte";
@@ -7,6 +8,7 @@ import AdminsPage from "./AdminsPage.svelte";
 import AuthorityPage from "./AuthorityPage.svelte";
 import ClientsSettingsPage from "./ClientsSettingsPage.svelte";
 import FleetOverview from "./FleetOverview.svelte";
+import InvitesPage from "./InvitesPage.svelte";
 import PdsDetail from "./PdsDetail.svelte";
 import PdsStageForm from "./PdsStageForm.svelte";
 
@@ -42,6 +44,13 @@ export const renderAuthorityPage = (
 export const renderAccountsPage = (
   props: ComponentProps<typeof AccountsPage>,
 ) => render(AccountsPage, { props });
+
+export const renderAccountDetail = (
+  props: ComponentProps<typeof AccountDetail>,
+) => render(AccountDetail, { props });
+
+export const renderInvitesPage = (props: ComponentProps<typeof InvitesPage>) =>
+  render(InvitesPage, { props });
 
 export const renderAdminsPage = (props: ComponentProps<typeof AdminsPage>) =>
   render(AdminsPage, { props });

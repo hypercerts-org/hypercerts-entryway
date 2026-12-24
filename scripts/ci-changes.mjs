@@ -97,6 +97,7 @@ const RULES = [
       /^src\/database\/pds-/,
       /^src\/pds\//,
       /^tests\/browser\/registry-/,
+      /^tests\/browser\/(?:support\/)?admin-/,
       /^tests\/contracts\/admin-/,
       /^tests\/contracts\/pds-/,
       /^tests\/contracts\/authority-phase\.test\.mjs$/,

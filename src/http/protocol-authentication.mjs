@@ -9,6 +9,7 @@ import { matchesManagedPlcEndpoint } from "../plc/departure-key-policy.js";
 import { isDirectoryOutage } from "../plc/observations.js";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
+import { SHARED_PASSWORD_ACTOR } from "../accounts/admin-audit.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
@@ -507,7 +508,12 @@ export async function createProtocolRouting({
         "AuthRequired",
         "Administrator credentials required",
       );
-    return { did, kind: "admin", authenticatedAt: new Date() };
+    return {
+      did,
+      kind: "admin",
+      authenticatedAt: new Date(),
+      admin: SHARED_PASSWORD_ACTOR,
+    };
   };
   return {
     authenticate,

@@ -160,9 +160,41 @@ async function assembleWorld(
   });
   closers.push(() => Object.assign(CustodyPlcClient.prototype, originals));
 
+  /** Records samples that make every host healthy or unhealthy. */
+  const setHostHealth = async (healthy) => {
+    const observation = () => ({ publicOk: healthy, internalOk: healthy });
+    // As many as the health rules need: two passes, or three failures.
+    for (const { id } of hosts)
+      await seeded.sampleHealth(id, observation, healthy ? 2 : 3);
+  };
+
+  // No health worker runs here, and an observation counts for 45 seconds, which
+  // the tests of one file can outlast. So a request first renews observations
+  // that are getting old. A host with a failed sample is left as the test made it.
+  let renewal;
+  const renewHealth = async () => {
+    const now = await db.databaseTime();
+    for (const row of await db.read("pds_host_health"))
+      if (
+        row.state === "healthy" &&
+        row.failures === 0 &&
+        row.observed_at < now - 15_000
+      )
+        await seeded.sampleHealth(
+          row.host_id,
+          () => ({ publicOk: true, internalOk: true }),
+          2,
+        );
+  };
+
   /** One HTTP request to the application, with a string body. */
-  const request = (path, { method = "GET", headers = {}, body } = {}) =>
-    new Promise((resolve, reject) => {
+  const request = async (path, { method = "GET", headers = {}, body } = {}) => {
+    // Shared, because a host takes one sample at a time.
+    renewal ??= renewHealth().finally(() => {
+      renewal = undefined;
+    });
+    await renewal;
+    return new Promise((resolve, reject) => {
       const outgoing = http.request(
         {
           host: "127.0.0.1",
@@ -187,47 +219,12 @@ async function assembleWorld(
       outgoing.on("error", reject);
       outgoing.end(body);
     });
-
-  // Seeded hosts expire from placement after FRESHNESS_MS (45 s) because this
-  // offline harness does not run the background health sampler. Refresh them
-  // before placement calls once half that window has elapsed so slower
-  // PostgreSQL runs stay healthy without background timers or touching
-  // unrelated mocked DB paths.
-  let healthRefreshedAt = Date.now();
-  let healthRefresh;
-  const refreshHealth = async () => {
-    if (Date.now() - healthRefreshedAt < 20_000) return;
-    healthRefresh ??= (async () => {
-      for (const host of hosts) {
-        const revision = await seeded.registry.readHostRevision(host.id, 1);
-        const policy = seeded.policyFor(revision);
-        const sample = async () =>
-          seeded.health.complete(
-            await seeded.health.claim(host.id, 1, 30_000, 0, policy),
-            { publicOk: true, internalOk: true },
-          );
-        // If >= 45 s elapsed before this lazy refresh, the first sample resets
-        // prior state to "unknown" (successes = 1); take a second sample to
-        // reach RECOVERY_THRESHOLD (2) and restore "healthy".
-        const status = await sample();
-        if (status.state !== "healthy") await sample();
-      }
-      healthRefreshedAt = Date.now();
-    })().finally(() => {
-      healthRefresh = undefined;
-    });
-    await healthRefresh;
   };
 
   const call = async (
     nsid,
     { method, query, body, authorization, headers = {} } = {},
   ) => {
-    if (
-      nsid === "com.atproto.server.createAccount" ||
-      nsid === "com.atproto.server.reserveSigningKey"
-    )
-      await refreshHealth();
     const search = query ? `?${new URLSearchParams(query)}` : "";
     const { text, ...response } = await request(`/xrpc/${nsid}${search}`, {
       method: method ?? (body === undefined ? "GET" : "POST"),
@@ -324,6 +321,7 @@ async function assembleWorld(
     mails,
     stock,
     directory,
+    setHostHealth,
     request,
     call,
     succeeds,
@@ -453,6 +451,9 @@ function createStockPds(directory, domains) {
             did: row.did,
             handle: row.handle,
             indexedAt: "2026-01-01T00:00:00.000Z",
+            ...(row.active
+              ? {}
+              : { deactivatedAt: "2026-01-02T00:00:00.000Z" }),
           },
         };
       }

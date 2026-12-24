@@ -591,7 +591,7 @@ export const hostFreeState = {
     "entryway:challenges":
       "Extra-code challenge: digest, attempts, expiry, DID and security version.",
     "entryway:invites":
-      "Invite code, capacity, the DIDs that used it; no host field.",
+      "Invite code, capacity, the DIDs that used it and, optionally, the host it is bound to. The host only gates the code and can suggest a host for a new account, which placement checks against the registry.",
     "entryway:invite-reservations":
       "Invite held for a signup email and, later, the DID that used it; no host field.",
     "entryway:limits": "Rate-limit counter: count and expiry.",
@@ -600,7 +600,7 @@ export const hostFreeState = {
     "security:challenges":
       "Proof challenge; the migration proof holds the requested host id, which only gates the proof and is re-checked by placement when a move is admitted.",
     "security:events":
-      "Audit record of an email change, a recovery or an operator's deletion.",
+      "Audit record of an email change, a recovery, or an administrator's takedown, status change, session revocation, deletion, email change, password set, mail, move or recovery authorization; names accounts and administrators. The record of a move also copies the ids of its two hosts, which nothing reads; the move's journal in `migration:history` is what names them.",
     "security:limits": "Rate-limit counter; a bare number.",
     "security:pending-email":
       "Pending email change: addresses, expiry and security version; no host field.",

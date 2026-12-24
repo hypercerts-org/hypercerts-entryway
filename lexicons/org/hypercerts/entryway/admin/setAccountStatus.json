@@ -1,0 +1,69 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.setAccountStatus",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Deactivate or reactivate an account at Entryway and its PDS. Deactivation ends every session of the account and never schedules a deletion; reactivation cancels a scheduled one. Repeating the current status changes nothing. An audit record names the caller of a change; it is written before the PDS confirms.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "status"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "status": {
+              "type": "string",
+              "knownValues": ["active", "deactivated"]
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account, or it is deleted or has departed."
+        },
+        {
+          "name": "AccountUnavailable",
+          "description": "The account is not set up yet, or a takedown must be reversed before it is reactivated."
+        },
+        {
+          "name": "DepartureHeld",
+          "description": "The account has an unresolved departure hold and cannot be reactivated."
+        },
+        {
+          "name": "InvalidStatus",
+          "description": "The status is neither active nor deactivated."
+        },
+        {
+          "name": "MigrationPending",
+          "description": "A move or an arrival is unfinished."
+        },
+        {
+          "name": "OperationPending",
+          "description": "Another operation on the account is unfinished, or this change is saved but not finished and Entryway keeps trying; the message says which. In the second case repeat the change later to check, and after a deactivation call revokeAccountSessions as well, to end any sign-in made meanwhile."
+        },
+        {
+          "name": "OperationRecoveryRequired",
+          "description": "The PDS did not confirm the change; authorize its recovery, then repeat the change. After a deactivation, call revokeAccountSessions as well, to end any sign-in made meanwhile."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

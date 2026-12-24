@@ -920,6 +920,47 @@ export function createAccountStorage(
       ]);
       return Boolean(adopting || arrival);
     },
+    async hasUnfinishedCreation(email, ownOperationId) {
+      const address = normalizeEmail(email);
+      const admission = await one(
+        "operation_admissions",
+        eq(t.operation_admissions.resource, `email:${address}`),
+      );
+      if (admission && admission.operation_id !== ownOperationId) {
+        const operation = await one(
+          "authority_operations",
+          eq(t.authority_operations.id, admission.operation_id),
+        );
+        // The rule by which the next sign-up takes the address over: without a
+        // pending obligation or a live lease, the operation has ended.
+        if (
+          !operation ||
+          operation.pending ||
+          (operation.worker_id &&
+            (operation.lease_expires_at ?? 0) > (await db.databaseTime()))
+        )
+          return true;
+      }
+      const arrivals = await db.read("arrivals", {
+        where: and(
+          eq(sql`lower(${t.arrivals.email})`, address),
+          eq(t.arrivals.active, 1),
+        ),
+      });
+      for (const { operation_id } of arrivals)
+        if (
+          operation_id !== ownOperationId &&
+          (await one(
+            "arrival_replay",
+            and(
+              eq(t.arrival_replay.operation_id, operation_id),
+              eq(t.arrival_replay.method, "com.atproto.server.createAccount"),
+            )!,
+          ))
+        )
+          return true;
+      return false;
+    },
     async hadPublishedPlcOperation(did) {
       return Boolean(
         await one("custody_operations", eq(t.custody_operations.did, did)),

@@ -91,6 +91,7 @@ export function loadServiceConfiguration(env, file) {
   assertValidPrivateNetworkClientMetadataUrl(
     config.privateNetworkClientMetadataUrl,
   );
+  assertValidMoveLimits(config);
   assertValidAdministratorPassword(config.adminPassword);
   const adminSeedDid = normalizeAdminSeedDid(config.adminSeedDid);
   if (adminSeedDid !== undefined) config.adminSeedDid = adminSeedDid;
@@ -149,6 +150,18 @@ function assertValidPrivateNetworkClientMetadataUrl(value) {
     throw invalidServiceConfiguration(
       "PRIVATE_NETWORK_CLIENT_METADATA_URL must be an https URL with path /oauth-client-metadata.json and no credentials, query or fragment",
     );
+}
+
+// Checked at load: a move reads its limits only after it has deactivated the account.
+function assertValidMoveLimits(config) {
+  for (const key of ["migrationMaxBlobs", "migrationMaxBytes"])
+    if (
+      Object.hasOwn(config, key) &&
+      !(Number.isSafeInteger(config[key]) && config[key] > 0)
+    )
+      throw invalidServiceConfiguration(
+        `${key} must be a positive whole number`,
+      );
 }
 
 function assertValidAdministratorPassword(adminPassword) {

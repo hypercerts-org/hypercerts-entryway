@@ -139,6 +139,11 @@ async function ordinaryState({ db, accounts, signups }) {
   });
   const { code } = await invites.createInviteCode({ useCount: 2 });
   await invites.reserveInvite(code, "invitee@example.test");
+  await invites.createInviteCodes({
+    useCount: 1,
+    hostId: "three",
+    actor: { did: null, role: "fleet-admin" },
+  });
   written.add("entryway:invites").add("entryway:invite-reservations");
 
   const mail = createMailFeature({

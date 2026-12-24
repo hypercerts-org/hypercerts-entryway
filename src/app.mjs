@@ -39,14 +39,20 @@ import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
 import { Secp256k1MigrationPlcSigner } from "./plc/signing.js";
+import {
+  createAdminAccountActions,
+  createAdminInvites,
+} from "./compose-admin-accounts.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { ADMIN_MESSAGE_BODY_LIMIT } from "./mail/admin-message.mjs";
 import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
+import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -195,6 +201,7 @@ export async function createApp({
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
     revokeAccount: (did) => security.revokeAccount(did),
+    recordEvent: (event) => db.set("security:events", randomUUID(), event),
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,
@@ -209,7 +216,8 @@ export async function createApp({
   // One drain store serves the worker, the operator's commands and the status
   // read, and answers for the move: inside the admission of each new drain
   // move, the move asks it whether the run still admits that move. The worker
-  // is the only caller of the operator-authorized move.
+  // is the only caller of a drain's move; an administrator's move of one
+  // account needs no run.
   const drains = createPdsDrainStore(db, registryRuntime.pdsLifecycle);
   const migration = await createAccountMigration({
     custody: accounts.custody,
@@ -386,6 +394,14 @@ export async function createApp({
     migration,
     rateLimit: protocolOperations.rateLimit,
   });
+  // The first parser to read a body decides its limit.
+  app.post(
+    [
+      "/xrpc/com.atproto.admin.sendEmail",
+      "/xrpc/org.hypercerts.entryway.admin.sendAccountEmail",
+    ],
+    express.json({ limit: ADMIN_MESSAGE_BODY_LIMIT }),
+  );
   app.use(express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")
@@ -456,7 +472,35 @@ export async function createApp({
     pdsImport: registryRuntime.pdsImport,
     keyRotation: registryRuntime.keyRotation,
     handleDomainUsage: createHandleDomainUsage(db),
-    accountTakedown,
+    accountActions: createAdminAccountActions({
+      db,
+      accounts,
+      security,
+      protocolOperations,
+      accountTakedown,
+      migration,
+      pdsLifecycle: registryRuntime.pdsLifecycle,
+    }),
+    invites: createAdminInvites({ protocolOperations }),
+    accountDirectory: createAccountDirectory(db),
+    accountCredentials: async (did) => {
+      const [devices, tokens, grants, sessions, apps] = await Promise.all([
+        oauth.stores.listDeviceAccounts({ did }),
+        oauth.stores.listAccountTokens(did),
+        oauth.stores.listAccountGrants(did),
+        legacy.listSessions(did),
+        legacy.listAppPasswords(did),
+      ]);
+      return {
+        devices: devices.length,
+        oauthSessions: tokens.length,
+        oauthGrants: grants.length,
+        passwordSessions: sessions.length,
+        appPasswords: apps.passwords.length,
+      };
+    },
+    pendingExternalAttempt: (resource) =>
+      accounts.ownership.pendingExternal(resource),
     verifyPdsImportBatch: registryRuntime.verifyPdsImportBatch,
     outboundCheck: (revision, password) =>
       checkPdsOutbound(revision, config.issuer, password, registryTargets),

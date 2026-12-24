@@ -1,33 +1,33 @@
 import { HttpError } from "../http/http-error.mjs";
 import { schemeCredential } from "../http/authorization-scheme.js";
+import { mailRecipient } from "./admin-message.mjs";
 
 export function mountMailXrpc({
-  accounts,
   protocolOperations,
   authenticate,
   route,
   admin,
 }) {
   route("post", "admin.sendEmail", async (req) => {
-    let a;
+    const { recipientDid, subject, content, senderDid } = req.body;
     if (schemeCredential(req.headers.authorization, "Basic") !== undefined) {
-      await admin(req, req.body.recipientDid);
-      a = await accounts.get(req.body.recipientDid);
-    } else {
-      a = await authenticate(req, "com.atproto.admin.sendEmail");
-      if (!req.auth.service || a.did !== req.body.recipientDid)
-        throw new HttpError(
-          403,
-          "Forbidden",
-          "Expected recipient-bound PDS service authorization",
-        );
-    }
-    if (!a || a.status === "deleted" || a.status === "departed")
-      throw new HttpError(
-        404,
-        "AccountNotFound",
-        "Recipient account not found",
+      const actor = await admin(req, recipientDid);
+      return await protocolOperations.sendAdminEmail(
+        actor.admin,
+        recipientDid,
+        { subject, content, senderDid },
       );
-    return await protocolOperations.sendEmail(a, req.body);
+    }
+    const recipient = await authenticate(req, "com.atproto.admin.sendEmail");
+    if (!req.auth.service || recipient.did !== recipientDid)
+      throw new HttpError(
+        403,
+        "Forbidden",
+        "Expected recipient-bound PDS service authorization",
+      );
+    return await protocolOperations.sendEmail(
+      mailRecipient(recipient),
+      req.body,
+    );
   });
 }

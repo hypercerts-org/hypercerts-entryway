@@ -1,0 +1,47 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.disableInviteCodes",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Stop invite codes for good. Accounts that a code already created stay, and a sign-up or arrival that already started with it can still finish. A code that does not exist or is already disabled is passed over, and the answer does not say so. Provide at least one code or account.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "codes": {
+              "type": "array",
+              "maxLength": 500,
+              "items": {
+                "type": "string"
+              }
+            },
+            "accounts": {
+              "type": "array",
+              "description": "Disable every code that belongs to these accounts. admin is refused.",
+              "maxLength": 500,
+              "items": {
+                "type": "string",
+                "format": "did"
+              }
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

@@ -482,6 +482,10 @@ main[data-layout="account"] .account-main > :not(header) {
   display: grid;
   gap: 20px;
 }
+/* Lets a wide table scroll in its own container instead of widening the page. */
+.admin-content > * {
+  min-width: 0;
+}
 .admin-page-header {
   display: flex;
   align-items: flex-start;
@@ -508,6 +512,9 @@ main[data-layout="account"] .account-main > :not(header) {
 .admin-card h2,
 .admin-card h3 {
   margin-top: 0;
+}
+.admin-card dd {
+  overflow-wrap: anywhere;
 }
 .admin-card-accent {
   border-color: color-mix(

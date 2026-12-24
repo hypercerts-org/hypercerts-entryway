@@ -1,0 +1,84 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listAccounts",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the accounts of the fleet, newest first, one page at a time. All filters combine.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          },
+          "cursor": {
+            "type": "string",
+            "description": "The cursor of the previous page. Opaque.",
+            "maxLength": 32
+          },
+          "hostId": {
+            "type": "string",
+            "description": "Only accounts placed on this host. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "knownValues": [
+              "provisioning",
+              "active",
+              "deactivated",
+              "departed",
+              "deleted"
+            ]
+          },
+          "attention": {
+            "type": "string",
+            "description": "Only accounts in this state.",
+            "knownValues": [
+              "takenDown",
+              "takedownPending",
+              "departureHold",
+              "transfer",
+              "arrival",
+              "operation"
+            ]
+          },
+          "emailConfirmed": {
+            "type": "boolean",
+            "description": "Only accounts whose primary email is confirmed (true) or not (false)."
+          },
+          "q": {
+            "type": "string",
+            "description": "A whole email address (exact match), or the start of a handle, an email address or a DID. The start of a DID needs at least four characters after its method and matches by exact case. A term with neither @ nor did: matches handles and email addresses.",
+            "minLength": 1,
+            "maxLength": 320
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["accounts"],
+          "properties": {
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#accountListItem"
+              }
+            },
+            "cursor": {
+              "type": "string",
+              "description": "Present when a further page exists."
+            }
+          }
+        }
+      }
+    }
+  }
+}

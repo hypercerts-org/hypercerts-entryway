@@ -1,3 +1,4 @@
+import type { AdminActor } from "../accounts/admin-audit.js";
 import type {
   AccountRow,
   EmailClaim,
@@ -65,6 +66,8 @@ export interface AuthenticationState {
     recovery: boolean;
     verified: boolean;
     previousEmail: string;
+    /** The administrator who makes the change; absent for the account's owner. */
+    actor?: AdminActor;
   }): Promise<void>;
   confirmEmail(input: { did: string; email: string }): Promise<void>;
   reservePendingEmail(input: {

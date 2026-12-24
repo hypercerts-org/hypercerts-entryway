@@ -1,3 +1,6 @@
+import type { AdminActor } from "../../accounts/admin-audit.js";
+import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
+import type { OperatorRecovery } from "../../database/operation-ownership.port.js";
 import type {
   PdsImportState,
   PdsOnboardingMode,
@@ -16,6 +19,164 @@ export type {
   KeyRotationException,
   PdsKeyRotationStatus,
 } from "../../database/pds-key-rotation.port.js";
+
+export type {
+  AccountAttention,
+  AccountDirectoryItem as AdminAccountListItem,
+} from "../../database/account-directory.port.js";
+
+export interface AdminAccountCredentialCounts {
+  devices: number;
+  oauthSessions: number;
+  oauthGrants: number;
+  passwordSessions: number;
+  appPasswords: number;
+}
+
+/** An external attempt on the account whose outcome is uncertain. */
+export interface AdminAccountAttempt {
+  resource: string;
+  status: "recovery-required" | "recovery-authorized";
+  operationId: string;
+  externalAttemptId: string;
+  executionAttemptId: string;
+  workerId: string;
+  step: string;
+  method: string;
+  target: string;
+  authorization: { id: string; version: number; action: string } | null;
+}
+
+/** The current or latest move of an account between two hosts. */
+export interface AdminAccountMove {
+  transferId: string;
+  did: string;
+  /** `complete` and `refused` are the ends; every other phase is unfinished. */
+  phase: string;
+  sourceHostId: string;
+  targetHostId: string;
+  /** The code of the last failure, never its text. */
+  lastError: string | null;
+  updatedAt: number;
+  /** Whether the move was given up before it started. */
+  abandoned: boolean;
+  authorizedBy: "owner" | "host-drain" | "admin";
+}
+
+export interface AdminAccountDetail extends AccountDirectoryDetail {
+  /** Null on a node that does not serve accounts. */
+  credentials: AdminAccountCredentialCounts | null;
+  /** Null on a node that does not serve accounts. */
+  attempts: AdminAccountAttempt[] | null;
+  /** Null for an account that never moved, and on a node that does not serve
+   * accounts. */
+  move: AdminAccountMove | null;
+  /** The hosts that can take the account now. Empty on a node that does not
+   * serve accounts. */
+  moveDestinations: string[];
+}
+
+export interface AdminAccountTakedown {
+  did: string;
+  applied: boolean;
+  ref: string | null;
+  /** Whether the PDS has confirmed this state. */
+  confirmed: boolean;
+  /** The code of the failure that left the PDS unconfirmed. */
+  error?: string;
+}
+
+/** What an administrator can do to an account. Each records who acted. */
+export interface AdminAccountActions {
+  setTakedown(
+    actor: AdminActor,
+    did: string,
+    input: { applied: boolean; ref?: string | undefined },
+  ): Promise<AdminAccountTakedown>;
+  updateEmail(actor: AdminActor, did: string, email: string): Promise<unknown>;
+  updatePassword(
+    actor: AdminActor,
+    did: string,
+    password: string,
+  ): Promise<unknown>;
+  /** `sent` is false when delivery was not confirmed, usually for good. */
+  sendEmail(
+    actor: AdminActor,
+    did: string,
+    message: { subject?: string; content: string },
+  ): Promise<{ sent: boolean }>;
+  /** `changed` is false when the account already had the status. */
+  setStatus(
+    actor: AdminActor,
+    did: string,
+    status: "active" | "deactivated",
+  ): Promise<{ changed: boolean }>;
+  revokeSessions(actor: AdminActor, did: string): Promise<unknown>;
+  deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
+  /** Answers once the move is complete. A repeat of `transferId` names the same
+   * move. */
+  moveAccount(
+    actor: AdminActor,
+    did: string,
+    move: { targetHostId: string; transferId: string },
+  ): Promise<AdminAccountMove>;
+  /** `kept` when the move cannot be given up; then nothing changed. */
+  cancelMove(
+    actor: AdminActor,
+    did: string,
+    transferId: string,
+  ): Promise<"abandoned" | "kept">;
+  moveStatus(did: string): Promise<AdminAccountMove | null>;
+  /** The ids of the hosts that can take an account now. */
+  moveDestinations(): Promise<string[]>;
+  approveRecovery(
+    actor: AdminActor,
+    did: string,
+    resource: string,
+    recovery: OperatorRecovery,
+  ): Promise<void>;
+}
+
+/** An invite code as administrators see it. */
+export interface AdminInviteCode {
+  code: string;
+  /** How many accounts the code can create in all. */
+  available: number;
+  /** How many more it can create. A started sign-up holds one. */
+  remaining: number;
+  disabled: boolean;
+  /** The DID of the account the code belongs to, or `admin`. */
+  forAccount: string;
+  createdBy: string;
+  createdAt: string;
+  uses: { usedBy: string; usedAt: string }[];
+  /** The one host the code admits onto. Null admits onto any host. */
+  hostId: string | null;
+  /** Null for the shared administrator password, and for an older code. */
+  createdByDid: string | null;
+}
+
+/** Checks the bounds of its input and refuses with `InvalidRequest`. */
+export interface AdminInvites {
+  create(
+    actor: AdminActor,
+    input: {
+      codeCount?: unknown;
+      useCount: unknown;
+      forAccounts?: string[];
+      hostId?: string;
+    },
+  ): Promise<{ codes: { account: string; codes: string[] }[] }>;
+  list(query: {
+    hostId?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ codes: AdminInviteCode[]; cursor?: string }>;
+  disable(
+    actor: AdminActor,
+    input: { codes: string[]; accounts: string[] },
+  ): Promise<unknown>;
+}
 
 export interface AdminFlashMessage {
   kind: "success" | "error";

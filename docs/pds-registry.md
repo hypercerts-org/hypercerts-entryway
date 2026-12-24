@@ -33,7 +33,8 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
-- **Deleting an account.** Call `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials, never on the PDS; see [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
+- **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
+- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, move, cancelled move, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -46,6 +47,8 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | PLC key rotation | `/admin/pds/<hostId>` | `getPdsKeyRotation`, `setPdsRotationKey`, `discardPdsRotationKey` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
+| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
+| Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
@@ -732,27 +735,51 @@ Take accounts down at Entryway, with Entryway's admin credentials, as described 
 
 A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
 
+### Deactivating an account
+
+Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin credentials. Entryway tells the PDS, and a deactivation ends every session of the account. Before you reactivate the account, reverse a takedown and resolve a departure hold.
+
+If the PDS does not confirm the change, Entryway answers `409 OperationRecoveryRequired`. Authorize the recovery on the account's page, then repeat the change. If something else fails after the change was saved, such as reaching the host's configuration or saving the result, Entryway answers `409 OperationPending` with a message that the change is saved: it keeps trying by itself, and you repeat the change later to check. In both cases, after a deactivation, also use **Revoke all sessions** (`revokeAccountSessions`): the sessions that existed ended with the first request, but the user may have signed in since.
+
+`updateSubjectStatus` with both `takedown` and `deactivated` changes the takedown first. When the second change fails, the message says that the takedown change is in force. `409 OperationPending` means the same, and that an operation on the account is unfinished: authorize its recovery if it needs one, then repeat the request. `503 PdsTakedownPending` means that the PDS has not confirmed the takedown change, and that the deactivation was not changed.
+
+An access token that was already issued, from OAuth or from a password session, stays usable at the PDS until it expires, because the PDS verifies it without asking Entryway. That is at most five minutes, or two hours for the limited session of a taken-down account. This applies to a deactivation, a takedown and **Revoke all sessions**. The token cannot be renewed, and the PDS still refuses what it does not allow a deactivated or taken-down account.
+
+A deactivation made on the PDS is not reported to Entryway, which keeps showing the account as active.
+
 ### Account email and password changes
 
-Call both methods on Entryway, with Entryway's admin password:
+Make both changes at Entryway:
 
-- **`com.atproto.admin.updateAccountEmail`** sets an unconfirmed address. It removes the password, app passwords, sessions and browser sign-in link.
-- **`com.atproto.admin.updateAccountPassword`** sets the password, ends all sessions and deletes app passwords.
+- **Email.** The **Change email** form on the account's page, `org.hypercerts.entryway.admin.updateAccountEmail`, or `com.atproto.admin.updateAccountEmail` with Entryway's admin password. Each sets an unconfirmed address and removes the password, app passwords, sessions and browser sign-in link. The form asks you to type the account's handle.
+- **Password.** `org.hypercerts.entryway.admin.updateAccountPassword`, or `com.atproto.admin.updateAccountPassword` with Entryway's admin password. Each sets the password, ends all sessions and deletes app passwords. The admin console has no form for it.
 
-Through the PDS, both always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
+Through the PDS, the two `com.atproto.admin` methods always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
 
 While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
 
 - **Backup email:** the user recovers through an existing backup email at `/recover`.
-- **New password:** you set one with `com.atproto.admin.updateAccountPassword` at Entryway. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
+- **New password:** you set one at Entryway as above. The user then opens `/recover/email`, enters their handle or DID and that password, and sets or confirms their address with a mailed code. An app can also confirm the address on file, using `com.atproto.server.createSession`, `requestEmailConfirmation` and `confirmEmail`.
 
 ### Invite codes
 
-Create invite codes at Entryway with `com.atproto.server.createInviteCode` and Entryway's admin password. Accounts can list their own codes with `com.atproto.server.getAccountInviteCodes`.
+Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` with Entryway's admin password still creates one code at a time, for any PDS.
 
-Operators cannot list or disable codes. A leaked code can be stopped only in Entryway's database.
+A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator. Entryway writes no code into a URL or a log line.
 
-Neither Entryway nor the PDS serves these methods; the PDS refuses them as managed by Entryway:
+- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
+- **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
+- **A bound code does not open its PDS.** While that PDS is disabled, draining, unhealthy or retired, the sign-up is refused with `PdsLifecycleIneligible`. An unused code does not block the retirement of its PDS.
+- **Arrivals.** An account that [arrives from another server](incoming-migration.md) has its destination chosen before it presents a code. A bound code only restricts it: the code is refused when the destination is another PDS.
+- **Disable.** A disabled code cannot be enabled again. Accounts it already created stay, and a sign-up or arrival that already started with it can still finish. To disable every code of an account, pass its DID in `accounts` to `disableInviteCodes`. The method does not report a code that does not exist.
+
+Once any code exists, the browser sign-up form shows a field for one, also when no code is required. The exception is the `random` [handle mode](architecture.md#signup-handle-modes): when no code is required, Entryway creates the account at once, so the user is never asked for a code and the account goes to the default PDS. An application can select that mode. A sign-up through XRPC takes a code in every mode.
+
+**A code held by a failed sign-up.** A sign-up that fails half-way can leave its code reserved for the email address, and the next sign-up of that address uses it again. If the code cannot serve that sign-up, because it was disabled or is bound to another PDS, a different valid code replaces it, and so does no code when none is required. The held code gets its use back. A sign-up or arrival that can still finish keeps its code.
+
+**Several nodes.** Until every node runs a release that has the Invites page, create no bound code and no code for an account. A node of an earlier release ignores the binding and accepts the code for any PDS. It also shows an account every stored field of the account's codes, including the DID of the administrator who created them. Both apply again if you go back to an earlier release.
+
+Neither Entryway nor the PDS serves these stock methods; the PDS refuses them as managed by Entryway:
 
 - `createInviteCodes`
 - `admin.getInviteCodes`
@@ -1185,6 +1212,58 @@ Cancellation is forward-only and bound to the named run:
 - **Moves past reservation.** They finish normally. Nothing moves back.
 - **Host state.** The host stays in `draining`. While a drain run is active, `transitionPdsLifecycle` with `enable` fails with `PdsDrainConflict`.
 - **After cancelling.** `enable` restores placement even while `finishing` moves complete. You can also start a new drain run.
+
+### Move one account to another host
+
+An administrator can move a single account to another host. It needs no drain run, and the source host keeps its lifecycle and its other accounts. Use the **Move to another PDS** form on the account's page (`/admin/accounts/<did>`), which asks you to type the account's handle, or `moveAccount`:
+
+```sh
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  --data '{"did":"did:plc:…","targetHostId":"pds-new","transferId":"<new lowercase UUID>"}' \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.moveAccount
+```
+
+`transferId` names this move for good. Repeat the same request to resume the move or to read its outcome; use a new UUID for another move. The id of a move that the owner or a drain started answers `OperationConflict`.
+
+Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded. The same holds again if you go back to an earlier release.
+
+#### What can be moved
+
+- **Account.** It is `active`, not taken down, and has no departure hold, no departure in progress and no other unfinished move or arrival.
+- **PLC key.** Entryway's PLC rotation key is one of the DID's rotation keys. An imported account that is still waiting for its [PLC key rotation](#track-plc-key-rotation) is refused with `AuthorityNotDelegated`.
+- **Destination.** It is another host, `enabled` and healthy. The form lists only such hosts. The source host can be draining; it must answer.
+- **Blobs.** At most 1,000. An account with more is refused with `MigrationLimitExceeded`, and nothing is changed.
+- **Bytes.** At most 256 MiB for the repository and the blobs together. Entryway learns the size only while it copies, after it has deactivated the account; see `MigrationLimitExceeded` below.
+
+Both limits are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it.
+
+#### What the move does
+
+The owner is not asked. Entryway runs the same steps as for a drain:
+
+- It signs the change of the DID document with its own rotation key. The document then names the destination, with a repository signing key and, if that host has one, an `#atproto_kem` key of the destination.
+- It ends every session and grant and deletes the app passwords, when the source is frozen and again when the move completes. The main password stays. The browser sign-in at Entryway also ends, for every account of the same sign-in identity.
+- It copies the repository and its blobs. [Spaces data is not copied](data-custody.md#spaces-limitation).
+- It leaves the source PDS with an inactive copy of the account, which blocks the retirement of that host until you [release retention](#release-retained-obligations-and-retire-the-host).
+- It leaves the account `active`.
+
+A later independent departure of a moved account is held for operator reconciliation instead of settling by itself; see [Retained source after public departure](data-custody.md#retained-source-after-public-departure).
+
+#### Follow, recover or cancel a move
+
+The request waits for the move. When a proxy ends the request first, the move goes on. The account's page and `getAccountMove` show the account's current or latest move: its phase, both hosts, who authorized it (`owner`, `host-drain` or `admin`), the code of its last error and the time of its last change.
+
+A move that stops after it was saved is one of these cases:
+
+- **`OperationPending`.** Entryway tries again by itself, every 30 seconds.
+- **`OperationRecoveryRequired`.** The outcome of a request to a PDS is unknown. Authorize its recovery with the form on the account's page (see [Supported operator recovery](shared-operations.md#supported-operator-recovery)). Entryway then goes on with the move.
+- **`MigrationLimitExceeded`.** The account has more bytes than a move may copy, and it stays deactivated. Raise the limit as described above. Entryway then goes on with the move by itself.
+- **`PdsLifecycleIneligible`.** The destination stopped accepting accounts. When the phase is `refused`, the move has ended without changing anything: start another one with a new `transferId`. When the move is unfinished, cancel it if it has not started; otherwise it needs operator reconciliation. The latter can happen on a move back to a host that the account had left.
+- **`TargetAccountExists`.** The destination already holds this account, in a state that the move cannot use. Cancel the move if it has not started; otherwise reconcile it.
+- **`IdentityChanged`.** The DID document changed during the move. Cancel the move if it has not started; otherwise reconcile it.
+- **`SourceChanged`.** The account on the source PDS is not as the move left it. Reconcile it.
+
+**Cancel move** on the account's page, or `cancelAccountMove` with `did` and `transferId`, gives up a move while it has reserved, signed and written nothing. It answers `abandoned`, or `kept` when nothing changed: the move has started or ended, Entryway is working on it at that moment, or the outcome of a request to the destination is unknown. In the last case authorize the recovery of that request; the move then goes on. Only a move that an administrator started can be cancelled here; to cancel those of a drain, cancel the drain run.
 
 ### Inspect retirement blockers and reference reconciliation
 

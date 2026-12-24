@@ -151,10 +151,24 @@ export function installLexiconConformance(
   const exercised = new Set();
   const unlistedOutput = new Set();
   const original = express.response.json;
+  // A query string carries text only; an XRPC server converts the parameters
+  // declared as integers and booleans before it validates them.
+  const typedQuery = (definition, query) =>
+    Object.fromEntries(
+      Object.entries(query).map(([name, value]) => {
+        if (typeof value !== "string") return [name, value];
+        const type = definition.parameters?.properties?.[name]?.type;
+        if (type === "integer" && /^-?\d+$/.test(value))
+          return [name, Number(value)];
+        if (type === "boolean" && (value === "true" || value === "false"))
+          return [name, value === "true"];
+        return [name, value];
+      }),
+    );
   const assertSuccess = (nsid, definition, req, body) => {
     exercised.add(nsid);
     if (definition.type === "query")
-      lexicons.assertValidXrpcParams(nsid, { ...req.query });
+      lexicons.assertValidXrpcParams(nsid, typedQuery(definition, req.query));
     else {
       const { _csrf: _ignored, ...input } = req.body ?? {};
       lexicons.assertValidXrpcInput(nsid, input);

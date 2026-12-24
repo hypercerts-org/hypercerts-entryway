@@ -15,6 +15,10 @@ import {
 } from "../../dist/src/accounts/operation-ownership.js";
 import { createConnectedAppsActions } from "../../dist/src/features/connected-apps/actions.mjs";
 import { createAccountAccess } from "../../dist/src/accounts/account-access.mjs";
+import {
+  SHARED_PASSWORD_ACTOR,
+  fleetAdmin,
+} from "../../dist/src/accounts/admin-audit.js";
 import { createArrivalStorage } from "../../dist/src/database/drizzle/migration-arrival.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { createAccountAuthority } from "../../dist/src/database/drizzle/account-authority.mjs";
@@ -1483,7 +1487,7 @@ test("admin email repair rejects another DID's normalized primary without changi
 
   await assert.rejects(
     f.security.adminUpdateEmail(
-      { kind: "admin" },
+      { kind: "admin", admin: SHARED_PASSWORD_ACTOR },
       { did: f.alice.did, email: " BOB@EXAMPLE.COM " },
     ),
     { error: "EmailNotAvailable" },
@@ -1512,6 +1516,146 @@ test("admin email repair rejects another DID's normalized primary without changi
       email: "safe@example.com",
     }),
     { error: "Forbidden" },
+  );
+});
+
+const administrator = "did:plc:administratoraaaaaaaaaaa";
+const auditOf = async (f) =>
+  (await f.db.list("security:events")).map(({ value }) => value);
+
+test("an administrator's email change records who made it, and a refused one records nothing", async (t) => {
+  const f = await fixture(t);
+  const actor = { kind: "admin", admin: fleetAdmin(administrator) };
+  await assert.rejects(
+    f.security.adminUpdateEmail(actor, {
+      did: f.alice.did,
+      email: f.bob.email,
+    }),
+    { error: "EmailNotAvailable" },
+  );
+  assert.deepEqual(await auditOf(f), []);
+
+  await f.security.adminUpdateEmail(actor, {
+    did: f.alice.did,
+    email: "operator-set@example.com",
+  });
+  const [{ at, ...event }, ...rest] = await auditOf(f);
+  assert.deepEqual(rest, []);
+  assert.ok(at instanceof Date);
+  assert.deepEqual(event, {
+    type: "admin-email-change",
+    did: f.alice.did,
+    actorDid: administrator,
+    actorRole: "fleet-admin",
+    previousEmail: f.alice.email,
+    email: "operator-set@example.com",
+  });
+});
+
+test("an administrator's password change records who made it and nothing of the password", async (t) => {
+  const f = await fixture(t);
+  const password = "a password set by an operator";
+  const input = { did: f.alice.did, password };
+  // An administrator who is not named cannot act.
+  await assert.rejects(
+    f.security.adminUpdatePassword({ kind: "admin" }, input),
+    { status: 403, error: "Forbidden" },
+  );
+  assert.equal(await f.legacy.hasPassword(f.alice.did), false);
+  assert.deepEqual(await auditOf(f), []);
+
+  await f.security.adminUpdatePassword(
+    { kind: "admin", admin: fleetAdmin(administrator) },
+    input,
+  );
+  assert.equal(await f.legacy.verifyPassword(f.alice.did, password), true);
+  const [{ at, ...event }, ...rest] = await auditOf(f);
+  assert.deepEqual(rest, []);
+  assert.ok(at instanceof Date);
+  // Exact: a password or a hash would be one more field.
+  assert.deepEqual(event, {
+    type: "admin-password-set",
+    did: f.alice.did,
+    actorDid: administrator,
+    actorRole: "fleet-admin",
+  });
+});
+
+test("ending an account's sessions keeps its passwords, and does nothing without its record", async (t) => {
+  const f = await fixture(t);
+  const { did } = f.alice;
+  const main = "a main password that stays";
+  await f.legacy.setPassword(did, main);
+  const app = await f.legacy.createAppPassword(did, { name: "an app" });
+  const { stores } = f.oauth;
+  await createApprovedOAuthToken(stores, "token", { did }, "refresh");
+  await stores.upsertDeviceAccount("device", did);
+  await f.db.set("oauth:grants", did, { did });
+  const signIn = (password) =>
+    f.legacy.createSession({ identifier: did, password });
+  const { accessJwt } = await signIn(main);
+  const alive = async () => ({
+    token: Boolean(await stores.readToken("token")),
+    grant: Boolean(await f.db.get("oauth:grants", did)),
+    devices: (await f.db.deviceAccountMemberships.findKeys({ did })).length,
+    password: await f.legacy.verifyAccess(accessJwt).then(
+      () => true,
+      () => false,
+    ),
+    browser: Boolean(
+      await f.oauth.requireSession({ headers: { cookie: f.login.cookie } }),
+    ),
+  });
+  const everything = {
+    token: true,
+    grant: true,
+    devices: 1,
+    password: true,
+    browser: true,
+  };
+  assert.deepEqual(await alive(), everything);
+
+  const actor = { kind: "admin", admin: fleetAdmin(administrator) };
+  await assert.rejects(f.security.adminRevokeSessions(f.actor, { did }), {
+    status: 403,
+    error: "Forbidden",
+  });
+  const { set } = f.db;
+  f.db.set = (namespace, key, value) => {
+    if (value?.type === "admin-sessions-revoked")
+      throw new Error("the record could not be stored");
+    return set.call(f.db, namespace, key, value);
+  };
+  try {
+    await assert.rejects(f.security.adminRevokeSessions(actor, { did }), {
+      message: "the record could not be stored",
+    });
+  } finally {
+    f.db.set = set;
+  }
+  assert.deepEqual(await alive(), everything);
+  assert.deepEqual(await auditOf(f), []);
+
+  assert.deepEqual(await f.security.adminRevokeSessions(actor, { did }), {});
+  assert.deepEqual(await alive(), {
+    token: false,
+    grant: false,
+    devices: 0,
+    password: false,
+    browser: false,
+  });
+  assert.ok(await signIn(main));
+  assert.ok(await signIn(app.password));
+  assert.deepEqual(
+    (await auditOf(f)).map(({ at: _at, ...event }) => event),
+    [
+      {
+        type: "admin-sessions-revoked",
+        did,
+        actorDid: administrator,
+        actorRole: "fleet-admin",
+      },
+    ],
   );
 });
 
@@ -1752,6 +1896,16 @@ test("backup recovery verifies replacement email, retains DID and removes compro
     await f.oauth.requireSession({ headers: { cookie: f.login.cookie } }),
     null,
   );
+  // The owner's recovery is not an administrator's change.
+  const [{ at, ...event }, ...rest] = await auditOf(f);
+  assert.deepEqual(rest, []);
+  assert.ok(at instanceof Date);
+  assert.deepEqual(event, {
+    type: "recovery",
+    did: f.alice.did,
+    previousEmail: f.alice.email,
+    email: "recovered@example.com",
+  });
   const login = await f.signIn("recovered@example.com");
   assert.notEqual(login.user.id, f.login.user.id);
   assert.equal(
@@ -1918,7 +2072,7 @@ test("deletion proof cannot cross accounts and password-bearing accounts require
 test("admin repair leaves the DID unbound and requires repair after email-only login", async (t) => {
   const f = await fixture(t);
   await f.security.adminUpdateEmail(
-    { kind: "admin" },
+    { kind: "admin", admin: SHARED_PASSWORD_ACTOR },
     { did: f.alice.did, email: "operator-repaired@example.com" },
   );
   assert.equal((await f.accounts.get(f.alice.did)).emailVerified, false);
@@ -2016,7 +2170,7 @@ test("email mutation quarantines old service credentials before asynchronous rev
     return revoke(...args);
   };
   await f.security.adminUpdateEmail(
-    { kind: "admin" },
+    { kind: "admin", admin: SHARED_PASSWORD_ACTOR },
     { did: f.alice.did, email: "after-quarantine@example.com" },
   );
 });
@@ -2268,7 +2422,7 @@ test("password reset cannot issue current authority to a former primary email af
   await lookedUp;
   try {
     await f.security.adminUpdateEmail(
-      { kind: "admin" },
+      { kind: "admin", admin: SHARED_PASSWORD_ACTOR },
       { did: f.alice.did, email: newEmail },
     );
     assert.equal((await get(f.alice.did)).email, newEmail);
@@ -4273,11 +4427,13 @@ test("reversing a takedown does not revive a session or token from before it", a
     serialized: (_did, perform) => perform(),
     assertNoMigration: async () => {},
     revokeAccount: (did) => f.security.revokeAccount(did),
+    recordEvent: async () => {},
   });
+  const actor = SHARED_PASSWORD_ACTOR;
 
-  await takedown.set(f.alice.did, { applied: true, ref: "case-1" });
+  await takedown.set(f.alice.did, { actor, applied: true, ref: "case-1" });
   assert.equal(await f.oauth.stores.readToken("token-before"), null);
-  await takedown.set(f.alice.did, { applied: false });
+  await takedown.set(f.alice.did, { actor, applied: false });
   assert.equal((await f.accounts.get(f.alice.did)).takedownRef, undefined);
 
   // The account works again, but nothing issued before the takedown does.

@@ -1,0 +1,122 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.authorizeAccountRecovery",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Authorize recovery of an external attempt on the account whose outcome is uncertain. Send the attempt exactly as getAccount returns it. The caller attests that the old dispatcher is isolated and that the old request has ended; Entryway cannot check either. The saved operation then has to be retried. An audit record names the caller.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "did",
+            "resource",
+            "operationId",
+            "externalAttemptId",
+            "executionAttemptId",
+            "target",
+            "dispatcherIsolationReference",
+            "upstreamDrainReference",
+            "action"
+          ],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            },
+            "resource": {
+              "type": "string",
+              "description": "The attempt's resource: the account's DID, or arrival:<did> for an arrival."
+            },
+            "operationId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "externalAttemptId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "executionAttemptId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dispatcherIsolationReference": {
+              "type": "string",
+              "description": "Reference to the evidence that the old dispatcher is isolated. Matches ^[A-Za-z0-9][A-Za-z0-9._:/-]{2,199}$. Never a secret.",
+              "minLength": 3,
+              "maxLength": 200
+            },
+            "upstreamDrainReference": {
+              "type": "string",
+              "description": "Reference to the evidence that the old request has ended. Same pattern.",
+              "minLength": 3,
+              "maxLength": 200
+            },
+            "action": {
+              "type": "string",
+              "description": "observe reads the result only; retry-if-safe may send the request again when it had no effect.",
+              "knownValues": ["observe", "retry-if-safe"]
+            },
+            "previousAuthorization": {
+              "type": "ref",
+              "ref": "#previousAuthorization",
+              "description": "Required to upgrade an observe authorization to retry-if-safe; absent otherwise."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": {
+              "type": "string",
+              "knownValues": ["recovery-authorized"]
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The attempt is not the account's current one. Read the account again."
+        },
+        {
+          "name": "InvalidOperationRecovery",
+          "description": "The attempt is still running or already authorized, or a reference is malformed."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    },
+    "previousAuthorization": {
+      "type": "object",
+      "description": "The authorization that getAccount returns with the attempt.",
+      "required": ["id", "version"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

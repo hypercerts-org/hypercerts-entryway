@@ -1,6 +1,7 @@
 import { HttpError } from "../../http/http-error.mjs";
 import { emailAddress } from "../../accounts/input.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
+import { readHeldInviteCode, readInviteHost } from "./invites.mjs";
 
 async function verifiedRegistrationOwner({
   accounts,
@@ -98,6 +99,7 @@ function pdsSelectionFor(savedRegistration, requestedPdsId) {
 }
 
 export function mountAccountRegistrationXrpc({
+  db,
   accounts,
   oauth,
   legacy,
@@ -179,6 +181,10 @@ export function mountAccountRegistrationXrpc({
     const pdsId =
       requestedPdsId ??
       savedRegistration?.pdsId ??
+      (await readInviteHost(
+        db,
+        inviteCode || (await readHeldInviteCode(db, normalized)),
+      )) ??
       (await accounts.selectRegistrationPds());
     if (!pdsId)
       throw new HttpError(

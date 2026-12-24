@@ -4,6 +4,7 @@ import { HttpError } from "../../http/http-error.mjs";
 import { matchesFlowHints } from "../../accounts/rules.js";
 import { creationFailure } from "./auto-provision.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
+import { readInviteHost } from "./invites.mjs";
 import {
   HANDLE_GENERATION_FAILED_MESSAGE,
   assignHandle,
@@ -47,8 +48,12 @@ async function registrationInput({
       ? String(savedIntent.handle).trim().toLowerCase()
       : (assignedHandle ?? withHandleDomain(body.handle, handleDomain)),
     // The browser form never chooses a server: a submitted `pdsId` is ignored.
+    // A code that an administrator bound to a host does.
     pdsId: String(
-      savedIntent?.pdsId ?? (await accounts.selectRegistrationPds()) ?? "",
+      savedIntent?.pdsId ??
+        (await readInviteHost(db, body.inviteCode)) ??
+        (await accounts.selectRegistrationPds()) ??
+        "",
     ),
     ...(savedIntent
       ? savedIntent.pdsSelection && {

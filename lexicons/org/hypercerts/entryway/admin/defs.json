@@ -1782,6 +1782,538 @@
           "description": "The host's PLC key rotation, or null when no key was entered and the import has not completed."
         }
       }
+    },
+    "accountListItem": {
+      "type": "object",
+      "description": "One account in the fleet list.",
+      "required": [
+        "did",
+        "handle",
+        "email",
+        "emailConfirmed",
+        "hostId",
+        "status",
+        "attention"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "emailConfirmed": {
+          "type": "boolean"
+        },
+        "hostId": {
+          "type": "string",
+          "description": "The host the account is placed on."
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "provisioning",
+            "active",
+            "deactivated",
+            "departed",
+            "deleted"
+          ]
+        },
+        "attention": {
+          "type": "array",
+          "description": "The states that need an administrator's attention and hold for this account.",
+          "items": {
+            "type": "string",
+            "knownValues": [
+              "takenDown",
+              "takedownPending",
+              "departureHold",
+              "transfer",
+              "arrival",
+              "operation"
+            ]
+          }
+        }
+      }
+    },
+    "accountDetail": {
+      "type": "object",
+      "description": "The Entryway authority state of one account. Holds no password, token or session value.",
+      "required": [
+        "did",
+        "handle",
+        "email",
+        "emailConfirmed",
+        "signInBound",
+        "hostId",
+        "status",
+        "takedown",
+        "deleteAfter",
+        "backupEmails",
+        "sharedEmailAccounts",
+        "sharedEmailMore",
+        "transfer",
+        "departureHold",
+        "operationPending",
+        "browserSessions",
+        "credentials",
+        "attempts",
+        "move",
+        "moveDestinations"
+      ],
+      "nullable": [
+        "deleteAfter",
+        "transfer",
+        "departureHold",
+        "credentials",
+        "attempts",
+        "move"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "emailConfirmed": {
+          "type": "boolean"
+        },
+        "signInBound": {
+          "type": "boolean",
+          "description": "Whether a sign-in identity is bound. An unbound account cannot sign in with an email code."
+        },
+        "hostId": {
+          "type": "string",
+          "description": "The host the account is placed on."
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "provisioning",
+            "active",
+            "deactivated",
+            "departed",
+            "deleted"
+          ]
+        },
+        "takedown": {
+          "type": "ref",
+          "ref": "#accountTakedown"
+        },
+        "deleteAfter": {
+          "type": "string",
+          "description": "The scheduled deletion date as stored, usually ISO 8601, or null."
+        },
+        "backupEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sharedEmailAccounts": {
+          "type": "array",
+          "description": "Other accounts with the same primary email.",
+          "maxLength": 50,
+          "items": {
+            "type": "ref",
+            "ref": "#accountSibling"
+          }
+        },
+        "sharedEmailMore": {
+          "type": "boolean",
+          "description": "Whether more accounts share the address than are listed."
+        },
+        "transfer": {
+          "type": "ref",
+          "ref": "#accountTransfer",
+          "description": "The move or arrival that holds the account, or null."
+        },
+        "departureHold": {
+          "type": "ref",
+          "ref": "#accountDepartureHold",
+          "description": "The unresolved departure hold on the current hosting generation, or null."
+        },
+        "operationPending": {
+          "type": "boolean",
+          "description": "Whether an operation on the account is admitted and unfinished."
+        },
+        "browserSessions": {
+          "type": "integer",
+          "description": "Unexpired browser sessions of the bound sign-in identity, which every account of that identity shares.",
+          "minimum": 0
+        },
+        "credentials": {
+          "type": "ref",
+          "ref": "#accountCredentialCounts",
+          "description": "Null on a node that does not serve accounts."
+        },
+        "attempts": {
+          "type": "array",
+          "description": "External attempts with an uncertain outcome. Null on a node that does not serve accounts.",
+          "items": {
+            "type": "ref",
+            "ref": "#accountAttempt"
+          }
+        },
+        "move": {
+          "type": "ref",
+          "ref": "#accountMove",
+          "description": "The current or latest move between two managed hosts. Null for an account that never moved, and on a node that does not serve accounts."
+        },
+        "moveDestinations": {
+          "type": "array",
+          "description": "The ids of the hosts that can take the account now, without its own. Empty on a node that does not serve accounts.",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "accountTakedown": {
+      "type": "object",
+      "required": ["applied", "ref", "confirmed"],
+      "nullable": ["ref"],
+      "properties": {
+        "applied": {
+          "type": "boolean"
+        },
+        "ref": {
+          "type": "string",
+          "description": "The operator's reference, or null when no takedown is in force."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "Whether the PDS has confirmed this state."
+        }
+      }
+    },
+    "accountSibling": {
+      "type": "object",
+      "required": ["did", "handle", "hostId", "status"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "provisioning",
+            "active",
+            "deactivated",
+            "departed",
+            "deleted"
+          ]
+        }
+      }
+    },
+    "accountTransfer": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "knownValues": ["managed", "incoming"],
+          "description": "managed is a move between hosts of this fleet; incoming is an arrival from outside it."
+        }
+      }
+    },
+    "accountMove": {
+      "type": "object",
+      "description": "A move of an account between two managed hosts.",
+      "required": [
+        "transferId",
+        "did",
+        "phase",
+        "sourceHostId",
+        "targetHostId",
+        "lastError",
+        "updatedAt",
+        "abandoned",
+        "authorizedBy"
+      ],
+      "nullable": ["lastError"],
+      "properties": {
+        "transferId": {
+          "type": "string",
+          "description": "The id that names the move."
+        },
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "phase": {
+          "type": "string",
+          "description": "complete when the account is on the destination, refused when the move ended without moving it. Every other phase is unfinished.",
+          "knownValues": [
+            "authorized",
+            "return-pending",
+            "source-frozen",
+            "snapshot-ready",
+            "operation-ready",
+            "target-created",
+            "repo-imported",
+            "blobs-imported",
+            "target-ready",
+            "complete",
+            "refused"
+          ]
+        },
+        "sourceHostId": {
+          "type": "string"
+        },
+        "targetHostId": {
+          "type": "string"
+        },
+        "lastError": {
+          "type": "string",
+          "description": "The code of the last failure, or null. It can be a code of a PDS."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "abandoned": {
+          "type": "boolean",
+          "description": "Whether the move was given up before it started."
+        },
+        "authorizedBy": {
+          "type": "string",
+          "description": "owner for the owner's own proof, host-drain for a drain run, admin for moveAccount.",
+          "knownValues": ["owner", "host-drain", "admin"]
+        }
+      }
+    },
+    "accountDepartureHold": {
+      "type": "object",
+      "required": ["sourceHostId", "reason", "createdAt"],
+      "properties": {
+        "sourceHostId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "accountCredentialCounts": {
+      "type": "object",
+      "description": "How many credentials the account has, by kind.",
+      "required": [
+        "devices",
+        "oauthSessions",
+        "oauthGrants",
+        "passwordSessions",
+        "appPasswords"
+      ],
+      "properties": {
+        "devices": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oauthSessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oauthGrants": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passwordSessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "appPasswords": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "accountAttempt": {
+      "type": "object",
+      "description": "An external attempt whose outcome is uncertain.",
+      "required": [
+        "resource",
+        "status",
+        "operationId",
+        "externalAttemptId",
+        "executionAttemptId",
+        "workerId",
+        "step",
+        "method",
+        "target",
+        "authorization"
+      ],
+      "nullable": ["authorization"],
+      "properties": {
+        "resource": {
+          "type": "string",
+          "description": "The account's DID, or arrival:<did> for an arrival."
+        },
+        "status": {
+          "type": "string",
+          "knownValues": ["recovery-required", "recovery-authorized"]
+        },
+        "operationId": {
+          "type": "string"
+        },
+        "externalAttemptId": {
+          "type": "string"
+        },
+        "executionAttemptId": {
+          "type": "string"
+        },
+        "workerId": {
+          "type": "string",
+          "description": "Per-boot identifier of the Entryway dispatcher that started this attempt."
+        },
+        "step": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "authorization": {
+          "type": "ref",
+          "ref": "#accountAttemptAuthorization",
+          "description": "The recovery an operator authorized, or null."
+        }
+      }
+    },
+    "accountAttemptAuthorization": {
+      "type": "object",
+      "required": ["id", "version", "action"],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "action": {
+          "type": "string",
+          "knownValues": ["observe", "retry-if-safe"]
+        }
+      }
+    },
+    "inviteCode": {
+      "type": "object",
+      "description": "An invite code as administrators see it: the stock com.atproto.server.defs#inviteCode with the host it is bound to, its remaining uses and who created it. A code with remaining uses is a secret.",
+      "required": [
+        "code",
+        "available",
+        "disabled",
+        "forAccount",
+        "createdBy",
+        "createdAt",
+        "uses",
+        "hostId",
+        "remaining",
+        "createdByDid"
+      ],
+      "nullable": ["hostId", "createdByDid"],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "available": {
+          "type": "integer",
+          "description": "How many accounts the code can create in all."
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "forAccount": {
+          "type": "string",
+          "description": "The DID of the account that the code belongs to, or admin for a code that belongs to no account."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Always admin, as the stock method answers. createdByDid names the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "A string, as in the stock definition, and not epoch milliseconds."
+        },
+        "uses": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#inviteCodeUse"
+          }
+        },
+        "hostId": {
+          "type": "string",
+          "description": "The one host the code admits onto, or null when it admits onto any host."
+        },
+        "remaining": {
+          "type": "integer",
+          "description": "How many more accounts the code can create. A sign-up that has started holds one, before it is listed in uses.",
+          "minimum": 0
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the code. Null for the shared administrator password, and for a code created before this was recorded."
+        }
+      }
+    },
+    "inviteCodeUse": {
+      "type": "object",
+      "required": ["usedBy", "usedAt"],
+      "properties": {
+        "usedBy": {
+          "type": "string",
+          "format": "did"
+        },
+        "usedAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "accountInviteCodes": {
+      "type": "object",
+      "description": "The new codes of one account.",
+      "required": ["account", "codes"],
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "The DID of the account, or admin."
+        },
+        "codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     }
   }
 }

@@ -1269,6 +1269,53 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         orderBy: [asc(tables.key_value_state.key)],
       })
     ).map((row) => ({ key: row.key, value: deserialize(row.value) }));
+  /** Read only the namespace rows whose JSON string at `path` equals `expected`.
+   * Prefilters as stored text (like `oauth-state-rows.ts`) so PostgreSQL never
+   * parses client-chosen strings containing `\u0000` or lone surrogates as
+   * jsonb, then verifies the exact path and string value after deserializing. */
+  const listWhereField = async (
+    namespace: string,
+    path: readonly string[],
+    expected: string,
+  ): Promise<{ key: string; value: unknown }[]> => {
+    if (
+      !path.length ||
+      !path.every((segment) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(segment))
+    )
+      throw new Error("InvalidStateField");
+    const leaf = `"${path.at(-1)}":${serialize(expected)}`;
+    const value = tables.key_value_state.value;
+    const match =
+      backend === "sqlite"
+        ? sql`instr(${value}, ${leaf}) > 0`
+        : sql`strpos(${value}, ${leaf}) > 0`;
+    const rows = await executor.read("key_value_state", {
+      where: and(eq(tables.key_value_state.namespace, namespace), match)!,
+      orderBy: [asc(tables.key_value_state.key)],
+    });
+    const matched: { key: string; value: unknown }[] = [];
+    for (const row of rows) {
+      const decoded = deserialize(row.value);
+      let current: unknown = decoded;
+      for (const segment of path) {
+        if (!current || typeof current !== "object" || Array.isArray(current)) {
+          current = undefined;
+          break;
+        }
+        current = (current as Record<string, unknown>)[segment];
+      }
+      if (current === expected) matched.push({ key: row.key, value: decoded });
+    }
+    return matched;
+  };
+  /** Whether the namespace has any row, without reading the rows. */
+  const has = async (namespace: string): Promise<boolean> =>
+    (
+      await executor.read("key_value_state", {
+        where: eq(tables.key_value_state.namespace, namespace),
+        limit: 1,
+      })
+    ).length > 0;
   // Better Auth's public adapter factory is wrapped at the database boundary.
   // Its operations and transaction callback use the identical connection gate
   // and transaction-scoped Drizzle object as authority mutations.
@@ -1354,7 +1401,9 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     deviceAccountMemberships: createDeviceAccountMemberships(executor),
     get,
     getMany,
+    has,
     list,
+    listWhereField,
     async set(namespace: string, key: unknown, value: unknown) {
       await mutation(async (current) => {
         const values = { namespace, key: String(key), value: serialize(value) };

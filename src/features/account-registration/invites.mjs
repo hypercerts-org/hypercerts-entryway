@@ -1,32 +1,173 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
+import { SHARED_PASSWORD_ACTOR } from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
 
+const INVITES = "entryway:invites";
+const RESERVATIONS = "entryway:invite-reservations";
+const MAX_USES = 1000;
+const MAX_CODES_PER_ACCOUNT = 100;
+const MAX_ACCOUNTS = 100;
+const MAX_CODES_PER_CALL = 1000;
+const MAX_LIST_PAGE = 500;
+const CURSOR_PATTERN = /^\d{1,15}_[0-9a-f]{64}$/;
+
+const integerBetween = (value, low, high) =>
+  Number.isInteger(value) && value >= low && value <= high;
+
+// PostgreSQL text cannot hold NUL, so no code has one.
+const canBeCode = (code) => typeof code === "string" && !code.includes("\0");
+
+const readInvite = async (db, code) =>
+  canBeCode(code) ? await db.get(INVITES, code) : null;
+
+/** The host that a new account with this code belongs on, or null. It only
+ * suggests a placement: `reserveInvite` decides whether the code admits. */
+export async function readInviteHost(db, code) {
+  const invite = await readInvite(db, code);
+  return invite && !invite.disabled ? (invite.hostId ?? null) : null;
+}
+
+/** The code that an earlier sign-up reserved for this verified email, unless
+ * the code was disabled since. A failed sign-up can leave one behind. */
+export async function readHeldInviteCode(db, email) {
+  const code = (await db.get(RESERVATIONS, email))?.code;
+  const invite = await readInvite(db, code);
+  return invite && !invite.disabled ? code : undefined;
+}
+
+/** An unbound code admits onto any host. A caller that names no host cannot use
+ * a bound one. */
+const admitsOnto = (invite, hostId) =>
+  invite.hostId == null || invite.hostId === hostId;
+
+/** What an account holder sees: the fields of the stock `inviteCode`, and
+ * nothing about hosts or administrators. */
+const stockInvite = ({
+  code,
+  available,
+  disabled,
+  forAccount,
+  createdBy,
+  createdAt,
+  uses,
+}) => ({
+  code,
+  available,
+  disabled,
+  forAccount,
+  createdBy,
+  createdAt,
+  uses: uses.map(({ usedBy, usedAt }) => ({ usedBy, usedAt })),
+});
+
+const adminInvite = (invite) => ({
+  ...stockInvite(invite),
+  hostId: invite.hostId ?? null,
+  remaining: invite.remaining,
+  createdByDid: invite.createdByDid ?? null,
+});
+
+/** The place of a code in the list. It becomes a cursor, which travels in
+ * URLs, so it holds a digest and never the code. */
+const invitePosition = ({ code, createdAt }) => ({
+  createdAt: Date.parse(createdAt),
+  digest: createHash("sha256").update(code).digest("hex"),
+});
+
+const newestFirst = (a, b) =>
+  b.createdAt - a.createdAt ||
+  (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0);
+
+function parseInviteCursor(cursor) {
+  if (typeof cursor !== "string" || !CURSOR_PATTERN.test(cursor))
+    fail("InvalidRequest", "Provide the cursor of an earlier page");
+  const [createdAt, digest] = cursor.split("_");
+  return { createdAt: Number(createdAt), digest };
+}
+
 export async function createInvites({ db, config, accounts }) {
-  const createInviteCode = async ({ useCount, forAccount = "admin" }) => {
-    if (!Number.isInteger(useCount) || useCount < 1 || useCount > 1000)
+  const assertInviteOwner = async (forAccount, hostId) => {
+    if (forAccount === "admin") return;
+    const target = await accounts.get(forAccount);
+    if (
+      !target ||
+      ["deleted", "departed"].includes(target.status) ||
+      (hostId !== null && target.pdsId !== hostId)
+    )
+      fail("AccountNotFound", "Account not found");
+  };
+  /** `codeCount` codes for each account. A `hostId` binds them to that host. */
+  const createInviteCodes = async ({
+    codeCount = 1,
+    useCount,
+    forAccounts = ["admin"],
+    hostId = null,
+    actor,
+  }) => {
+    if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
-    if (forAccount !== "admin") {
-      const target = await accounts.get(forAccount);
-      if (!target || ["deleted", "departed"].includes(target.status))
-        fail("AccountNotFound", "Account not found");
-    }
-    const code = `spike-${randomBytes(12).toString("hex")}`;
-    await db.set("entryway:invites", code, {
-      code,
-      // Stock invite.available is total capacity; uses records completed claims.
-      available: useCount,
-      remaining: useCount,
-      disabled: false,
-      forAccount,
-      createdBy: "admin",
-      createdAt: new Date().toISOString(),
-      uses: [],
+    if (!integerBetween(codeCount, 1, MAX_CODES_PER_ACCOUNT))
+      fail("InvalidRequest", "codeCount must be between 1 and 100");
+    if (
+      !Array.isArray(forAccounts) ||
+      !integerBetween(forAccounts.length, 1, MAX_ACCOUNTS)
+    )
+      fail("InvalidRequest", "forAccounts must name 1 to 100 accounts");
+    // An owner that is named again gets codes again, so the entries add up.
+    const entriesOf = new Map();
+    for (const account of forAccounts)
+      entriesOf.set(account, (entriesOf.get(account) ?? 0) + 1);
+    if (codeCount * Math.max(...entriesOf.values()) > MAX_CODES_PER_ACCOUNT)
+      fail(
+        "InvalidRequest",
+        "One request can create at most 100 codes for one account",
+      );
+    if (codeCount * forAccounts.length > MAX_CODES_PER_CALL)
+      fail("InvalidRequest", "One request can create at most 1000 codes");
+    return await db.transact(async () => {
+      const createdAt = new Date().toISOString();
+      const codes = [];
+      const entries = [];
+      for (const account of forAccounts) {
+        await assertInviteOwner(account, hostId);
+        const created = Array.from({ length: codeCount }, () => {
+          const code = `spike-${randomBytes(12).toString("hex")}`;
+          entries.push({
+            key: code,
+            value: {
+              code,
+              // Stock invite.available is total capacity; uses records completed claims.
+              available: useCount,
+              remaining: useCount,
+              disabled: false,
+              forAccount: account,
+              createdBy: "admin",
+              createdAt,
+              uses: [],
+              hostId,
+              createdByDid: actor.did,
+              createdByRole: actor.role,
+            },
+          });
+          return code;
+        });
+        codes.push({ account, codes: created });
+      }
+      await db.setMany(INVITES, entries);
+      return { codes };
     });
-    return { code };
+  };
+  const createInviteCode = async ({ useCount, forAccount = "admin" }) => {
+    const { codes } = await createInviteCodes({
+      useCount,
+      forAccounts: [forAccount],
+      actor: SHARED_PASSWORD_ACTOR,
+    });
+    return { code: codes[0].codes[0] };
   };
   const getAccountInviteCodes = async (row, { includeUsed = true } = {}) => ({
-    codes: (await db.list("entryway:invites"))
+    codes: (await db.list(INVITES))
       .map(({ value }) => value)
       .filter(
         (c) =>
@@ -34,8 +175,71 @@ export async function createInvites({ db, config, accounts }) {
           !c.disabled &&
           (includeUsed || c.remaining > 0),
       )
-      .map(({ remaining, ...code }) => code),
+      .map(stockInvite),
   });
+  /** Newest first. With a `hostId`, only the codes bound to that host. */
+  const listInviteCodes = async ({ hostId, limit = 100, cursor }) => {
+    if (!integerBetween(limit, 1, MAX_LIST_PAGE))
+      fail("InvalidRequest", "Provide a limit from 1 to 500");
+    const after = cursor === undefined ? null : parseInviteCursor(cursor);
+    const found = (await db.list(INVITES))
+      .map(({ value }) => ({ value, position: invitePosition(value) }))
+      .filter(
+        ({ value, position }) =>
+          (hostId === undefined || value.hostId === hostId) &&
+          (after === null || newestFirst(after, position) < 0),
+      )
+      .sort((a, b) => newestFirst(a.position, b.position));
+    const page = found.slice(0, limit);
+    const last = page.at(-1)?.position;
+    return {
+      codes: page.map(({ value }) => adminInvite(value)),
+      ...(found.length > limit
+        ? { cursor: `${last.createdAt}_${last.digest}` }
+        : {}),
+    };
+  };
+  /** Stops the listed codes and every code of the listed accounts. A code that
+   * does not exist, or is not bound to a given `hostId`, is passed over without
+   * a word, so the answer does not tell whether it exists. */
+  const disableInviteCodes = async ({
+    codes = [],
+    accounts: owners = [],
+    hostId,
+    actor,
+  }) => {
+    if (owners.includes("admin"))
+      fail("InvalidRequest", "Codes of admin can only be disabled one by one");
+    return await db.transact(async () => {
+      const listed = new Set(codes);
+      const owned = new Set(owners);
+      const candidates = owned.size
+        ? await db.list(INVITES)
+        : await db.getMany(INVITES, codes.filter(canBeCode));
+      const disabledAt = new Date().toISOString();
+      await db.setMany(
+        INVITES,
+        candidates
+          .filter(
+            ({ key, value }) =>
+              (listed.has(key) || owned.has(value.forAccount)) &&
+              (hostId === undefined || value.hostId === hostId) &&
+              !value.disabled,
+          )
+          .map(({ key, value }) => ({
+            key,
+            value: {
+              ...value,
+              disabled: true,
+              disabledByDid: actor.did,
+              disabledByRole: actor.role,
+              disabledAt,
+            },
+          })),
+      );
+      return {};
+    });
+  };
   const isReturningDepartedReservation = async (reserved, returningDid) => {
     if (!returningDid || reserved.did !== returningDid) return false;
     if (!accounts.storage?.getByDid) return false;
@@ -45,11 +249,16 @@ export async function createInvites({ db, config, accounts }) {
       await accounts.storage.hasPendingExternalMigration?.(reserved.did),
     );
   };
-  const assertExistingReservationValid = async (reserved, code, email) => {
+  const assertExistingReservationValid = async (
+    reserved,
+    code,
+    email,
+    hostId,
+  ) => {
     if (code && reserved.code !== code)
       fail("InvalidInviteCode", "Signup already reserved another invite");
-    const original = await db.get("entryway:invites", reserved.code);
-    if (!original || original.disabled)
+    const original = await db.get(INVITES, reserved.code);
+    if (!original || original.disabled || !admitsOnto(original, hostId))
       fail("InvalidInviteCode", "Invite code is invalid");
     if (
       reserved.did &&
@@ -62,20 +271,49 @@ export async function createInvites({ db, config, accounts }) {
         "The invitation was already used by another account",
       );
   };
+  /** Frees the address from a code that no longer serves it: one that is gone,
+   * disabled or bound to another host, held by nothing that can still finish.
+   * The caller then goes on as if nothing had been reserved, and an error
+   * there rolls the release back. */
+  const releaseLeftoverReservation = async (
+    reserved,
+    code,
+    email,
+    { hostId, operationId },
+  ) => {
+    // A completed sign-up consumed the use and recorded its DID.
+    if (reserved.did || code === reserved.code) return false;
+    if (!code && config.inviteCodeRequired) return false;
+    const held = await db.get(INVITES, reserved.code);
+    if (held && !held.disabled && admitsOnto(held, hostId)) return false;
+    // A reservation commits together with the first dispatch of a sign-up or
+    // the acceptance of an arrival, so with neither unfinished it has no owner.
+    if (await accounts.storage.hasUnfinishedCreation(email, operationId))
+      return false;
+    if (held)
+      await db.set(INVITES, reserved.code, {
+        ...held,
+        remaining: held.remaining + 1,
+      });
+    await db.delete(RESERVATIONS, email);
+    return true;
+  };
   const handleExistingReservation = async (
     reserved,
     code,
     email,
-    returningDid,
+    { returningDid, ...options },
   ) => {
     if (await isReturningDepartedReservation(reserved, returningDid)) {
       // A departed DID's completed invite reservation belongs to its prior
       // hosting generation; delete it inside the transaction and fall through
       // so any later invite error rolls the delete back.
-      await db.delete("entryway:invite-reservations", email);
+      await db.delete(RESERVATIONS, email);
       return "cleared";
     }
-    await assertExistingReservationValid(reserved, code, email);
+    if (await releaseLeftoverReservation(reserved, code, email, options))
+      return "cleared";
+    await assertExistingReservationValid(reserved, code, email, options.hostId);
     // A reconciliation retry has the verified email and recorded assignment,
     // but need not retain or re-present its original invitation secret.
     return "reused";
@@ -89,42 +327,48 @@ export async function createInvites({ db, config, accounts }) {
     if (prior?.status !== "departed") return;
     if (!(await accounts.storage.hasPendingExternalMigration?.(returningDid)))
       return;
-    const staleKeys = (await db.list("entryway:invite-reservations"))
+    const staleKeys = (await db.list(RESERVATIONS))
       .filter(
         ({ key, value }) => key !== currentEmail && value?.did === returningDid,
       )
       .map(({ key }) => key);
-    if (staleKeys.length > 0)
-      await db.deleteMany("entryway:invite-reservations", staleKeys);
+    if (staleKeys.length > 0) await db.deleteMany(RESERVATIONS, staleKeys);
   };
-  const reserveInvite = async (code, email, { returningDid } = {}) =>
+  /** Spends one use of a code for an account that the same transaction places
+   * on `hostId`. `operationId` is the sign-up or arrival that asks. */
+  const reserveInvite = async (
+    code,
+    email,
+    { returningDid, hostId, operationId } = {},
+  ) =>
     await db.transact(async () => {
       email = emailAddress(email);
-      const reserved = await db.get("entryway:invite-reservations", email);
+      const reserved = await db.get(RESERVATIONS, email);
       if (
         reserved &&
-        (await handleExistingReservation(
-          reserved,
-          code,
-          email,
+        (await handleExistingReservation(reserved, code, email, {
           returningDid,
-        )) === "reused"
+          hostId,
+          operationId,
+        })) === "reused"
       )
         return;
       if (returningDid)
         await clearStaleReturningReservations(returningDid, email);
       if (!code && !config.inviteCodeRequired) return;
       if (!code) fail("InvalidInviteCode", "An invite code is required");
-      const row = await db.get("entryway:invites", code);
-      if (!row || row.disabled)
+      const row = await readInvite(db, code);
+      // One answer for all three, and before the use count is looked at: a
+      // refusal must not tell that the code exists for another host.
+      if (!row || row.disabled || !admitsOnto(row, hostId))
         fail("InvalidInviteCode", "Invite code is invalid");
       if (row.remaining < 1)
         fail("InvalidInviteCode", "Invite code is exhausted");
-      await db.set("entryway:invites", code, {
+      await db.set(INVITES, code, {
         ...row,
         remaining: row.remaining - 1,
       });
-      await db.set("entryway:invite-reservations", email, {
+      await db.set(RESERVATIONS, email, {
         code,
         email,
         at: new Date(),
@@ -132,7 +376,7 @@ export async function createInvites({ db, config, accounts }) {
     });
   const completeInvite = async (row) =>
     await db.transact(async () => {
-      const reserved = await db.get("entryway:invite-reservations", row.email);
+      const reserved = await db.get(RESERVATIONS, row.email);
       if (!reserved) return;
       if (reserved.did) {
         if (reserved.did !== row.did)
@@ -142,23 +386,26 @@ export async function createInvites({ db, config, accounts }) {
           );
         return;
       }
-      const invite = await db.get("entryway:invites", reserved.code);
+      const invite = await db.get(INVITES, reserved.code);
       if (!invite)
         fail("InvalidInviteCode", "The reserved invitation could not be found");
-      await db.set("entryway:invites", reserved.code, {
+      await db.set(INVITES, reserved.code, {
         ...invite,
         uses: [
           ...invite.uses,
           { usedBy: row.did, usedAt: new Date().toISOString() },
         ],
       });
-      await db.set("entryway:invite-reservations", row.email, {
+      await db.set(RESERVATIONS, row.email, {
         ...reserved,
         did: row.did,
       });
     });
   return {
     createInviteCode,
+    createInviteCodes,
+    listInviteCodes,
+    disableInviteCodes,
     getAccountInviteCodes,
     reserveInvite,
     completeInvite,

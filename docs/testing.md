@@ -49,7 +49,7 @@ The following table lists the main harness environment variables:
 | `TEST_IMAGES=test` | Skip building the browser image during `./tests/local.sh up` |
 | `DATABASE_DOMAIN=<domain>` | Run a single database contract domain from `tests/support/database-domains.mjs` |
 | `DATABASE_CONTRACT_TEST_TIMEOUT_MS=<ms>` | Fail a database contract that runs longer than this (default `180000`); see [PostgreSQL contract databases](#postgresql-contract-databases) |
-| `BROWSER_GROUP=account\|oauth` | Run only the account-lifecycle or OAuth subset of the default browser suite |
+| `BROWSER_GROUP=account\|oauth` | Run only the account-lifecycle or OAuth subset of the default browser suite. The admin console spec is in `oauth` |
 | `PLAYWRIGHT_WORKERS=<n>` | Override default browser worker count (defaults to `1`) |
 | `SANDBOX_SNAPSHOT=1` | Restore local-only Golden Base Snapshot if present (`tests/support/sandbox-snapshot.mjs`; refused in CI) |
 | `AIAB_BIN=<path>` | Use an already-installed `aiab` binary instead of downloading into `tests/.runtime/bin/` |
@@ -259,7 +259,7 @@ node tests/browser/support/visual-gallery.mjs \
    - `transfer-helpers` runs `npm run test:transfer-helpers` when selected by `changes`.
    - `database-pg` runs PostgreSQL database contract domains in parallel against GitHub Actions service containers for PostgreSQL 18 (`postgres:18.7-trixie`), one job per domain.
    - Live sandbox jobs reuse the built images and `aiab` binary and run in parallel. They register every owned project in a manifest (`scripts/ci-ownership.py`) for guaranteed `always()` cleanup. The jobs are:
-     - **Browser:** `browser-account` and `browser-oauth`.
+     - **Browser:** `browser-account` and `browser-oauth`, which also runs the admin console.
      - **Migration:** `migration`, `incoming-journey`, `incoming-failures` and `public-return`.
      - **Registry:** `registry` and `registry-skew`.
      - **Resilience:** `faults`, `process-crash` and `rolling-restart`.
@@ -456,6 +456,7 @@ Application images are project-scoped; rebuild images after source edits. AiaB n
 
 - **Synthetic migration fixture (`migration`):** exercises private source-fixture APIs and assumed custody across two Entryway restarts; it does not establish compliance with arbitrary live providers or public-protocol migration. Public-protocol acceptance requires normal credentials, public endpoints, different source/destination emails, and separate whole-PDS joining coverage.
 - **Registry coverage:** `registry-placement`, `registry-mode-change`, and `registry-rotation` run in CI; `registry-drain` and `registry-drain-cancel` cover local/release host-to-host drain transfers (not per-PR CI); existing-deployment conversion remains separate work.
+- **Admin console:** `tests/browser/admin-console.spec.mjs` runs in the `oauth` browser group. The sandbox cannot run the real administrator sign-in: OAuth providers, the stock PDS included, refuse a `client_id` under a reserved top-level domain, and the console's is `https://entryway.atmosbox.test/admin/oauth/client-metadata.json`. The spec adds an administrator with `addAdmin`, stores a session with the console's own store, checks that `pds3` refuses the console's `client_id`, and checks that a sign-in that cannot start creates no session. The sign-in itself, with an administrator, with another account and with a mismatched flow, is covered over HTTP with a stand-in provider in `tests/contracts/admin-interface.test.mjs`. Which server may sign a DID in is covered with the console's own OAuth client and stand-in servers in `tests/contracts/admin-sign-in.test.mjs`.
 - **Moderation and lifecycle gaps:** `interop-profile` passes with account takedowns served (records and blobs remain a PDS matter), and `registry-existing-pds` exercises a takedown through Entryway and the PDS. The browser lifecycle suite preserves an open requested-identity/fresh-login risk and does not measure full access-token expiry after grant revocation. The [credential-lifetime defect](implementation-assessment.md#known-limits) remains unfixed.
 - **Process-crash and deployment drills:** `process-crash` runs `before-pds` with the 120-second default lease (150-second recovery bound) and `after-pds` with `OPERATION_LEASE_MS=15000` (45-second bound), under 360-second browser and 420-second controller deadlines. `database-contracts`, `database-profile`, and `resilience-profiles` prove bounded single-node and two-node recovery (see [Database configuration](database.md) and [Deployment lifecycle](deployment-profiles.md)), not full off-site disaster recovery or zero-downtime key overlap.
 - **Final candidate validation:** run `TMPDIR="$HOME/temp/tmp" KEEP_FAILED_SANDBOX=1 ./tests/local.sh fresh`. Report runs in PR checks, comments, or handoffs with source revision, exact command, versions, results, and unrun groups, retaining failed attempts and keeping raw logs/screenshots in ignored `tests/artifacts/`. Keep operator-visible release notes in [Changesets](../RELEASING.md).

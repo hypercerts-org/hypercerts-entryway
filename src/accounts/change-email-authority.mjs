@@ -10,7 +10,12 @@ export function createEmailAuthorityChange({
   proofs,
 }) {
   const { account, assertEmailAvailable } = proofs;
-  const swapEmail = (did, email, { recovery = false, verified = true } = {}) =>
+  /** `actor` is set only when an administrator makes the change. */
+  const swapEmail = (
+    did,
+    email,
+    { recovery = false, verified = true, actor } = {},
+  ) =>
     ownership.accountStep(
       did,
       { kind: "email", request: { email, recovery, verified } },
@@ -35,6 +40,7 @@ export function createEmailAuthorityChange({
             recovery,
             verified,
             previousEmail: old.email,
+            actor,
           });
           return { did, email, reauthenticationRequired: true };
         }),

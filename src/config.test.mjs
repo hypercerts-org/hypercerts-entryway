@@ -277,6 +277,30 @@ test("service configuration comes from variables alone", async (t) => {
   );
 });
 
+test("the file sets the limits of a managed move, which have no variable", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "entryway-config-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "config.json");
+  const limits = { migrationMaxBlobs: 5000, migrationMaxBytes: 1_073_741_824 };
+  writeFileSync(path, JSON.stringify(limits));
+  serviceEnvironment(t)({ SERVICE_CONFIG_PATH: path, ...serviceVariables });
+  const { migrationMaxBlobs, migrationMaxBytes } = await loadConfig();
+  assert.deepEqual({ migrationMaxBlobs, migrationMaxBytes }, limits);
+});
+
+test("a limit of a managed move that is no positive whole number stops startup without its value", () => {
+  for (const key of ["migrationMaxBlobs", "migrationMaxBytes"])
+    for (const value of ["5000", "5,000", 0, -5000, 5000.5, 2 ** 53, null, [1]])
+      assert.throws(
+        () => loadServiceConfiguration(serviceVariables, { [key]: value }),
+        {
+          code: "InvalidServiceConfiguration",
+          message: `${key} must be a positive whole number`,
+        },
+        `${key} ${JSON.stringify(value)}`,
+      );
+});
+
 test("a set variable replaces its file key and an unset one keeps it", () => {
   const file = {
     issuer: "https://file.example.org",

@@ -433,6 +433,53 @@ test("operator mail reaches the named account only", async () => {
   });
 });
 
+test("operator mail of the longest content is accepted when its JSON escapes every character", async () => {
+  const { did } = await world.signUp("operator-longest");
+  // As a client writes it that keeps its JSON to ASCII.
+  const post = (nsid, body) =>
+    world.request(`/xrpc/${nsid}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...world.asAdmin() },
+      body: JSON.stringify(body).replaceAll("語", String.raw`\u8a9e`),
+    });
+  const answer = async (nsid, body) => {
+    const { status, text } = await post(nsid, body);
+    return [status, JSON.parse(text).error];
+  };
+  const stock = "com.atproto.admin.sendEmail";
+  const own = "org.hypercerts.entryway.admin.sendAccountEmail";
+  const mailTo = (nsid, length) => ({
+    ...(nsid === stock ? { recipientDid: did, senderDid: did } : { did }),
+    subject: "語".repeat(256),
+    content: "語".repeat(length),
+  });
+  for (const nsid of [stock, own]) {
+    const sent = world.mails.length;
+    assert.deepEqual(await answer(nsid, mailTo(nsid, 16_000)), [
+      200,
+      undefined,
+    ]);
+    assert.equal(world.mails.length, sent + 1);
+    assert.equal(world.mails[sent].text, "語".repeat(16_000));
+    assert.deepEqual(await answer(nsid, mailTo(nsid, 16_001)), [
+      400,
+      "InvalidRequest",
+    ]);
+    assert.deepEqual(await answer(nsid, mailTo(nsid, 20_000)), [
+      413,
+      "PayloadTooLarge",
+    ]);
+  }
+  // Other methods keep the common limit.
+  assert.deepEqual(
+    await answer("org.hypercerts.entryway.admin.updateAccountPassword", {
+      did,
+      password: "語".repeat(12_000),
+    }),
+    [413, "PayloadTooLarge"],
+  );
+});
+
 test("operator mail keeps HTML as the HTML part and plain text as it was written", async () => {
   const { succeeds, refused, signUp, asAdmin } = world;
   const recipient = await signUp("operator-html");

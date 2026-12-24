@@ -784,7 +784,10 @@ export async function createLegacy({
     return {};
   };
   const listSessions = async (did) =>
-    (await list("sessions"))
+    (db.listWhereField
+      ? await db.listWhereField("legacy:sessions", ["did"], did)
+      : await list("sessions")
+    )
       .map(({ value }) => value)
       .filter((family) => family.did === did && familyActive(family))
       .map(

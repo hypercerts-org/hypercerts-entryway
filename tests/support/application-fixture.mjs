@@ -6,7 +6,10 @@ import { seedRegistry } from "./registry-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
-import { createLifecycle } from "../../dist/src/http/lifecycle.js";
+import {
+  createLifecycle,
+  loadLifecycleConfiguration,
+} from "../../dist/src/http/lifecycle.js";
 import { createApp } from "../../dist/src/app.mjs";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
@@ -78,7 +81,13 @@ export async function assembleApplication({
   const lifecycle = createLifecycle({
     probe: (timeout) =>
       (probe ?? ((_, open) => open.probe(timeout)))(timeout, db),
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    // The probe opens a connection for each request, and a request whose probe
+    // is late is refused with a 503. A loaded machine needs the time that a
+    // deployment gets.
+    configuration: {
+      probeTimeoutMs: loadLifecycleConfiguration({}).probeTimeoutMs,
+      shutdownTimeoutMs: 1000,
+    },
   });
   lifecycle.initialize();
   const runtime = createRegistryBootstrap({

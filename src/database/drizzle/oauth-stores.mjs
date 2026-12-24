@@ -574,9 +574,11 @@ export function createOAuthStores(db, accounts) {
       });
     },
     async listAccountTokens(did) {
+      const rows = db.listWhereField
+        ? await db.listWhereField("oauth:tokens", ["data", "did"], did)
+        : (await list("tokens")).filter(({ value }) => value.data.did === did);
       const result = [];
-      for (const { key, value } of await list("tokens")) {
-        if (value.data.did !== did) continue;
+      for (const { key, value } of rows) {
         const token = await tokenInfo(key, value);
         if (token) result.push(token);
       }

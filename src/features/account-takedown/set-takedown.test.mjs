@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import express from "express";
 import { query } from "../../../tests/support/database-fixture.mjs";
@@ -7,6 +8,10 @@ import { createAccountTakedown } from "../../../dist/src/features/account-takedo
 import { mountAccountTakedownXrpc } from "../../../dist/src/features/account-takedown/xrpc-routes.mjs";
 import { createTakedownClient } from "../../../dist/src/pds/account-takedown.js";
 import { assertNoPdsHostReferences } from "../../../dist/src/database/drizzle/pds-registry-enrollment-guard.js";
+import {
+  SHARED_PASSWORD_ACTOR,
+  fleetAdmin,
+} from "../../../dist/src/accounts/admin-audit.js";
 import { DomainError } from "../../../dist/src/accounts/errors.js";
 import { HttpError } from "../../../dist/src/http/http-error.mjs";
 import { installProtocolConformance } from "../../../tests/support/protocol-differences.mjs";
@@ -25,6 +30,17 @@ after(() => {
 // The fixture replaces fetch for the PDS; the routes are called with the real one.
 const realFetch = globalThis.fetch;
 const writes = (method) => method === "com.atproto.admin.updateSubjectStatus";
+const actor = fleetAdmin("did:plc:administratoraaaaaaaaaaa");
+
+/** The stored audit records, ordered by type, without their time. */
+const auditOf = async (f) =>
+  (await f.db.list("security:events"))
+    .map(({ value }) => value)
+    .sort((left, right) => left.type.localeCompare(right.type))
+    .map(({ at, ...event }) => {
+      assert.ok(at instanceof Date);
+      return event;
+    });
 
 // The takedown operation over the fixture's controlled PDS transport.
 function operation(f, overrides = {}) {
@@ -46,6 +62,7 @@ function operation(f, overrides = {}) {
     revokeAccount: async (did) => {
       revoked.push(did);
     },
+    recordEvent: (event) => f.db.set("security:events", randomUUID(), event),
     ...overrides,
   });
   return { takedown, revoked };
@@ -57,6 +74,7 @@ test("a takedown applies at Entryway, ends the sessions and reaches the PDS; rev
   const { takedown, revoked } = operation(f);
 
   const applied = await takedown.set(account.did, {
+    actor,
     applied: true,
     ref: "case-1",
   });
@@ -75,13 +93,14 @@ test("a takedown applies at Entryway, ends the sessions and reaches the PDS; rev
 
   // Repeating keeps the first reference and ends no session twice.
   const again = await takedown.set(account.did, {
+    actor,
     applied: true,
     ref: "other",
   });
   assert.equal(again.ref, "case-1");
   assert.deepEqual(revoked, [account.did]);
 
-  const reversed = await takedown.set(account.did, { applied: false });
+  const reversed = await takedown.set(account.did, { actor, applied: false });
   assert.deepEqual(reversed, {
     did: account.did,
     applied: false,
@@ -90,6 +109,58 @@ test("a takedown applies at Entryway, ends the sessions and reaches the PDS; rev
   });
   assert.equal(f.remote.get(account.did).takedown, false);
   assert.equal((await f.accounts.get(account.did)).takedownRef, undefined);
+});
+
+test("a takedown and its reversal each leave one record that names the administrator", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  const record = {
+    did: account.did,
+    actorDid: actor.did,
+    actorRole: "fleet-admin",
+  };
+
+  await takedown.set(account.did, { actor, applied: true, ref: "case-1" });
+  const applied = { ...record, type: "admin-takedown", ref: "case-1" };
+  assert.deepEqual(await auditOf(f), [applied]);
+  // The state is already in force: nothing changed, so nothing is recorded.
+  await takedown.set(account.did, { actor, applied: true, ref: "other" });
+  assert.deepEqual(await auditOf(f), [applied]);
+
+  await takedown.set(account.did, { actor, applied: false });
+  const both = [
+    applied,
+    { ...record, type: "admin-takedown-reversed", ref: null },
+  ];
+  assert.deepEqual(await auditOf(f), both);
+  await takedown.set(account.did, { actor, applied: false });
+  assert.deepEqual(await auditOf(f), both);
+});
+
+test("a takedown that cannot end the sessions changes nothing and leaves no record", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const recorded = [];
+  const { takedown } = operation(f, {
+    recordEvent: async (event) => {
+      recorded.push(event.type);
+      await f.db.set("security:events", randomUUID(), event);
+    },
+    revokeAccount: async () => {
+      throw new Error("sessions could not be ended");
+    },
+  });
+  await assert.rejects(
+    takedown.set(account.did, { actor, applied: true, ref: "case-1" }),
+    { message: "sessions could not be ended" },
+  );
+  // The record was written, and rolled back with the takedown.
+  assert.deepEqual(recorded, ["admin-takedown"]);
+  const row = await f.accounts.get(account.did);
+  assert.equal(row.takedownRef, undefined);
+  assert.equal(row.takedownSyncPending, undefined);
+  assert.deepEqual(await auditOf(f), []);
 });
 
 test("a takedown and its finished operation leave the host's reference proof decoding every record", async (t) => {
@@ -104,9 +175,9 @@ test("a takedown and its finished operation leave the host's reference proof dec
       { message: "PdsEnrollmentReferencesExist" },
     );
   await referenced();
-  await takedown.set(account.did, { applied: true, ref: "case-1" });
+  await takedown.set(account.did, { actor, applied: true, ref: "case-1" });
   await referenced();
-  await takedown.set(account.did, { applied: false });
+  await takedown.set(account.did, { actor, applied: false });
   await referenced();
 });
 
@@ -144,10 +215,10 @@ test("an unknown account is not found and the status reads Entryway's own row", 
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
   await assert.rejects(
-    takedown.set("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", { applied: true }),
+    takedown.set("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", { actor, applied: true }),
     { status: 404, error: "AccountNotFound" },
   );
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   const byHandle = await takedown.status(alice.handle);
   assert.equal(byHandle.did, account.did);
   assert.equal(byHandle.applied, true);
@@ -165,7 +236,11 @@ test("with the PDS down the takedown is in force, and the repair pass confirms i
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
 
-  const result = await takedown.set(account.did, { applied: true, ref: "r" });
+  const result = await takedown.set(account.did, {
+    actor,
+    applied: true,
+    ref: "r",
+  });
   assert.equal(result.applied, true);
   assert.equal(result.confirmed, false);
   assert.equal(result.error, "UpstreamUnavailable");
@@ -197,7 +272,11 @@ test("a bare 404 from in front of the PDS is not an absent account and keeps the
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
 
-  const applied = await takedown.set(account.did, { applied: true, ref: "r" });
+  const applied = await takedown.set(account.did, {
+    actor,
+    applied: true,
+    ref: "r",
+  });
   assert.equal(applied.confirmed, false);
   assert.equal((await f.accounts.get(account.did)).takedownSyncPending, true);
   assert.equal(f.remote.get(account.did).takedown, undefined);
@@ -208,7 +287,7 @@ test("a bare 404 from in front of the PDS is not an absent account and keeps the
 
   // A reversal behind the same proxy stays pending and reaches the PDS later.
   proxy = true;
-  const reversed = await takedown.set(account.did, { applied: false });
+  const reversed = await takedown.set(account.did, { actor, applied: false });
   assert.equal(reversed.confirmed, false);
   assert.equal(f.remote.get(account.did).takedown, true);
   proxy = false;
@@ -230,7 +309,7 @@ test("a failing repair is left alone for a while instead of adding an operation 
   });
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   const before = writeCalls;
   const [item] = await takedown.reconcile();
   assert.deepEqual(item, {
@@ -255,7 +334,7 @@ test("a takedown set during a move reaches the PDS on the first pass after it en
         .n,
     );
 
-  const result = await takedown.set(account.did, { applied: true });
+  const result = await takedown.set(account.did, { actor, applied: true });
   assert.equal(result.confirmed, false);
   assert.equal(result.error, "MigrationPending");
   const before = await rows();
@@ -280,7 +359,7 @@ test("a repair pass refused for another account operation adds no pause and conf
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
   await assert.rejects(f.accounts.setStatus(account.did, "deactivated"));
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   for (let pass = 0; pass < 2; pass += 1)
     assert.equal((await takedown.reconcile())[0].error, "OperationPending");
   await f.recover(account.did);
@@ -297,13 +376,13 @@ test("a takedown set after an earlier failure is not held back by its pause", as
   });
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   assert.equal((await takedown.reconcile())[0].status, "pending");
   down = false;
-  await takedown.set(account.did, { applied: false });
+  await takedown.set(account.did, { actor, applied: false });
   const key = `migrate:${account.did}`;
   await f.db.set("migration:operations", key, { phase: "running" });
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   await f.db.set("migration:operations", key, { phase: "complete" });
   assert.equal((await takedown.reconcile())[0].status, "complete");
   assert.equal(f.remote.get(account.did).takedown, true);
@@ -321,7 +400,11 @@ test("a reply lost after the PDS applied the change is confirmed by the next pas
   });
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
-  const result = await takedown.set(account.did, { applied: true, ref: "r" });
+  const result = await takedown.set(account.did, {
+    actor,
+    applied: true,
+    ref: "r",
+  });
   assert.equal(result.confirmed, false);
   assert.equal(f.remote.get(account.did).takedown, true);
   assert.equal((await takedown.reconcile())[0].status, "complete");
@@ -339,8 +422,8 @@ test("applying then reversing while the PDS is down leaves the PDS not taken dow
   });
   const account = await f.accounts.create(alice);
   const { takedown } = operation(f);
-  await takedown.set(account.did, { applied: true });
-  const reversed = await takedown.set(account.did, { applied: false });
+  await takedown.set(account.did, { actor, applied: true });
+  const reversed = await takedown.set(account.did, { actor, applied: false });
   assert.equal(reversed.applied, false);
   assert.equal(reversed.confirmed, false);
   down = false;
@@ -363,7 +446,7 @@ test("a takedown applies while another account operation waits, and syncs once i
   const { takedown } = operation(f);
   // A status change whose PDS call is uncertain keeps the account locked.
   await assert.rejects(f.accounts.setStatus(account.did, "deactivated"));
-  const result = await takedown.set(account.did, { applied: true });
+  const result = await takedown.set(account.did, { actor, applied: true });
   assert.equal(result.applied, true);
   assert.equal(result.confirmed, false);
   assert.equal(f.remote.get(account.did).takedown, undefined);
@@ -380,9 +463,9 @@ test("a deactivated account returns to deactivated when the takedown is reversed
   const account = await f.accounts.create(alice);
   await f.accounts.setStatus(account.did, "deactivated");
   const { takedown } = operation(f);
-  await takedown.set(account.did, { applied: true });
+  await takedown.set(account.did, { actor, applied: true });
   assert.equal((await f.accounts.get(account.did)).status, "deactivated");
-  await takedown.set(account.did, { applied: false });
+  await takedown.set(account.did, { actor, applied: false });
   const row = await f.accounts.get(account.did);
   assert.equal(row.status, "deactivated");
   assert.equal(row.takedownRef, undefined);
@@ -402,7 +485,7 @@ test("a crash between the transaction and the PDS call is repaired", async (t) =
 });
 
 // The two stock methods, over a small stand-in for the protocol routing.
-async function xrpc(t, takedown) {
+async function xrpc(t, takedown, security) {
   const app = express();
   app.use(express.json());
   const route = (verb, name, fn) =>
@@ -421,8 +504,14 @@ async function xrpc(t, takedown) {
         "AuthRequired",
         "Administrator credentials required",
       );
+    return { did: undefined, kind: "admin", admin: SHARED_PASSWORD_ACTOR };
   };
-  mountAccountTakedownXrpc({ accountTakedown: takedown, route, admin });
+  mountAccountTakedownXrpc({
+    accountTakedown: takedown,
+    security,
+    route,
+    admin,
+  });
   // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
   app.use((error, _req, res, _next) =>
     res
@@ -489,7 +578,10 @@ test("updateSubjectStatus and getSubjectStatus follow the stock contract for an 
     { subject, takedown: { applied: true, ref: "" } },
     { subject, takedown: { applied: true, ref: "x".repeat(257) } },
     { subject },
-    { subject, takedown: { applied: true }, deactivated: { applied: true } },
+    { subject, takedown: null },
+    { subject, deactivated: null },
+    { subject, deactivated: { applied: "yes" } },
+    { subject, takedown: { applied: true }, deactivated: { applied: false } },
   ])
     assert.equal((await call(update, body)).status, 400, JSON.stringify(body));
   for (const query of [
@@ -528,10 +620,82 @@ test("updateSubjectStatus and getSubjectStatus follow the stock contract for an 
     takedown: { applied: false },
   });
   assert.deepEqual(reversed.body, { subject, takedown: { applied: false } });
+  // The shared password names no person, and the subject is not the actor.
+  assert.deepEqual(
+    (await auditOf(f)).map(({ did, actorDid, actorRole }) => ({
+      did,
+      actorDid,
+      actorRole,
+    })),
+    [1, 2].map(() => ({
+      did: account.did,
+      actorDid: null,
+      actorRole: "fleet-admin",
+    })),
+  );
   assert.equal(
     (await call(get, { did: "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz" })).status,
     404,
   );
+});
+
+test("updateSubjectStatus changes a takedown, a deactivation or both, the takedown first", async (t) => {
+  let down = false;
+  const order = [];
+  const f = await fixture(t, ({ method, body }) => {
+    if (!writes(method)) return;
+    if (down) return { status: 503, body: { error: "Unavailable" } };
+    order.push(body.takedown ? "takedown" : "deactivated");
+  });
+  const { did } = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  const actors = [];
+  const call = await xrpc(t, takedown, {
+    adminSetStatus: (principal, input) => {
+      actors.push(principal.admin);
+      return f.accounts.setStatus(input.did, input.status);
+    },
+  });
+  const subject = { $type: "com.atproto.admin.defs#repoRef", did };
+  const update = (body) =>
+    call("com.atproto.admin.updateSubjectStatus", { subject, ...body });
+  const status = async () => (await f.accounts.get(did)).status;
+
+  // A deactivation alone reports no takedown, and one alone changes no status.
+  assert.deepEqual(await update({ deactivated: { applied: true } }), {
+    status: 200,
+    body: { subject },
+  });
+  assert.equal(await status(), "deactivated");
+  assert.equal(f.remote.get(did).active, false);
+  assert.deepEqual(await update({ takedown: { applied: true, ref: "r" } }), {
+    status: 200,
+    body: { subject, takedown: { applied: true, ref: "r" } },
+  });
+  assert.equal(await status(), "deactivated");
+
+  order.length = 0;
+  assert.deepEqual(
+    await update({
+      takedown: { applied: false },
+      deactivated: { applied: false },
+    }),
+    { status: 200, body: { subject, takedown: { applied: false } } },
+  );
+  assert.deepEqual(order, ["takedown", "deactivated"]);
+  assert.equal(await status(), "active");
+  assert.deepEqual(actors, [SHARED_PASSWORD_ACTOR, SHARED_PASSWORD_ACTOR]);
+
+  // A takedown that the PDS has not confirmed stops before the deactivation.
+  down = true;
+  const pending = await update({
+    takedown: { applied: true },
+    deactivated: { applied: true },
+  });
+  assert.equal(pending.status, 503);
+  assert.equal(pending.body.error, "PdsTakedownPending");
+  assert.equal(await status(), "active");
+  assert.equal(actors.length, 2);
 });
 
 test("a PDS reply that does not match leaves the change unconfirmed", async (t) => {
@@ -542,7 +706,7 @@ test("a PDS reply that does not match leaves the change unconfirmed", async (t) 
   const { takedown } = operation(f);
   // The write was acknowledged but the PDS still reports the old state.
   f.remote.get(account.did).takedown = false;
-  const result = await takedown.set(account.did, { applied: true });
+  const result = await takedown.set(account.did, { actor, applied: true });
   assert.equal(result.confirmed, false);
   assert.equal(result.error, "UpstreamUnavailable");
 });
@@ -555,7 +719,7 @@ test("an unconfirmed result carries the failure code and never its message", asy
       throw new DomainError("UpstreamUnavailable", 503, "secret detail");
     },
   });
-  const result = await takedown.set(account.did, { applied: true });
+  const result = await takedown.set(account.did, { actor, applied: true });
   assert.equal(result.error, "UpstreamUnavailable");
   assert.equal(JSON.stringify(result).includes("secret"), false);
 });

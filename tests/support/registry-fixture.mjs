@@ -132,9 +132,10 @@ const fixtureTrust = {
  * does not report `ok` fails the seed.
  *
  * Returns { keyring, trust, verifier, policyFor, registry, checks, enrollment,
- * health, lifecycle, phase, credentials, placement }, where `credentials` maps
- * host id to the effective { adminPassword, inboundToken } and
- * `placement(connection = db)` builds a matching createPdsPlacement.
+ * health, lifecycle, phase, credentials, sampleHealth, placement }, where
+ * `credentials` maps host id to the effective { adminPassword, inboundToken },
+ * `sampleHealth(hostId, observation, samples)` records that many health samples
+ * and `placement(connection = db)` builds a matching createPdsPlacement.
  */
 export async function seedRegistry(db, hosts, options = {}) {
   const {
@@ -242,15 +243,18 @@ export async function seedRegistry(db, hosts, options = {}) {
       });
     }
   }
+  const sampleHealth = async (hostId, observation, samples) => {
+    const revision = await registry.readHostRevision(hostId, 1);
+    for (let sample = 0; sample < samples; sample++)
+      await health.complete(
+        await health.claim(hostId, 1, 30_000, 0, policyFor(revision)),
+        await observation(revision),
+      );
+  };
   if (activate) await phase.activate(1, "seed-activate");
   if (enable)
     for (const host of hosts) {
-      const revision = await registry.readHostRevision(host.id, 1);
-      for (let pass = 0; pass < 2; pass++)
-        await health.complete(
-          await health.claim(host.id, 1, 30_000, 0, policyFor(revision)),
-          await healthProbe(revision),
-        );
+      await sampleHealth(host.id, healthProbe, 2);
       await lifecycle.transition(
         host.id,
         "enable",
@@ -271,6 +275,7 @@ export async function seedRegistry(db, hosts, options = {}) {
     lifecycle,
     phase,
     credentials,
+    sampleHealth,
     placement: (connection = db) =>
       createPdsPlacement(connection, () => trust, policyFor, keyring),
   };

@@ -267,7 +267,7 @@ A user can delete the account at a later date instead of at once. The account is
 
 - **Where.** In account settings, under **Account status and deletion**, **Delete later**. The user chooses 7, 30 or 90 days and types the account's handle. Entryway mails a code to the primary email. The user enters the code and, if the account has a main password, the password. Only then is the account deactivated, connected apps signed out, app passwords deleted and the date saved. Reactivating the account does not restore the app passwords; the user creates new ones. The date is shown in account settings and on the confirmation page.
 - **Tokens.** `deactivateAccount` with `deleteAfter` answers `400 InvalidRequest` for every session and token that may deactivate the account (a main-password session, an OAuth token, a service token) and changes nothing. The message names account settings. Deactivation without `deleteAfter` is unchanged.
-- **Cancelling and repeating.** Reactivating the account cancels the deletion. Deactivating it again does not change the date. A new code changes nothing until it is entered; then its date replaces the old one.
+- **Cancelling and repeating.** Reactivating the account cancels the deletion, whether the user or an administrator does it. An administrator cannot schedule a deletion. Deactivating it again does not change the date. A new code changes nothing until it is entered; then its date replaces the old one.
 - **Takedown and moves.** A takedown holds a saved date back until it is reversed, and refuses a new one. An unfinished move refuses it with `409 MigrationPending`.
 - **Unconfirmed email.** A user whose imported account has an unconfirmed email first uses `/recover/email`, then signs in and schedules the deletion. Without a main password an operator is needed.
 - **Known limit.** If the PDS cannot be reached while a date is being saved, the account cannot be reactivated until an operator recovers it, and a date that has passed by then is deleted on the next pass.
@@ -281,11 +281,12 @@ A user can delete the account at a later date instead of at once. The account is
 
 ## Account takedown
 
-Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it) or on **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
+Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it), with `org.hypercerts.entryway.admin.setAccountTakedown`, or on the account's page under **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
 
 - **State.** `accounts.takedown_ref` is null or text, beside the status, so a reversal returns the account to active or deactivated. `takedown_sync_pending` says the PDS has not confirmed the current state. Only `setTakedown` and `confirmTakedown` in account storage write the two columns; `listPendingTakedowns` and the account readers only read them. They never enter the account payload, so a long operation that read a row before the takedown and saves it afterwards cannot erase it (`hosting_generation` works the same way).
 - **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
 - **Telling the PDS.** The call is an absolute write followed by a read that must match. It is not an external attempt, so a lost reply never leaves the account locked for operator recovery. A worker repeats it until the PDS confirms, skipping an account for five minutes on this node after a failure of the PDS. A takedown set during a move waits for it without that pause and reaches the PDS on the first pass after the move ends. The XRPC method answers `503 PdsTakedownPending` while the PDS has not confirmed; repeating the request is safe.
+- **Audit record.** `security:events`, type `admin-takedown` or `admin-takedown-reversed`, with the DID, the administrator's DID and role, the reference and the time. It is written in the transaction that changes the state, so a repeat that changes nothing leaves no record.
 - **Known limit: deletion.** A takedown does not stop a deletion that has started. A confirmed deletion, and a scheduled deletion that has started, finish despite the takedown, including one being retried after a PDS failure; only a scheduled deletion that has not started waits until the takedown is reversed.
 - **Who can be taken down.** Only an `active` or `deactivated` account; an arrival in progress must finish or be cancelled first. Any account except a deleted one can be released.
 - **Departure and return.** A takedown survives a departure. A taken-down departed DID cannot start a return (`AccountTakedown`) until the takedown is reversed.
@@ -309,15 +310,20 @@ What a taken-down account can do at Entryway:
 | Moving to another PDS with a standard tool | Not possible while taken down: the stock PDS refuses the service token its `createAccount` needs (`getServiceAuth`, 400 `InvalidRequest`). An operator reverses the takedown first, or the user holds their own means. The repository export stays available. |
 | Handle resolution at Entryway | Not found |
 | Host drain | Not moved, `DrainAccountIneligible`, like a deactivated account |
+| An administrator's [move of one account](pds-registry.md#move-one-account-to-another-host) | Refused, 409 `AccountUnavailable`, like a deactivated account |
 | PLC key rotation after an import | Continues, so that signing a move away works |
 
 The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
 
 ## Account deletion by an operator
 
-Call `com.atproto.admin.deleteAccount` **at Entryway**, with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). **Never call it on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
+An operator deletes an account **at Entryway**, in one of three ways: the **Delete account** form on the account's page in the admin console, `org.hypercerts.entryway.admin.deleteAccount`, or the stock `com.atproto.admin.deleteAccount` with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). All three run the same operation. **Never call the stock method on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
 
-Deletion cannot be undone and asks for no confirmation. A takedown can be undone. There is no button in the admin console, because a page would let every listed administrator delete accounts permanently.
+Deletion cannot be undone. A takedown can be undone.
+
+Every listed administrator can delete an account from its page, so the form asks for a confirmation: it names the account's handle, DID and PDS, and the administrator types the handle, or the DID when the account has no valid handle. Entryway checks the typed value and the session's CSRF token before it deletes anything. Both methods ask for no confirmation.
+
+The answers below are those of the two methods; the page shows the same refusals as text.
 
 | Account | Answer |
 | --- | --- |
@@ -339,7 +345,7 @@ A refusal changes nothing. An account with an unresolved departure hold is refus
 - **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. Backup and pending email addresses are released. The same holds when users delete their own account.
 - **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
 - **Recovery.** Deletion is the same operation as the user's own, so it uses the same recovery; see [Supported operator recovery](shared-operations.md#supported-operator-recovery). If the status answers `no-uncertain-attempt`, no request reached the PDS: repeat the call, or wait for the worker, which finishes any authorized deletion every 30 seconds.
-- **Audit record.** `security:events`, type `admin-delete`, with the DID, the operation ID and the time. It names no person, because the password is shared. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
+- **Audit record.** `security:events`, type `admin-delete`, with the DID, the administrator's DID and role, the operation ID and the time. The administrator's DID is `null` when the shared `ADMIN_PASSWORD` was used, because it names no person. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
 
 ## Migration and whole-PDS joining
 
@@ -348,7 +354,7 @@ The following table contrasts the four account-movement scenarios Entryway suppo
 | Case | Stable state | Changing state | Required behavior |
 | --- | --- | --- | --- |
 | Individual external account into Entryway | DID and user data | Login binding, host, and permitted PLC authority | Public protocol operations and normal credentials; no operator database edits or private fixture APIs |
-| PDS A to PDS B within Entryway | DID, account binding, and Entryway relationship | Placement, repository key reference, and hosting endpoint | Resumable move with record and blob integrity and working client access |
+| PDS A to PDS B within Entryway | DID, account binding, and Entryway relationship | Placement, repository key reference, and hosting endpoint | Resumable move with record and blob integrity and working client access. Authorized by the owner's emailed proof, by a drain run, or by an administrator for [one account](pds-registry.md#move-one-account-to-another-host) |
 | Individual account leaving Entryway | DID and user data | Host and permitted PLC authority | Valid destination keys may replace former host authority through standard PLC operations |
 | Whole existing PDS joining Entryway | DIDs, hosted data, and valid existing PLC rotation authority | Entryway integration and login associations | Import established DID and email associations, including multiple DIDs for one email; do not merge accounts |
 

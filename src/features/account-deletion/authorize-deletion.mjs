@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { adminAuditEvent } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { accountTakenDown, isTakenDown } from "../../accounts/takedown.js";
 import { HttpError } from "../../http/http-error.mjs";
@@ -111,7 +112,7 @@ export function createDeletionAuthorization({
     },
     /** An operator's deletion. Ignores a takedown, as the stock method does. */
     async adminDeleteAccount(actor, { did }) {
-      requireAdmin(actor);
+      const who = requireAdmin(actor);
       // Checked before admission so that a refusal adds no operation row.
       if (!(await operatorMayDelete(did))) return {};
       const authorize = async () => {
@@ -122,12 +123,11 @@ export function createDeletionAuthorization({
         await db.transact(async () => {
           if (!(await operatorMayDelete(did))) return;
           const operationId = await authorizeDeletion(did);
-          await db.set("security:events", randomUUID(), {
-            type: "admin-delete",
-            did,
-            operationId,
-            at: new Date(),
-          });
+          await db.set(
+            "security:events",
+            randomUUID(),
+            adminAuditEvent("admin-delete", did, who, { operationId }),
+          );
         });
       };
       return await ownership.accountStep(
