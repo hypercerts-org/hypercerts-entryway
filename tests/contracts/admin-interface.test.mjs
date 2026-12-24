@@ -62,6 +62,14 @@ after(() => {
 const SEED_DID = "did:plc:seedadmin123456789012345";
 const SECOND_DID = "did:plc:secondadmin1234567890123";
 const OUTSIDER_DID = "did:plc:outsider1234567890123456";
+/** Where the administrators of these tests have their accounts: on a PDS of
+ * somebody else, which signs them in itself. */
+const OUTSIDE = {
+  issuer: "https://pds.auth.example",
+  pdsUrl: "https://pds.auth.example/",
+};
+const SIGN_IN_ELSEWHERE =
+  "This account belongs to a PDS of this Entryway, so only Entryway can sign it in here. Another sign-in server was named for it, so you were not signed in.";
 
 function extractCookies(response) {
   const values = response.headers.getSetCookie?.() ?? [];
@@ -168,6 +176,9 @@ async function createAdminHarness(
 
   const pendingOAuth = new Map();
   const signedOut = [];
+  // By DID: the server that answers a sign-in, when it is not `OUTSIDE`. Its
+  // `page` is the origin that the browser is sent to.
+  const servers = new Map();
 
   const oauthAdapter = {
     clientMetadata: {
@@ -188,7 +199,8 @@ async function createAdminHarness(
       if (!did) throw new Error("UnknownHandle");
       const code = randomBytes(12).toString("base64url");
       pendingOAuth.set(code, { did, state: opts?.state ?? null });
-      const url = new URL("https://pds.auth.example/oauth/authorize");
+      const { issuer, page = issuer } = servers.get(did) ?? OUTSIDE;
+      const url = new URL(`${page}/oauth/authorize`);
       url.searchParams.set("code", code);
       url.searchParams.set("state", opts?.state ?? "");
       return url;
@@ -201,6 +213,9 @@ async function createAdminHarness(
       return {
         session: {
           did: saved.did,
+          issuer: OUTSIDE.issuer,
+          pdsUrl: OUTSIDE.pdsUrl,
+          ...servers.get(saved.did),
           signOut: async () => {
             signedOut.push(saved.did);
           },
@@ -303,6 +318,7 @@ async function createAdminHarness(
     db,
     adminStore,
     signedOut,
+    servers,
     loginAs,
     phase,
     health,
@@ -612,6 +628,66 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   );
   assert.equal(removeLast.status, 409);
   assert.equal((await removeLast.json()).error, "LastAdminCannotBeRemoved");
+});
+
+test("a sign-in by another server than Entryway ends without a session, a cookie or the DID in the log", async (t) => {
+  const { origin, db, servers, signedOut, loginAs } =
+    await createAdminHarness(t);
+  await db.insert("accounts", {
+    did: SEED_DID,
+    email: "alice@example.test",
+    handle: "alice.example.test",
+    pds_id: "pds-a",
+    status: "active",
+    data: "{}",
+    sequence: nextUsageSequence++,
+  });
+  const logged = [];
+  t.mock.method(console, "error", (line) => logged.push(line));
+  const rogue = { issuer: "https://rogue.example", pdsUrl: "https://a.test/" };
+  const refusal = {
+    event: "request.failed",
+    operationId: "",
+    status: 403,
+    code: "AdminSignInElsewhere",
+  };
+
+  // The browser is not sent to the other server's page.
+  servers.set(SEED_DID, rogue);
+  const loginPage = await fetch(`${origin}/admin/login`);
+  const start = await fetch(`${origin}/admin/login`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(extractCookies(loginPage)),
+    },
+    body: new URLSearchParams({
+      csrf: extractHiddenInput(await loginPage.text(), "csrf"),
+      handle: "alice.example.test",
+    }),
+    redirect: "manual",
+  });
+  assert.equal(start.status, 403);
+  assert.ok((await start.text()).includes(SIGN_IN_ELSEWHERE));
+  assert.deepEqual(signedOut, []);
+
+  // A page at Entryway's address does not make Entryway the issuer.
+  servers.set(SEED_DID, { ...rogue, page: "https://entryway.example" });
+  const { callbackResponse, jar } = await loginAs("alice.example.test");
+  assert.equal(callbackResponse.status, 403);
+  assert.ok((await callbackResponse.text()).includes(SIGN_IN_ELSEWHERE));
+  assert.equal(jar.entryway_admin_session, undefined);
+  assert.deepEqual(await db.read("admin_sessions"), []);
+  assert.deepEqual(signedOut, [SEED_DID]);
+  assert.deepEqual(
+    logged.map((line) => JSON.parse(line)),
+    [refusal, refusal],
+  );
+
+  servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
+  const alice = await loginAs("alice.example.test");
+  assert.equal(alice.callbackResponse.status, 303);
+  assert.ok(alice.jar.entryway_admin_session);
 });
 
 test("a verifier policy change is flagged on the fleet and host pages and resolved through the guided steps", async (t) => {
@@ -2067,6 +2143,8 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     ),
   };
   const pendingOAuth = new Map();
+  // Who signs in next, and at which server.
+  let signsIn = { did: SEED_DID, ...OUTSIDE };
   const adminOAuthAdapter = {
     clientMetadata: {
       client_id: `${config.issuer}/admin/oauth/client-metadata.json`,
@@ -2083,7 +2161,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     async authorize(input, opts) {
       const code = randomBytes(12).toString("base64url");
       pendingOAuth.set(code, {
-        did: SEED_DID,
+        ...signsIn,
         state: opts?.state ?? null,
         input,
       });
@@ -2097,7 +2175,12 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
       if (!saved) throw new Error("InvalidCode");
       pendingOAuth.delete(params.get("code"));
       return {
-        session: { did: saved.did, signOut: async () => {} },
+        session: {
+          did: saved.did,
+          issuer: saved.issuer,
+          pdsUrl: saved.pdsUrl,
+          signOut: async () => {},
+        },
         state: saved.state,
       };
     },
@@ -2188,7 +2271,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   const bootstrapServer = await listenServer(runtime.app);
   const basic = `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`;
 
-  const loginOnServer = async (server) => {
+  const callbackOnServer = async (server) => {
     const jar = {};
     const loginPage = await requestHost(server, { path: "/admin/login" });
     assert.equal(loginPage.status, 200);
@@ -2213,6 +2296,10 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
       path: `/admin/oauth/callback?code=${encodeURIComponent(authUrl.searchParams.get("code"))}&state=${encodeURIComponent(authUrl.searchParams.get("state"))}`,
       headers: { cookie: cookieHeader(jar) },
     });
+    return { jar, cb };
+  };
+  const loginOnServer = async (server) => {
+    const { jar, cb } = await callbackOnServer(server);
     assert.equal(cb.status, 303);
     mergeSetCookies(jar, cb.headers);
     const home = await requestHost(server, {
@@ -3128,6 +3215,39 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   });
   const servingServer = await listenServer(servingExpress);
   const servingSession = await loginOnServer(servingServer);
+
+  // An imported account belongs to its PDS here from the import on. A node that
+  // is not activated serves no authorization server, so nobody can sign in to
+  // such an account there, and no other server may do it instead.
+  const added = await xrpcCall(servingServer, "POST", "addAdmin", {
+    auth: basic,
+    body: { did: aConfirmed.did },
+  });
+  assert.equal(added.status, 200);
+  for (const [server, metadata] of [
+    [bootstrapServer, 404],
+    [servingServer, 200],
+  ]) {
+    const { status } = await requestHost(server, {
+      path: "/.well-known/oauth-authorization-server",
+    });
+    assert.equal(status, metadata);
+    for (const [issuer, expected] of [
+      ["https://rogue.example", 403],
+      [config.issuer, 303],
+    ]) {
+      signsIn = {
+        did: aConfirmed.did,
+        issuer,
+        pdsUrl: "https://pds-a.example/",
+      };
+      const { cb } = await callbackOnServer(server);
+      assert.equal(cb.status, expected, issuer);
+      assert.equal(cb.text.includes(SIGN_IN_ELSEWHERE), expected === 403);
+    }
+  }
+  signsIn = { did: SEED_DID, ...OUTSIDE };
+  await loginOnServer(servingServer);
 
   await assertBrandAssetsServed(servingServer);
 

@@ -97,9 +97,10 @@ function errorText(error: unknown): string {
   return "The admin action could not be completed.";
 }
 
-/** The redirect hides a rejected form from the error middleware, so log it here.
- * Only an identifier-shaped code is logged, never a message or request value. */
-function logRejectedPost(res: Response, error: unknown): void {
+/** A redirect or a sign-in page hides a refusal from the error middleware, so
+ * log it here. Only an identifier-shaped code is logged, never a message or
+ * request value. */
+function logRejection(res: Response, error: unknown): void {
   const mapped = mapAdminHttpError(error);
   const operationId: unknown = res.locals.operationId;
   const reason = error instanceof Error ? error.message : "";
@@ -113,6 +114,15 @@ function logRejectedPost(res: Response, error: unknown): void {
       ...(/^[A-Z][A-Za-z]{2,63}$/.test(reason) ? { reason } : {}),
     }),
   );
+}
+
+/** Logs a sign-in that another server than Entryway answered, and returns the
+ * status of the page that shows why a sign-in failed. */
+function signInFailureStatus(res: Response, error: unknown): number {
+  if (!(error instanceof HttpError) || error.error !== "AdminSignInElsewhere")
+    return 400;
+  logRejection(res, error);
+  return error.status;
 }
 
 function stringField(body: Record<string, unknown>, name: string): string {
@@ -312,7 +322,7 @@ export function mountAdminPages(options: {
           );
         }
       } catch (error) {
-        logRejectedPost(res, error);
+        logRejection(res, error);
         if (!res.headersSent) {
           redirectWithFlash(
             res,
@@ -371,7 +381,7 @@ export function mountAdminPages(options: {
             error: errorText(error),
             phase: phaseInfo.phase,
           }).body,
-          400,
+          signInFailureStatus(res, error),
           "https:",
         );
       }
@@ -410,7 +420,7 @@ export function mountAdminPages(options: {
             error: errorText(error),
             phase: phaseInfo.phase,
           }).body,
-          400,
+          signInFailureStatus(res, error),
           "https:",
         );
       }
