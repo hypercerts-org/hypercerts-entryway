@@ -172,14 +172,26 @@ async function assembleWorld(
       await seeded.sampleHealth(id, observation, healthy ? 2 : 3);
   };
 
+  /** The hosts that take health samples: not one that is retired or has no
+   * active revision. */
+  const sampledHosts = async () =>
+    new Set(
+      (await db.read("pds_hosts"))
+        .filter((host) => host.lifecycle !== "retired" && host.active_revision)
+        .map(({ id }) => id),
+    );
+
   // No health worker runs here, and an observation counts for 45 seconds, which
   // the tests of one file can outlast. So a request first renews observations
-  // that are getting old. A host with a failed sample is left as the test made it.
+  // that are getting old, except those of a host that takes no samples. A host
+  // with a failed sample is left as the test made it.
   let renewal;
   const renewHealth = async () => {
     const now = await db.databaseTime();
+    const sampled = await sampledHosts();
     for (const row of await db.read("pds_host_health"))
       if (
+        sampled.has(row.host_id) &&
         row.state === "healthy" &&
         row.failures === 0 &&
         row.observed_at < now - 15_000
@@ -245,12 +257,12 @@ async function assembleWorld(
   const refreshHealth = async () => {
     if (Date.now() - healthRefreshedAt < 20_000) return;
     healthRefresh ??= (async () => {
-      for (const host of hosts) {
-        const revision = await seeded.registry.readHostRevision(host.id, 1);
+      for (const id of await sampledHosts()) {
+        const revision = await seeded.registry.readHostRevision(id, 1);
         const policy = seeded.policyFor(revision);
         const sample = async () =>
           seeded.health.complete(
-            await seeded.health.claim(host.id, 1, 30_000, 0, policy),
+            await seeded.health.claim(id, 1, 30_000, 0, policy),
             { publicOk: true, internalOk: true },
           );
         // If >= 45 s elapsed before this lazy refresh, the first sample resets
