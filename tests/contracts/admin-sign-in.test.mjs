@@ -275,7 +275,7 @@ test("a sign-in is refused when another one as the DID replaced its token set", 
       f.publish(FLEET_PDS, ROGUE);
       await assert.rejects(f.signIn(replacedBy(f, tokens)), {
         status: 400,
-        error: "OAuthCallbackFailed",
+        error: "AdminSignInReplaced",
       });
       assert.deepEqual(await f.sessions(), []);
     });

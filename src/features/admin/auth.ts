@@ -245,7 +245,12 @@ export function createAdminOAuthAdapter(options: {
       // can have replaced it. Then its PDS is not the one verified for this
       // sign-in.
       const { iss, aud } = await session.getTokenInfo(false);
-      if (iss !== issuer) throw new Error("AdminSignInReplaced");
+      if (iss !== issuer)
+        throw new HttpError(
+          400,
+          "AdminSignInReplaced",
+          "Another sign-in to this account ran at the same time, so you were not signed in. Try again.",
+        );
       return {
         session: {
           did: session.did,
@@ -393,7 +398,8 @@ export function createAdminAuth(options: {
       let result: AdminOAuthResult;
       try {
         result = await oauth.callback(params);
-      } catch {
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
         throw new HttpError(
           400,
           "OAuthCallbackFailed",

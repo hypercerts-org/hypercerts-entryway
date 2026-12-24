@@ -27,6 +27,9 @@ const signIn = (store, did, handle) =>
     pdsUrl: "https://pds-a.example.org/",
   });
 
+const adminDids = async (store) =>
+  (await store.listAdmins()).map((row) => row.did);
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -97,10 +100,7 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
   const afterRestart = await store.seedInitialAdmin(SEED_DID);
   assert.equal(afterRestart.seeded, false);
   assert.equal(await store.scopeOf(SEED_DID), null);
-  assert.deepEqual(
-    (await store.listAdmins()).map((row) => row.did),
-    [SECOND_DID],
-  );
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 });
 
 test("removeAdmin rejects removing the last remaining admin atomically", async (t) => {

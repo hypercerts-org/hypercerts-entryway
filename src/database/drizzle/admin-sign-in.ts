@@ -27,14 +27,15 @@ async function isFleetPds(
   pdsUrl: string,
 ): Promise<boolean> {
   const { pds_hosts: hosts, pds_host_revisions: revisions } = db.tables;
-  // Only the active revision: one staged before the association can name a PDS
-  // of somebody else, and every one after it keeps the public URL.
+  // The hosts of `associatedResources` in `pds-placement.ts`; keep the two the
+  // same. Only the active revision, which a host has from its association on: one
+  // staged before can name a PDS of somebody else, and every later one keeps the
+  // public URL.
   const serving = await db.read("pds_host_revisions", {
     where: exists(
       sql`(select 1 from ${hosts} where ${and(
         eq(hosts.id, revisions.host_id),
         eq(hosts.active_revision, revisions.revision),
-        eq(hosts.association, "associated"),
         ne(hosts.lifecycle, "retired"),
       )})`,
     ),
