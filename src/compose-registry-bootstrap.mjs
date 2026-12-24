@@ -5,9 +5,10 @@ import { canonicalBasic } from "./http/authorization-scheme.js";
 import { equalSecret } from "./secret-equality.js";
 import {
   createAdminAuthFailureGuard,
+  gateOperatorReadyRequest,
   instanceStatus,
-  operatorStatusAuthorized,
   readInstanceLocator,
+  resolveReadinessReason,
 } from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
 import { bodyParserFailure } from "./http/body-parser-failure.js";
@@ -146,29 +147,14 @@ export function createRegistryBootstrap({
       res.setHeader("x-entryway-instance", lifecycle.instanceId);
       res.set("Cache-Control", "no-store");
       const life = lifecycle.status();
-      // Probe database connectivity with the bounded probe timeout BEFORE
-      // touching the pooled auth-failure guard so a real PostgreSQL outage
-      // cannot stall /_ready past DATABASE_PROBE_TIMEOUT_MS.
-      const dbOk = await db.probe(life.probeTimeoutMs).catch(() => false);
-      try {
-        await readyAuthGuard.assertAllowed(req, { dbAvailable: dbOk });
-      } catch (error) {
-        if (error instanceof HttpError && error.status === 429) {
-          if (error.retryAfterSeconds)
-            res.set("Retry-After", String(error.retryAfterSeconds));
-          return res.status(429).send("Too Many Requests");
-        }
-        throw error;
-      }
-      if (
-        !operatorStatusAuthorized(
-          req.get("authorization"),
-          config.adminPassword,
-        )
-      ) {
-        await readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
-        return res.sendStatus(401);
-      }
+      const gate = await gateOperatorReadyRequest(req, res, {
+        db,
+        adminPassword: config.adminPassword,
+        readyAuthGuard,
+        probeTimeoutMs: life.probeTimeoutMs,
+      });
+      if (!gate.authorized) return;
+      const { dbOk } = gate;
       const bootstrapOk = dbOk
         ? await db.probeBootstrap(life.probeTimeoutMs).catch(() => false)
         : false;
@@ -184,17 +170,7 @@ export function createRegistryBootstrap({
         authorityPhase,
       };
       if (ready && bootstrapOk) return res.json(base);
-      const reason = life.draining
-        ? "draining"
-        : life.withdrawing
-          ? "withdrawing"
-          : life.unusable
-            ? (life.unusableReason ?? "keyring-unavailable")
-            : !life.initialized
-              ? "initializing"
-              : !dbOk
-                ? "database-unavailable"
-                : "bootstrap-inactive";
+      const reason = resolveReadinessReason(life, dbOk, "bootstrap-inactive");
       res.status(503).json({
         status: life.leaving ? "draining" : "unavailable",
         reason,

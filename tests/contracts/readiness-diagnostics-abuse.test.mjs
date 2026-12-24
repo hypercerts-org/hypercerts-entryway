@@ -18,6 +18,7 @@ import {
   createRateLimit,
 } from "../../dist/src/accounts/rate-limit.js";
 import {
+  classifyExternalAttempt,
   createOperationOwnership,
   noExternalResult,
 } from "../../dist/src/accounts/operation-ownership.js";
@@ -28,6 +29,7 @@ import { createAccountAuthority } from "../../dist/src/database/drizzle/account-
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createProtocolChallenges } from "../../dist/src/accounts/challenges.mjs";
 import { createAccountConsole } from "../../dist/src/http/account-console.mjs";
+import { errorText as adminErrorText } from "../../dist/src/features/admin/pages.js";
 import { createAdminAuthFailureGuard } from "../../dist/src/http/instance-status.js";
 import { HttpError } from "../../dist/src/http/http-error.mjs";
 
@@ -948,4 +950,247 @@ test("createAdminAuthFailureGuard caps unexpired fallback entries under IPv6 pre
   for (const ip of prefixes.slice(0, 2)) {
     await guard.assertAllowed({ ip }, { dbAvailable: false });
   }
+});
+
+test("diagnostics regressions: snapshot.at key removal, historical operator keys, PLC classification, stranded ops, and proof lockout Retry-After", async (t) => {
+  // 1. classifyExternalAttempt classifies real PLC dispatch methods accurately.
+  assert.equal(
+    classifyExternalAttempt("publish-handle", "plc.sendOperation"),
+    "pending-plc-publication",
+  );
+  assert.equal(
+    classifyExternalAttempt("publish-source-handoff", "publish-plc-operation"),
+    "pending-plc-publication",
+  );
+  assert.equal(
+    classifyExternalAttempt("activate", "com.atproto.server.activateAccount"),
+    "uncertain-pds-write",
+  );
+  assert.equal(
+    classifyExternalAttempt("other", "custom.method"),
+    "uncertain-external-write",
+  );
+
+  // 2. accountCustodyDiagnostics honors snapshot.at / at so a later observation removing a user key wins.
+  const historicalRot = await Secp256k1Keypair.create();
+  const historicalRec = await Secp256k1Keypair.create();
+  const f = await createFullTestApp(t, {
+    config: {
+      historicalPlcRotationKeyDids: [historicalRot.did()],
+      historicalPlcRecoveryKeyDids: [historicalRec.did()],
+    },
+  });
+  const { db, config } = f;
+  const did = "did:plc:custodyremoval000000000001";
+  const userKey = (await Secp256k1Keypair.create()).did();
+  await db.insert("accounts", {
+    did,
+    handle: "custody.example.test",
+    email: "custody@example.test",
+    pds_id: "pds1",
+    status: "active",
+    data: JSON.stringify({
+      did,
+      email: "custody@example.test",
+      handle: "custody.example.test",
+      pdsId: "pds1",
+      pdsUrl: "https://pds1.example.test",
+      status: "active",
+    }),
+    sequence: 101,
+    hosting_generation: 1,
+  });
+  // Earlier observation (sorts FIRST by id) HAS userKey.
+  await db.insert("custody_observations", {
+    id: "obs-1-earlier",
+    did,
+    directory: config.plcUrl,
+    value: JSON.stringify({
+      id: "obs-1-earlier",
+      did,
+      directory: config.plcUrl,
+      at: "2026-12-24T10:00:00.000Z",
+      snapshot: {
+        headCid: "cid-1",
+        at: "2026-12-24T10:00:00.000Z",
+        eventId: "ev-1",
+        chain: ["cid-1"],
+        nullified: [],
+        tombstone: false,
+      },
+      entries: [
+        {
+          cid: "cid-1",
+          nullified: false,
+          operation: {
+            type: "plc_operation",
+            rotationKeys: [
+              userKey,
+              config.plcRecoveryKeyDid,
+              config.plcRotationKeyDid,
+            ],
+          },
+        },
+      ],
+    }),
+  });
+  // Later observation (sorts SECOND by id) REMOVED userKey, leaving only current + historical operator keys.
+  await db.insert("custody_observations", {
+    id: "obs-2-later",
+    did,
+    directory: config.plcUrl,
+    value: JSON.stringify({
+      id: "obs-2-later",
+      did,
+      directory: config.plcUrl,
+      at: "2026-12-24T11:00:00.000Z",
+      snapshot: {
+        headCid: "cid-2",
+        at: "2026-12-24T11:00:00.000Z",
+        eventId: "ev-2",
+        chain: ["cid-1", "cid-2"],
+        nullified: [],
+        tombstone: false,
+      },
+      entries: [
+        {
+          cid: "cid-2",
+          nullified: false,
+          operation: {
+            type: "plc_operation",
+            rotationKeys: [
+              historicalRec.did(),
+              historicalRot.did(),
+              config.plcRecoveryKeyDid,
+              config.plcRotationKeyDid,
+            ],
+          },
+        },
+      ],
+    }),
+  });
+
+  // 3. Stranded operation (state: "running", pending: true) with acknowledged attempt appears in /_operations/pending and /_ready.
+  const strandedOpId = randomUUID();
+  const nowMs = Date.now();
+  await db.insert("authority_operations", {
+    id: strandedOpId,
+    kind: "incoming-arrival",
+    phase: "cutover-acknowledged",
+    state: "running",
+    pending: true,
+    worker_id: "dead-worker",
+    attempt_id: randomUUID(),
+    fence: 1,
+    attempt_count: 1,
+    lease_expires_at: nowMs - 60_000,
+    request_digest: "digest-stranded",
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  await db.insert("operation_admissions", {
+    resource: `arrival:${did}`,
+    operation_id: strandedOpId,
+  });
+
+  const diagRes = await f.call("/_operations/account-diagnostics", {
+    method: "POST",
+    headers: f.adminHeader(),
+    body: { did },
+  });
+  assert.equal(diagRes.status, 200);
+  const diagBody = await diagRes.json();
+  assert.equal(diagBody.independentRecovery.hasUserRecoveryKey, false);
+  assert.equal(
+    diagBody.independentRecovery.reason,
+    "missing-independent-recovery-authority",
+  );
+  assert.equal(
+    diagBody.independentRecovery.observedAt,
+    "2026-12-24T11:00:00.000Z",
+  );
+
+  const pendingRes = await f.call("/_operations/pending", {
+    headers: f.adminHeader(),
+  });
+  assert.equal(pendingRes.status, 200);
+  const pendingBody = await pendingRes.json();
+  assert.ok(
+    pendingBody.pendingOperations.some((op) => op.operationId === strandedOpId),
+  );
+
+  const readyRes = await f.call("/_ready", {
+    headers: f.adminHeader(),
+  });
+  assert.equal(readyRes.status, 200);
+  const readyBody = await readyRes.json();
+  assert.ok(readyBody.recovery.pendingAuthorityOperations >= 1);
+
+  // 4. Security-proof hourly lockout preserves retryAfterSeconds on 429 HttpError.
+  const storage = createAccountStorage(db);
+  const authority = createAccountAuthority({
+    db,
+    accounts: { get: (id) => storage.getByDid(id) },
+  });
+  const proofId = randomUUID();
+  const proofEmail = "lockout@example.test";
+  await db.set("security:challenges", proofId, {
+    did,
+    email: proofEmail,
+    purpose: "delete-account",
+    hash: "a".repeat(64),
+    version: 0,
+    attempts: 0,
+    expiresAt: Date.now() + 600_000,
+  });
+  const hourBucket = Math.floor(Date.now() / 3_600_000);
+  await db.set("security:limits", `failed/${proofEmail}/${hourBucket}`, 15);
+  await assert.rejects(
+    () =>
+      authority.consumeChallenge({
+        id: proofId,
+        purpose: "delete-account",
+        hash: "b".repeat(64),
+        expected: { did, email: proofEmail },
+      }),
+    (err) =>
+      err.status === 429 &&
+      err.error === "RateLimitExceeded" &&
+      Number.isInteger(err.retryAfterSeconds) &&
+      err.retryAfterSeconds >= 1,
+  );
+
+  // 5. Admin errorText masks 500/502 HttpError messages while preserving 4xx and deliberate 503 messages.
+  assert.equal(
+    adminErrorText(
+      new HttpError(500, "InternalError", "PG password=super-secret-db-detail"),
+    ),
+    "The admin action could not be completed.",
+  );
+  assert.equal(
+    adminErrorText(
+      new HttpError(502, "UpstreamError", "raw upstream body leaked"),
+    ),
+    "The admin action could not be completed.",
+  );
+  assert.equal(
+    adminErrorText(
+      new HttpError(
+        502,
+        "OAuthAuthorizeFailed",
+        "Could not find or reach the account's sign-in service.",
+      ),
+    ),
+    "Could not find or reach the account's sign-in service.",
+  );
+  assert.equal(
+    adminErrorText(
+      new HttpError(503, "InvalidRequest", "Account actions are unavailable"),
+    ),
+    "Account actions are unavailable",
+  );
+  assert.equal(
+    adminErrorText(new HttpError(400, "InvalidRequest", "Enter a valid host")),
+    "Enter a valid host",
+  );
 });

@@ -759,8 +759,9 @@ export async function createProtocolRouting({
    * method. Nothing tells why a key is refused. The method reads its input from
    * the caller, and not from the request. */
   const adminCaller = async (req, nsid) => {
-    const caller = await keyCaller(req, nsid);
-    if (caller) {
+    if (suppliedAdminKey(req)) {
+      const caller = await keyCaller(req, nsid);
+      if (!caller) throw administratorRequired();
       caller.assertCovers();
       return caller;
     }

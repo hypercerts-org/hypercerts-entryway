@@ -22,9 +22,10 @@ import { requestFailureEvent } from "./logging/request-event.js";
 import { bodyParserFailure } from "./http/body-parser-failure.js";
 import {
   createAdminAuthFailureGuard,
+  gateOperatorReadyRequest,
   instanceStatus,
-  operatorStatusAuthorized,
   readInstanceLocator,
+  resolveReadinessReason,
 } from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
@@ -138,51 +139,22 @@ export async function createApp({
         res.setHeader("x-entryway-instance", lifecycle.instanceId);
       res.set("Cache-Control", "no-store");
       const life = lifecycle?.status();
-      const probeTimeoutMs = life?.probeTimeoutMs ?? 2_000;
-      // Probe database connectivity with the bounded probe timeout BEFORE
-      // touching the pooled auth-failure guard so a real PostgreSQL outage
-      // cannot stall /_ready past DATABASE_PROBE_TIMEOUT_MS.
-      const dbOk = await db.probe(probeTimeoutMs).catch(() => false);
-      try {
-        await readyAuthGuard.assertAllowed(req, { dbAvailable: dbOk });
-      } catch (error) {
-        if (error instanceof HttpError && error.status === 429) {
-          if (error.retryAfterSeconds)
-            res.set("Retry-After", String(error.retryAfterSeconds));
-          return res.status(429).send("Too Many Requests");
-        }
-        throw error;
-      }
-      if (
-        !operatorStatusAuthorized(
-          req.get("authorization"),
-          config.adminPassword,
-        )
-      ) {
-        await readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
-        return res.sendStatus(401);
-      }
+      const gate = await gateOperatorReadyRequest(req, res, {
+        db,
+        adminPassword: config.adminPassword,
+        readyAuthGuard,
+        probeTimeoutMs: life?.probeTimeoutMs ?? 2_000,
+      });
+      if (!gate.authorized) return;
+      const { dbOk } = gate;
       const ready =
         dbOk &&
         (!life || (life.initialized && !life.leaving && !life.unusable));
       const reason = ready
         ? null
-        : life?.draining
-          ? "draining"
-          : life?.withdrawing
-            ? "withdrawing"
-            : life?.unusable
-              ? (life.unusableReason ?? "keyring-unavailable")
-              : life && !life.initialized
-                ? "initializing"
-                : !dbOk
-                  ? "database-unavailable"
-                  : "unavailable";
-      const statusLabel = ready
-        ? "ready"
-        : life?.leaving
-          ? "draining"
-          : "unavailable";
+        : resolveReadinessReason(life, dbOk, "unavailable");
+      let statusLabel = "ready";
+      if (!ready) statusLabel = life?.leaving ? "draining" : "unavailable";
       const [pending, diagnostics, authorityPhase, trustStatus] = dbOk
         ? await Promise.all([
             db.pendingCounts().catch(() => null),

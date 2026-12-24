@@ -226,6 +226,12 @@ export async function createLegacy({
           429,
           "RateLimitExceeded",
           "Too many sign-in attempts; retry in five minutes",
+          {
+            retryAfterSeconds: Math.max(
+              1,
+              Math.ceil((limit.expiresAt - timestamp) / 1000),
+            ),
+          },
         );
       await set("auth-limits", key, { ...limit, attempts: limit.attempts + 1 });
     });

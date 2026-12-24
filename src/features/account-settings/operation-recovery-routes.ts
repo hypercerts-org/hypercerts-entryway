@@ -1,18 +1,15 @@
 import type { Express, Request, RequestHandler, Response } from "express";
-import type { OperationOwnership } from "../../accounts/operation-ownership.js";
+import {
+  classifyExternalAttempt,
+  type OperationOwnership,
+} from "../../accounts/operation-ownership.js";
 import type { AuthorityDatabase } from "../../database/connection.js";
-import type { AdminAuthFailureGuard } from "../../http/instance-status.js";
-import { timingSafeEqual } from "node:crypto";
+import {
+  operatorStatusAuthorized,
+  type AdminAuthFailureGuard,
+} from "../../http/instance-status.js";
 import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
-import { canonicalBasic } from "../../http/authorization-scheme.js";
-
-function classifyAttempt(step: string, method: string): string {
-  if (method.includes("PlcOperation") || step.toLowerCase().includes("plc"))
-    return "pending-plc-publication";
-  if (method.startsWith("com.atproto.")) return "uncertain-pds-write";
-  return "uncertain-external-write";
-}
 
 /** Existing Entryway administrator credentials authorize recovery attestations.
  * PDS administrator credentials confer no authority at these local endpoints. */
@@ -28,6 +25,8 @@ export function mountOperationRecoveryRoutes({
     adminPassword: string;
     plcRecoveryKeyDid?: string;
     plcRotationKeyDid?: string;
+    historicalPlcRotationKeyDids?: readonly string[];
+    historicalPlcRecoveryKeyDids?: readonly string[];
   };
   ownership: OperationOwnership;
   db?: AuthorityDatabase;
@@ -35,13 +34,8 @@ export function mountOperationRecoveryRoutes({
 }): void {
   const requireOperator = async (req: Request): Promise<void> => {
     if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
-    const expected = Buffer.from(
-      `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
-    );
-    const supplied = Buffer.from(canonicalBasic(req.get("authorization")));
     if (
-      expected.length !== supplied.length ||
-      !timingSafeEqual(expected, supplied)
+      !operatorStatusAuthorized(req.get("authorization"), config.adminPassword)
     ) {
       if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
       throw new HttpError(
@@ -107,6 +101,8 @@ export function mountOperationRecoveryRoutes({
       const operatorKeys = [
         config.plcRecoveryKeyDid,
         config.plcRotationKeyDid,
+        ...(config.historicalPlcRotationKeyDids ?? []),
+        ...(config.historicalPlcRecoveryKeyDids ?? []),
       ].filter(
         (value): value is string => typeof value === "string" && !!value,
       );
@@ -128,7 +124,10 @@ export function mountOperationRecoveryRoutes({
               step: attempt.step,
               method: attempt.method,
               state: attempt.state,
-              diagnosticCategory: classifyAttempt(attempt.step, attempt.method),
+              diagnosticCategory: classifyExternalAttempt(
+                attempt.step,
+                attempt.method,
+              ),
             }
           : null,
       });
@@ -172,7 +171,7 @@ export function mountOperationRecoveryRoutes({
           state === "recovery-approved"
             ? "recovery-authorized"
             : "recovery-required",
-        diagnosticCategory: classifyAttempt(step, method),
+        diagnosticCategory: classifyExternalAttempt(step, method),
         authorization: attempt.recovery
           ? {
               id: attempt.recovery.id,

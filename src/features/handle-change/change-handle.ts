@@ -180,8 +180,6 @@ export function createHandleChange({
     const resumed = existingOp !== null && existingOp.phase !== "complete";
     let pdsApplied = false;
     let docNamesHandle = false;
-    if (hosted && !resumed && row.handle !== handle)
-      await rateLimit(`hosted-handle:${did}`, 10, 300_000);
     if (!hosted && !resumed && row.handle !== handle) {
       // Confirm delegation before contacting the domain or PDS.
       const last = await plcClient.getLastOp(did);
@@ -199,7 +197,7 @@ export function createHandleChange({
         probePds: !docNamesHandle,
       });
     }
-    return { row, existingOp, pdsApplied, docNamesHandle };
+    return { row, existingOp, hosted, pdsApplied, docNamesHandle };
   };
   const completePdsUpdate = async (row: AccountRow, op: HandleOperation) => {
     const { did, handle } = op;
@@ -219,6 +217,7 @@ export function createHandleChange({
     row: AccountRow,
     op: HandleOperation,
     administrator?: AdminHandleChange,
+    hosted = false,
   ) => {
     const { did, handle } = op;
     // Reuse exact signed bytes on resume rather than authorizing a different CID.
@@ -241,6 +240,9 @@ export function createHandleChange({
                 "Handle authority changed",
               );
             await assertNoMigration(did);
+            // Enforce hosted-handle rate limit inside the committing transaction
+            // after key authorization so refused/revoked admin keys write nothing.
+            if (hosted) await rateLimit(`hosted-handle:${did}`, 10, 300_000);
             // Reserved with the signature, so a refusal here publishes nothing
             // and a stopped process leaves no claim behind.
             await claimHandle(handle, did);
@@ -375,7 +377,7 @@ export function createHandleChange({
     serialized(
       did,
       async () => {
-        const { row, existingOp, pdsApplied, docNamesHandle } =
+        const { row, existingOp, hosted, pdsApplied, docNamesHandle } =
           await loadEligibleChange(did, handle, administrator);
         onEligible?.();
         if (row.handle === handle) {
@@ -408,7 +410,12 @@ export function createHandleChange({
               administrator,
             });
           } else {
-            const signed = await prepareSignedIntent(row, op, administrator);
+            const signed = await prepareSignedIntent(
+              row,
+              op,
+              administrator,
+              hosted,
+            );
             await publishSignedIntent(signed);
             await commitLocalHandle(row, op, { administrator });
           }

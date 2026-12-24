@@ -512,19 +512,29 @@ export function createPlcOperations({
             // Returning a failure outcome commits ordinary failed-attempt
             // accounting. Fence or history failures throw and roll back proof
             // and history together.
-            const codeOutcome = consumeCodeResult
-              ? await consumeCodeResult(
-                  "plc-operation",
-                  `${row.did}:${row.email}`,
-                  body.token,
-                )
-              : (await consumeCode(
-                    "plc-operation",
-                    `${row.did}:${row.email}`,
-                    body.token,
-                  ))
-                ? ({ ok: true } as const)
-                : ({ ok: false, reason: "invalid" } as const);
+            let codeOutcome:
+              | { ok: true }
+              | {
+                  ok: false;
+                  reason: "exhausted" | "expired" | "invalid" | "rate-limited";
+                  retryAfterSeconds?: number;
+                };
+            if (consumeCodeResult) {
+              codeOutcome = await consumeCodeResult(
+                "plc-operation",
+                `${row.did}:${row.email}`,
+                body.token,
+              );
+            } else {
+              const matched = await consumeCode(
+                "plc-operation",
+                `${row.did}:${row.email}`,
+                body.token,
+              );
+              codeOutcome = matched
+                ? { ok: true }
+                : { ok: false, reason: "invalid" };
+            }
             if (!codeOutcome.ok) return codeOutcome;
             await custody.recordSigned({
               id: crypto.randomUUID(),

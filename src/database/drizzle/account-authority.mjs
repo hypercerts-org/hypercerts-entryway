@@ -4,7 +4,8 @@ import { and, asc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
 import { HttpError } from "../../http/http-error.mjs";
 import { adminAuditEvent } from "../../accounts/admin-audit.js";
 import { normalizeEmail } from "../../accounts/rules.js";
-const fail = (status, error, message) => new HttpError(status, error, message);
+const fail = (status, error, message, options) =>
+  new HttpError(status, error, message, options);
 
 const constantTimeEqualHex = (left, right) => {
   const a = Buffer.from(String(left ?? ""), "hex");

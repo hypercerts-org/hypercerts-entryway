@@ -1,6 +1,5 @@
 import { hostname } from "node:os";
-import type { Request, RequestHandler } from "express";
-import { rateLimit } from "express-rate-limit";
+import type { Request, Response } from "express";
 import { canonicalBasic } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
 import { HttpError } from "./http-error.mjs";
@@ -91,21 +90,64 @@ export function operatorStatusAuthorized(
   return equalSecret(canonicalBasic(authorization), `Basic ${credentials}`);
 }
 
-/** Counts only rejected credentials (401): 60 per 15 minutes per client
- * address. Valid requests are never counted, but are refused with 429 while
- * the limit is reached. */
-export function operatorStatusRateLimit(): RequestHandler {
-  return rateLimit({
-    windowMs: 15 * 60_000,
-    limit: 60,
-    standardHeaders: "draft-8",
-    legacyHeaders: false,
-    skipSuccessfulRequests: true,
-    requestWasSuccessful: (_req, res) => res.statusCode !== 401,
-    handler: (_req, res) => {
-      res.sendStatus(429);
-    },
-  });
+export interface ReadyLifecycleView {
+  initialized: boolean;
+  leaving: boolean;
+  withdrawing: boolean;
+  draining: boolean;
+  unusable: boolean;
+  unusableReason?: string | null;
+}
+
+/** Resolve the operator-facing readiness reason without nested conditionals. */
+export function resolveReadinessReason(
+  life: ReadyLifecycleView | undefined,
+  dbOk: boolean,
+  fallbackReason: string,
+): string {
+  if (life?.draining) return "draining";
+  if (life?.withdrawing) return "withdrawing";
+  if (life?.unusable) return life.unusableReason ?? "keyring-unavailable";
+  if (life && !life.initialized) return "initializing";
+  if (!dbOk) return "database-unavailable";
+  return fallbackReason;
+}
+
+/** Probe database connectivity with a bounded timeout, enforce the shared
+ * operator readiness failure guard, and validate Basic admin credentials.
+ * Sends 429 or 401 and returns `{ authorized: false }` when rejected. */
+export async function gateOperatorReadyRequest(
+  req: Request,
+  res: Response,
+  options: {
+    db: AuthorityDatabase;
+    adminPassword: string;
+    readyAuthGuard: AdminAuthFailureGuard;
+    probeTimeoutMs: number;
+  },
+): Promise<{ authorized: true; dbOk: boolean } | { authorized: false }> {
+  const dbOk = await options.db
+    .probe(options.probeTimeoutMs)
+    .catch(() => false);
+  try {
+    await options.readyAuthGuard.assertAllowed(req, { dbAvailable: dbOk });
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 429) {
+      if (error.retryAfterSeconds)
+        res.set("Retry-After", String(error.retryAfterSeconds));
+      res.status(429).send("Too Many Requests");
+      return { authorized: false };
+    }
+    throw error;
+  }
+  if (
+    !operatorStatusAuthorized(req.get("authorization"), options.adminPassword)
+  ) {
+    await options.readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
+    res.sendStatus(401);
+    return { authorized: false };
+  }
+  return { authorized: true, dbOk };
 }
 
 /** Shared database-backed Basic administrator authentication failure limiter

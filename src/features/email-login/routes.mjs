@@ -478,30 +478,38 @@ export function mountEmailLogin({
         const now = Date.now();
         const hourBucket = Math.floor(now / OTP_VERIFY_HOURLY_WINDOW_MS);
         const failureKey = `otp-failed/${flow.email}/${hourBucket}`;
-        const priorFailures = Number(
-          (await db.get("otp-limits", failureKey)) ?? 0,
-        );
-        if (priorFailures >= OTP_VERIFY_HOURLY_FAILURE_LIMIT) {
-          const until = (hourBucket + 1) * OTP_VERIFY_HOURLY_WINDOW_MS;
+        const verification = await db.transact(async () => {
+          const priorFailures = Number(
+            (await db.get("otp-limits", failureKey)) ?? 0,
+          );
+          if (priorFailures >= OTP_VERIFY_HOURLY_FAILURE_LIMIT) {
+            const until = (hourBucket + 1) * OTP_VERIFY_HOURLY_WINDOW_MS;
+            return {
+              locked: true,
+              retryAfterSeconds: retryAfterSecondsFromUntil(until, now),
+            };
+          }
+          const verified = await authentication.verifySignInCode({
+            email: flow.email,
+            otp: String(req.body.otp ?? "").trim(),
+          });
+          if (!verified.ok) {
+            await db.set("otp-limits", failureKey, priorFailures + 1);
+            return { locked: false, response: verified };
+          }
+          return { locked: false, response: verified };
+        });
+        if (verification.locked) {
           res.setHeader?.(
             "Retry-After",
-            String(retryAfterSecondsFromUntil(until, now)),
+            String(verification.retryAfterSeconds),
           );
           return codePage(res, flow, browser, 429, {
             error: "Too many failed code attempts. Try again later.",
           });
         }
-        const response = await authentication.verifySignInCode({
-          email: flow.email,
-          otp: String(req.body.otp ?? "").trim(),
-        });
+        const response = verification.response;
         if (!response.ok) {
-          await db.transact(async () => {
-            const currentFailures = Number(
-              (await db.get("otp-limits", failureKey)) ?? 0,
-            );
-            await db.set("otp-limits", failureKey, currentFailures + 1);
-          });
           return codePage(res, flow, browser, 400, {
             error: "Invalid or expired code. Please try again.",
           });

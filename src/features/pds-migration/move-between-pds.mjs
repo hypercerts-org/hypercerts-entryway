@@ -2111,7 +2111,7 @@ export async function createAccountMigration({
       await journal(
         (await db.get("migration:history", operation.id)) ?? operation,
         {
-          lastError: candidateCode,
+          lastError: savedCode(operation, error_),
           lastErrorMessage: candidateCode,
         },
       );

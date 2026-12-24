@@ -683,6 +683,20 @@ async function verificationFixture(
       clientUrl: "https://client.example.test",
     },
   });
+  const getFlow = flows.getFlow;
+  let pausedVerification = false;
+  flows.getFlow = async (req, res) => {
+    const loaded = await getFlow(req, res);
+    if (
+      stage === "verification" &&
+      !pausedVerification &&
+      req.body?.otp !== undefined
+    ) {
+      pausedVerification = true;
+      await gate.pause();
+    }
+    return loaded;
+  };
   const loadBrowser = flows.loadBrowser;
   flows.loadBrowser = async (req, res, rotate) => {
     const loaded = await loadBrowser(req, res, rotate);
@@ -770,7 +784,6 @@ async function verificationFixture(
         };
       },
       async verifySignInCode({ email, otp }) {
-        if (stage === "verification") await gate.pause();
         if (stage === "multiple-accounts" && otp !== "valid-proof")
           return { ok: false, status: 400 };
         const principal = {

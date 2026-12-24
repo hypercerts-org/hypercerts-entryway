@@ -10,6 +10,18 @@ import type {
   OperationOwnershipStore,
 } from "../database/operation-ownership.port.js";
 
+/** Classify an uncertain external attempt by diagnostic category for operator
+ * readiness and recovery endpoints. */
+export function classifyExternalAttempt(step: string, method: string): string {
+  if (
+    method.toLowerCase().includes("plc") ||
+    step.toLowerCase().includes("plc")
+  )
+    return "pending-plc-publication";
+  if (method.startsWith("com.atproto.")) return "uncertain-pds-write";
+  return "uncertain-external-write";
+}
+
 export interface OwnedOperation {
   readonly kind: string;
   /** Minimal stable public intent only. Never include passwords, proof codes or

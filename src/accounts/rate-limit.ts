@@ -26,8 +26,10 @@ export function normalizeClientIp(ip: string | undefined): string {
     for (const part of parts) {
       if (part.includes(".")) {
         const octets = part.split(".").map((n) => Number.parseInt(n, 10));
-        out.push(((octets[0] ?? 0) << 8) | (octets[1] ?? 0));
-        out.push(((octets[2] ?? 0) << 8) | (octets[3] ?? 0));
+        out.push(
+          ((octets[0] ?? 0) << 8) | (octets[1] ?? 0),
+          ((octets[2] ?? 0) << 8) | (octets[3] ?? 0),
+        );
       } else {
         out.push(Number.parseInt(part, 16) || 0);
       }
@@ -40,10 +42,11 @@ export function normalizeClientIp(ip: string | undefined): string {
   const hextets =
     tail === undefined
       ? leftNums.slice(0, 8)
-      : [...leftNums, ...Array<number>(missing).fill(0), ...rightNums].slice(
-          0,
-          8,
-        );
+      : [
+          ...leftNums,
+          ...new Array<number>(missing).fill(0),
+          ...rightNums,
+        ].slice(0, 8);
   while (hextets.length < 8) hextets.push(0);
   const h0 = (hextets[0] ?? 0).toString(16).padStart(4, "0");
   const h1 = (hextets[1] ?? 0).toString(16).padStart(4, "0");
@@ -56,16 +59,31 @@ export function retryAfterSecondsFromUntil(until: number, now: number): number {
   return Math.max(1, Math.ceil((until - now) / 1000));
 }
 
+interface LimitBucket {
+  count: number;
+  until: number;
+}
+
+function readLimitBucket(value: unknown): LimitBucket | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.count !== "number" ||
+    !Number.isFinite(record.count) ||
+    typeof record.until !== "number" ||
+    !Number.isFinite(record.until)
+  )
+    return null;
+  return { count: record.count, until: record.until };
+}
+
 /** A fixed-window counter in the shared database: at most `limit` calls per
  * `window` milliseconds for each key, on every node. */
 export function createRateLimit(db: AuthorityDatabase) {
   return async (key: string, limit = 5, window = 600_000): Promise<void> =>
     db.transact(async () => {
       const now = Date.now();
-      const old = (await db.get("entryway:limits", key)) as {
-        count: number;
-        until: number;
-      } | null;
+      const old = readLimitBucket(await db.get("entryway:limits", key));
       const row =
         old && old.until > now ? old : { count: 0, until: now + window };
       if (row.count >= limit)
@@ -98,10 +116,7 @@ export function createFailureRateLimit(
 ) {
   const check = async (key: string): Promise<void> => {
     const now = Date.now();
-    const row = (await db.get(namespace, key)) as {
-      count: number;
-      until: number;
-    } | null;
+    const row = readLimitBucket(await db.get(namespace, key));
     if (row && row.until > now && row.count >= limit)
       throw new HttpError(429, "RateLimitExceeded", message, {
         retryAfterSeconds: retryAfterSecondsFromUntil(row.until, now),
@@ -110,10 +125,7 @@ export function createFailureRateLimit(
   const recordFailure = async (key: string): Promise<void> => {
     await db.transact(async () => {
       const now = Date.now();
-      const old = (await db.get(namespace, key)) as {
-        count: number;
-        until: number;
-      } | null;
+      const old = readLimitBucket(await db.get(namespace, key));
       const row =
         old && old.until > now ? old : { count: 0, until: now + windowMs };
       await db.set(namespace, key, { ...row, count: row.count + 1 });

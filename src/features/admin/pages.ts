@@ -52,7 +52,7 @@ import type { PdsCheckReason } from "../../database/pds-registry-checks.port.js"
 import { HttpError } from "../../http/http-error.mjs";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import { DEFAULT_BRAND } from "../../ui/experience.js";
-import { page } from "../../ui/html.mjs";
+import { escapeHtml, page } from "../../ui/html.mjs";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import {
   NO_ROLE_MESSAGE,
@@ -139,12 +139,25 @@ function readFlash(req: Request): AdminFlashMessage | null {
 
 const ERROR_CODE = /^[A-Z][A-Za-z]{2,63}$/;
 
+const OPERATOR_FACING_502_CODES = new Set([
+  "HandleResolutionFailed",
+  "OAuthAuthorizeFailed",
+]);
+
 /** The text becomes part of a redirect URL. An unexpected error's own message
  * can repeat what was posted, such as an address in a failed query's values, so
- * only a bare code is shown. */
-function errorText(error: unknown): string {
+ * only client errors, deliberate 503 unavailability messages, explicitly
+ * allowlisted operator-facing 502 sign-in errors, or a bare error code are
+ * shown. */
+export function errorText(error: unknown): string {
   const mapped = mapAdminHttpError(error);
-  if (mapped instanceof HttpError && mapped.status < 500) return mapped.message;
+  if (
+    mapped instanceof HttpError &&
+    (mapped.status < 500 ||
+      mapped.status === 503 ||
+      (mapped.status === 502 && OPERATOR_FACING_502_CODES.has(mapped.error)))
+  )
+    return mapped.message;
   if (mapped instanceof Error && ERROR_CODE.test(mapped.message))
     return mapped.message;
   return "The admin action could not be completed.";
@@ -211,28 +224,52 @@ export function mountAdminPages(options: {
   const { app, auth, operations } = options;
   const handleDomains = options.handleDomains ?? [];
   const formParser = express.urlencoded({ extended: false, limit: "32kb" });
+  const retryAfterFromRequest = (
+    req: Request,
+    res: Response,
+    fallbackSeconds: number,
+  ): number => {
+    const resetTime = (
+      req as Request & { rateLimit?: { resetTime?: Date | number } }
+    ).rateLimit?.resetTime;
+    if (resetTime instanceof Date) {
+      return Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000));
+    }
+    if (typeof resetTime === "number" && Number.isFinite(resetTime)) {
+      return Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
+    }
+    const existing = Number(res.getHeader("Retry-After"));
+    if (Number.isFinite(existing) && existing > 0) return Math.ceil(existing);
+    return fallbackSeconds;
+  };
   const sendAdminRateLimitHtml = (
+    req: Request,
     res: Response,
     title: string,
     message: string,
-    retryAfterSeconds: number,
+    fallbackSeconds: number,
   ) => {
-    res.set("Retry-After", String(retryAfterSeconds));
-    res.set("Cache-Control", "no-store");
-    res
-      .status(429)
-      .type("html")
-      .send(
-        `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body><main><h1>${title}</h1><p role="alert">${message}</p></main></body></html>`,
-      );
+    res.set(
+      "Retry-After",
+      String(retryAfterFromRequest(req, res, fallbackSeconds)),
+    );
+    page(
+      res,
+      title,
+      `<main><h1>${escapeHtml(title)}</h1><p role="alert">${escapeHtml(message)}</p></main>`,
+      429,
+      { layout: "standalone", theme: "hypercerts" },
+      ADMIN_BRAND,
+    );
   };
   const adminLoginRateLimit = rateLimit({
     windowMs: 15 * 60_000,
     limit: 60,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    handler: (_req, res) =>
+    handler: (req, res) =>
       sendAdminRateLimitHtml(
+        req,
         res,
         "Too many sign-in attempts",
         "Too many sign-in attempts; try again later.",
@@ -244,8 +281,9 @@ export function mountAdminPages(options: {
     limit: 300,
     standardHeaders: "draft-8",
     legacyHeaders: false,
-    handler: (_req, res) =>
+    handler: (req, res) =>
       sendAdminRateLimitHtml(
+        req,
         res,
         "Too many admin requests",
         "Too many admin requests; try again later.",

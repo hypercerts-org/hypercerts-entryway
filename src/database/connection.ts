@@ -36,7 +36,123 @@ import type { PgTable } from "drizzle-orm/pg-core";
 import { serialize, deserialize } from "./serialization.js";
 import type { OperationClaim } from "./operation-ownership.port.js";
 import { DomainError } from "../accounts/errors.js";
+import { classifyExternalAttempt } from "../accounts/operation-ownership.js";
 import { createDeviceAccountMemberships } from "./drizzle/oauth-device-accounts.js";
+
+function extractRotationKeys(value: unknown): string[] | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.rotationKeys)) return null;
+  const keys = record.rotationKeys.filter(
+    (item): item is string => typeof item === "string",
+  );
+  return keys.length > 0 ? keys : null;
+}
+
+function readObservationTimestamp(
+  parsed: Record<string, unknown>,
+  snapshot: Record<string, unknown> | null,
+): string | null {
+  const candidates = [
+    snapshot?.at,
+    parsed.at,
+    snapshot?.observedAt,
+    parsed.observedAt,
+    parsed.createdAt,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return null;
+}
+
+function readObservationRotationKeys(
+  parsed: Record<string, unknown>,
+  snapshot: Record<string, unknown> | null,
+): string[] | null {
+  const entries = Array.isArray(parsed.entries)
+    ? (parsed.entries as Record<string, unknown>[])
+    : null;
+  if (snapshot && typeof snapshot.headCid === "string" && entries !== null) {
+    const head = entries.find((entry) => entry?.cid === snapshot.headCid);
+    const headKeys = extractRotationKeys(head?.operation);
+    if (headKeys) return headKeys;
+  }
+  return extractRotationKeys(parsed) ?? extractRotationKeys(parsed.operation);
+}
+
+function resolveObservedRotationKeys(
+  observations: readonly { value: string }[],
+): { keys: string[] | null; observedAt: string | null } {
+  let latestKeys: string[] | null = null;
+  let observedAt: string | null = null;
+  for (const obs of observations) {
+    let parsed: Record<string, unknown>;
+    try {
+      const decoded = JSON.parse(obs.value) as unknown;
+      if (!decoded || typeof decoded !== "object") continue;
+      parsed = decoded as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const snapshot =
+      parsed.snapshot && typeof parsed.snapshot === "object"
+        ? (parsed.snapshot as Record<string, unknown>)
+        : null;
+    const keys = readObservationRotationKeys(parsed, snapshot);
+    if (!keys) continue;
+    const at = readObservationTimestamp(parsed, snapshot);
+    const isNewer =
+      latestKeys === null ||
+      (at !== null && (observedAt === null || at >= observedAt));
+    if (isNewer) {
+      latestKeys = keys;
+      observedAt = at;
+    }
+  }
+  return { keys: latestKeys, observedAt };
+}
+
+function resolveCustodyOpRotationKeys(
+  custodyOps: readonly { cid: string; operation: string }[],
+  custodyHistory: readonly { cid: string }[],
+): string[] | null {
+  const parsedOps = new Map<string, { keys: string[]; prev: string | null }>();
+  for (const op of custodyOps) {
+    try {
+      const parsed = JSON.parse(op.operation) as Record<string, unknown>;
+      const keys = extractRotationKeys(parsed);
+      if (keys) {
+        parsedOps.set(op.cid, {
+          keys,
+          prev: typeof parsed.prev === "string" ? parsed.prev : null,
+        });
+      }
+    } catch {
+      // Ignore malformed custody operation projections.
+    }
+  }
+  for (const event of custodyHistory) {
+    const match = parsedOps.get(event.cid);
+    if (match) return match.keys;
+  }
+  if (parsedOps.size === 0) return null;
+  const referencedAsPrev = new Set<string>();
+  for (const op of parsedOps.values()) {
+    if (op.prev) referencedAsPrev.add(op.prev);
+  }
+  for (const [cid, op] of parsedOps) {
+    if (!referencedAsPrev.has(cid)) return op.keys;
+  }
+  return parsedOps.values().next().value?.keys ?? null;
+}
+
+function independentRecoveryReason(hasUserRecoveryKey: boolean | null): string {
+  if (hasUserRecoveryKey === true) return "independent-user-key-present";
+  if (hasUserRecoveryKey === false)
+    return "missing-independent-recovery-authority";
+  return "custody-unobserved";
+}
 
 type Orm = BetterSQLite3Database | NodePgDatabase;
 type Context = {
@@ -1593,27 +1709,29 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         takedownPending,
         hosts,
         healthRows,
-      ] = await Promise.all([
-        executor.read("mail_outbox"),
-        executor.read("external_operation_attempts", {
-          where: inArray(tables.external_operation_attempts.state, [
-            "dispatched",
-            "recovery-approved",
-          ]),
-        }),
-        executor.read("authority_operations", {
-          where: eq(tables.authority_operations.state, "pending"),
-        }),
-        executor.read("pds_host_drains", {
-          where: eq(tables.pds_host_drains.state, "active"),
-        }),
-        executor.read("account_departure_holds"),
-        executor.read("accounts", {
-          where: eq(tables.accounts.takedown_sync_pending, true),
-        }),
-        executor.read("pds_hosts"),
-        executor.read("pds_host_health"),
-      ]);
+      ] = await executor.snapshot(() =>
+        Promise.all([
+          executor.read("mail_outbox"),
+          executor.read("external_operation_attempts", {
+            where: inArray(tables.external_operation_attempts.state, [
+              "dispatched",
+              "recovery-approved",
+            ]),
+          }),
+          executor.read("authority_operations", {
+            where: eq(tables.authority_operations.pending, true),
+          }),
+          executor.read("pds_host_drains", {
+            where: eq(tables.pds_host_drains.state, "active"),
+          }),
+          executor.read("account_departure_holds"),
+          executor.read("accounts", {
+            where: eq(tables.accounts.takedown_sync_pending, true),
+          }),
+          executor.read("pds_hosts"),
+          executor.read("pds_host_health"),
+        ]),
+      );
       const healthByHost = new Map(healthRows.map((row) => [row.host_id, row]));
       let healthy = 0;
       let unhealthy = 0;
@@ -1660,25 +1778,27 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
     async pendingDiagnostics({ limit = 50 }: { limit?: number } = {}) {
       const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
       const [externalRows, pendingOps, admissions, mailRows] =
-        await Promise.all([
-          executor.read("external_operation_attempts", {
-            where: inArray(tables.external_operation_attempts.state, [
-              "dispatched",
-              "recovery-approved",
-            ]),
-            orderBy: [desc(tables.external_operation_attempts.updated_at)],
-            limit: bounded,
-          }),
-          executor.read("authority_operations", {
-            where: eq(tables.authority_operations.state, "pending"),
-            orderBy: [desc(tables.authority_operations.updated_at)],
-            limit: bounded,
-          }),
-          executor.read("operation_admissions"),
-          executor.read("mail_outbox", {
-            orderBy: [desc(tables.mail_outbox.created_at)],
-          }),
-        ]);
+        await executor.snapshot(() =>
+          Promise.all([
+            executor.read("external_operation_attempts", {
+              where: inArray(tables.external_operation_attempts.state, [
+                "dispatched",
+                "recovery-approved",
+              ]),
+              orderBy: [desc(tables.external_operation_attempts.updated_at)],
+              limit: bounded,
+            }),
+            executor.read("authority_operations", {
+              where: eq(tables.authority_operations.pending, true),
+              orderBy: [desc(tables.authority_operations.updated_at)],
+              limit: bounded,
+            }),
+            executor.read("operation_admissions"),
+            executor.read("mail_outbox", {
+              orderBy: [desc(tables.mail_outbox.created_at)],
+            }),
+          ]),
+        );
       const resourceByOp = new Map<string, string>();
       for (const admission of admissions)
         if (!resourceByOp.has(admission.operation_id))
@@ -1710,15 +1830,6 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         }
         return null;
       };
-      const classifyAttempt = (step: string, method: string): string => {
-        if (
-          method.includes("PlcOperation") ||
-          step.toLowerCase().includes("plc")
-        )
-          return "pending-plc-publication";
-        if (method.startsWith("com.atproto.")) return "uncertain-pds-write";
-        return "uncertain-external-write";
-      };
       const attentionMail = mailRows
         .filter(
           (row) => row.state === "failed" || row.delivery_uncertain === true,
@@ -1746,7 +1857,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           step: row.step,
           method: row.method,
           state: row.state,
-          diagnosticCategory: classifyAttempt(row.step, row.method),
+          diagnosticCategory: classifyExternalAttempt(row.step, row.method),
           authorization: parseAuthorization(row.recovery),
           updatedAt: row.updated_at,
         })),
@@ -1788,7 +1899,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           limit: 1,
         })
       )[0];
-      if (!op || !op.pending) return null;
+      if (!op?.pending) return null;
       return {
         operationId: op.id,
         kind: op.kind,
@@ -1805,134 +1916,42 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       operatorRotationKeys: readonly string[],
     ) {
       const [accountRow, observations, custodyHistory, custodyOps, holdRow] =
-        await Promise.all([
-          executor
-            .read("accounts", {
-              where: eq(tables.accounts.did, did),
-              limit: 1,
-            })
-            .then((rows) => rows[0] ?? null),
-          executor.read("custody_observations", {
-            where: eq(tables.custody_observations.did, did),
-            orderBy: [asc(tables.custody_observations.id)],
-          }),
-          executor.read("custody_history", {
-            where: eq(tables.custody_history.did, did),
-            orderBy: [
-              desc(tables.custody_history.at),
-              desc(tables.custody_history.id),
-            ],
-          }),
-          executor.read("custody_operations", {
-            where: eq(tables.custody_operations.did, did),
-            orderBy: [asc(tables.custody_operations.cid)],
-          }),
-          executor
-            .read("account_departure_holds", {
-              where: eq(tables.account_departure_holds.did, did),
-              limit: 1,
-            })
-            .then((rows) => rows[0] ?? null),
-        ]);
+        await executor.snapshot(() =>
+          Promise.all([
+            executor
+              .read("accounts", {
+                where: eq(tables.accounts.did, did),
+                limit: 1,
+              })
+              .then((rows) => rows[0] ?? null),
+            executor.read("custody_observations", {
+              where: eq(tables.custody_observations.did, did),
+              orderBy: [asc(tables.custody_observations.id)],
+            }),
+            executor.read("custody_history", {
+              where: eq(tables.custody_history.did, did),
+              orderBy: [
+                desc(tables.custody_history.at),
+                desc(tables.custody_history.id),
+              ],
+            }),
+            executor.read("custody_operations", {
+              where: eq(tables.custody_operations.did, did),
+              orderBy: [asc(tables.custody_operations.cid)],
+            }),
+            executor
+              .read("account_departure_holds", {
+                where: eq(tables.account_departure_holds.did, did),
+                limit: 1,
+              })
+              .then((rows) => rows[0] ?? null),
+          ]),
+        );
       const operatorSet = new Set(operatorRotationKeys.filter(Boolean));
-      const extractRotationKeys = (value: unknown): string[] | null => {
-        if (!value || typeof value !== "object") return null;
-        const record = value as Record<string, unknown>;
-        if (Array.isArray(record.rotationKeys)) {
-          const keys = record.rotationKeys.filter(
-            (item): item is string => typeof item === "string",
-          );
-          return keys.length > 0 ? keys : null;
-        }
-        return null;
-      };
-      let latestRotationKeys: string[] | null = null;
-      let observedAt: string | null = null;
-      for (const obs of observations) {
-        try {
-          const parsed = JSON.parse(obs.value) as Record<string, unknown>;
-          const snapshot =
-            parsed.snapshot && typeof parsed.snapshot === "object"
-              ? (parsed.snapshot as Record<string, unknown>)
-              : null;
-          const entries = Array.isArray(parsed.entries)
-            ? (parsed.entries as Record<string, unknown>[])
-            : null;
-          let keys: string[] | null = null;
-          if (
-            snapshot &&
-            typeof snapshot.headCid === "string" &&
-            entries !== null
-          ) {
-            const head = entries.find(
-              (entry) => entry?.cid === snapshot.headCid,
-            );
-            keys = extractRotationKeys(head?.operation);
-          }
-          keys ??=
-            extractRotationKeys(parsed) ??
-            extractRotationKeys(parsed.operation);
-          const at =
-            typeof snapshot?.observedAt === "string"
-              ? snapshot.observedAt
-              : typeof parsed.observedAt === "string"
-                ? parsed.observedAt
-                : typeof parsed.createdAt === "string"
-                  ? parsed.createdAt
-                  : null;
-          if (
-            keys &&
-            (latestRotationKeys === null ||
-              (at !== null && (observedAt === null || at >= observedAt)))
-          ) {
-            latestRotationKeys = keys;
-            observedAt = at;
-          }
-        } catch {
-          // Ignore malformed historical observation projections.
-        }
-      }
-      if (latestRotationKeys === null && custodyOps.length > 0) {
-        const parsedOps = new Map<
-          string,
-          { keys: string[]; prev: string | null }
-        >();
-        for (const op of custodyOps) {
-          try {
-            const parsed = JSON.parse(op.operation) as Record<string, unknown>;
-            const keys = extractRotationKeys(parsed);
-            if (keys) {
-              parsedOps.set(op.cid, {
-                keys,
-                prev: typeof parsed.prev === "string" ? parsed.prev : null,
-              });
-            }
-          } catch {
-            // Ignore malformed custody operation projections.
-          }
-        }
-        for (const event of custodyHistory) {
-          const match = parsedOps.get(event.cid);
-          if (match) {
-            latestRotationKeys = match.keys;
-            break;
-          }
-        }
-        if (latestRotationKeys === null && parsedOps.size > 0) {
-          const referencedAsPrev = new Set<string>();
-          for (const op of parsedOps.values()) {
-            if (op.prev) referencedAsPrev.add(op.prev);
-          }
-          // Prefer the deterministic chain tip (not referenced as another op's prev).
-          for (const [cid, op] of parsedOps) {
-            if (!referencedAsPrev.has(cid)) {
-              latestRotationKeys = op.keys;
-              break;
-            }
-          }
-          latestRotationKeys ??= parsedOps.values().next().value?.keys ?? null;
-        }
-      }
+      const observed = resolveObservedRotationKeys(observations);
+      const latestRotationKeys =
+        observed.keys ??
+        resolveCustodyOpRotationKeys(custodyOps, custodyHistory);
       const userRecoveryKeys = latestRotationKeys
         ? latestRotationKeys.filter((key) => !operatorSet.has(key))
         : null;
@@ -1958,13 +1977,8 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           userRecoveryKeyCount: userRecoveryKeys
             ? userRecoveryKeys.length
             : null,
-          observedAt,
-          reason:
-            hasUserRecoveryKey === true
-              ? "independent-user-key-present"
-              : hasUserRecoveryKey === false
-                ? "missing-independent-recovery-authority"
-                : "custody-unobserved",
+          observedAt: observed.observedAt,
+          reason: independentRecoveryReason(hasUserRecoveryKey),
           note: "Whole-authority outages do not become independent user recovery merely because replicas or operator offline keys exist.",
         },
       };
