@@ -15,6 +15,7 @@ import {
   drainMove,
   effects,
   fixture,
+  sourceChecks,
   userMove,
 } from "../support/migration-fixture.mjs";
 
@@ -1027,8 +1028,12 @@ for (const refusal of refusals)
       f.migration.moveForDrain(drainMove(f, refusal.input)),
       { error: refusal.code, status: refusal.status ?? 409 },
     );
+    // Only a refusal inside the admission comes after the checks of the source.
+    assert.deepEqual(
+      f.state.calls.splice(calls),
+      refusal.claimed ? sourceChecks : [],
+    );
     assert.equal(await effects(f), before);
-    assert.equal(f.state.calls.length, calls, "no request reaches any PDS");
     if (!refusal.pending) {
       assert.deepEqual(await f.db.list("migration:operations"), []);
       assert.deepEqual(await f.db.list("migration:history"), []);

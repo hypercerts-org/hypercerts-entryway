@@ -454,7 +454,7 @@ Entryway forwards these methods to the PDS of the account, with the PDS admin pa
 
 | Method | Answer | Errors |
 | --- | --- | --- |
-| `com.atproto.admin.updateSubjectStatus`, `getSubjectStatus` for a record (`com.atproto.repo.strongRef`) or a blob (`com.atproto.admin.defs#repoBlobRef`) | Stock; the update answers what the PDS confirmed | `400 InvalidRequest`, `NotFound`; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
+| `com.atproto.admin.updateSubjectStatus`, `getSubjectStatus` for a record (`com.atproto.repo.strongRef`) or a blob (`com.atproto.admin.defs#repoBlobRef`) | Stock; the update answers what the PDS confirmed | `400 InvalidRequest`, `NotFound`; `409 MigrationPending` for the takedown of a blob during a move; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
 | `com.atproto.sync.getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, `getCheckout`, `getHead` | The bytes and the media type of the PDS, as they arrive | `400 InvalidRequest`, `RepoNotFound` and the names of the lexicon; `429 RateLimitExceeded`; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
 | `com.atproto.space.getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` | As above | As above |
 

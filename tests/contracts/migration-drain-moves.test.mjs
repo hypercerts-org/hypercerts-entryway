@@ -12,6 +12,7 @@ import {
   drainMove,
   effects,
   fixture,
+  sourceChecks,
   takeDownBeforeAdmission,
   userMove,
 } from "../support/migration-fixture.mjs";
@@ -67,8 +68,9 @@ test("a drain move for an account with another account operation pending is refu
     error: "OperationPending",
     status: 409,
   });
+  assert.deepEqual(f.state.calls, sourceChecks);
+  f.state.calls.length = 0;
   assert.equal(await effects(f), before);
-  assert.deepEqual(f.state.calls, []);
   assert.deepEqual(await f.db.list("migration:history"), []);
 });
 
@@ -253,8 +255,9 @@ test("a drain move whose run does not admit it is refused before anything is wri
   assert.deepEqual(asked, [
     { drainId: "drain-1", did: f.row.did, transferId: "transfer-1" },
   ]);
+  assert.deepEqual(f.state.calls, sourceChecks);
+  f.state.calls.length = 0;
   assert.equal(await effects(f), before);
-  assert.deepEqual(f.state.calls, []);
   assert.equal(await f.migration.transferStatus("transfer-1"), null);
 });
 
@@ -336,8 +339,9 @@ test("with the real drain store a new move is refused once its run is cancelled,
   assert.deepEqual(asked, [
     { drainId: first.id, did, transferId: "transfer-1" },
   ]);
+  assert.deepEqual(f.state.calls, sourceChecks);
+  f.state.calls.length = 0;
   assert.equal(await effects(f), refused);
-  assert.deepEqual(f.state.calls, []);
 
   // A new run. Its move is admitted by the store and starts, then stops
   // unfinished once its journal is written.
@@ -435,6 +439,7 @@ test("a transfer id taken by another account between planning and admission is a
     email: "bob@example.com",
   };
   await f.db.set("accounts", other.did, other);
+  f.state.dids.add(other.did);
   const hold = holdAccountRead(t, f, other.did, 2);
   // The second account plans with a free id, then stops before its admission.
   const second = f.migration.moveForDrain(drainMove(f, { did: other.did }));
@@ -1212,6 +1217,32 @@ test("a takedown set after a drain move is planned stops it before its admission
   assert.deepEqual(await f.db.list("migration:history"), []);
 
   await f.db.set("accounts", f.row.did, f.row);
+  assert.deepEqual(
+    await f.migration.moveForDrain(drainMove(f)),
+    completedDrainMove(f),
+  );
+});
+
+test("a drain move of blobs that cannot be copied is refused with no effect, and runs under the same id once they can", async (t) => {
+  const f = await fixture(t);
+  const [cid] = f.state.source.references;
+  const refused = async (error) => {
+    f.state.calls.length = 0;
+    const before = await effects(f);
+    await assert.rejects(f.migration.moveForDrain(drainMove(f)), error);
+    f.state.calls.length = 0;
+    assert.equal(await effects(f), before);
+    assert.equal(await f.migration.transferStatus("transfer-1"), null);
+    assert.equal(f.state.source.active, true);
+  };
+  f.state.takenDownBlobs.add(cid);
+  await refused({ error: "MigrationBlobsUnavailable", status: 409 });
+  f.state.takenDownBlobs.clear();
+  f.state.source.references.add("another");
+  f.config.migrationMaxBlobs = 1;
+  await f.reopen();
+  await refused({ error: "MigrationLimitExceeded", status: 409 });
+  f.state.source.references.delete("another");
   assert.deepEqual(
     await f.migration.moveForDrain(drainMove(f)),
     completedDrainMove(f),

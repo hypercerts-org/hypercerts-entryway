@@ -331,6 +331,7 @@ An administrator, or a delegated key with `moderation`, takes down or restores o
 - **The PDS alone keeps the state.** Entryway checks who asks, then sends the request to the account's PDS with the PDS admin password that it stores. It stores no state of its own, only an audit record. A record or blob that was taken down on the PDS directly has the same status here.
 - **Order.** One transaction checks the key and the account's PDS and writes the audit record. Entryway asks the PDS after that. So a request whose answer is lost still has its record, and a key that was revoked before reaches no PDS. A key that is revoked later does not stop the one request that is under way.
 - **Confirmation.** The call is an absolute write followed by a read that must match. It is not an [external attempt](shared-operations.md#external-attempts-and-upstream-fencing-limits), and no worker repeats it. After `503 UpstreamUnavailable` or `502 AccountUnavailable` the change can be in force or not: repeat it, or read the status.
+- **No `takedown` in the request.** `400 InvalidRequest`. The stock PDS answers `200` and changes nothing.
 - **What is not there.** `400 NotFound` when the PDS does not have the record or blob. The stock PDS answers `200` in that case.
 - **Audit record.** `security:events`, type `admin-content-takedown`, for a takedown and for a restore, which `applied` tells apart. It holds `subjectType` (`record` or `blob`), the `uri` of a record, the `cid`, the reference, and who asked. Every request that passes the check leaves one, also a repeat.
 - **A record, whatever its version.** The PDS takes a record down by its URI and does not compare the `cid`.
@@ -339,14 +340,15 @@ An administrator, or a delegated key with `moderation`, takes down or restores o
 **A move does not carry these takedowns.** The import on the destination knows nothing of them:
 
 - **A record** that was taken down is public again on the destination. Take it down again after the move.
-- **A blob** that was taken down stops the move. The source lists it but does not hand it out, so the move stays at `source-frozen` with the error `InvalidRequest`, and the account stays deactivated. Restore such blobs before you move an account. Restoring them during the move also works; Entryway then goes on by itself.
+- **A blob** that is taken down cannot be copied, because the source lists it but does not hand it out. So a move that an administrator or a drain starts is refused with `409 MigrationBlobsUnavailable`, and nothing is changed. Restore the blob, move the account, and take the blob down again on the destination. While a move is unfinished, Entryway refuses the takedown of a blob of the account with `409 MigrationPending`; a restore stays allowed.
+- **What Entryway does not prevent.** A blob can be taken down on the PDS directly during the move, or at the moment it starts, and a move that the owner starts does not look for such blobs. The move then stays at `source-frozen` with the error `InvalidRequest`, and the account stays deactivated. Restore the blob; Entryway then goes on by itself.
 
 ### Repository reads by an administrator
 
 A PDS shows its own administrator the content of every account, also of one that is taken down or deactivated, and also what is not public. Entryway passes these reads on, for the shared admin password and for a delegated key with `read`: eight methods of `com.atproto.sync` and six of `com.atproto.space`, listed under [Read repositories](pds-registry.md#read-repositories).
 
 - **The caller never holds the PDS admin password.** Entryway replaces the caller's credential with the stored one and sends no other header of the caller.
-- **The answer is content that Entryway does not vouch for.** Whoever runs the PDS chooses its bytes and its media type. Entryway copies only a valid `Content-Type`, follows no redirect, and adds `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Disposition: attachment` and `Cache-Control: private, no-store`. So a browser neither shows nor stores it as a page of Entryway's origin.
+- **The answer is content that Entryway does not vouch for.** Whoever runs the PDS chooses its bytes and its media type. Entryway copies only a valid `Content-Type` and, for `HEAD`, the size, follows no redirect, and adds `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Disposition: attachment` and `Cache-Control: private, no-store`. So a browser neither shows nor stores it as a page of Entryway's origin.
 - **Nothing is kept.** The answer is passed on as it arrives and is neither stored nor logged. A log line names who read, the method and the PDS, and not the account.
 
 **During a move**, both kinds of request go to the one PDS that Entryway's record of the account names. That is the source until the move is complete, and the destination from then on. Entryway never asks both. A takedown that reaches the source during the move, or in the moment in which it completes, changes only the copy that stays behind.

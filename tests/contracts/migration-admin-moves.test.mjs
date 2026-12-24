@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import https from "node:https";
 import { Readable } from "node:stream";
 import test from "node:test";
+import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import { fleetAdmin, outOfScope } from "../../dist/src/accounts/admin-audit.js";
 import { DomainError } from "../../dist/src/accounts/errors.js";
@@ -28,6 +29,7 @@ import {
   effects,
   fixture,
   importAccountTo,
+  sourceChecks,
   takeDownBeforeAdmission,
 } from "../support/migration-fixture.mjs";
 
@@ -101,8 +103,8 @@ const statusOf = async (f) => {
   return status;
 };
 
-/** The one read of a PDS that a move makes before its admission. */
-const countRead = ["pds1/com.atproto.server.checkAccountStatus"];
+/** The read that counts the blobs, the first of a move. */
+const countRead = sourceChecks.slice(0, 1);
 /** Nothing of a refused move is left: no journal, claim, reservation or
  * record, and no request to a PDS but `calls`. */
 async function assertNothingAdmitted(f, calls = []) {
@@ -322,7 +324,7 @@ for (const [name, change] of Object.entries(unavailable)) {
       error: "AccountUnavailable",
       status: 409,
     });
-    await assertNothingAdmitted(f, countRead);
+    await assertNothingAdmitted(f, sourceChecks);
   });
 }
 
@@ -432,7 +434,7 @@ test("a caller's refusal inside the admission leaves nothing, also of what the c
     { did: f.row.did, sourcePdsId: "pds1", targetPdsId: "pds2" },
   ]);
   assert.deepEqual(await f.db.list("test:authorize"), []);
-  await assertNothingAdmitted(f, countRead);
+  await assertNothingAdmitted(f, sourceChecks);
   // The refusal leaves the account free for a move that is allowed.
   await f.migration.moveForAdmin(adminMove(f, { authorize: async () => {} }));
   assert.deepEqual(await statusOf(f), movedView(f));
@@ -560,6 +562,68 @@ test("an account whose blobs cannot be counted is not moved", async (t) => {
     return Response.json({ ...status, expectedBlobs: undefined });
   });
   await refused();
+});
+
+test("an account with a blob that its PDS does not hand out is refused while it is still active", async (t) => {
+  const f = await adminFixture(t);
+  const { source, takenDownBlobs } = f.state;
+  const [cid] = source.references;
+  const bytes = source.blobs.get(cid);
+  const refused = async (refusal) => {
+    f.state.calls.length = 0;
+    await assert.rejects(f.migration.moveForAdmin(adminMove(f)), (failure) => {
+      assert.ok(failure.message.length <= 300);
+      assert.deepEqual([failure.error, failure.status], refusal.slice(0, 2));
+      assert.match(failure.message, refusal[2]);
+      return true;
+    });
+    await assertNothingAdmitted(f, sourceChecks);
+    assert.equal(source.active, true);
+    assert.equal((await f.accounts.get(f.row.did)).status, "active");
+  };
+  takenDownBlobs.add(cid);
+  await refused([
+    "MigrationBlobsUnavailable",
+    409,
+    /1 of the account's blobs: 1 taken down, 0 missing\. Nothing was moved\. Restore/,
+  ]);
+  takenDownBlobs.clear();
+  source.blobs.delete(cid);
+  await refused(["MigrationBlobsUnavailable", 409, /0 taken down, 1 missing/]);
+  source.blobs.set(cid, bytes);
+  f.state.failures.set("pds1/com.atproto.admin.getSubjectStatus", true);
+  await refused(["UpstreamUnavailable", 503, /could not check/]);
+
+  await f.migration.moveForAdmin(adminMove(f));
+  assert.deepEqual(await statusOf(f), movedView(f));
+});
+
+test("every blob of an account is looked at before its move, a few at the same time", async (t) => {
+  const f = await adminFixture(t);
+  const cids = await Promise.all(
+    Array.from({ length: 30 }, async (_, index) =>
+      String(await cidForCbor({ index })),
+    ),
+  );
+  f.state.source.references = new Set(cids);
+  f.state.source.blobs = new Map(cids.map((cid) => [cid, Buffer.from(cid)]));
+  f.state.takenDownBlobs = new Set([cids[0], cids[17], cids[29]]);
+  const answer = globalThis.fetch;
+  let open = 0;
+  let most = 0;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (!String(input).includes("getSubjectStatus")) return answer(input, init);
+    open += 1;
+    most = Math.max(most, open);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    open -= 1;
+    return answer(input, init);
+  });
+  await assert.rejects(f.migration.moveForAdmin(adminMove(f)), {
+    error: "MigrationBlobsUnavailable",
+    message: /3 of the account's blobs: 3 taken down, 0 missing/,
+  });
+  assert.ok(most > 1 && most <= 8, `${most} at the same time`);
 });
 
 test("an account with too many bytes stays deactivated until the limit is raised, and then moves by itself", async (t) => {
@@ -1018,7 +1082,7 @@ test("an operator moves an account only while holding both PDSes and the account
       f.migration.moveForAdmin(adminMove(f, asOperator(operator))),
       refusal,
     );
-    await assertNothingAdmitted(f, countRead);
+    await assertNothingAdmitted(f, sourceChecks);
     f.state.calls.length = 0;
     for (const hostId of ["pds1", "pds2"]) operator.held.add(hostId);
     await f.db.set("accounts", f.row.did, f.row);
@@ -1049,7 +1113,7 @@ test("an operator moves an account only while holding both PDSes and the account
     last.migration.moveForAdmin(adminMove(last, asOperator(waning))),
     NOT_BOTH,
   );
-  await assertNothingAdmitted(last, countRead);
+  await assertNothingAdmitted(last, sourceChecks);
 });
 
 test("a move saved by an administrator is neither resumed, answered nor cancelled for an operator of one of its PDSes", async (t) => {

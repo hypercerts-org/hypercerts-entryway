@@ -779,8 +779,10 @@ test("the use of a key shows in the list", async () => {
   assert.ok(listed.lastUsedAt >= key.createdAt);
 });
 
-test("a move that takes the account elsewhere keeps its takedown from a key", async () => {
-  const { did } = await newAccount();
+test("a move that takes the account elsewhere keeps its takedown from a key, and refuses one of a blob from anyone", async () => {
+  const account = await newAccount();
+  const { did } = account;
+  publish(account);
   const transferId = randomUUID();
   // It stops before anything is written: the PDSes here share their accounts.
   await world.refused(`${ADMIN}moveAccount`, {
@@ -793,9 +795,24 @@ test("a move that takes the account elsewhere keeps its takedown from a key", as
   const refused = await ask(secret, about(did));
   assert.equal(refused.status, 409);
   assert.equal(refused.body.error, "MigrationPending");
+  const ofContent = (subject, applied) => ({
+    nsid: UPDATE,
+    body: { subject, takedown: { applied } },
+  });
+  for (const password of [secret, world.config.adminPassword]) {
+    const { status, body } = await ask(password, ofContent(blobOf(did), true));
+    assert.deepEqual([status, body.error], [409, "MigrationPending"]);
+  }
   assert.deepEqual(await everything(), before);
+  // What lets a move go on that met such a blob, and what no move minds.
+  for (const allowed of [
+    ofContent(blobOf(did), false),
+    ofContent(recordOf(did), true),
+  ])
+    assert.equal((await ask(secret, allowed)).status, 200);
   await run("cancelAccountMove", { did, transferId });
   assert.equal((await ask(secret, about(did))).status, 200);
+  assert.equal((await ask(secret, ofContent(blobOf(did), true))).status, 200);
 });
 
 const UPDATE = "com.atproto.admin.updateSubjectStatus";

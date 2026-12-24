@@ -318,8 +318,12 @@ export async function fixture(
       references: new Set(),
       commit: thirdRepo.cid.toString(),
     },
+    /** Blobs that no host hands out, though it lists them. */
+    takenDownBlobs: new Set(),
     failures: new Map(),
     calls: [],
+    /** The accounts that a token may name. */
+    dids: new Set([row.did]),
   };
   const hostRole = (pds) => {
     if (pds.id === "pds1") return "source";
@@ -348,7 +352,7 @@ export async function fixture(
         issuer: config.issuer,
       },
     );
-    assert.equal(payload.sub, row.did);
+    assert.ok(state.dids.has(payload.sub));
     assert.equal(payload.scope, "com.atproto.access");
     assert.equal(protectedHeader.typ, "at+jwt");
     assert.ok(payload.exp - payload.iat <= 60);
@@ -647,6 +651,19 @@ export async function fixture(
       node.active = !body.deactivated.applied;
       if (pds.id === "pds1") await sourceStatusFaults(node);
     },
+    "com.atproto.admin.getSubjectStatus": ({ node, url }) => {
+      const cid = url.searchParams.get("blob");
+      if (!node.blobs.has(cid))
+        return Response.json({ error: "NotFound" }, { status: 400 });
+      return {
+        subject: {
+          $type: "com.atproto.admin.defs#repoBlobRef",
+          did: url.searchParams.get("did"),
+          cid,
+        },
+        takedown: { applied: state.takenDownBlobs.has(cid) },
+      };
+    },
     "com.atproto.admin.getAccountInfo": async ({ pds, node }) => {
       if (pds.id === "pds1") await drainSourceDuringReturnProbe();
       if (pds.id === "pds2") await observeTargetProbe();
@@ -682,7 +699,10 @@ export async function fixture(
       };
     },
     "com.atproto.sync.getBlob": ({ pds, node, url }) => {
-      const bytes = node.blobs.get(url.searchParams.get("cid"));
+      const cid = url.searchParams.get("cid");
+      const bytes = state.takenDownBlobs.has(cid)
+        ? undefined
+        : node.blobs.get(cid);
       if (
         pds.id === "pds1" &&
         !bytes &&
@@ -1029,6 +1049,14 @@ export const userMove = (f, pdsId = "pds2") => ({
 /** The user's own move of the account to `pdsId`, with the fixture's proof. */
 export const importAccountTo = (f, pdsId = "pds2") =>
   f.migration.importAccount(f.actor, userMove(f, pdsId));
+
+/** The reads of the source that come before the admission of an administrator's
+ * or a drain's move. They change nothing. */
+export const sourceChecks = [
+  "pds1/com.atproto.server.checkAccountStatus",
+  "pds1/com.atproto.sync.listBlobs",
+  "pds1/com.atproto.admin.getSubjectStatus",
+];
 
 export const effects = async (f) =>
   JSON.stringify({

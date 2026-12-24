@@ -403,6 +403,14 @@ export async function referenceHosts({
     },
     "com.atproto.server.checkAccountStatus": hostStatus,
     "com.atproto.sync.getRepo": ({ node }) => car(node().repo, node().storage),
+    "com.atproto.admin.getSubjectStatus": ({ did, node, param }) => {
+      const cid = param.get("blob");
+      if (!node().blobs.has(cid)) return json({ error: "NotFound" }, 400);
+      return {
+        subject: { $type: "com.atproto.admin.defs#repoBlobRef", did, cid },
+        takedown: { applied: false },
+      };
+    },
     "com.atproto.sync.listBlobs": ({ did }) => ({
       cids: [...carried.get(did)],
     }),

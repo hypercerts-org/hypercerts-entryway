@@ -64,6 +64,10 @@
           "description": "The account is larger than a move may copy. Too many blobs are refused before anything is saved. Too many bytes are found only after the account was deactivated; it stays so until the limit is raised in the service configuration file of every node."
         },
         {
+          "name": "MigrationBlobsUnavailable",
+          "description": "The source PDS lists blobs of the account that it does not hand out, because they are taken down or missing. The message says how many. Nothing was saved."
+        },
+        {
           "name": "TargetAccountExists",
           "description": "The move is saved, but the destination already holds this account in a state that the move cannot use. Cancel the move if it has not started; otherwise it needs operator reconciliation."
         },

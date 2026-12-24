@@ -18,6 +18,7 @@ import { registryPdsFetch } from "./registry-transport.mjs";
 const IDLE_MS = 30_000;
 const TOTAL_MS = 10 * 60_000;
 const MAX_ERROR_BYTES = 65_536;
+const MAX_RETRY_AFTER_SECONDS = 3_600;
 
 /** `ok`, or why an answer was cut off. */
 export type ReadOutcome =
@@ -51,6 +52,20 @@ const hasEnd = (headers: Headers): boolean =>
   headers.has("content-length") ||
   /(^|[\s,])chunked$/i.test(headers.get("transfer-encoding") ?? "");
 
+/** The seconds of a valid `Retry-After`, at most an hour; null for any other. */
+function retryAfter(value: string | null): number | null {
+  const isDate = value?.endsWith(" GMT");
+  const seconds =
+    value && /^\d+$/.test(value)
+      ? Number(value)
+      : isDate
+        ? Math.ceil((Date.parse(value!) - Date.now()) / 1_000)
+        : Number.NaN;
+  return Number.isNaN(seconds)
+    ? null
+    : Math.min(Math.max(seconds, 1), MAX_RETRY_AFTER_SECONDS);
+}
+
 async function errorName(response: Response): Promise<string | undefined> {
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -78,6 +93,12 @@ async function refusal(
 ): Promise<unknown> {
   const { status } = response;
   if (status < 400) return invalidAdminResponse(nsid);
+  if (status === 429)
+    return new HttpError(
+      429,
+      "RateLimitExceeded",
+      "The PDS of the account limits how often it is read; try again later",
+    );
   if (status < 500) {
     const name = await errorName(response);
     if (name !== undefined && errors.includes(name))
@@ -155,7 +176,14 @@ export function createRepositoryReader({
     if (res.destroyed) onClose();
     try {
       const response = await open(pds, request, signal);
-      if (response.status !== 200) throw await refusal(response, request);
+      if (response.status !== 200) {
+        const wait =
+          response.status === 429
+            ? retryAfter(response.headers.get("retry-after"))
+            : null;
+        if (wait !== null) res.setHeader("Retry-After", wait);
+        throw await refusal(response, request);
+      }
       if (!request.isHead && !hasEnd(response.headers))
         throw invalidAdminResponse(request.nsid);
       res.statusCode = 200;
@@ -163,6 +191,9 @@ export function createRepositoryReader({
         "Content-Type",
         mediaType(response.headers.get("content-type")),
       );
+      const length = response.headers.get("content-length");
+      if (request.isHead && length !== null && /^\d+$/.test(length))
+        res.setHeader("Content-Length", length);
       if (!response.body) {
         res.end();
         return "ok";

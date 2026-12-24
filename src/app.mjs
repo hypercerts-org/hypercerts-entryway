@@ -217,6 +217,7 @@ export async function createApp({
     pdsFor: (row) => accounts.pdsFor(row),
     pds: createContentTakedownClient(pdsAdmin),
     recordEvent,
+    unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,

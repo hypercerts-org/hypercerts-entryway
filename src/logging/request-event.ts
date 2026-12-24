@@ -68,6 +68,7 @@ const safeCodes = new Set([
   "LastAdminCannotBeRemoved",
   "MailDeliveryFailed",
   "ManualRecoveryRequired",
+  "MigrationBlobsUnavailable",
   "MigrationLimitExceeded",
   "MigrationPending",
   "MigrationUpstreamError",

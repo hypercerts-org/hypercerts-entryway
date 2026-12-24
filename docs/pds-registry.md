@@ -177,7 +177,7 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -H "Content-Type: application/json" \
 
 Send `"applied":false` to restore it. The subject of a blob is `{"$type":"com.atproto.admin.defs#repoBlobRef","did":"did:plc:...","cid":"bafk..."}`. The status is read with `uri`, or with `did` and `blob`. The PDS keeps these takedowns, and a [move](#move-one-account-to-another-host) does not carry them. What each answer means is in [Takedown of a record or a blob](data-custody.md#takedown-of-a-record-or-a-blob).
 
-What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change the takedown of an account while a move takes the account to another PDS. Entryway checks the key and the account's PDS again in the transaction that makes the change.
+What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change the takedown of an account while a move takes the account to another PDS. While a move is unfinished nobody can take down a blob of the account through Entryway: it answers `409 MigrationPending`. Entryway checks the key and the account's PDS again in the transaction that makes the change.
 
 #### Read repositories
 
@@ -194,8 +194,8 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -o repo.car \
 These are all the reads that the stock PDS opens to its admin password, besides those of `com.atproto.admin`. Anyone else reads public content from the PDS itself; Entryway answers `401` without a credential.
 
 - **Whole or cut off.** When something goes wrong after the answer has begun, Entryway closes the connection. Check that the transfer was complete; `curl` then ends with a non-zero exit code.
-- **Size.** At most 256 MiB for one answer, or [`migrationMaxBytes`](#what-can-be-moved) when it is set.
-- **Time.** Entryway gives up after 30 seconds in which the PDS sends nothing or the client takes nothing, and after 10 minutes in any case.
+- **Size.** At most 256 MiB for one answer, or [`migrationMaxBytes`](#what-can-be-moved) when it is set. `HEAD` gives the size in `Content-Length` when the PDS names it, and no content.
+- **Time.** Entryway gives up after 30 seconds in which the PDS sends nothing or the client takes nothing, and after 10 minutes in any case. No setting changes that, so a slow connection can end before a large answer does, also below the limit on its size.
 - **Rate.** 60 reads a minute for each key, and for each client address with `ADMIN_PASSWORD`. Each process counts for itself. More get `429 RateLimitExceeded`.
 - **Taken-down blobs.** The PDS hands out a blob that is itself taken down to nobody. A record that is taken down is still in the repository.
 - **Blobs in external storage.** A PDS with `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS` answers `com.atproto.sync.getBlob` with a redirect to its storage. Entryway follows none and answers `502 AccountUnavailable`.
@@ -206,7 +206,8 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 | `400 RepoNotFound` | The account does not exist, is deleted, has departed or is not set up yet; a key learns this of its own PDS only. Or the PDS has no such repository, for a Space also when the account wrote nothing in it |
 | `400` with another name of the method's lexicon, such as `BlobNotFound` | The PDS answered with that name |
 | `400 InvalidRequest` | A parameter is missing, repeated or not valid, or the PDS refused the request without a name of the lexicon, for example because it does not have the content |
-| `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on |
+| `429 RateLimitExceeded` | Too many reads at Entryway, or the PDS answered `429`. `Retry-After` says when to try again; the time that a PDS names is passed on, up to one hour |
+| `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on, such as a redirect, or one that does not say where it ends, so that a broken connection would look like the end |
 | `503 UpstreamUnavailable` | The PDS cannot be reached or failed |
 
 The [log line of each read](deployment.md#observe) names who read. What the answer holds, and what a browser is told about it, is in [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator).
@@ -255,7 +256,7 @@ An operator's key belongs to one group. If the operator has the PDS through seve
 
   The accounts that already used a code stay. The list names them.
 
-**What a key can never do.** It opens no page of `/admin`, and under `org.hypercerts.entryway.*` only `admin.revokeAccountSessions`, because the stock methods have none that ends the sessions of an account. So it cannot create or revoke keys, move an account or change the registry. It does not work for `/_operations/*`, `/_ready` or `/admin/pds-registry` either.
+**What a key can never do.** It opens no page of `/admin`, and under `org.hypercerts.entryway.*` only `admin.revokeAccountSessions`, because the stock methods have none that ends the sessions of an account. So it cannot create or revoke keys, move an account or change the registry. It does not work for `/_operations/*`, `/_ready` or `/admin/pds-registry` either. It also cannot read a blob with `com.atproto.sync.getBlob` from a PDS that uses `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS`, which the administrator of that PDS can; neither can `ADMIN_PASSWORD`.
 
 An operator sees all the keys of their PDSes, but who made or revoked one only when it was the operator.
 
@@ -1366,6 +1367,7 @@ The call can fail with these errors:
 After `startPdsDrain`, Entryway moves active accounts one at a time without user action or further commands:
 
 - **Inactive accounts.** Inactive accounts (such as deactivated or `provisioning` accounts) are not moved and report `DrainAccountIneligible`.
+- **Blobs that cannot be copied.** An account with more blobs than a move may copy, or with one that is taken down or missing on the source, is not moved and stays active. It reports `MigrationLimitExceeded` or `MigrationBlobsUnavailable`; the other accounts go on. See [What can be moved](#what-can-be-moved). Entryway tries the account again by itself.
 - **Departure holds.** Host drains exclude accounts carrying a persisted departure hold (`account_departure_holds`) on their current hosting generation, and refuse drain admission. Entryway cancels any pre-existing unstarted drain item without modifying the account row or revoking credentials.
 - **Move gate.** A move starts only while the source host is healthy (`sourceReadable`) and the destination can accept accounts (`destinationEligible`). Until both hold, remaining accounts wait without contacting either PDS.
 - **Unreadable source hosts.** Planned draining requires a readable source PDS.
@@ -1441,7 +1443,8 @@ Upgrade every node to a release that has this action before you use it. A node o
 - **PLC key.** Entryway's PLC rotation key is one of the DID's rotation keys. An imported account that is still waiting for its [PLC key rotation](#track-plc-key-rotation) is refused with `AuthorityNotDelegated`.
 - **Destination.** It is another host, `enabled` and healthy. The form lists only such hosts. The source host can be draining; it must answer.
 - **Blobs.** At most 1,000. An account with more is refused with `MigrationLimitExceeded`, and nothing is changed.
-- **Taken-down blobs.** None. An account with one stops half-way and stays deactivated until you [restore the blob](data-custody.md#takedown-of-a-record-or-a-blob). Takedowns of records are lost in the move; repeat them afterwards.
+- **Unavailable blobs.** None. Before it changes anything, Entryway asks the source about each blob. When one is taken down, or missing there, it refuses the move with `MigrationBlobsUnavailable` and says how many there are. [Restore the blobs](data-custody.md#takedown-of-a-record-or-a-blob) that are taken down, or have the records that use them deleted, and start the move again. When Entryway cannot read a status, it refuses with `UpstreamUnavailable`. Takedowns are lost in the move; repeat them afterwards.
+- **Presigned downloads.** The source must not use `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS`. Entryway follows no redirect to the storage and finds this only after it has deactivated the account, so the move stops half-way. Turn the setting off on the source; Entryway then goes on by itself.
 - **Bytes.** At most 256 MiB for the repository and the blobs together. Entryway learns the size only while it copies, after it has deactivated the account; see `MigrationLimitExceeded` below.
 
 The limits on blobs and bytes are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it. The limit on bytes also applies to each [repository read](#read-repositories).

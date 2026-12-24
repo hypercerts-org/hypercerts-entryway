@@ -109,6 +109,9 @@ export interface ContentTakedownDeps {
   pds: ContentTakedownClient;
   /** Stores the audit record on the caller's transaction. */
   recordEvent(event: AdminAuditEvent): Promise<void>;
+  /** The PDS an unfinished move takes the account to, or null without a move.
+   * Read on the caller's transaction. */
+  unfinishedMoveTarget(did: string): Promise<string | null>;
 }
 
 /** The takedown of single records and blobs. The PDS of the account alone keeps
@@ -141,6 +144,18 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
       };
       const row = await deps.db.transact(async () => {
         const owner = await ownerOf(did, authorizeHosts);
+        // The move could not copy the blob and would leave the account
+        // deactivated. A restore is what lets such a move go on.
+        if (
+          applied &&
+          content.$type === BLOB_REF &&
+          (await deps.unfinishedMoveTarget(did)) !== null
+        )
+          throw new HttpError(
+            409,
+            "MigrationPending",
+            "An unfinished move takes this account to another PDS, and it cannot copy a blob that is taken down. Nothing was changed. Take the blob down when the move has ended",
+          );
         await deps.recordEvent(
           adminAuditEvent("admin-content-takedown", did, actor, {
             ...(content.$type === RECORD_REF

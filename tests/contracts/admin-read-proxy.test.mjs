@@ -756,18 +756,54 @@ test("the query for the PDS holds the declared parameters only, and each as the 
 });
 
 test("a HEAD request asks the PDS for no content either", async () => {
-  pds.answer = (_req, res) =>
-    res.writeHead(200, { "content-type": "image/png" }).end();
-  const { status, headers, body } = await read(
-    world.config.adminPassword,
-    GET_REPO,
-    { did: account.did },
-    { method: "HEAD" },
-  );
-  assert.equal(pds.requests[0].req.method, "HEAD");
-  assert.equal(status, 200);
-  assert.equal(headers["content-type"], "image/png");
-  assert.equal(body.length, 0);
+  for (const [sent, length] of [
+    [{ "content-length": "1234567" }, "1234567"],
+    [{}, undefined],
+  ]) {
+    pds.answer = (_req, res) =>
+      res.writeHead(200, { "content-type": "image/png", ...sent }).end();
+    const { status, headers, body } = await read(
+      world.config.adminPassword,
+      GET_REPO,
+      { did: account.did },
+      { method: "HEAD" },
+    );
+    assert.equal(pds.requests.at(-1).req.method, "HEAD");
+    assert.equal(status, 200);
+    assert.equal(headers["content-type"], "image/png");
+    assert.equal(headers["content-length"], length);
+    assert.equal(body.length, 0);
+  }
+});
+
+test("a rate limit of the PDS reaches the caller, with a bounded time to wait", async () => {
+  const inTwoMinutes = new Date(Date.now() + 120_000).toUTCString();
+  for (const [sent, isExpected] of [
+    ["7", (value) => value === "7"],
+    [inTwoMinutes, (value) => Number(value) > 60 && Number(value) <= 120],
+    ["999999999", (value) => value === "3600"],
+    ["0", (value) => value === "1"],
+    ["soon", (value) => value === undefined],
+    [undefined, (value) => value === undefined],
+  ]) {
+    pds.answer = (_req, res) =>
+      res
+        .writeHead(429, sent === undefined ? {} : { "retry-after": sent })
+        .end(JSON.stringify({ error: "RepoNotFound", message: "own text" }));
+    const { status, headers, body } = await read(
+      world.config.adminPassword,
+      GET_REPO,
+      { did: account.did },
+    );
+    assert.equal(status, 429);
+    assert.deepEqual(JSON.parse(body), {
+      error: "RateLimitExceeded",
+      message:
+        "The PDS of the account limits how often it is read; try again later",
+    });
+    const wait = headers["retry-after"];
+    assert.ok(isExpected(wait), `${sent} became ${wait}`);
+  }
 });
 
 const chunk = Buffer.alloc(64 * 1024, 7);

@@ -31,6 +31,7 @@ import {
   authorizeRegistryTarget,
 } from "../../pds/registry-policy.mjs";
 import { registryPdsFetch } from "../../pds/registry-transport.mjs";
+import { createContentTakedownClient } from "../../pds/content-takedown.js";
 import { publishRetainedReturn } from "./publish-retained-return.mjs";
 
 const error = (name, message, status = 400) =>
@@ -75,6 +76,8 @@ const isStopCode = (code) =>
 const errorCode = /^[A-Za-z][A-Za-z0-9]{0,127}$/;
 /** What an answer larger than this says is about the PDS, not the account. */
 const METADATA_LIMIT = 1_000_000;
+/** How many blobs a move asks the source about at the same time. */
+const BLOB_STATUS_READS = 8;
 /** The failures whose name and message a PDS chose, or could have. */
 const pdsFailures = new WeakSet();
 const fromPds = (failure) => {
@@ -117,6 +120,11 @@ export async function createAccountMigration({
   const signingKey = await importJWK(config.jwtJwk, "ES256K");
   const maxBytes = config.migrationMaxBytes ?? 256 * 1024 * 1024;
   const maxBlobs = config.migrationMaxBlobs ?? 1000;
+  const contentTakedown = createContentTakedownClient({
+    placement,
+    registryVerifier,
+    registryTransport,
+  });
   const ownership = accounts.ownership;
   const serial = (did, targetPdsId, perform) =>
     accounts.serialized(did, perform, {
@@ -520,6 +528,25 @@ export async function createAccountMigration({
       if (value !== undefined) url.searchParams.set(key, value);
     return url;
   };
+  /** The CIDs of the blobs that the account's records use. */
+  const listSourceBlobs = async function* (did, source) {
+    let cursor;
+    for (;;) {
+      const result = await requestMetadata(
+        source,
+        getUrl(source, "com.atproto.sync.listBlobs", {
+          did,
+          limit: "1000",
+          cursor,
+        }),
+        { headers: { authorization: basic(source) } },
+      );
+      const list = JSON.parse(result.bytes.toString());
+      yield* list.cids;
+      if (!list.cids.length || !list.cursor || list.cursor === cursor) return;
+      cursor = list.cursor;
+    }
+  };
   const snapshot = async (operation, source) => {
     const status = await userCall(
       operation.did,
@@ -550,45 +577,30 @@ export async function createAccountMigration({
       size: repo.bytes.length,
     });
     const blobs = [];
-    let cursor,
-      totalBytes = repo.bytes.length;
-    for (;;) {
-      const result = await requestMetadata(
+    let totalBytes = repo.bytes.length;
+    for await (const cid of listSourceBlobs(operation.did, source)) {
+      if (blobs.length >= maxBlobs)
+        throw error(
+          "MigrationLimitExceeded",
+          "Too many blobs for this spike migration",
+          413,
+        );
+      const blob = await request(
         source,
-        getUrl(source, "com.atproto.sync.listBlobs", {
+        getUrl(source, "com.atproto.sync.getBlob", {
           did: operation.did,
-          limit: "1000",
-          cursor,
+          cid,
         }),
         { headers: { authorization: basic(source) } },
+        maxBytes - totalBytes,
       );
-      const list = JSON.parse(result.bytes.toString());
-      for (const cid of list.cids) {
-        if (blobs.length >= maxBlobs)
-          throw error(
-            "MigrationLimitExceeded",
-            "Too many blobs for this spike migration",
-            413,
-          );
-        const blob = await request(
-          source,
-          getUrl(source, "com.atproto.sync.getBlob", {
-            did: operation.did,
-            cid,
-          }),
-          { headers: { authorization: basic(source) } },
-          maxBytes - totalBytes,
-        );
-        totalBytes += blob.bytes.length;
-        blobs.push(cid);
-        await db.set("migration:snapshots", `${operation.id}/blob/${cid}`, {
-          base64: blob.bytes.toString("base64"),
-          size: blob.bytes.length,
-          type: blob.type,
-        });
-      }
-      if (!list.cids.length || !list.cursor || list.cursor === cursor) break;
-      cursor = list.cursor;
+      totalBytes += blob.bytes.length;
+      blobs.push(cid);
+      await db.set("migration:snapshots", `${operation.id}/blob/${cid}`, {
+        base64: blob.bytes.toString("base64"),
+        size: blob.bytes.length,
+        type: blob.type,
+      });
     }
     return await journal(operation, {
       phase: "snapshot-ready",
@@ -2398,6 +2410,40 @@ export async function createAccountMigration({
         `The account has ${expectedBlobs} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, ask whoever runs this Entryway to raise migrationMaxBlobs in the service configuration file of every node and to restart the nodes.`,
         409,
       );
+    return { source, expectedBlobs };
+  };
+  /** Refuses an account whose blobs a move cannot copy: too many, or one that
+   * the source lists and does not hand out. The move itself would find that
+   * only after it has deactivated the account, and could not go on. */
+  const assertMovableBlobs = async (row) => {
+    const { source, expectedBlobs } = await assertBlobCount(row);
+    if (expectedBlobs === 0) return;
+    const { did } = row;
+    const cids = listSourceBlobs(did, source);
+    let listed = 0;
+    let takenDown = 0;
+    let missing = 0;
+    const inspect = async () => {
+      for await (const cid of cids) {
+        listed += 1;
+        if (listed > maxBlobs) throw uncheckedAccount();
+        const status = await contentTakedown.read(source, { did, cid });
+        if (status === null) missing += 1;
+        else if (status.takedown.applied) takenDown += 1;
+      }
+    };
+    // The first that fails ends the list for the others.
+    const inspected = await Promise.allSettled(
+      Array.from({ length: BLOB_STATUS_READS }, inspect),
+    );
+    if (inspected.some(({ status }) => status === "rejected"))
+      throw uncheckedAccount();
+    if (takenDown + missing > 0)
+      throw error(
+        "MigrationBlobsUnavailable",
+        `The PDS does not hand out ${takenDown + missing} of the account's blobs: ${takenDown} taken down, ${missing} missing. Nothing was moved. Restore those that are taken down, or have the records that use the blobs deleted. Then start the move again.`,
+        409,
+      );
   };
   /** Refuses a DID that is leaving Entryway, or that Entryway cannot sign for.
    * A failed read refuses as well: the drain worker goes on and retries, but
@@ -2656,6 +2702,7 @@ export async function createAccountMigration({
       const request = { did, sourcePdsId, targetPdsId, transferId };
       const early = await planMove(request, drainRefusal);
       if (early.complete) return drainResult(early.complete);
+      if (early.admit) await assertMovableBlobs(early.admit);
       return drainResult(
         await performMove(request, drainRefusal, async () => {
           // The run must still admit this move.
@@ -2717,7 +2764,7 @@ export async function createAccountMigration({
       if (early.admit) {
         await assertEligibleTarget(targetPdsId);
         await assertMovableIdentity(did);
-        await assertBlobCount(early.admit);
+        await assertMovableBlobs(early.admit);
       }
       try {
         return moveView(
