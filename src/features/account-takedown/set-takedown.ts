@@ -212,8 +212,12 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       : { ...state, error: failure };
   }
 
-  async function status(id: string): Promise<TakedownStatus> {
+  async function status(
+    id: string,
+    { authorizeHosts }: Pick<AdminAuthority, "authorizeHosts"> = {},
+  ): Promise<TakedownStatus> {
     const row = await deps.get(id);
+    await authorizeHosts?.([row?.pdsId]);
     if (!row) throw notFound();
     return {
       ...stateOf(row),

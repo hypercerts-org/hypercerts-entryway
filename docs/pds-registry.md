@@ -31,8 +31,9 @@ Administrators manage the fleet through the web UI at `/admin` by signing in wit
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including the seed DID.
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
+- **Delegated admin keys.** A script or an admin tool that works with the accounts of one PDS needs no `ADMIN_PASSWORD`: create a [delegated admin key](#delegated-admin-keys) for it.
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
-- **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
+- **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials or a [delegated key](#delegated-admin-keys) for that PDS; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
 - **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, move, cancelled move, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
@@ -48,6 +49,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
 | Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
+| Delegated admin keys | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Operator groups | `/admin/operators`, `/admin/operators/<groupId>` | `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds`, `revokeOperatorGroupPds` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
@@ -70,6 +72,7 @@ An operator can do with the accounts of their PDSes what the administrator of a 
 | Move an account, or cancel a move that has not started, when they hold both PDSes | `/admin/accounts/<did>` | `moveAccount`, `cancelAccountMove` |
 | Authorize the recovery of an uncertain request to one of their PDSes | `/admin/accounts/<did>` | `authorizeAccountRecovery` |
 | Create, list and disable invite codes for one of their PDSes | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
+| Create, list and revoke [admin keys](#delegated-admin-keys) for one of their PDSes | `/admin/pds/<hostId>` | `createAdminKey`, `listAdminKeys`, `revokeAdminKey` |
 
 An operator can set an email address or a password and then sign in as the account, as the administrator of any PDS can. The [audit record](deployment.md#observe) names the operator.
 
@@ -81,7 +84,7 @@ These need a fleet administrator, because they reach beyond the operator's PDSes
 | Create, list or disable an invite code for any PDS | It can place an account on every PDS |
 | Stage, check, associate, drain, retire or re-key a PDS, or import its accounts | It changes the registry and the keys that all PDSes share |
 | Administrators, operator groups, trusted clients, settings, the authority and its keys | They hold for every PDS |
-| The `com.atproto.admin.*` methods at Entryway | They take the shared `ADMIN_PASSWORD`, which names no operator |
+| The `com.atproto.admin.*` methods at Entryway with `ADMIN_PASSWORD` | The password holds for every PDS. An operator calls them with a [delegated key](#delegated-admin-keys) |
 
 **What an operator's change ends.** Ending sessions, a takedown, a deactivation, a new password, a new email address, a move and a deletion end what belongs to that account: its OAuth sessions and grants, remembered devices, password sessions, pending authorizations and codes, and where the action says so its passwords. They do not end the person's browser sign-in at Entryway, which proves a mailbox and not one account. A browser that keeps it has to sign in again to open the account, and a sign-in of the person that is not finished, also one to another account, has to start again. The same change by a fleet administrator ends the browser sign-in as well.
 
@@ -91,14 +94,15 @@ Everything else answers `403`, and so does a PDS or an account outside their PDS
 
 On an account's page, a move names the operator's own PDSes only and calls the other one "another PDS". A move between two other PDSes is not shown. The number of browser sessions is not shown either, because every account of a sign-in identity shares them. An uncertain request that was not sent to a current address of one of their PDSes is left out, and the page says that one is not shown. A fleet administrator can read it.
 
-An operator group binds the DIDs of its members to the PDSes granted to it. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and nothing else. A grant to a PDS that is later retired stays until you revoke it.
+An operator group binds the DIDs of its members to the PDSes granted to it. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and revokes the [admin keys](#delegated-admin-keys) made under it. It changes no account and no PDS. A grant to a PDS that is later retired stays until you revoke it.
 
 Removing a member or revoking a PDS takes effect at the operator's next request. A DID that has no role left gets `403` once, which ends the session; after that it must sign in again, which is refused. An administrator who is removed but is also an operator stays signed in as an operator.
 
-**After you remove an operator.** Nothing that the operator made is undone. Their invite codes still admit accounts, and a password or an address they set still opens the account. If you no longer trust the operator:
+**After you remove an operator.** The [admin keys](#delegated-admin-keys) that the operator made under that group are revoked at once. Nothing else that the operator made is undone: their invite codes still admit accounts, also the codes made with their keys, and a password or an address they set still opens the account. If you no longer trust the operator:
 
+- Revoke the keys that others made and the operator can have seen or been given. The page of each PDS lists its keys. A key that a fleet administrator or another member made stays valid.
 - Disable the codes that name their DID as creator on the **Invites** page. One request can make 1,000 codes with 1,000 uses each.
-- Look in `security:events` for `admin-password-set` and `admin-email-change` with their DID as `actorDid` ([audit records](deployment.md#observe)). For each of these accounts, in this order:
+- Look in `security:events` for `admin-password-set` and `admin-email-change` with their DID as `actorDid` ([audit records](deployment.md#observe)). That includes what their keys did. For each of these accounts, in this order:
   1. Take the account down before you check anything. That stops recovery through a backup email.
   2. Read the backup emails on the account's page. Only the user can remove one in account settings, so for each one that is not the user's, change the account's email to it. That removes it from the list.
   3. Change the email to the user's address. An address that another account has is refused; ask the user for a different one.
@@ -106,6 +110,92 @@ Removing a member or revoking a PDS takes effect at the operator's next request.
   5. Check the rotation keys of the DID in the PLC directory. Whoever received the account's mail can have had a key of their own added, and its holder can move the DID to another server. Entryway does not remove such a key. A change that was signed before can still be published until the DID document changes in another way, for example when the user changes the handle. Check again after that.
 
 A new role needs a new sign-in. Adding an administrator ends every console session of that DID. Adding a member, or granting a PDS to a group, ends the sessions of the DIDs that had no role until then.
+
+### Delegated admin keys
+
+A delegated admin key lets a script or a stock admin tool work with the accounts of **one PDS**, without `ADMIN_PASSWORD` and without a browser session.
+
+**Create a key.** Open the page of the PDS (`/admin/pds/<hostId>`), go to **Admin keys**, and enter a label, what the key can do and the day it expires. A fleet administrator can do this for every associated PDS that is not retired, an operator for each of their PDSes. A PDS can have 100 keys that are neither revoked nor expired; creating one more answers `409`. The page shows the key once, in the answer to the form. Entryway stores only a digest and cannot show the key again. If the page says that a key was created but could not be shown, revoke that key and create another one.
+
+A script creates a key with `createAdminKey`; the key is in `secret`. `expiresAt` is in milliseconds, here 30 days from now:
+
+```sh
+expires_at=$(( ($(date +%s) + 30 * 86400) * 1000 ))
+curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
+  -d "{\"hostId\":\"pds1\",\"label\":\"Moderation tool\",\"preset\":\"moderation\",\"expiresAt\":$expires_at}" \
+  https://entryway.example.org/xrpc/org.hypercerts.entryway.admin.createAdminKey
+```
+
+- **Format.** `ewk1.<id>.<secret>`. The `id` is public: lists, audit records and log lines name the key by it. The whole text is the credential.
+- **Expiry.** Required, and at most 366 days ahead.
+- **Capabilities.** Choose a `preset`, or give `capabilities` as a list of commands. A command covers those below it.
+
+**Every preset grows.** A key also covers the methods that a later release puts below its commands, without a change to the key:
+
+| Preset | Commands | Methods now | Later releases add |
+| --- | --- | --- | --- |
+| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` | The details of an account with its email address and invite codes, the search for accounts, the status of records and blobs, and reading repositories |
+| `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown and deactivation), `com.atproto.admin.getSubjectStatus` | The takedown of records and blobs, and their status |
+| `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `sendEmail` and `deleteAccount` | Changing a handle, and ending the sessions of an account |
+| `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode`; the code is bound to the key's PDS | Creating several codes at once, listing and disabling codes, and stopping new codes for an account |
+| `full` | `/atproto/admin` | All of these | All of these, and every other method that a later release opens to keys |
+
+For a key that gets no further method, give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The method itself can still learn more, as the two status methods will with records and blobs.
+
+**Use a key.** Point the tool at **Entryway's URL, not the PDS's**, with the user name `admin` and the key as the password. The PDS does not know the key and answers `401`.
+
+```sh
+curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
+  "https://entryway.example.org/xrpc/com.atproto.admin.getSubjectStatus?did=did:plc:..."
+```
+
+| Answer | Meaning |
+| --- | --- |
+| `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
+| `403 Forbidden` | The key does not allow the method, or the account is not on the key's PDS. An account that does not exist gets the same answer |
+| `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+
+What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change a takedown while a move takes the account to another PDS. Entryway checks the key and the account's PDS again in the transaction that makes the change.
+
+**End a key.** Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
+
+| Change | Keys that end |
+| --- | --- |
+| A PDS is revoked from an operator group | The keys for that PDS that were made under the group |
+| A member is removed from an operator group | The keys that the member made under the group |
+| An operator group is deleted | Every key made under the group |
+| A fleet administrator is removed, also one who stays as an operator | The keys that they made as a fleet administrator |
+| The PDS is retired | Every key for the PDS |
+
+An operator's key belongs to one group. If the operator has the PDS through several, it is the one with the lowest id. A key that was made with `ADMIN_PASSWORD` names no person, so only revoking it, its expiry or the retirement of the PDS ends it. Changing `ADMIN_PASSWORD` does not.
+
+**What stays when a key ends.** Everything that was done with it. If the key was leaked, revoke it first, then:
+
+- **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles).
+- **Invite codes.** Codes that were made with the key still admit accounts. The **Invites** page and `listInviteCodes` name the key of each code, in `createdByKeyId`; everyone who may list the code sees it. Disable these codes on the page one by one, or all of them with this script, which needs `jq`:
+
+  ```sh
+  key_id='<id of the key>' host_id=pds1 cursor=
+  api=https://entryway.example.org/xrpc/org.hypercerts.entryway.admin
+  while :; do
+    page=$(curl -fsS -u "admin:$ADMIN_PASSWORD" -G "$api.listInviteCodes" \
+      -d limit=500 -d "hostId=$host_id" -d "cursor=$cursor") || break
+    codes=$(printf '%s' "$page" | jq -c --arg id "$key_id" \
+      '{codes: [.codes[] | select(.createdByKeyId == $id and (.disabled | not)).code]}')
+    if [ "$codes" != '{"codes":[]}' ]; then
+      printf '%s' "$codes" | curl -fsS -u "admin:$ADMIN_PASSWORD" \
+        -H "Content-Type: application/json" -d @- "$api.disableInviteCodes" || break
+    fi
+    cursor=$(printf '%s' "$page" | jq -r '.cursor // empty')
+    [ -n "$cursor" ] || break
+  done
+  ```
+
+  The accounts that already used a code stay. The list names them.
+
+**What a key can never do.** It opens no page of `/admin` and no method under `org.hypercerts.entryway.*`, so it cannot create or revoke keys, read the list of accounts, move an account or change the registry. It does not work for `/_operations/*`, `/_ready` or `/admin/pds-registry` either.
+
+An operator sees all the keys of their PDSes, but who made or revoked one only when it was the operator.
 
 ## Stage a PDS configuration
 
@@ -761,13 +851,13 @@ Accounts created behind Entryway store no email on the PDS and are not affected.
 
 ### Account takedowns
 
-Take accounts down at Entryway, with Entryway's admin credentials, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
+Take accounts down at Entryway, with Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
 
 A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
 
 ### Deactivating an account
 
-Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin credentials. Entryway tells the PDS, and a deactivation ends every session of the account. When the user deactivates it through an app, the browser sign-in at Entryway stays. Before you reactivate the account, reverse a takedown and resolve a departure hold.
+Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS. Entryway tells the PDS, and a deactivation ends every session of the account. When the user deactivates it through an app, the browser sign-in at Entryway stays. Before you reactivate the account, reverse a takedown and resolve a departure hold.
 
 If the PDS does not confirm the change, Entryway answers `409 OperationRecoveryRequired`. Authorize the recovery on the account's page, then repeat the change. If something else fails after the change was saved, such as reaching the host's configuration or saving the result, Entryway answers `409 OperationPending` with a message that the change is saved: it keeps trying by itself, and you repeat the change later to check. In both cases, after a deactivation, also use **Revoke all sessions** (`revokeAccountSessions`): the sessions that existed ended with the first request, but the user may have signed in since.
 
@@ -781,12 +871,12 @@ A deactivation made on the PDS is not reported to Entryway, which keeps showing 
 
 Make both changes at Entryway:
 
-- **Email.** The **Change email** form on the account's page, `org.hypercerts.entryway.admin.updateAccountEmail`, or `com.atproto.admin.updateAccountEmail` with Entryway's admin password. Each sets an unconfirmed address and removes the password, app passwords, sessions and browser sign-in link. The form asks you to type the account's handle.
-- **Password.** `org.hypercerts.entryway.admin.updateAccountPassword`, or `com.atproto.admin.updateAccountPassword` with Entryway's admin password. Each sets the password, ends all sessions and deletes app passwords. The admin console has no form for it.
+- **Email.** The **Change email** form on the account's page, `org.hypercerts.entryway.admin.updateAccountEmail`, or `com.atproto.admin.updateAccountEmail` with Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS. Each sets an unconfirmed address and removes the password, app passwords, sessions and browser sign-in link. The form asks you to type the account's handle.
+- **Password.** `org.hypercerts.entryway.admin.updateAccountPassword`, or `com.atproto.admin.updateAccountPassword` with Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS. Each sets the password, ends all sessions and deletes app passwords. The admin console has no form for it.
 
-A [PDS operator](#roles) can use the form and the two `org.hypercerts.entryway.admin` methods. The person's browser sign-in at Entryway then stays. After an email change it no longer opens the account.
+A [PDS operator](#roles) can use the form and the two `org.hypercerts.entryway.admin` methods. After a change by an operator or with a delegated key, the person's browser sign-in at Entryway stays. After an email change it no longer opens the account.
 
-Through the PDS, the two `com.atproto.admin` methods always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
+Through the PDS, the two `com.atproto.admin` methods always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses, and it refuses a delegated key itself.
 
 While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
 
@@ -795,11 +885,11 @@ While the address is unconfirmed, browser Email OTP sign-in and password reset c
 
 ### Invite codes
 
-Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` with Entryway's admin password still creates one code at a time, for any PDS.
+Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` creates one code at a time: for any PDS with Entryway's admin password, and for the key's PDS with a [delegated key](#delegated-admin-keys).
 
 A [PDS operator](#roles) creates, sees and disables only codes that are bound to one of their PDSes.
 
-A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator, and a bound code also to the operators of its PDS. An operator sees who created a code only when it was the operator. The list keeps the DIDs of the accounts that used a code, also after an account has moved to another PDS or left Entryway. Entryway writes no code into a URL or a log line.
+A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator, and a bound code also to the operators of its PDS. An operator sees who created a code only when it was the operator. A code that was made with a [delegated admin key](#delegated-admin-keys) names the id of that key to all of them. The list keeps the DIDs of the accounts that used a code, also after an account has moved to another PDS or left Entryway. Entryway writes no code into a URL or a log line.
 
 - **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all, and each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
 - **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).

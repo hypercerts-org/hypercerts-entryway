@@ -26,7 +26,7 @@
   <p class="muted">
     A group names the people who operate a set of PDSes. Members can sign in
     here and see the status of those PDSes, manage the accounts on them, also
-    delete accounts, and issue invite codes for them.
+    delete accounts, and create invite codes and admin keys for them.
   </p>
   {#if groups.length === 0}
     <p class="muted" data-testid="operator-groups-empty">No groups.</p>

@@ -188,7 +188,15 @@ async function assembleWorld(
   };
 
   /** One HTTP request to the application, with a string body. */
-  const request = async (path, { method = "GET", headers = {}, body } = {}) => {
+  const request = async (
+    path,
+    {
+      method = "GET",
+      headers = {},
+      body,
+      signal = AbortSignal.timeout(15_000),
+    } = {},
+  ) => {
     // Shared, because a host takes one sample at a time.
     renewal ??= renewHealth().finally(() => {
       renewal = undefined;
@@ -202,7 +210,7 @@ async function assembleWorld(
           path,
           method,
           headers: { host: new URL(issuer).host, ...headers },
-          signal: AbortSignal.timeout(15_000),
+          signal,
         },
         (response) => {
           const chunks = [];

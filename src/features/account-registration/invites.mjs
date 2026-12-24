@@ -66,6 +66,7 @@ const adminInvite = (invite) => ({
   hostId: invite.hostId ?? null,
   remaining: invite.remaining,
   createdByDid: invite.createdByDid ?? null,
+  createdByKeyId: invite.createdByKeyId ?? null,
 });
 
 /** The place of a code in the list. It becomes a cursor, which travels in
@@ -101,7 +102,8 @@ export async function createInvites({ db, config, accounts }) {
       fail("AccountNotFound", "Account not found");
   };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
-   * `authorizeHosts` is given for a PDS operator, who must administer it. */
+   * `authorizeHosts` is given for a PDS operator or a delegated key, who must
+   * administer it. */
   const createInviteCodes = async ({
     codeCount = 1,
     useCount,
@@ -145,6 +147,9 @@ export async function createInvites({ db, config, accounts }) {
               hostId,
               createdByDid: actor.did,
               createdByRole: actor.role,
+              ...(actor.keyId === undefined
+                ? {}
+                : { createdByKeyId: actor.keyId }),
             },
           });
           return code;
@@ -155,14 +160,24 @@ export async function createInvites({ db, config, accounts }) {
       return { codes };
     });
   };
-  const createInviteCode = async ({ useCount, forAccount = "admin" }) => {
-    const { codes } = await createInviteCodes({
-      useCount,
-      forAccounts: [forAccount],
-      actor: SHARED_PASSWORD_ACTOR,
+  /** The stock method. A delegated key gives its `hostId` and is refused for an
+   * account elsewhere as for an unknown one. */
+  const createInviteCode = async (
+    { useCount, forAccount = "admin" },
+    { actor = SHARED_PASSWORD_ACTOR, authorizeHosts, hostId = null } = {},
+  ) =>
+    await db.transact(async () => {
+      if (forAccount !== "admin")
+        await authorizeHosts?.([(await accounts.get(forAccount))?.pdsId]);
+      const { codes } = await createInviteCodes({
+        useCount,
+        forAccounts: [forAccount],
+        hostId,
+        actor,
+        authorizeHosts,
+      });
+      return { code: codes[0].codes[0] };
     });
-    return { code: codes[0].codes[0] };
-  };
   const getAccountInviteCodes = async (row, { includeUsed = true } = {}) => ({
     codes: (await db.list(INVITES))
       .map(({ value }) => value)

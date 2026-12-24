@@ -52,6 +52,7 @@ import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
+import { createAdminKeyStore } from "./database/drizzle/admin-keys.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -418,6 +419,7 @@ export async function createApp({
     rateLimit: protocolOperations.rateLimit,
     otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
   });
+  const adminKeys = createAdminKeyStore(db);
   const { admin } = await mountXrpc({
     app,
     incoming,
@@ -431,6 +433,7 @@ export async function createApp({
     protocolOperations,
     migration,
     accountTakedown,
+    adminKeys,
     reconcile,
   });
   const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
@@ -448,6 +451,7 @@ export async function createApp({
     config,
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
+    adminKeys,
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),

@@ -524,6 +524,62 @@ test("an operator sees one PDS and its accounts until the grant is revoked", asy
   }
 });
 
+test("an operator creates an admin key on the PDS page, sees it once and revokes it", async ({
+  browser,
+}) => {
+  const [granted] = config.pds;
+  const { theirs } = await openOperatorConsole(
+    browser,
+    `Keepers ${run}`,
+    granted.id,
+  );
+  const panel = theirs.getByTestId("admin-keys");
+  try {
+    await theirs.goto(consoleUrl(`/admin/pds/${granted.id}`));
+    const form = theirs.getByTestId("admin-key-create");
+    await form.getByLabel("Label").fill(`Status ${run}`);
+    await form.getByLabel("What the key can do").selectOption("read");
+    const expires = form.getByLabel("Expires on this day, at 00:00 UTC");
+    await expires.fill(await expires.getAttribute("min"));
+    await form.getByRole("button", { name: "Create key" }).click();
+
+    const created = theirs.getByLabel("The new key");
+    await expect(created).toHaveValue(/^ewk1\.[\w-]{22}\.[\w-]{43}$/);
+    await expect(created).not.toBeEditable();
+    const key = await created.inputValue();
+    const [, id, secret] = key.split(".");
+    expect(theirs.url()).not.toContain(id);
+    const row = panel.getByTestId(`admin-key-${id}`);
+    await expect(row).toContainText("Never");
+
+    const readStatus = async () => {
+      const url = new URL(
+        "/xrpc/com.atproto.admin.getSubjectStatus",
+        config.issuer,
+      );
+      url.searchParams.set("did", accounts.one.did);
+      const credentials = Buffer.from(`admin:${key}`).toString("base64");
+      const answer = await fetch(url, {
+        headers: { authorization: `Basic ${credentials}` },
+      });
+      return answer.status;
+    };
+    expect(await readStatus()).toBe(200);
+
+    await theirs.goto(consoleUrl(`/admin/pds/${granted.id}`));
+    await expect(row).toContainText(`Status ${run}`);
+    await expect(row).not.toContainText("Never");
+    await expect(created).toHaveCount(0);
+    expect(await theirs.content()).not.toContain(secret);
+
+    await row.getByRole("button", { name: "Revoke" }).click();
+    await expect(row).toContainText("revoked");
+    expect(await readStatus()).toBe(401);
+  } finally {
+    await theirs.context().close();
+  }
+});
+
 test("an operator changes an account of their PDS, and its person stays signed in to one elsewhere", async ({
   browser,
 }) => {

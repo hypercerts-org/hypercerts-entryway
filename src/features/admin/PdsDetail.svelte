@@ -1,6 +1,8 @@
 <script lang="ts">
   import { Button, Checkbox, Input } from "@hypercerts-org/ui-svelte";
   import { Activity, AlertTriangle, CheckCircle2, Clock } from "@lucide/svelte";
+  import type { ComponentProps } from "svelte";
+  import AdminKeysPanel from "./AdminKeysPanel.svelte";
   import type {
     AdminDrainStatusView,
     AdminHealthSummary,
@@ -77,6 +79,7 @@
     drainTargets: AdminHostListItem[];
     importStatus?: PdsImportStatus | null;
     keyRotation?: PdsKeyRotationStatus | null;
+    adminKeys: ComponentProps<typeof AdminKeysPanel>;
   }
 
   let {
@@ -100,6 +103,7 @@
     drainTargets,
     importStatus = null,
     keyRotation = null,
+    adminKeys,
   }: Props = $props();
 
   const currentRevision = $derived(active ?? staged);
@@ -1340,6 +1344,9 @@ PDS_ENTRYWAY_PLC_ROTATION_KEY=${trust.plcRotationKeyDid}`}</pre>
     </section>
   {/if}
 {/if}
+
+<!-- 6b. Delegated Admin Keys -->
+<AdminKeysPanel {...adminKeys} />
 
 <!-- 7. Verifier Policy & Callback Credentials -->
 <details class="admin-card admin-details">

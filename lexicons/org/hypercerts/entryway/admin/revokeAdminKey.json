@@ -1,0 +1,48 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.revokeAdminKey",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "End an admin key for good. It is refused at its next request. A key that is already revoked keeps its first time and administrator. A PDS operator can revoke any key of its own hosts, and gets Forbidden for any other id, also for one that does not exist.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["keyId"],
+          "properties": {
+            "keyId": {
+              "type": "string",
+              "description": "The id of the key, not the key itself.",
+              "minLength": 22,
+              "maxLength": 22
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["key"],
+          "properties": {
+            "key": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such key."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

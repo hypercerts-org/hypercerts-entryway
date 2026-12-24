@@ -1095,7 +1095,7 @@ test("service-auth JWT, DPoP, and remote-PDS/mail/invite/recovery handlers refus
   const app = Object.fromEntries(
     ["get", "post", "all"].map((method) => [
       method,
-      (path, handler) => routes.set(`${method}:${path}`, handler),
+      (path, ...handlers) => routes.set(`${method}:${path}`, handlers.at(-1)),
     ]),
   );
   const xrpcConfig = { ...config, adminPassword: "fixture-admin-password" };

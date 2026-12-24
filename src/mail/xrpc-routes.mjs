@@ -6,16 +6,18 @@ export function mountMailXrpc({
   protocolOperations,
   authenticate,
   route,
-  admin,
+  adminCaller,
 }) {
   route("post", "admin.sendEmail", async (req) => {
     const { recipientDid, subject, content, senderDid } = req.body;
     if (schemeCredential(req.headers.authorization, "Basic") !== undefined) {
-      const actor = await admin(req, recipientDid);
+      const caller = await adminCaller(req, "com.atproto.admin.sendEmail");
+      const { admin, authorizeHosts } = caller.actorFor(recipientDid);
       return await protocolOperations.sendAdminEmail(
-        actor.admin,
+        admin,
         recipientDid,
         { subject, content, senderDid },
+        { authorizeHosts },
       );
     }
     const recipient = await authenticate(req, "com.atproto.admin.sendEmail");

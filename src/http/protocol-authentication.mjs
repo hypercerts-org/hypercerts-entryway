@@ -8,8 +8,16 @@ import { matchesManagedPlcEndpoint } from "../plc/departure-key-policy.js";
 import { isDirectoryOutage } from "../plc/observations.js";
 import { canonicalBasic, schemeCredential } from "./authorization-scheme.js";
 import { equalSecret } from "../secret-equality.js";
-import { SHARED_PASSWORD_ACTOR } from "../accounts/admin-audit.js";
+import { ipKeyGenerator, MemoryStore } from "express-rate-limit";
+import { SHARED_PASSWORD_ACTOR, outOfScope } from "../accounts/admin-audit.js";
 import { accountTakenDown, isTakenDown } from "../accounts/takedown.js";
+import { adminKeyDigest, parseAdminKey } from "../database/admin-key-digest.js";
+import { adminActionEvent } from "../logging/admin-action-event.js";
+import {
+  commandOf,
+  covers,
+  isGatewayMethod,
+} from "./admin-gateway-commands.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
 const directoryUnavailable = () =>
@@ -108,6 +116,69 @@ export function refuseOAuthAccountMethod(method, permissions) {
     return new HttpError(403, "ScopeMissingError", error.message);
   }
 }
+const administratorRequired = () =>
+  new HttpError(401, "AuthRequired", "Administrator credentials required");
+
+/** The delegated key in the request's Basic credential, or null when it holds
+ * anything else. */
+function suppliedAdminKey(req) {
+  const credential = schemeCredential(req.headers.authorization, "Basic");
+  if (credential === undefined) return null;
+  const decoded = Buffer.from(credential, "base64").toString("utf8");
+  return decoded.startsWith("admin:")
+    ? parseAdminKey(decoded.slice("admin:".length))
+    : null;
+}
+
+const REFUSED_KEYS = 60;
+const REFUSED_KEY_WINDOW_MS = 15 * 60_000;
+
+/** Counts the keys that were refused (401), by client address, for a window
+ * from the first of them. While an address has reached the limit, every key
+ * from it is refused before it is looked up. Any other credential passes. The
+ * limiter of the library counts a request while it is open, so parallel
+ * requests with a good key would reach the limit. */
+function createRefusedKeyLimit() {
+  const refusals = new MemoryStore();
+  refusals.init({ windowMs: REFUSED_KEY_WINDOW_MS });
+  const limit = async (req, res, next) => {
+    if (!suppliedAdminKey(req)) return next();
+    const seen = await refusals.get(refusedKeyAddress(req));
+    if (!seen || seen.totalHits < REFUSED_KEYS) return next();
+    const wait = seen.resetTime.getTime() - Date.now();
+    res.set("Retry-After", String(Math.ceil(wait / 1000)));
+    return next(
+      new HttpError(
+        429,
+        "RateLimitExceeded",
+        "Too many refused admin keys; try again later",
+      ),
+    );
+  };
+  limit.resetKey = (address) => refusals.resetKey(address);
+  return { limit, count: (address) => refusals.increment(address) };
+}
+
+/** Read it before anything is awaited: a closed connection has no address. */
+const refusedKeyAddress = (req) => ipKeyGenerator(req.ip ?? "");
+
+/** The log line of a change by a delegated key, made or refused. */
+function logKeyAction({ adminKey, method, res }, nsid, outcome) {
+  if (!adminKey || method === "GET") return;
+  console.info(
+    JSON.stringify(
+      adminActionEvent({
+        action: nsid,
+        actorDid: adminKey.createdByDid,
+        actorRole: "delegated-key",
+        keyId: adminKey.id,
+        operationId: res.locals.operationId,
+        outcome,
+      }),
+    ),
+  );
+}
+
 export async function createProtocolRouting({
   app,
   db,
@@ -116,6 +187,7 @@ export async function createProtocolRouting({
   accountAccess,
   oauth,
   legacy,
+  adminKeys,
 }) {
   const fullLegacy = new Set([
     "createAppPassword",
@@ -389,8 +461,10 @@ export async function createProtocolRouting({
     triggerOpportunisticDeparture(account, method);
     return account;
   };
-  const mountXrpc = (nsid, verb, fn) =>
-    app[verb](`/xrpc/${nsid}`, async (req, res, next) => {
+  const refusedKeys = createRefusedKeyLimit();
+  const mountXrpc = (nsid, verb, fn) => {
+    const limits = isGatewayMethod(nsid) ? [refusedKeys.limit] : [];
+    app[verb](`/xrpc/${nsid}`, ...limits, async (req, res, next) => {
       try {
         if (
           req.body !== undefined &&
@@ -403,11 +477,15 @@ export async function createProtocolRouting({
           );
         req.body ??= {};
         res.set("Cache-Control", "no-store");
-        res.json((await fn(req)) ?? {});
+        const answer = (await fn(req)) ?? {};
+        logKeyAction(req, nsid, "ok");
+        res.json(answer);
       } catch (e) {
+        logKeyAction(req, nsid, e.error ?? e.code ?? "RequestFailed");
         next(e);
       }
     });
+  };
   const route = (verb, name, fn) => mountXrpc(`com.atproto.${name}`, verb, fn);
   // Methods Entryway defines itself; their lexicons are in `lexicons/`.
   const entrywayRoute = (verb, name, fn) =>
@@ -488,6 +566,73 @@ export async function createProtocolRouting({
       admin: SHARED_PASSWORD_ACTOR,
     };
   };
+  /** Who calls a stock administrator method that a delegated key may reach: the
+   * shared password, for every PDS, or a key whose capabilities cover the
+   * method, for its own PDS only. Nothing tells why a key is refused. */
+  const adminCaller = async (req, nsid) => {
+    const supplied = suppliedAdminKey(req);
+    const address = supplied && refusedKeyAddress(req);
+    const key =
+      supplied &&
+      (await adminKeys.authenticate(supplied.id, adminKeyDigest(supplied)));
+    if (supplied && !key) await refusedKeys.count(address);
+    if (!key) {
+      const principal = await admin(req);
+      return {
+        hostId: null,
+        actorFor: (did) => ({ ...principal, did }),
+        assertHost() {},
+      };
+    }
+    req.adminKey = key;
+    if (!covers(key.capabilities, commandOf(nsid)))
+      throw new HttpError(
+        403,
+        "Forbidden",
+        "This key does not allow that method",
+      );
+    // On the transaction it is called in, where the key can be revoked since.
+    const assertUsable = async () => {
+      try {
+        await adminKeys.assertUsable(key.id);
+      } catch (error) {
+        if (error.message !== "AdminKeyUnusable") throw error;
+        await refusedKeys.count(address);
+        throw administratorRequired();
+      }
+    };
+    const assertHost = (hostId, subject = "account") => {
+      if (hostId !== key.hostId) throw outOfScope(subject);
+    };
+    const authority = {
+      hostScoped: true,
+      async authorizeHosts(hostIds, subject) {
+        await assertUsable();
+        for (const hostId of hostIds) assertHost(hostId, subject);
+      },
+      async currentHostIds() {
+        await assertUsable();
+        return [key.hostId];
+      },
+    };
+    return {
+      hostId: key.hostId,
+      actorFor: (did) => ({
+        did,
+        kind: "admin",
+        authenticatedAt: new Date(),
+        admin: {
+          did: key.createdByDid,
+          role: "delegated-key",
+          keyId: key.id,
+        },
+        ...authority,
+      }),
+      /** Refuses a key for an account elsewhere, and for one that does not
+       * exist, before anything is said about it. */
+      assertHost,
+    };
+  };
   return {
     authenticate,
     route,
@@ -495,5 +640,6 @@ export async function createProtocolRouting({
     authenticatedRoute,
     migrationPrincipal,
     admin,
+    adminCaller,
   };
 }

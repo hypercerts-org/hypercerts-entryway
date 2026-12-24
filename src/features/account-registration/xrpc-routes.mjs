@@ -109,7 +109,7 @@ export function mountAccountRegistrationXrpc({
   entrywayRoute,
   authenticatedRoute,
   migrationPrincipal,
-  admin,
+  adminCaller,
 }) {
   entrywayRoute("post", "signup.requestCode", async (req) => {
     await protocolOperations.rateLimit(`signup-ip:${req.ip}`, 30);
@@ -214,8 +214,16 @@ export function mountAccountRegistrationXrpc({
       }),
   );
   route("post", "server.createInviteCode", async (req) => {
-    await admin(req, req.body.forAccount);
-    return await protocolOperations.createInviteCode(req.body);
+    const caller = await adminCaller(
+      req,
+      "com.atproto.server.createInviteCode",
+    );
+    const { admin, authorizeHosts } = caller.actorFor(req.body.forAccount);
+    return await protocolOperations.createInviteCode(req.body, {
+      actor: admin,
+      authorizeHosts,
+      hostId: caller.hostId,
+    });
   });
   authenticatedRoute("get", "temp.checkSignupQueue", (_req, a) => ({
     activated: a.status === "active",

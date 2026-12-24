@@ -34,10 +34,13 @@ export function mountAccountTakedownXrpc({
   accountTakedown,
   security,
   route,
-  admin,
+  adminCaller,
 }) {
   route("post", "admin.updateSubjectStatus", async (req) => {
-    const principal = await admin(req);
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateSubjectStatus",
+    );
     const { subject, takedown, deactivated } = req.body;
     if (subject?.$type !== REPO_REF)
       throw invalid("Only the status of an account is supported here");
@@ -50,11 +53,16 @@ export function mountAccountTakedownXrpc({
     // The rule and the order of the stock PDS.
     if (takedown?.applied === true && deactivated?.applied === false)
       throw invalid("Cannot activate and takedown an account at the same time");
+    const actor = caller.actorFor(subject.did);
     if (takedown !== undefined) {
+      const { admin, authorizeHosts, currentHostIds, hostScoped } = actor;
       const result = await accountTakedown.set(subject.did, {
         applied: takedown.applied,
         ref: takedown.ref,
-        actor: principal.admin,
+        actor: admin,
+        authorizeHosts,
+        currentHostIds,
+        hostScoped,
       });
       // Not a 503, whose text the client never sees: a retry alone may not help.
       if (deactivated !== undefined && result.error === "OperationPending")
@@ -73,7 +81,7 @@ export function mountAccountTakedownXrpc({
     }
     if (deactivated !== undefined)
       try {
-        await security.adminSetStatus(principal, {
+        await security.adminSetStatus(actor, {
           did: subject.did,
           status: deactivated.applied ? "deactivated" : "active",
         });
@@ -90,11 +98,14 @@ export function mountAccountTakedownXrpc({
     return answer;
   });
   route("get", "admin.getSubjectStatus", async (req) => {
-    await admin(req);
+    const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
     if (req.query.uri !== undefined || req.query.blob !== undefined)
       throw invalid("Only an account subject is supported here");
     const subject = repoSubject(req.query.did);
-    const status = await accountTakedown.status(subject.did);
+    const status = await accountTakedown.status(
+      subject.did,
+      caller.actorFor(subject.did),
+    );
     return {
       subject,
       takedown: takedownOf(status),

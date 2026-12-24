@@ -44,9 +44,9 @@
   <h2 id="operator-group-heading">Name and description</h2>
   <p data-testid="operator-group-access">
     While the group has a PDS, its members can sign in here, see the status of
-    its PDSes, manage the accounts on them and issue invite codes for them. They
-    can also delete accounts, set email addresses and passwords, and move an
-    account between two PDSes of theirs.
+    its PDSes, manage the accounts on them, and create invite codes and admin
+    keys for them. They can also delete accounts, set email addresses and
+    passwords, and move an account between two PDSes of theirs.
   </p>
   <p class="muted">
     {@render recorded("Created", group.createdAt, group.createdByDid)}
@@ -204,8 +204,9 @@
 <section class="admin-card" aria-labelledby="operator-delete-heading">
   <h2 id="operator-delete-heading">Delete this group</h2>
   <p class="muted">
-    This removes the group with its member list and its PDS grants. It changes
-    no account and no PDS.
+    This removes the group with its member list and its PDS grants, and revokes
+    the admin keys that its members made for these PDSes. It changes no account
+    and no PDS.
   </p>
   <form
     method="post"

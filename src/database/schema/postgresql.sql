@@ -301,6 +301,23 @@ CREATE TABLE "custody_operations" (
 	CONSTRAINT "custody_operations_pkey" PRIMARY KEY("did","cid")
 );
 --> statement-breakpoint
+CREATE TABLE "delegated_admin_keys" (
+	"id" text PRIMARY KEY,
+	"label" text NOT NULL,
+	"host_id" text NOT NULL,
+	"group_id" text,
+	"created_by_did" text,
+	"audience_did" text,
+	"capabilities" text NOT NULL,
+	"secret_hash" text,
+	"created_at" bigint NOT NULL,
+	"expires_at" bigint NOT NULL,
+	"last_used_at" bigint,
+	"revoked_at" bigint,
+	"revoked_by_did" text,
+	CONSTRAINT "delegated_admin_keys_kind" CHECK (("secret_hash" IS NULL) <> ("audience_did" IS NULL))
+);
+--> statement-breakpoint
 CREATE TABLE "email_claims" (
 	"email" text,
 	"did" text,
@@ -815,6 +832,7 @@ CREATE INDEX "arrivals_handle" ON "arrivals" (lower("handle"),"created_at");--> 
 CREATE INDEX "authority_operation_lease" ON "authority_operations" ("state","lease_expires_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "backup_emails_ci" ON "backup_emails" (lower("email"));--> statement-breakpoint
 CREATE INDEX "custody_history_did" ON "custody_history" ("did");--> statement-breakpoint
+CREATE INDEX "delegated_admin_keys_host" ON "delegated_admin_keys" ("host_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "email_claims_exclusive_ci" ON "email_claims" (lower("email")) WHERE "purpose" IN ('backup','pending');--> statement-breakpoint
 CREATE INDEX "external_operation_step" ON "external_operation_attempts" ("operation_id","step","created_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "handle_claims_ci" ON "handle_claims" (lower("handle"));--> statement-breakpoint
@@ -873,6 +891,7 @@ ALTER TABLE "arrival_reservations" ADD CONSTRAINT "arrival_reservations_operatio
 ALTER TABLE "arrival_signed_operations" ADD CONSTRAINT "arrival_signed_operations_lgIMaTRt2yjc_fkey" FOREIGN KEY ("operation_id") REFERENCES "arrivals"("operation_id");--> statement-breakpoint
 ALTER TABLE "backup_emails" ADD CONSTRAINT "backup_emails_did_accounts_did_fkey" FOREIGN KEY ("did") REFERENCES "accounts"("did");--> statement-breakpoint
 ALTER TABLE "custody_history" ADD CONSTRAINT "custody_history_Hb73d4yN25nV_fkey" FOREIGN KEY ("supporting_observation_id") REFERENCES "custody_observations"("id");--> statement-breakpoint
+ALTER TABLE "delegated_admin_keys" ADD CONSTRAINT "delegated_admin_keys_host_id_pds_hosts_id_fkey" FOREIGN KEY ("host_id") REFERENCES "pds_hosts"("id");--> statement-breakpoint
 ALTER TABLE "email_claims" ADD CONSTRAINT "email_claims_did_accounts_did_fkey" FOREIGN KEY ("did") REFERENCES "accounts"("did");--> statement-breakpoint
 ALTER TABLE "external_operation_attempts" ADD CONSTRAINT "external_operation_attempts_zQEprueDkA33_fkey" FOREIGN KEY ("operation_id") REFERENCES "authority_operations"("id");--> statement-breakpoint
 ALTER TABLE "handle_claims" ADD CONSTRAINT "handle_claims_did_accounts_did_fkey" FOREIGN KEY ("did") REFERENCES "accounts"("did");--> statement-breakpoint

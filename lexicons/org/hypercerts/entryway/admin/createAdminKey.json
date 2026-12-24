@@ -1,0 +1,86 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.createAdminKey",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods at Entryway as HTTP Basic admin:<key>. The answer is the only place where the key is given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "label", "expiresAt"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "The associated host whose accounts the key can act on. It must not be retired. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "label": {
+              "type": "string",
+              "description": "What the key is for: 1 to 128 characters, without control characters.",
+              "minLength": 1
+            },
+            "preset": {
+              "type": "string",
+              "description": "A named set of capabilities. account-write does not include reading the status of an account. A preset also covers what later releases add to it: read account details, search and repositories, account-write handle changes and ending sessions, moderation records and blobs, invite the listing and disabling of codes, and full everything.",
+              "knownValues": [
+                "full",
+                "read",
+                "account-write",
+                "moderation",
+                "invite"
+              ]
+            },
+            "capabilities": {
+              "type": "array",
+              "description": "Commands of which each covers itself and those below it, for example /atproto/admin/moderation, also those that a later release puts below it. The whole command of a method, for example /atproto/admin/account/write/send-email, covers that method only. Each must cover at least one method that takes a key.",
+              "minLength": 1,
+              "maxLength": 20,
+              "items": {
+                "type": "string"
+              }
+            },
+            "expiresAt": {
+              "type": "integer",
+              "description": "When the key stops, in Unix epoch milliseconds. At most 366 days ahead.",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["key", "secret"],
+          "properties": {
+            "key": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+            },
+            "secret": {
+              "type": "string",
+              "description": "The whole key, to be used as the Basic password. Entryway stores only its digest and never gives it again."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The host is not associated or is retired, or it has 100 keys that are neither revoked nor expired."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

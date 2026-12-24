@@ -2285,9 +2285,10 @@
         "uses",
         "hostId",
         "remaining",
-        "createdByDid"
+        "createdByDid",
+        "createdByKeyId"
       ],
-      "nullable": ["hostId", "createdByDid"],
+      "nullable": ["hostId", "createdByDid", "createdByKeyId"],
       "properties": {
         "code": {
           "type": "string"
@@ -2332,6 +2333,10 @@
           "type": "string",
           "format": "did",
           "description": "The administrator who created the code. Null for the shared administrator password, for a code created before this was recorded, and in the answer to a PDS operator who did not create the code."
+        },
+        "createdByKeyId": {
+          "type": "string",
+          "description": "The id of the delegated admin key that created the code. Null for any other code, and for a code created before this was recorded."
         }
       }
     },
@@ -2512,6 +2517,82 @@
           "type": "integer",
           "description": "Unix epoch milliseconds.",
           "minimum": 0
+        }
+      }
+    },
+    "adminKey": {
+      "type": "object",
+      "description": "A delegated admin key without its secret.",
+      "required": [
+        "id",
+        "label",
+        "hostId",
+        "groupId",
+        "createdByDid",
+        "capabilities",
+        "createdAt",
+        "expiresAt",
+        "lastUsedAt",
+        "revokedAt",
+        "revokedByDid"
+      ],
+      "nullable": [
+        "groupId",
+        "createdByDid",
+        "lastUsedAt",
+        "revokedAt",
+        "revokedByDid"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The public part of the key. Audit records and log lines name the key by it."
+        },
+        "label": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "groupId": {
+          "type": "string",
+          "description": "The operator group that gave its creator the host. Null for the key of a fleet administrator, and in the answer to a PDS operator who did not create the key."
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the key. Null for the shared administrator password, and in the answer to a PDS operator who did not create the key."
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "lastUsedAt": {
+          "type": "integer",
+          "description": "When the key was last accepted, to within five minutes, in Unix epoch milliseconds. Null for a key that was never used.",
+          "minimum": 0
+        },
+        "revokedAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds. Null for a key that was not revoked.",
+          "minimum": 0
+        },
+        "revokedByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who revoked the key, or made the change that ended it. Null for the shared administrator password and for a key that ended with the retirement of its host, and in the answer to another PDS operator."
         }
       }
     }

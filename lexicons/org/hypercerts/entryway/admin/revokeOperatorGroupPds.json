@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Take a PDS host from an operator group.",
+      "description": "Take a PDS host from an operator group. Revokes the group's admin keys for the host.",
       "input": {
         "encoding": "application/json",
         "schema": {

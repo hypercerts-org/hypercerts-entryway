@@ -740,6 +740,60 @@ test("the operator group tables are added to a populated database of the release
   ]);
 });
 
+test("the admin key table is added to a populated database of the release before it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-admin-keys-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "c.sqlite"));
+  const names = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${config.backend}`,
+  }).map(({ name }) => name);
+  const added = names.findIndex((name) =>
+    name.endsWith("_delegated_admin_keys"),
+  );
+  assert.ok(added > 0);
+  await seedPreviousRelease(config, added);
+  const host = "pds-previous";
+  await runRawStatements(config, [
+    `INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('${host}', 1, 10, 'associated', 'enabled', 1, 1, 1)`,
+    "INSERT INTO operator_groups(id, name, created_at, updated_at) VALUES ('group-1', 'ops', 1, 1)",
+    `INSERT INTO operator_group_pds_grants(group_id, host_id, created_at) VALUES ('group-1', '${host}', 1)`,
+  ]);
+  const stored = () =>
+    Promise.all(
+      ["pds_hosts", "operator_groups", "operator_group_pds_grants"].map(
+        (table) => queryRaw(config, `SELECT * FROM ${table}`),
+      ),
+    );
+  const before = await stored();
+
+  const db = await openDatabase(config);
+  t.after(() => db.close());
+  assert.deepEqual(await stored(), before);
+  const row = (id, fields) => ({
+    id,
+    label: "a tool",
+    host_id: host,
+    capabilities: "[]",
+    created_at: 1,
+    expires_at: 2,
+    ...fields,
+  });
+  const basic = { secret_hash: "digest" };
+  const delegated = { audience_did: "did:key:zDelegate" };
+  await db.insert("delegated_admin_keys", row("basic", basic));
+  await db.insert("delegated_admin_keys", row("delegated", delegated));
+  // A key is of one kind, and for a registered host.
+  for (const fields of [
+    {},
+    { ...basic, ...delegated },
+    { ...basic, host_id: "pds-unknown" },
+  ])
+    await assert.rejects(
+      db.insert("delegated_admin_keys", row("refused", fields)),
+    );
+  assert.equal((await db.read("delegated_admin_keys")).length, 2);
+});
+
 // Fails the identity update exactly like a stop between the migrator's commit
 // and the update would.
 const interruptIdentityUpdate = (config) =>

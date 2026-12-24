@@ -1,10 +1,12 @@
+import type { AdminRole } from "../accounts/admin-audit.js";
 import { requestFailureEvent } from "./request-event.js";
 
 export interface AdminActionEvent {
   event: "admin.action";
   action: string;
   actorDid: string | null;
-  actorRole: "fleet-admin" | "pds-operator";
+  actorRole: AdminRole;
+  keyId?: string;
   operationId: string;
   outcome: string;
 }
@@ -16,17 +18,20 @@ export function adminActionEvent(input: {
   action: string;
   /** Null for the shared administrator password. */
   actorDid: string | null;
-  actorRole: "fleet-admin" | "pds-operator";
+  actorRole: AdminRole;
+  /** The public id of a delegated key. */
+  keyId?: string;
   operationId: string;
   /** `ok`, or the error code; an unknown code is logged as `RequestFailed`. */
   outcome: string;
 }): AdminActionEvent {
-  const { action, actorDid, actorRole, operationId, outcome } = input;
+  const { action, actorDid, actorRole, keyId, operationId, outcome } = input;
   return {
     event: "admin.action",
     action,
     actorDid,
     actorRole,
+    ...(keyId === undefined ? {} : { keyId }),
     operationId,
     outcome:
       outcome === "ok"

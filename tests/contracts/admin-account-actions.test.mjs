@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
@@ -10,6 +9,7 @@ import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { ADMIN_SESSION_COOKIE } from "../../dist/src/features/admin/auth.js";
 import { applicationIssuer } from "../support/application-fixture.mjs";
+import { createChangeProbes } from "../support/change-probes.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
 import { createOAuthClient } from "../support/oauth-client.mjs";
 import {
@@ -31,8 +31,11 @@ let world;
 let store;
 let session;
 let counter = 0;
+let forgetRequests, auditOf, everything, watchPds, place, interrupted;
 before(async () => {
   world = await createProtocolWorld();
+  ({ forgetRequests, auditOf, everything, watchPds, place, interrupted } =
+    createChangeProbes(world));
   store = createAdminStore(world.db);
   await store.addAdmin(ADMINISTRATOR, null);
   session = await store.createSession({ did: ADMINISTRATOR });
@@ -41,16 +44,6 @@ after(async () => {
   await world?.close();
 });
 
-/** Entryway counts requests by address, and all of this file have one. */
-const forgetRequests = async () => {
-  const limits = await world.db.list("entryway:limits");
-  await world.db.deleteMany(
-    "entryway:limits",
-    limits.map(({ key }) => key),
-  );
-  for (const { route } of world.app._router.stack)
-    route?.stack[0].handle.resetKey?.("127.0.0.1");
-};
 const newAccount = async () => {
   await forgetRequests();
   return world.signUp(`managed${(counter += 1)}`);
@@ -73,16 +66,9 @@ const signInStatus = async (did, pass) =>
       body: { identifier: did, password: pass },
     })
   ).status;
-/** The audit records about an account, without their time. */
-const auditOf = async (did) =>
-  (await world.db.list("security:events"))
-    .map(({ value }) => value)
-    .filter((event) => event.did === did)
-    .sort((left, right) => left.type.localeCompare(right.type))
-    .map(({ at, ...event }) => {
-      assert.ok(at instanceof Date);
-      return event;
-    });
+const basic = (secret) =>
+  `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`;
+const repoRef = (did) => ({ $type: "com.atproto.admin.defs#repoRef", did });
 const byPassword = { actorDid: null, actorRole: "fleet-admin" };
 const recoveryOf = (did, attempt, action = "observe") => ({
   did,
@@ -977,9 +963,19 @@ async function newOperator(...hostIds) {
     csrf,
     cookie: `${ADMIN_SESSION_COOKIE}=${token}`,
     grant: (hostId) => groups.grantHost(id, hostId, null),
-    revoke: (hostId) => groups.revokeHost(id, hostId),
+    revoke: (hostId) => groups.revokeHost(id, hostId, null),
   };
 }
+/** An admin key of the shared password, for every method and one PDS. */
+const newKey = async (hostId) =>
+  (
+    await run("createAdminKey", {
+      hostId,
+      label: "a tool",
+      preset: "full",
+      expiresAt: Date.now() + 60 * 60_000,
+    })
+  ).secret;
 const asFleet = () => ({
   csrf: session.csrf,
   cookie: `${ADMIN_SESSION_COOKIE}=${session.id}`,
@@ -1142,53 +1138,6 @@ async function readyFor({ prepare, input, method, form }) {
   };
 }
 
-const STATE = [
-  "accounts",
-  "account_bindings",
-  "active_did_transfers",
-  "backup_emails",
-  "email_claims",
-  "external_operation_attempts",
-  "key_value_state",
-  "mail_outbox",
-  "operation_admissions",
-  "pds_placement_reservations",
-  "session",
-];
-/** Everything that a refused change must leave as it was: what Entryway keeps
- * of its accounts, and what it sent to anyone. */
-const everything = async () => {
-  const state = {};
-  for (const table of STATE)
-    state[table] = (await world.db.read(table))
-      .map((row) => JSON.stringify(row))
-      .sort((left, right) => left.localeCompare(right));
-  return {
-    ...state,
-    mails: world.mails.length,
-    stock: JSON.stringify([...world.stock.accounts]),
-  };
-};
-/** The requests that a PDS gets from now on, without `reads`. */
-const watchPds = (t, reads = []) => {
-  const { answer } = world.stock;
-  const seen = [];
-  world.stock.answer = (request) => {
-    if (!reads.includes(request.method)) seen.push(request.method);
-    return answer(request);
-  };
-  t.after(() => {
-    world.stock.answer = answer;
-  });
-  return seen;
-};
-const place = (did, pds_id) =>
-  world.db.update(
-    "accounts",
-    { pds_id },
-    eq(world.db.tables.accounts.did, did),
-  );
-
 test("an operator makes each change on an account of a granted PDS, and the record names the operator", async (t) => {
   for (const [name, change] of Object.entries(changes))
     await t.test(name, async () => {
@@ -1249,26 +1198,6 @@ test("each change of an account elsewhere, and of an unknown one, gets one refus
       );
     });
 });
-
-/** Sends one request and runs `interrupt` just before the top-level transaction
- * at `position`, counted from 1. Answers undefined when the request had no such
- * transaction. */
-async function interrupted(position, interrupt, request) {
-  const { transact } = world.db;
-  const inside = new AsyncLocalStorage();
-  let count = 0;
-  world.db.transact = async (operation) => {
-    if (!inside.getStore() && (count += 1) === position)
-      await inside.run(true, interrupt);
-    return inside.run(true, () => transact.call(world.db, operation));
-  };
-  try {
-    const answer = await request();
-    return count < position ? undefined : answer;
-  } finally {
-    world.db.transact = transact;
-  }
-}
 
 // The state that authorizes a change can go away at any moment of the request.
 // Each of these moments is tried, up to the one at which the change is made.
@@ -1715,6 +1644,11 @@ test("every change that is opened to operators is one of those above", async () 
           ...(form ? [`/admin/accounts/${form}`] : []),
         ]),
         ...Object.values(inviteChanges).flatMap(({ paths }) => paths),
+        // These are in `admin-key-gateway.test.mjs`.
+        "/admin/pds/:hostId/keys/create",
+        "/admin/pds/:hostId/keys/revoke",
+        `/xrpc/${ADMIN}createAdminKey`,
+        `/xrpc/${ADMIN}revokeAdminKey`,
       ]),
     ].sort(),
   );
@@ -1907,10 +1841,32 @@ const revoking = [
   "deletion",
 ];
 
-test("an operator's change ends all that belongs to the account and leaves the browser sign-in, which a fleet administrator's ends", async (t) => {
+/** The changes above that a delegated key makes through a stock method. */
+const byKey = {
+  takedown: (did) => [
+    "com.atproto.admin.updateSubjectStatus",
+    { subject: repoRef(did), takedown: { applied: true } },
+  ],
+  "password set": (did, { password: pass }) => [
+    "com.atproto.admin.updateAccountPassword",
+    { did, password: pass },
+  ],
+  deactivation: (did) => [
+    "com.atproto.admin.updateSubjectStatus",
+    { subject: repoRef(did), deactivated: { applied: true } },
+  ],
+  "email change": (account, { email }) => [
+    "com.atproto.admin.updateAccountEmail",
+    { account, email },
+  ],
+  deletion: (did) => ["com.atproto.admin.deleteAccount", { did }],
+};
+
+test("a change by an operator or a key ends all that belongs to the account and leaves the browser sign-in, which a fleet administrator's ends", async (t) => {
   for (const name of revoking)
     for (const [who, stays] of [
       ["an operator", true],
+      ...(byKey[name] ? [["a key", true]] : []),
       ["a fleet administrator", false],
     ])
       await t.test(`${name} by ${who}`, async () => {
@@ -1927,10 +1883,19 @@ test("an operator's change ends all that belongs to the account and leaves the b
         const sessions = await sessionsOf(userId);
         assert.ok(sessions > 0);
 
-        const caller = stays ? await newOperator(HERE) : asFleet();
-        const body = { did: inside.did, ...input, ...(await prepare?.()) };
-        const answer = await send(caller, `/xrpc/${ADMIN}${method}`, body);
-        assert.equal(answer.status, 200, answer.text);
+        const change = { ...input, ...(await prepare?.()) };
+        if (who === "a key") {
+          const [nsid, body] = byKey[name](inside.did, change);
+          await world.succeeds(nsid, {
+            authorization: basic(await newKey(HERE)),
+            body,
+          });
+        } else {
+          const caller = stays ? await newOperator(HERE) : asFleet();
+          const body = { did: inside.did, ...change };
+          const answer = await send(caller, `/xrpc/${ADMIN}${method}`, body);
+          assert.equal(answer.status, 200, answer.text);
+        }
 
         assert.deepEqual(await credentialsOf(inside.did), NO_CREDENTIALS);
         assert.deepEqual(await credentialsOf(outside.did), everyCredential);
@@ -2295,6 +2260,14 @@ test("no credential of an account ends the person's browser sign-in or changes a
         "com.atproto.identity.requestPlcOperationSignature",
         "com.atproto.server.deactivateAccount",
       ],
+    },
+    "an admin key of its PDS": {
+      credential: async () => {
+        const authorization = basic(await newKey(HERE));
+        return () => ({ authorization });
+      },
+      // Its own methods need a body that names the account.
+      accepts: ["com.atproto.server.reserveSigningKey"],
     },
   };
   for (const [name, { credential, accepts }] of Object.entries(credentials))

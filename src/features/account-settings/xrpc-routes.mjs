@@ -6,7 +6,7 @@ export function mountAccountSettingsXrpc({
   protocolOperations,
   route,
   authenticatedRoute,
-  admin,
+  adminCaller,
   config,
 }) {
   authenticatedRoute(
@@ -64,20 +64,29 @@ export function mountAccountSettingsXrpc({
     protocolOperations.checkAccountStatus(a),
   );
   route("post", "admin.updateAccountEmail", async (req) => {
-    const did = (await accounts.get(req.body.account))?.did;
-    if (!did) {
-      await admin(req);
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateAccountEmail",
+    );
+    const account = await accounts.get(req.body.account);
+    caller.assertHost(account?.pdsId);
+    if (!account)
       throw new HttpError(404, "AccountNotFound", "Account not found");
-    }
-    return security.adminUpdateEmail(await admin(req, did), {
+    const { did } = account;
+    return security.adminUpdateEmail(caller.actorFor(did), {
       did,
       email: req.body.email,
     });
   });
-  route("post", "admin.updateAccountPassword", async (req) =>
-    security.adminUpdatePassword(await admin(req, req.body.did), {
-      did: req.body.did,
-      password: req.body.password,
-    }),
-  );
+  route("post", "admin.updateAccountPassword", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateAccountPassword",
+    );
+    const { did, password } = req.body;
+    return security.adminUpdatePassword(caller.actorFor(did), {
+      did,
+      password,
+    });
+  });
 }
