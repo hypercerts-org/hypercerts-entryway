@@ -76,7 +76,8 @@ const invitePosition = ({ code, createdAt }) => ({
 });
 
 const newestFirst = (a, b) =>
-  b.createdAt - a.createdAt || (a.digest < b.digest ? -1 : 1);
+  b.createdAt - a.createdAt ||
+  (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0);
 
 function parseInviteCursor(cursor) {
   if (typeof cursor !== "string" || !CURSOR_PATTERN.test(cursor))

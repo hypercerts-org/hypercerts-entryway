@@ -5656,3 +5656,32 @@ test("a node that does not serve accounts has no invite codes to offer", async (
   );
   assert.equal(listed.status, 503);
 });
+
+test("a reserved one-use invite can still be disabled from /admin/invites", async (t) => {
+  const h = await inviteHarness(t);
+  const created = await h.call(
+    "createInviteCodes",
+    { useCount: 1, codeCount: 1, hostId: "pds-a" },
+    h.asSession,
+  );
+  assert.equal(created.status, 200);
+  const [code] = created.body.codes[0].codes;
+  // Simulate a failed/uncompleted sign-up that reserved the single use.
+  const stored = await h.db.get("entryway:invites", code);
+  await h.db.set("entryway:invites", code, { ...stored, remaining: 0 });
+  const html = await h.page(inviteUrl);
+  assert.doesNotMatch(html, /used up/);
+  assert.match(html, new RegExp(`name="code" value="${code}"`));
+  const disabled = await fetch(`${h.origin}/admin/invites/disable`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: cookieHeader(h.jar),
+    },
+    body: new URLSearchParams({ csrf: h.csrf, code }),
+    redirect: "manual",
+  });
+  assert.equal(disabled.status, 303);
+  const after = await h.page(inviteUrl);
+  assert.match(after, /disabled/);
+});

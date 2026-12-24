@@ -199,7 +199,7 @@
               <TableCell>
                 {#if invite.disabled}
                   <span class="admin-badge admin-badge-error">disabled</span>
-                {:else if invite.remaining < 1}
+                {:else if invite.uses.length >= invite.available}
                   <span class="admin-badge admin-badge-neutral">used up</span>
                 {:else}
                   <form method="post" action="/admin/invites/disable">
