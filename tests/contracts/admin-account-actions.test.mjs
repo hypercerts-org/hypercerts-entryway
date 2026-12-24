@@ -1814,6 +1814,42 @@ test("an operator changes the invite codes of a granted PDS only, and is told of
       });
 });
 
+test("an operator who becomes a fleet administrator during the request changes no invite code", async (t) => {
+  const foreign = await accountWithCode(ELSEWHERE);
+  const own = await accountWithCode(HERE);
+  const list = () => world.db.list("entryway:invites");
+  const isDisabled = async ({ code }) =>
+    (await world.db.get("entryway:invites", code)).disabled;
+  const requests = {
+    createInviteCodes: { useCount: 1, hostId: HERE, forAccounts: [own.did] },
+    disableInviteCodes: { codes: [own.code], accounts: [foreign.did] },
+  };
+  for (const [name, body] of Object.entries(requests))
+    await t.test(name, async () => {
+      const statuses = [];
+      for (let position = 1; ; position += 1) {
+        const operator = await newOperator(HERE);
+        const before = await list();
+        const answer = await interrupted(
+          position,
+          () => store.addAdmin(operator.did, null),
+          () => send(operator, `/xrpc/${ADMIN}${name}`, body),
+        );
+        // Nothing interrupted this one, so it made the change.
+        if (answer === undefined) break;
+        assert.deepEqual(
+          await list(),
+          before,
+          `before transaction ${position}`,
+        );
+        statuses.push(answer.status);
+      }
+      assert.deepEqual(statuses, [401, 403]);
+      assert.equal(await isDisabled(foreign), false);
+    });
+  assert.equal(await isDisabled(own), true);
+});
+
 test("an operator's codes for an owner who is named again count together", async () => {
   const { did } = await newAccount();
   const operator = await newOperator(HERE);
