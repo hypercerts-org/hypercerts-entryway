@@ -24,8 +24,8 @@
 <section class="admin-card" aria-labelledby="operator-groups-heading">
   <h2 id="operator-groups-heading">Operator groups ({groups.length})</h2>
   <p class="muted">
-    A group names the people who will operate a set of PDSes. It gives no access
-    yet: members cannot sign in.
+    A group names the people who operate a set of PDSes. Members can sign in
+    here and read the status and the accounts of those PDSes, and nothing else.
   </p>
   {#if groups.length === 0}
     <p class="muted" data-testid="operator-groups-empty">No groups.</p>

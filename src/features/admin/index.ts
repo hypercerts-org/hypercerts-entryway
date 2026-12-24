@@ -46,7 +46,8 @@ export function mountAdminFeature(options: MountAdminFeatureOptions) {
   mountAdminXrpcRoutes({
     app,
     operations,
-    authenticateXrpc: (req, opts) => auth.authenticateXrpc(req, opts),
+    authenticateXrpc: (req) => auth.authenticateXrpc(req),
+    assertCsrf: (req, principal) => auth.assertXrpcCsrf(req, principal),
   });
   mountAdminPages({
     app,

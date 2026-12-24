@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Read the current or latest move of an account between two managed hosts, whoever authorized it.",
+      "description": "Read the current or latest move of an account between two managed hosts, whoever authorized it. A PDS operator gets the same Forbidden answer for every account that is not on one of its hosts, whether the account exists or not.",
       "parameters": {
         "type": "params",
         "required": ["did"],
@@ -25,7 +25,7 @@
             "move": {
               "type": "ref",
               "ref": "org.hypercerts.entryway.admin.defs#accountMove",
-              "description": "Null for an account that never moved."
+              "description": "Null for an account that never moved, and when the caller administers neither host of the move."
             }
           }
         }
@@ -33,7 +33,7 @@
       "errors": [
         {
           "name": "AccountNotFound",
-          "description": "No such account."
+          "description": "No such account. Only a fleet administrator gets this answer."
         }
       ]
     }

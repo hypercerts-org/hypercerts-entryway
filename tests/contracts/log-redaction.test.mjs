@@ -128,6 +128,8 @@ test("managed createAccount custody refusal uses the application sanitizer witho
     await import("../../dist/src/features/pds-registry/trust.mjs");
   const { createApp } = await import("../../dist/src/app.mjs");
   const { createLifecycle } = await import("../../dist/src/http/lifecycle.js");
+  const { testLifecycleConfiguration } =
+    await import("../support/lifecycle-fixture.mjs");
   const { createMailFeature } =
     await import("../../dist/src/mail/create-mail.js");
   const { createMailOutbox } =
@@ -177,7 +179,7 @@ test("managed createAccount custody refusal uses the application sanitizer witho
   );
   const lifecycle = createLifecycle({
     probe: db.probe,
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
   const runtime = createRegistryBootstrap({

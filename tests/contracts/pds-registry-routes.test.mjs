@@ -18,6 +18,7 @@ import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-reti
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
+import { testLifecycleConfiguration } from "../support/lifecycle-fixture.mjs";
 import { createProtocolRouting } from "../../dist/src/http/protocol-authentication.mjs";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../../dist/src/app.mjs";
@@ -939,7 +940,7 @@ async function servingApp(t, { activated = true } = {}) {
   });
   const lifecycle = createLifecycle({
     probe: db.probe,
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
   const runtime = createRegistryBootstrap({

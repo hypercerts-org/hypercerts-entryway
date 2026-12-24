@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getPdsHostStatus",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read the state and health of one host. Forbidden for a PDS operator on any host that was not granted, whether it exists or not.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["host"],
+          "properties": {
+            "host": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#pdsHostStatus"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host. Only a fleet administrator gets this answer."
+        }
+      ]
+    }
+  }
+}

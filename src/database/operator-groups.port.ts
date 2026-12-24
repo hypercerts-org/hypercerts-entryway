@@ -34,8 +34,10 @@ export interface OperatorGroupStore {
   ): Promise<OperatorGroupDetail>;
   /** Removes its members and grants with it. */
   remove(id: string): Promise<void>;
+  /** Ends the stored console sessions of a DID that had no role. */
   addMember(id: string, did: string, actorDid: string | null): Promise<void>;
   removeMember(id: string, did: string): Promise<void>;
+  /** Ends the stored console sessions of the members that had no role. */
   grantHost(id: string, hostId: string, actorDid: string | null): Promise<void>;
   revokeHost(id: string, hostId: string): Promise<void>;
   /** The distinct hosts granted to the DID through any group. Joins the

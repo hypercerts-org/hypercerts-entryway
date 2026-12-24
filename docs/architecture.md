@@ -454,7 +454,7 @@ An associated host changes only through a successor revision: stage the successo
 
 Operators manage hosts in two ways:
 
-- **Web admin interface (`/admin`).** Administrators sign in with an AT Protocol handle via OAuth 2.1. Access is checked against the `admins` table, seeded once from `ADMIN_SEED_DID`.
+- **Web admin interface (`/admin`).** A fleet administrator or a PDS operator signs in with an AT Protocol handle via OAuth 2.1. Fleet administrators are the DIDs in the `admins` table, seeded once from `ADMIN_SEED_DID`. A PDS operator is a member of an operator group that has at least one PDS, and reads only those PDSes and their accounts. Entryway resolves the role and the PDSes from the database on every request and never stores them in the session. Every page and method is closed to operators unless its route is opened to them. See [Roles](pds-registry.md#roles).
 - **Admin XRPC API (`/xrpc/org.hypercerts.entryway.admin.*`).** Automation and bootstrap scripts can call the same operations with `ADMIN_PASSWORD` HTTP Basic authentication. Lexicon schemas for these methods are in [`lexicons/`](../lexicons/README.md).
 
 For full procedures and limits, see [Change an associated host](pds-registry.md#change-an-associated-host).

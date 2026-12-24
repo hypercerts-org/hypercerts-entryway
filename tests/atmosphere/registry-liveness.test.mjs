@@ -11,6 +11,7 @@ import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstr
 import { pdsPublicTrust } from "../../dist/src/features/pds-registry/trust.mjs";
 import { createAccounts } from "../../dist/src/compose-accounts.mjs";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
+import { testLifecycleConfiguration } from "../support/lifecycle-fixture.mjs";
 import { createMailFeature } from "../../dist/src/mail/create-mail.js";
 import { createMailOutbox } from "../../dist/src/database/drizzle/mail-outbox.js";
 
@@ -77,7 +78,7 @@ test("registry application liveness does not read the unavailable authority", as
   const state = { available: true };
   const lifecycle = createLifecycle({
     probe: async (timeout) => state.available && (await db.probe(timeout)),
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
   const mail = createMailFeature({

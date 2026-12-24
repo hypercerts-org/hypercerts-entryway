@@ -22,7 +22,8 @@
 
 {#if unauthorizedDid}
   <ErrorMessage>
-    This AT Protocol account is not registered as an Entryway administrator.
+    This AT Protocol account is neither an Entryway administrator nor the
+    operator of a PDS here.
   </ErrorMessage>
   <dl class="identity admin-identity-list">
     {#if unauthorizedHandle}
@@ -33,8 +34,8 @@
     <dd><code data-testid="unauthorized-did">{unauthorizedDid}</code></dd>
   </dl>
   <p class="muted">
-    Ask an existing administrator to add this DID under Administrators, or sign
-    in with an authorized administrator handle.
+    Ask an administrator to add this DID under Administrators, or to an operator
+    group that has a PDS. You can also sign in with another handle.
   </p>
   <p>
     <a class="button primary-action" href="/admin/login">Try another handle</a>

@@ -5,7 +5,10 @@ import {
   type AccountDirectory,
   type AccountSearch,
 } from "../../database/account-directory.port.js";
-import type { AdminStore } from "../../database/admin-store.port.js";
+import type {
+  AdminScope,
+  AdminStore,
+} from "../../database/admin-store.port.js";
 import type {
   ExternalAttempt,
   OperatorRecovery,
@@ -70,7 +73,12 @@ import type {
   AdminAccountCredentialCounts,
   AdminAccountDetail,
   AdminAccountListItem,
+  AdminAccountMove,
+  AdminAccountMoveView,
+  AdminHealthSummary,
+  AdminIncidentSummary,
   AdminInvites,
+  AdminPdsHostStatus,
   VerifierPolicyAction,
 } from "./types.js";
 import { MailDeliveryError } from "../../mail/create-mail.js";
@@ -268,6 +276,14 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
     ],
     ["NotFound", [404, "NotFound", "Unknown PDS host"]],
+    [
+      "AccountCursorNotFound",
+      [
+        400,
+        "InvalidRequest",
+        "The list changed. Start again from its first page.",
+      ],
+    ],
     [
       "OperatorGroupNotFound",
       [404, "OperatorGroupNotFound", "Operator group not found"],
@@ -519,6 +535,49 @@ function parseAccountCursor(raw: string): number {
     throw invalid("Provide the cursor of an earlier page");
   return before;
 }
+
+/** The position of the next page. An operator's cursor is the last account
+ * shown, because the number would tell how many accounts the fleet has. */
+function parseAccountPosition(
+  raw: string,
+  { role }: AdminScope,
+): { before: number } | { beforeDid: string } {
+  if (role === "fleet-admin") return { before: parseAccountCursor(raw) };
+  if (!isValidDid(raw)) throw invalid("Provide the cursor of an earlier page");
+  return { beforeDid: raw };
+}
+
+const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
+  allowedHostIds === "all" || allowedHostIds.has(hostId);
+
+/** The hosts to constrain a query to; undefined constrains nothing. */
+const hostIdsOf = ({ allowedHostIds }: AdminScope): string[] | undefined =>
+  allowedHostIds === "all" ? undefined : [...allowedHostIds];
+
+/** The same answer for a host that exists and one that does not. */
+function assertAdministers(scope: AdminScope, hostId: string): void {
+  if (!administers(scope, hostId))
+    throw new HttpError(403, "Forbidden", "That PDS is not one you administer");
+}
+
+function moveInScope(
+  move: AdminAccountMove | null,
+  scope: AdminScope,
+): AdminAccountMoveView | null {
+  if (!move) return null;
+  const { sourceHostId, targetHostId } = move;
+  const [source, target] = [sourceHostId, targetHostId].map((hostId) =>
+    administers(scope, hostId) ? hostId : null,
+  ) as [string | null, string | null];
+  // A move between two other hosts, from before the account came to this one.
+  if (source === null && target === null) return null;
+  return source !== null && target !== null
+    ? move
+    : { ...move, sourceHostId: source, targetHostId: target, otherPds: true };
+}
+
+/** URLs are compared as the stores compare them. */
+const canonicalUrl = (value: string): string => URL.parse(value)?.href ?? value;
 
 function oneOf<T extends string>(
   allowed: readonly T[],
@@ -1113,10 +1172,10 @@ export interface AdminOperationsDependencies {
     reauthorize: (hostId: string, body: unknown) => Promise<unknown>;
   };
   health?: {
-    status: (hostId: string) => Promise<unknown>;
+    status: (hostId: string) => Promise<AdminHealthSummary | null>;
   };
   incidents?: {
-    status: (hostId: string) => Promise<unknown>;
+    status: (hostId: string) => Promise<AdminIncidentSummary | null>;
   };
   retirement?: (hostId: string) => Promise<unknown>;
   retention?: {
@@ -1252,11 +1311,100 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return { did, resolvedHandle: handle };
   }
 
-  async function requireAccount(did: string) {
-    const account = await accountDirectory.read(did);
-    if (!account)
+  /** An account that `scope` administers, with only the accounts of its hosts
+   * among those that share the address. */
+  async function requireAccount(did: string, scope: AdminScope) {
+    const account = await accountDirectory.read(did, {
+      hostIds: hostIdsOf(scope),
+    });
+    if (account) return account;
+    if (scope.role === "fleet-admin")
       throw new HttpError(404, "AccountNotFound", "Account not found");
-    return account;
+    // One answer for every DID, because an arrival that is not public yet and a
+    // departed account are known here as well.
+    throw new HttpError(
+      403,
+      "Forbidden",
+      "This account is not on a PDS you administer",
+    );
+  }
+
+  /** The URLs of the active and staged revisions of the given hosts. */
+  async function hostUrls(hostIds: readonly string[]): Promise<Set<string>> {
+    const urls = new Set<string>();
+    for (const hostId of hostIds) {
+      const host = await registry.readHost(hostId);
+      if (!host) continue;
+      for (const number of new Set([
+        host.activeRevision,
+        host.stagedRevision,
+      ])) {
+        if (number === null) continue;
+        const revision = await registry.readHostRevision(hostId, number);
+        if (!revision) continue;
+        urls.add(canonicalUrl(revision.publicUrl));
+        urls.add(canonicalUrl(revision.internalUrl));
+      }
+    }
+    return urls;
+  }
+
+  /** The uncertain attempts on an account, or null where none can be read. */
+  async function readAttempts(
+    did: string,
+    scope: AdminScope,
+  ): Promise<Pick<AdminAccountDetail, "attempts" | "attemptsHidden">> {
+    if (!pendingExternalAttempt) return { attempts: null };
+    const pending: [string, ExternalAttempt][] = [];
+    for (const resource of accountResources(did)) {
+      const attempt = await pendingExternalAttempt(resource);
+      if (attempt) pending.push([resource, attempt]);
+    }
+    const hostIds = hostIdsOf(scope);
+    let shown = pending;
+    if (hostIds && pending.length) {
+      const urls = await hostUrls(hostIds);
+      shown = pending.filter(([, { target }]) =>
+        urls.has(canonicalUrl(target)),
+      );
+    }
+    return {
+      attempts: shown.map(([resource, attempt]) =>
+        accountAttemptView(resource, attempt),
+      ),
+      ...(shown.length < pending.length ? { attemptsHidden: true } : {}),
+    };
+  }
+
+  async function hostStatus(
+    host: PdsHost,
+    { role }: AdminScope,
+  ): Promise<AdminPdsHostStatus> {
+    const { hostId, activeRevision, association, lifecycle } = host;
+    const [active, hostHealth, incident] = await Promise.all([
+      activeRevision === null
+        ? null
+        : registry.readHostRevision(hostId, activeRevision),
+      health?.status(hostId) ?? null,
+      incidents?.status(hostId) ?? null,
+    ]);
+    return {
+      hostId,
+      serviceDid: active?.serviceDid ?? null,
+      publicUrl: active?.publicUrl ?? null,
+      association,
+      lifecycle,
+      health: hostHealth,
+      incident:
+        incident && role === "pds-operator"
+          ? {
+              ...incident,
+              notices: incident.notices.filter(
+                (notice) => notice.role === "host",
+              ),
+            }
+          : incident,
+    };
   }
 
   function requirePdsImport(): PdsImportStore {
@@ -1516,6 +1664,28 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
+    async listPdsHostStatuses(
+      scope: AdminScope,
+    ): Promise<{ hosts: AdminPdsHostStatus[] }> {
+      const hosts = (await registry.listHosts()).filter(({ hostId }) =>
+        administers(scope, hostId),
+      );
+      return {
+        hosts: await Promise.all(hosts.map((host) => hostStatus(host, scope))),
+      };
+    },
+
+    async getPdsHostStatus(
+      rawHostId: unknown,
+      scope: AdminScope,
+    ): Promise<{ host: AdminPdsHostStatus }> {
+      const hostId = assertHostId(rawHostId);
+      assertAdministers(scope, hostId);
+      const host = await registry.readHost(hostId);
+      if (!host) throw new HttpError(404, "NotFound", "Host not found");
+      return { host: await hostStatus(host, scope) };
+    },
+
     async stagePdsHost(body: unknown) {
       if (!keyring)
         throw new HttpError(
@@ -1745,18 +1915,22 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async listAccounts(
       rawQuery: unknown,
+      scope: AdminScope,
     ): Promise<{ accounts: AdminAccountListItem[]; cursor?: string }> {
       if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
-      const cursor = queryText(rawQuery, "cursor");
       const hostId = queryText(rawQuery, "hostId");
+      if (hostId !== undefined) assertAdministers(scope, assertHostId(hostId));
+      const hostIds = hostIdsOf(scope);
+      const cursor = queryText(rawQuery, "cursor");
       const status = queryText(rawQuery, "status");
       const attention = queryText(rawQuery, "attention");
       const emailConfirmed = queryText(rawQuery, "emailConfirmed");
       const search = queryText(rawQuery, "q");
       const { accounts, next } = await accountDirectory.list({
         limit: parseAccountLimit(queryText(rawQuery, "limit")),
-        ...(cursor === undefined ? {} : { before: parseAccountCursor(cursor) }),
-        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+        ...(cursor === undefined ? {} : parseAccountPosition(cursor, scope)),
+        ...(hostIds === undefined ? {} : { hostIds }),
+        ...(hostId === undefined ? {} : { hostId }),
         ...(status === undefined
           ? {}
           : {
@@ -1787,15 +1961,19 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             }),
         ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
       });
-      return { accounts, ...(next === null ? {} : { cursor: String(next) }) };
+      const last = accounts.at(-1);
+      if (next === null || !last) return { accounts };
+      const isFleetAdmin = scope.role === "fleet-admin";
+      return { accounts, cursor: isFleetAdmin ? String(next) : last.did };
     },
 
     async getAccount(
       rawDid: unknown,
+      scope: AdminScope,
       options?: { resilientDiagnostics?: boolean },
     ): Promise<AdminAccountDetail> {
       const did = requireDid(rawDid);
-      const account = await requireAccount(did);
+      const { browserSessions, ...account } = await requireAccount(did, scope);
       let credentials: AdminAccountDetail["credentials"] = null;
       if (accountCredentials) {
         try {
@@ -1804,33 +1982,42 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           if (!options?.resilientDiagnostics) throw error;
         }
       }
-      let attempts: AdminAccountAttempt[] | null = null;
-      if (pendingExternalAttempt) {
-        try {
-          const found: AdminAccountAttempt[] = [];
-          for (const resource of accountResources(did)) {
-            const attempt = await pendingExternalAttempt(resource);
-            if (attempt) found.push(accountAttemptView(resource, attempt));
-          }
-          attempts = found;
-        } catch (error) {
-          if (!options?.resilientDiagnostics) throw error;
-        }
+      let attempts: Awaited<ReturnType<typeof readAttempts>> = {
+        attempts: null,
+      };
+      try {
+        attempts = await readAttempts(did, scope);
+      } catch (error) {
+        if (!options?.resilientDiagnostics) throw error;
       }
       const move = (await accountActions?.moveStatus(did)) ?? null;
       const eligible = (await accountActions?.moveDestinations()) ?? [];
-      const moveDestinations = eligible.filter((id) => id !== account.hostId);
-      return { ...account, credentials, attempts, move, moveDestinations };
+      return {
+        ...account,
+        ...(scope.role === "fleet-admin" ? { browserSessions } : {}),
+        credentials,
+        ...attempts,
+        move: moveInScope(move, scope),
+        moveDestinations: eligible.filter(
+          (id) => id !== account.hostId && administers(scope, id),
+        ),
+      };
     },
 
-    async listHostIds(): Promise<string[]> {
-      return (await registry.listHosts()).map((host) => host.hostId);
+    async listHostIds(scope: AdminScope): Promise<string[]> {
+      return (await registry.listHosts())
+        .map((host) => host.hostId)
+        .filter((hostId) => administers(scope, hostId));
     },
 
     /** Refuses unless `typed` names the account. The console asks before a
      * change that a click on the wrong page would make. */
-    async confirmAccountTarget(rawDid: unknown, typed: string): Promise<void> {
-      const account = await requireAccount(requireDid(rawDid));
+    async confirmAccountTarget(
+      rawDid: unknown,
+      typed: string,
+      scope: AdminScope,
+    ): Promise<void> {
+      const account = await requireAccount(requireDid(rawDid), scope);
       const expected = accountConfirmation(account);
       const byDid = expected === account.did;
       const confirmed = byDid
@@ -1908,32 +2095,40 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return {};
     },
 
-    async moveAccount(body: unknown, actor: AdminActor) {
+    async moveAccount(body: unknown, actor: AdminActor, scope: AdminScope) {
       const { did, transferId, targetHostId: rawHostId } = parseMove(body);
       const targetHostId = assertHostId(rawHostId);
       const actions = requireAccountActions();
-      await requireAccount(did);
+      await requireAccount(did, scope);
       return actions.moveAccount(actor, did, { targetHostId, transferId });
     },
 
-    async getAccountMove(rawDid: unknown) {
+    async getAccountMove(rawDid: unknown, scope: AdminScope) {
       const did = requireDid(rawDid);
       const actions = requireAccountActions();
-      await requireAccount(did);
-      return { move: await actions.moveStatus(did) };
+      await requireAccount(did, scope);
+      return { move: moveInScope(await actions.moveStatus(did), scope) };
     },
 
-    async cancelAccountMove(body: unknown, actor: AdminActor) {
+    async cancelAccountMove(
+      body: unknown,
+      actor: AdminActor,
+      scope: AdminScope,
+    ) {
       const { did, transferId } = parseMove(body);
       const actions = requireAccountActions();
-      await requireAccount(did);
+      await requireAccount(did, scope);
       return { status: await actions.cancelMove(actor, did, transferId) };
     },
 
-    async authorizeAccountRecovery(body: unknown, actor: AdminActor) {
+    async authorizeAccountRecovery(
+      body: unknown,
+      actor: AdminActor,
+      scope: AdminScope,
+    ) {
       const { did, resource, recovery } = parseAccountRecovery(body);
       const actions = requireAccountActions();
-      await requireAccount(did);
+      await requireAccount(did, scope);
       // Binds the attempt to this account; the store checks the same
       // identifiers again in the transaction that authorizes the recovery.
       const attempt = await pendingExternalAttempt?.(resource);

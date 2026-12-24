@@ -8,6 +8,7 @@
     Plus,
     Server,
   } from "@lucide/svelte";
+  import { healthLabel } from "./host-health.js";
   import type { AdminHostListItem, VerifierPolicyAction } from "./types.js";
 
   interface Props {
@@ -38,22 +39,6 @@
     check: "run an outbound check under the new policy",
     reauthorize: "reauthorize the active revision",
   };
-
-  function healthLabel(host: AdminHostListItem): {
-    text: string;
-    tone: "ok" | "warn" | "error" | "muted";
-  } {
-    if (host.association !== "associated")
-      return { text: "Not associated", tone: "muted" };
-    const h = host.health;
-    if (!h) return { text: "No samples", tone: "muted" };
-    if (h.state === "unhealthy") return { text: "Unhealthy", tone: "error" };
-    if (h.split) return { text: "Split probe", tone: "warn" };
-    if (h.state === "healthy" && !h.fresh)
-      return { text: "Stale", tone: "warn" };
-    if (h.state === "healthy") return { text: "Healthy", tone: "ok" };
-    return { text: "Unknown", tone: "muted" };
-  }
 
   function formatTime(ms: number | null | undefined): string {
     if (!ms || !Number.isFinite(ms)) return "Never";

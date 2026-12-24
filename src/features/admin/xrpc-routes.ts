@@ -3,13 +3,54 @@ import type { Express, Request, Response, NextFunction } from "express";
 import { rateLimit } from "express-rate-limit";
 import { fleetAdmin, type AdminActor } from "../../accounts/admin-audit.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { adminActionEvent } from "../../logging/admin-action-event.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
-import type { AdminPrincipal } from "./auth.js";
+import type { AdminScope } from "../../database/admin-store.port.js";
+import {
+  OPEN_TO_OPERATORS,
+  assertRole,
+  type AdminPrincipal,
+  type AdminRouteOptions,
+} from "./auth.js";
 import { mapAdminHttpError, type createAdminOperations } from "./operations.js";
 
 const NSID_PREFIX = "/xrpc/org.hypercerts.entryway.admin.";
 
 type AdminOperations = ReturnType<typeof createAdminOperations>;
+
+/** Runs a change and logs who made it and how it ended. */
+export async function logAdminAction<T>(
+  res: Response,
+  actor: { did: string | null; role: AdminScope["role"] },
+  action: string,
+  change: () => Promise<T>,
+): Promise<T> {
+  const operationId: unknown = res.locals.operationId;
+  const log = (outcome: string) =>
+    console.info(
+      JSON.stringify(
+        adminActionEvent({
+          action,
+          actorDid: actor.did,
+          actorRole: actor.role,
+          operationId: typeof operationId === "string" ? operationId : "",
+          outcome,
+        }),
+      ),
+    );
+  let result: T;
+  try {
+    result = await change();
+  } catch (error) {
+    const mapped = mapAdminHttpError(error);
+    log(mapped instanceof HttpError ? mapped.error : "RequestFailed");
+    throw error;
+  }
+  log("ok");
+  return result;
+}
+
+const FLEET_ONLY = "This method is for fleet administrators";
 
 function safeDiagnostics(
   value: unknown,
@@ -61,12 +102,10 @@ function sendImportConflictError(res: Response, mapped: unknown): boolean {
 export function mountAdminXrpcRoutes(options: {
   app: Express;
   operations: AdminOperations;
-  authenticateXrpc: (
-    req: Request,
-    options: { requireCsrf: boolean },
-  ) => Promise<AdminPrincipal>;
+  authenticateXrpc: (req: Request) => Promise<AdminPrincipal>;
+  assertCsrf: (req: Request, principal: AdminPrincipal) => void;
 }): void {
-  const { app, operations, authenticateXrpc } = options;
+  const { app, operations, authenticateXrpc, assertCsrf } = options;
 
   const jsonBody = express.json({ limit: "64kb" });
   const parseJsonBody = (req: Request, res: Response, next: NextFunction) => {
@@ -102,14 +141,16 @@ export function mountAdminXrpcRoutes(options: {
   const query = (
     method: string,
     handler: (req: Request, principal: AdminPrincipal) => Promise<unknown>,
+    options: AdminRouteOptions = {},
   ) => {
     app.get(
       `${NSID_PREFIX}${method}`,
       adminXrpcRateLimit,
       async (req, res, next) => {
         try {
-          const principal = await authenticateXrpc(req, { requireCsrf: false });
+          const principal = await authenticateXrpc(req);
           res.set("Cache-Control", "no-store");
+          assertRole(options, principal, FLEET_ONLY);
           res.json((await handler(req, principal)) ?? {});
         } catch (error) {
           const mapped = mapAdminHttpError(error);
@@ -127,6 +168,7 @@ export function mountAdminXrpcRoutes(options: {
       body: Record<string, unknown>,
       principal: AdminPrincipal,
     ) => Promise<unknown>,
+    options: AdminRouteOptions = {},
   ) => {
     app.post(
       `${NSID_PREFIX}${method}`,
@@ -134,22 +176,32 @@ export function mountAdminXrpcRoutes(options: {
       parseJsonBody,
       async (req, res, next) => {
         try {
-          const principal = await authenticateXrpc(req, { requireCsrf: true });
-          if (
-            req.body !== undefined &&
-            (!req.body ||
-              typeof req.body !== "object" ||
-              Array.isArray(req.body))
-          )
-            throw new HttpError(
-              400,
-              "InvalidRequest",
-              "Expected a JSON object body",
-            );
-          const raw = (req.body ?? {}) as Record<string, unknown>;
-          const { _csrf: _ignored, ...payload } = raw;
+          const principal = await authenticateXrpc(req);
           res.set("Cache-Control", "no-store");
-          res.json((await handler(payload, principal)) ?? {});
+          const answer = await logAdminAction(
+            res,
+            principal,
+            method,
+            async () => {
+              assertRole(options, principal, FLEET_ONLY);
+              assertCsrf(req, principal);
+              if (
+                req.body !== undefined &&
+                (!req.body ||
+                  typeof req.body !== "object" ||
+                  Array.isArray(req.body))
+              )
+                throw new HttpError(
+                  400,
+                  "InvalidRequest",
+                  "Expected a JSON object body",
+                );
+              const raw = (req.body ?? {}) as Record<string, unknown>;
+              const { _csrf: _ignored, ...payload } = raw;
+              return handler(payload, principal);
+            },
+          );
+          res.json(answer ?? {});
         } catch (error) {
           const mapped = mapAdminHttpError(error);
           if (!sendImportConflictError(res, mapped)) {
@@ -163,10 +215,14 @@ export function mountAdminXrpcRoutes(options: {
   /** A procedure whose stored record names the caller. */
   const accountAction = (
     method: string,
-    action: (body: unknown, actor: AdminActor) => Promise<unknown>,
+    action: (
+      body: unknown,
+      actor: AdminActor,
+      scope: AdminScope,
+    ) => Promise<unknown>,
   ) =>
     procedure(method, (body, principal) =>
-      action(body, fleetAdmin(principal.did)),
+      action(body, fleetAdmin(principal.did), principal),
     );
 
   // Authority & keyring
@@ -179,6 +235,17 @@ export function mountAdminXrpcRoutes(options: {
   // PDS hosts & revisions
   query("listPdsHosts", () => operations.listPdsHosts());
   query("getPdsHost", (req) => operations.getPdsHost(req.query.hostId));
+  query(
+    "listPdsHostStatuses",
+    (_req, principal) => operations.listPdsHostStatuses(principal),
+    OPEN_TO_OPERATORS,
+  );
+  query(
+    "getPdsHostStatus",
+    (req, principal) =>
+      operations.getPdsHostStatus(req.query.hostId, principal),
+    OPEN_TO_OPERATORS,
+  );
   procedure("stagePdsHost", (body) => operations.stagePdsHost(body));
   procedure("promotePdsHost", (body) => operations.promotePdsHost(body));
   procedure("withdrawPdsHost", (body) => operations.withdrawPdsHost(body));
@@ -227,8 +294,16 @@ export function mountAdminXrpcRoutes(options: {
   );
 
   // Accounts
-  query("listAccounts", (req) => operations.listAccounts(req.query));
-  query("getAccount", (req) => operations.getAccount(req.query.did));
+  query(
+    "listAccounts",
+    (req, principal) => operations.listAccounts(req.query, principal),
+    OPEN_TO_OPERATORS,
+  );
+  query(
+    "getAccount",
+    (req, principal) => operations.getAccount(req.query.did, principal),
+    OPEN_TO_OPERATORS,
+  );
   accountAction("setAccountTakedown", (body, actor) =>
     operations.setAccountTakedown(body, actor),
   );
@@ -250,15 +325,19 @@ export function mountAdminXrpcRoutes(options: {
   accountAction("deleteAccount", (body, actor) =>
     operations.deleteAccount(body, actor),
   );
-  accountAction("moveAccount", (body, actor) =>
-    operations.moveAccount(body, actor),
+  accountAction("moveAccount", (body, actor, scope) =>
+    operations.moveAccount(body, actor, scope),
   );
-  query("getAccountMove", (req) => operations.getAccountMove(req.query.did));
-  accountAction("cancelAccountMove", (body, actor) =>
-    operations.cancelAccountMove(body, actor),
+  query(
+    "getAccountMove",
+    (req, principal) => operations.getAccountMove(req.query.did, principal),
+    OPEN_TO_OPERATORS,
   );
-  accountAction("authorizeAccountRecovery", (body, actor) =>
-    operations.authorizeAccountRecovery(body, actor),
+  accountAction("cancelAccountMove", (body, actor, scope) =>
+    operations.cancelAccountMove(body, actor, scope),
+  );
+  accountAction("authorizeAccountRecovery", (body, actor, scope) =>
+    operations.authorizeAccountRecovery(body, actor, scope),
   );
 
   // Invite codes

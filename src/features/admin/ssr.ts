@@ -11,7 +11,9 @@ import FleetOverview from "./FleetOverview.svelte";
 import InvitesPage from "./InvitesPage.svelte";
 import OperatorGroupDetail from "./OperatorGroupDetail.svelte";
 import OperatorGroupsPage from "./OperatorGroupsPage.svelte";
+import OperatorOverview from "./OperatorOverview.svelte";
 import PdsDetail from "./PdsDetail.svelte";
+import PdsOperatorView from "./PdsOperatorView.svelte";
 import PdsStageForm from "./PdsStageForm.svelte";
 
 export const renderAdminLogin = (props: ComponentProps<typeof AdminLogin>) =>
@@ -38,6 +40,14 @@ export const renderPdsStageForm = (
 
 export const renderPdsDetail = (props: ComponentProps<typeof PdsDetail>) =>
   render(PdsDetail, { props });
+
+export const renderOperatorOverview = (
+  props: ComponentProps<typeof OperatorOverview>,
+) => render(OperatorOverview, { props });
+
+export const renderPdsOperatorView = (
+  props: ComponentProps<typeof PdsOperatorView>,
+) => render(PdsOperatorView, { props });
 
 export const renderAuthorityPage = (
   props: ComponentProps<typeof AuthorityPage>,

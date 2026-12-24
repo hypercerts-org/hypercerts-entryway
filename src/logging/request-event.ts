@@ -38,6 +38,7 @@ const safeCodes = new Set([
   "HandleDomainInUse",
   "HandleNotAvailable",
   "HandleNotFound",
+  "HandleResolutionFailed",
   "IdentityChanged",
   "IdentityConflict",
   "IncompleteImport",

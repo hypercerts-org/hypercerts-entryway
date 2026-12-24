@@ -26,7 +26,7 @@ Entryway stores every Personal Data Server (PDS) host in its database registry:
 
 ### Administrator access and XRPC surface
 
-Operators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table:
+Administrators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table. Members of an operator group sign in there as well, and can only read; see [Roles](#roles).
 
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including the seed DID.
 - **Last admin.** Entryway atomically refuses to remove the last admin.
@@ -52,7 +52,29 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Operator groups | `/admin/operators`, `/admin/operators/<groupId>` | `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds`, `revokeOperatorGroupPds` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
-An operator group binds the DIDs of its members to the PDSes granted to it. In this release a group grants no access: its members cannot sign in to `/admin`, and no method checks membership. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and nothing else. A grant to a PDS that is later retired stays until you revoke it.
+#### Roles
+
+Entryway reads the role of a signed-in DID, and the PDSes it may see, from the database on every request:
+
+- **Fleet administrator.** A DID in the `admins` table, or a script with `ADMIN_PASSWORD`. Every page and method above is open.
+- **PDS operator.** A DID that is in at least one operator group with a PDS. A DID that is also an administrator is a fleet administrator.
+
+An operator changes nothing in this release. An operator can open:
+
+| What | Web page | XRPC endpoints |
+| --- | --- | --- |
+| The status and health of their PDSes | `/admin`, `/admin/pds/<hostId>` | `listPdsHostStatuses`, `getPdsHostStatus` |
+| The accounts on their PDSes | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `getAccountMove` |
+
+Everything else answers `403`, and so does a PDS or an account outside their PDSes. An account that does not exist gets the same answer as one on another PDS, so an operator cannot learn which accounts Entryway knows. A search for either finds nothing.
+
+On an account's page, a move names the operator's own PDSes only and calls the other one "another PDS". A move between two other PDSes is not shown. The number of browser sessions is not shown either, because every account of a sign-in identity shares them. An uncertain request that was not sent to a current address of one of their PDSes is left out, and the page says that one is not shown. A fleet administrator can read it.
+
+An operator group binds the DIDs of its members to the PDSes granted to it. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and nothing else. A grant to a PDS that is later retired stays until you revoke it.
+
+Removing a member or revoking a PDS takes effect at the operator's next request. A DID that has no role left gets `403` once, which ends the session; after that it must sign in again, which is refused. An administrator who is removed but is also an operator stays signed in as an operator.
+
+A new role needs a new sign-in. Adding an administrator ends every console session of that DID. Adding a member, or granting a PDS to a group, ends the sessions of the DIDs that had no role until then.
 
 ## Stage a PDS configuration
 

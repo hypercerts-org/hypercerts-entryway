@@ -42,7 +42,10 @@
 
 <section class="admin-card" aria-labelledby="operator-group-heading">
   <h2 id="operator-group-heading">Name and description</h2>
-  <p data-testid="operator-group-inert">Members cannot sign in yet.</p>
+  <p data-testid="operator-group-access">
+    While the group has a PDS, its members can sign in here and read the status
+    and the accounts of its PDSes. They cannot change anything.
+  </p>
   <p class="muted">
     {@render recorded("Created", group.createdAt, group.createdByDid)}
   </p>

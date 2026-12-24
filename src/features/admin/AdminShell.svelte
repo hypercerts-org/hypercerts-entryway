@@ -11,6 +11,7 @@
     Ticket,
     UserCog,
   } from "@lucide/svelte";
+  import type { AdminScope } from "../../database/admin-store.port.js";
   import type { AdminFlashMessage } from "./types.js";
 
   type Section =
@@ -23,6 +24,9 @@
     | "operators";
 
   interface Props {
+    role: AdminScope["role"];
+    /** What the start page is called for this role. */
+    homeLabel: string;
     section: Section;
     heading: string;
     phase: string;
@@ -36,6 +40,8 @@
   }
 
   let {
+    role,
+    homeLabel,
     section,
     heading,
     phase,
@@ -44,23 +50,26 @@
     csrf,
     flash = null,
     backHref = null,
-    backLabel = "PDS Fleet",
+    backLabel = homeLabel,
     content,
   }: Props = $props();
 
-  const links: {
+  interface NavigationLink {
     section: Section;
     href: string;
     label: string;
     icon: typeof Server;
-  }[] = [
-    { section: "fleet", href: "/admin", label: "PDS Fleet", icon: Server },
+  }
+  const sharedLinks: NavigationLink[] = $derived([
+    { section: "fleet", href: "/admin", label: homeLabel, icon: Server },
     {
       section: "accounts",
       href: "/admin/accounts",
       label: "Accounts",
       icon: Users,
     },
+  ]);
+  const fleetLinks: NavigationLink[] = [
     {
       section: "invites",
       href: "/admin/invites",
@@ -92,6 +101,11 @@
       icon: UserCog,
     },
   ];
+  // The routes refuse an operator by themselves; this only leaves out links
+  // that would lead to a refusal.
+  const links = $derived(
+    role === "fleet-admin" ? [...sharedLinks, ...fleetLinks] : sharedLinks,
+  );
 </script>
 
 {#snippet navigation()}
