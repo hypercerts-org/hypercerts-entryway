@@ -2,7 +2,7 @@
 "hypercerts-entryway": minor
 ---
 
-Administrators can define operator groups on the new **Operator Groups** page (`/admin/operators`). A group has members, added by handle or DID, and the PDSes granted to it. **A group grants no access yet:** its members cannot sign in to the console.
+Administrators can define operator groups on the new **Operator Groups** page (`/admin/operators`). A group has members, added by handle or DID, and the PDSes granted to it. Its members can sign in to the console and manage the accounts on those PDSes.
 
 Scripts can do the same with nine new methods under `org.hypercerts.entryway.admin.*`: `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds` and `revokeOperatorGroupPds`.
 

@@ -123,7 +123,7 @@ test("a server that the PDS of an account names cannot sign it in, and Entryway 
       if (status === "taken down") await f.takeDown();
       f.publish(FLEET_PDS, ROGUE);
       await f.assertRefused();
-      assert.deepEqual(f.network.revoked, [`${ROGUE} for ${DID}`]);
+      assert.deepEqual(f.network.revoked, []);
 
       // Also when the document names a PDS outside: the account decides first.
       f.publish(OUTSIDE_PDS, ROGUE);
@@ -248,9 +248,52 @@ test("an account that arrives or leaves during the sign-in is judged when the se
   });
 });
 
-test("a sign-in is refused when another one as the DID replaced its token set", async (t) => {
-  // The client keeps one token set for each DID. The other sign-in stores its
-  // own between the client's callback and the console's check.
+test("a server that is refused gets no request after the refusal", async (t) => {
+  const f = await fixture(t);
+  await f.hold("active");
+  f.publish(FLEET_PDS, ROGUE);
+  await f.assertRefused(
+    f.signIn({
+      ...f.adminStore,
+      async createSession(input) {
+        assert.ok(f.network.requested.includes(ROGUE));
+        f.network.requested.length = 0;
+        return f.adminStore.createSession(input);
+      },
+    }),
+  );
+  assert.deepEqual(f.network.requested, []);
+  // Nor when the DID signs in again: that revokes the tokens that are stored.
+  f.publish(FLEET_PDS, ENTRYWAY);
+  await f.assertSignedIn();
+  assert.ok(!f.network.requested.includes(ROGUE));
+});
+
+test("a callback from another browser leaves no tokens, so its server gets no request when the DID signs in", async (t) => {
+  const f = await fixture(t);
+  await f.hold("active");
+  f.publish(FLEET_PDS, ROGUE);
+  await assert.rejects(
+    signInToConsole({
+      network: f.network,
+      config,
+      adminStore: f.adminStore,
+      did: DID,
+      sameBrowser: false,
+    }),
+    { status: 400, error: "InvalidOAuthState" },
+  );
+  assert.ok(f.network.requested.includes(ROGUE));
+  f.network.requested.length = 0;
+  f.publish(FLEET_PDS, ENTRYWAY);
+  await f.assertSignedIn();
+  assert.ok(!f.network.requested.includes(ROGUE));
+});
+
+test("a sign-in keeps to its own tokens when another one as the DID replaces them", async (t) => {
+  // The client stores one token set for each DID. The other sign-in stores its
+  // own right after this one did.
+  const others = "tokens of another sign-in";
   const replacedBy = (f, tokens) => ({
     ...f.adminStore,
     oauthSessionStore() {
@@ -260,23 +303,37 @@ test("a sign-in is refused when another one as the DID replaced its token set", 
         set: (key, value) =>
           store.set(key, {
             ...value,
-            tokenSet: { ...value.tokenSet, ...tokens },
+            tokenSet: { ...value.tokenSet, access_token: others, ...tokens },
           }),
       };
     },
   });
-  for (const [status, tokens] of [
-    ["active", { iss: ENTRYWAY }],
-    ["provisioning", { iss: OUTSIDE_PDS, aud: OUTSIDE_PDS }],
+  const assertOthersKept = async (f) => {
+    const { tokenSet } = await f.adminStore.oauthSessionStore().get(DID);
+    assert.equal(tokenSet.access_token, others);
+  };
+  for (const [name, status, tokens] of [
+    ["of Entryway", "active", { iss: ENTRYWAY }],
+    ["of another PDS", "provisioning", { iss: OUTSIDE_PDS, aud: OUTSIDE_PDS }],
+    ["of another PDS with the same server", null, { aud: OUTSIDE_PDS }],
   ])
-    await t.test(status, async (sub) => {
+    await t.test(`${name}, and is refused`, async (sub) => {
       const f = await fixture(sub);
-      await f.hold(status);
+      if (status) await f.hold(status);
       f.publish(FLEET_PDS, ROGUE);
-      await assert.rejects(f.signIn(replacedBy(f, tokens)), {
-        status: 400,
-        error: "AdminSignInReplaced",
-      });
+      await assert.rejects(f.signIn(replacedBy(f, tokens)), REFUSED);
       assert.deepEqual(await f.sessions(), []);
+      assert.deepEqual(f.network.revoked, []);
+      await assertOthersKept(f);
     });
+  await t.test("and has no role", async (sub) => {
+    const f = await fixture(sub);
+    await f.adminStore.addAdmin(OTHER_DID, null);
+    await f.adminStore.removeAdmin(DID);
+    f.publish(OUTSIDE_PDS, OUTSIDE_PDS);
+    const { authorized } = await f.signIn(replacedBy(f, { iss: ENTRYWAY }));
+    assert.equal(authorized, false);
+    assert.deepEqual(f.network.revoked, [`${OUTSIDE_PDS} for ${DID}`]);
+    await assertOthersKept(f);
+  });
 });
