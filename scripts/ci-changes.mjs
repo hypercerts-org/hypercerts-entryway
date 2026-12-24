@@ -96,6 +96,7 @@ const RULES = [
       /^src\/database\/drizzle\/pds-/,
       /^src\/database\/pds-/,
       /^src\/pds\//,
+      /^scripts\/authority-backup\.mjs$/,
       /^tests\/browser\/registry-/,
       /^tests\/browser\/(?:support\/)?admin-/,
       /^tests\/contracts\/admin-/,
@@ -211,6 +212,8 @@ const RULES = [
       /^ingress\//,
       /^scripts\/container-entrypoint\.sh$/,
       /^scripts\/generate-secrets\.mjs$/,
+      /^scripts\/authority-backup\.mjs$/,
+      /^scripts\/rotate-plc-keys\.mjs$/,
       /^tests\/support\/container-smoke\.sh$/,
     ],
     enable: {

@@ -15,7 +15,7 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY --from=build /app/scripts/generate-secrets.mjs /app/scripts/container-entrypoint.sh ./scripts/
+COPY --from=build /app/scripts/generate-secrets.mjs /app/scripts/container-entrypoint.sh /app/scripts/authority-backup.mjs /app/scripts/rotate-plc-keys.mjs ./scripts/
 # The source commit, passed as --build-arg ENTRYWAY_REVISION=<40-hex commit>;
 # empty when not passed, so fingerprint.application then has no revision.
 ARG ENTRYWAY_REVISION=

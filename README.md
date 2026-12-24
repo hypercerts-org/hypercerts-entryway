@@ -11,6 +11,7 @@ The following table points each reader to the primary guide for their task:
 | Role | Task | Guide |
 | --- | --- | --- |
 | Operator | Build the container image, configure PostgreSQL and mail, and deploy locally or on Railway | [Deploying Entryway](docs/deployment.md) |
+| Operator | Back up authority and PDS state, restore into isolated storage, rotate signing keys, and roll back releases | [Backup, restore, signing keys, and rollback](docs/backup-and-recovery.md) |
 | Operator | Stage, verify, associate, activate, monitor, update, drain, and retire PDS hosts | [PDS registry operations](docs/pds-registry.md) |
 | Contributor | Run native checks, manage the local Atmosphere in a Box sandbox, and run E2E suites | [Testing](docs/testing.md) |
 | Architect or contributor | Review feature boundaries, port interfaces, authentication flows, and fleet lifecycle | [Architecture](docs/architecture.md) |

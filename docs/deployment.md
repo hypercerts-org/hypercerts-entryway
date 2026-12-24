@@ -37,7 +37,7 @@ docker run --rm entryway:local node scripts/generate-secrets.mjs > entryway.env 
 
 - Store `entryway.env` in your secret manager; it holds the service's secret variables.
 - Store `recovery.txt` offline and never set it on the service; it holds the PLC recovery private key.
-- Never regenerate these values after creating the first account, and never change `OAUTH_ISSUER_URL` or `SERVICE_DID`. `ADMIN_UCAN_SIGNING_KEY` can be replaced: see [Replace the UCAN signing key](#replace-the-ucan-signing-key).
+- Never change `OAUTH_ISSUER_URL` or `SERVICE_DID` after creating the first account; startup fails closed with `AuthorityIdentityConflict` if a database's host manifests belong to another authority. To rotate `JWT_SIGNING_KEY_JWK`, `PLC_ROTATION_KEY_HEX`, or `PLC_RECOVERY_KEY_DID`, follow [Backup, restore, signing keys, and rollback](backup-and-recovery.md#signing-key-inventory-and-rotation-procedures). `ADMIN_UCAN_SIGNING_KEY` can be replaced: see [Replace the UCAN signing key](#replace-the-ucan-signing-key).
 
 ## Variables
 
@@ -793,4 +793,4 @@ Run these checks once after the first deployment:
 - **Not yet verified:** several nodes on Railway.
 - Release upgrades across several nodes follow [Upgrade several nodes](#upgrade-several-nodes); rolling a release without a schema change rests on the staggered restart of two nodes on local Docker; a schema-changing cutover between two releases has not been rehearsed.
 - **Not exercised:** a changed CA bundle; a node that holds both registry keys but still has the old one active; removing a container and creating it again under the same name behind the ingress while requests are flowing; host-role health contacts during a contact change; every node withdrawn for a missing registry key, and its recovery.
-- Forward-only schema migrations: rolling back to an older release after a migration requires restoring a database backup; production backup and restore runbooks are not covered yet.
+- Forward-only schema migrations: rolling back to an older release after a migration requires restoring a pre-deploy database backup into isolated storage; see [Backup, restore, signing keys, and rollback](backup-and-recovery.md). Local container and k3s rehearsals do not substitute for off-site disaster recovery drills.

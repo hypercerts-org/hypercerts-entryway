@@ -344,6 +344,12 @@ export function createPdsEnrollment(
         ? ["outbound"]
         : []),
       ...((await digestOf(to)) !== (await digestOf(from)) ? ["inbound"] : []),
+      ...(before.manifest.trust.jwtPublicKeyHex !==
+        after.manifest.trust.jwtPublicKeyHex ||
+      before.manifest.trust.plcRotationKeyDid !==
+        after.manifest.trust.plcRotationKeyDid
+        ? ["trust"]
+        : []),
     ];
   }
   async function currentReceipt(

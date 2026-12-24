@@ -54,7 +54,7 @@ export function createPdsOutboundCheckStore(
     checks = db.tables.pds_host_checks,
     manifests = db.tables.pds_host_manifests,
     policies = db.tables.pds_host_verifier_policies;
-  async function currentManifest(hostId: string, version: number) {
+  async function readRevisionAndManifest(hostId: string, version: number) {
     const [row] = await db.read("pds_host_revisions", {
       where: and(
         eq(revisions.host_id, hostId),
@@ -70,12 +70,15 @@ export function createPdsOutboundCheckStore(
     if (!row || !saved) throw new Error("PdsHostRevisionConflict");
     const revision = revisionFrom(row),
       expected = pdsRegistryManifest(revision, publicTrust());
-    if (
-      saved.fingerprint !== expected.fingerprint ||
-      saved.manifest !== JSON.stringify(expected.manifest)
-    )
-      throw new Error("PdsHostRevisionConflict");
-    return { revision, fingerprint: expected.fingerprint };
+    const matchesCurrentTrust =
+      saved.fingerprint === expected.fingerprint &&
+      saved.manifest === JSON.stringify(expected.manifest);
+    return { revision, fingerprint: expected.fingerprint, matchesCurrentTrust };
+  }
+  async function currentManifest(hostId: string, version: number) {
+    const result = await readRevisionAndManifest(hostId, version);
+    if (!result.matchesCurrentTrust) throw new Error("PdsHostRevisionConflict");
+    return { revision: result.revision, fingerprint: result.fingerprint };
   }
   return {
     async policyStatus(hostId) {
@@ -85,25 +88,34 @@ export function createPdsOutboundCheckStore(
         });
         if (!host || host.staged_revision === null)
           throw new Error("PdsHostRevisionConflict");
-        const staged = await currentManifest(hostId, host.staged_revision);
+        const staged = await readRevisionAndManifest(
+          hostId,
+          host.staged_revision,
+        );
         const fingerprint = verifierPolicy(staged.revision);
         const [policy] = await db.read("pds_host_verifier_policies", {
           where: eq(policies.host_id, hostId),
         });
         let authorized: boolean | null = null;
-        if (host.association === "associated" && host.active_revision !== null)
+        if (
+          host.association === "associated" &&
+          host.active_revision !== null
+        ) {
+          const active =
+            host.active_revision === host.staged_revision
+              ? staged
+              : await readRevisionAndManifest(hostId, host.active_revision);
           authorized =
+            active.matchesCurrentTrust &&
             policy?.revision === host.active_revision &&
             (await hasPdsPolicyEvidence(
               db,
               hostId,
               host.active_revision,
-              host.active_revision === host.staged_revision
-                ? staged.fingerprint
-                : (await currentManifest(hostId, host.active_revision))
-                    .fingerprint,
+              active.fingerprint,
               policy,
             ));
+        }
         return {
           current: policy
             ? {

@@ -100,6 +100,7 @@ export const databaseDomains = {
     "pds-registry-targets",
     "pds-import",
     "pds-key-rotation",
+    "pds-trust-rotation-and-guards",
   ],
   routes: [
     "log-redaction",

@@ -7,7 +7,10 @@ import { and, eq, or } from "drizzle-orm";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import type { PdsHostRevision } from "../pds-registry.port.js";
 import type { PdsRegistryKeyring } from "../pds-registry-crypto.js";
-import type { PdsRegistryPublicTrust } from "../pds-registry-manifest.js";
+import {
+  pdsRegistryManifest,
+  type PdsRegistryPublicTrust,
+} from "../pds-registry-manifest.js";
 import { hasPdsPolicyEvidence } from "./pds-registry-enrollment.js";
 import { createPdsRegistry } from "./pds-registry.js";
 import { createPdsHealthStore } from "./pds-health.js";
@@ -415,8 +418,12 @@ export function createPdsPlacement(
         )
           return undefined;
         const manifest = await registry.readManifest(hostId, version);
+        const expected = pdsRegistryManifest(revision, publicTrust());
         if (
           !manifest ||
+          manifest.fingerprint !== expected.fingerprint ||
+          JSON.stringify(manifest.manifest) !==
+            JSON.stringify(expected.manifest) ||
           !(await hasPdsPolicyEvidence(
             db,
             hostId,

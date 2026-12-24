@@ -671,6 +671,9 @@ export async function fixture(
     source,
     recovery,
     hot,
+    setPlcSigner: (signer) => {
+      accounts.plcSigner = signer;
+    },
     repository,
     composed,
     reservations: () => reservations,

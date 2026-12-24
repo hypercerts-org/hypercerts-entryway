@@ -153,7 +153,7 @@ The following table lists the hard timing bounds enforced by the profile suite:
 
 ### Profile limits
 
-Complete restore and key coverage across every deployment combination, public-protocol migration qualification, and exhaustive fault and abuse qualification remain separate work. The [credential-lifetime defect](implementation-assessment.md#known-limits) remains open.
+Local container and k3s rehearsals do not qualify off-site disaster recovery, zero-downtime JWT key overlap (stock PDS holds one verification key), or exhaustive fault and abuse coverage. The [credential-lifetime defect](implementation-assessment.md#known-limits) remains open. For coordinated restore, signing-key rotation, and release rollback runbooks, see [Backup, restore, signing keys, and rollback](backup-and-recovery.md).
 
 ## SMTP delivery configuration
 

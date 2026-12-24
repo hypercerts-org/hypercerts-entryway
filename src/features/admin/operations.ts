@@ -235,6 +235,8 @@ const REJECTED_INPUT = {
 };
 
 const REFUSED_ACTION = {
+  AuthorityIdentityConflict:
+    "This database belongs to a different Entryway issuer or service DID; restore the matching authority configuration before starting",
   PdsInboundCredentialConflict:
     "The inbound token or outbound password is already used by a stored registry credential, or the token was revoked for this host; use newly generated values",
   PdsEnrollmentConflict:
@@ -1113,6 +1115,7 @@ function verifierPolicyAction(
   host: PdsHost,
   policy: PdsVerifierPolicyStatus | null,
   last: PdsOutboundReceipt | null,
+  activeTrustMatches = true,
 ): VerifierPolicyAction | null {
   if (!policy?.current || !policy.intended) return null;
   const changed = policy.current.fingerprint !== policy.intended.fingerprint;
@@ -1123,6 +1126,10 @@ function verifierPolicyAction(
   // Placement, authenticated calls, departures and health sampling all refuse
   // a retired host before they read its policy, so no step unblocks anything.
   if (host.lifecycle === "retired") return null;
+  // A serving manifest whose Entryway signing trust is stale cannot be
+  // checked, transitioned, or reauthorized until a "trust" successor revision
+  // is staged and promoted.
+  if (!activeTrustMatches) return null;
   if (!changed && policy.authorized !== false) return null;
   // The transition, the serving check and reauthorization all refuse while a
   // successor is staged.
@@ -1645,13 +1652,29 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return hostRevision;
   }
 
+  async function activeManifestMatchesTrust(host: PdsHost): Promise<boolean> {
+    if (host.association !== "associated" || host.activeRevision === null)
+      return true;
+    const saved = await registry.readManifest(host.hostId, host.activeRevision);
+    if (!isObjectRecord(saved) || !isObjectRecord(saved.manifest)) return false;
+    const savedTrust = saved.manifest.trust;
+    if (!isObjectRecord(savedTrust)) return false;
+    const expected = trust();
+    return (
+      savedTrust.issuer === expected.issuer &&
+      savedTrust.serviceDid === expected.serviceDid &&
+      savedTrust.jwtPublicKeyHex === expected.jwtPublicKeyHex &&
+      savedTrust.plcRotationKeyDid === expected.plcRotationKeyDid
+    );
+  }
+
   /**
    * Fleet rows tolerate a host restaged after listing, or saved manifests that
    * no longer match this node's trust settings; the host page reports those.
    */
   async function listedPolicyAction(host: PdsHost) {
     if (!checks) return null;
-    const [policy, outbound] = await Promise.all([
+    const [policy, outbound, trustMatches] = await Promise.all([
       checks.policyStatus(host.hostId).catch((error: unknown) => {
         if (
           error instanceof Error &&
@@ -1661,8 +1684,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw error;
       }),
       checks.status(host.hostId),
+      activeManifestMatchesTrust(host),
     ]);
-    return verifierPolicyAction(host, policy, outbound.last);
+    return verifierPolicyAction(host, policy, outbound.last, trustMatches);
   }
 
   return {
@@ -1771,6 +1795,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         manifest,
         policy,
         importStatus,
+        activeTrustMatches,
       ] = await Promise.all([
         registry.readHostRevision(host.hostId, host.stagedRevision),
         host.activeRevision === null
@@ -1787,6 +1812,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         registry.readManifest(host.hostId, host.stagedRevision),
         checks?.policyStatus(host.hostId) ?? Promise.resolve(null),
         pdsImport?.status(host.hostId) ?? Promise.resolve(null),
+        activeManifestMatchesTrust(host),
       ]);
       return {
         host,
@@ -1804,7 +1830,12 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         attestation,
         manifest,
         policy,
-        policyAction: verifierPolicyAction(host, policy, outbound.last),
+        policyAction: verifierPolicyAction(
+          host,
+          policy,
+          outbound.last,
+          activeTrustMatches,
+        ),
         importStatus,
       };
     },

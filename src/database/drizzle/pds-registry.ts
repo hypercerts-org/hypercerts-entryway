@@ -590,6 +590,23 @@ export function createPdsRegistry(
               : pdsInboundDigest(active.hostId, inboundToken).toString(
                   "base64",
                 );
+          const activeManifest = await readManifest(
+            active.hostId,
+            active.revision,
+          );
+          if (!activeManifest) throw new Error("PdsHostRevisionConflict");
+          if (!publicTrust) throw new Error("PdsTrustConfigurationUnavailable");
+          const liveTrust = publicTrust();
+          if (
+            activeManifest.manifest.trust.issuer !== liveTrust.issuer ||
+            activeManifest.manifest.trust.serviceDid !== liveTrust.serviceDid
+          )
+            throw new Error("AuthorityIdentityConflict");
+          const trustChanged =
+            activeManifest.manifest.trust.jwtPublicKeyHex !==
+              liveTrust.jwtPublicKeyHex ||
+            activeManifest.manifest.trust.plcRotationKeyDid !==
+              liveTrust.plcRotationKeyDid;
           const changes = [
             ...(hostInput.stagedIncomingMigration !==
             active.stagedIncomingMigration
@@ -602,6 +619,7 @@ export function createPdsRegistry(
             ...(inboundDigest !== activeCredential.inbound_digest
               ? ["inbound"]
               : []),
+            ...(trustChanged ? ["trust"] : []),
           ];
           if (!changes.length) throw new Error("PdsHostRevisionUnchanged");
           // Early refusal; promotion checks again under its own transaction.

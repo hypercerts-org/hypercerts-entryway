@@ -114,9 +114,12 @@ export async function composeIncomingArrival({
     return accounts.placement.resolve(pdsId, revision);
   };
   const arrivalBackend = (saved) => {
+    const activePlcKey = accounts.plcSigner.publicKey();
     if (
-      saved.staged &&
-      saved.staged.entrywayKey !== accounts.plcSigner.publicKey()
+      (saved.staged && saved.staged.entrywayKey !== activePlcKey) ||
+      (!saved.staged &&
+        (!Array.isArray(saved.approvedRotationKeys) ||
+          !saved.approvedRotationKeys.includes(activePlcKey)))
     )
       throw new DomainError(
         "OperationConflict",
