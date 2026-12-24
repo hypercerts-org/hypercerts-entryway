@@ -1563,6 +1563,8 @@ Upgrade every node to a release that has this action before you use it. A node o
 - **Presigned downloads.** The source must not use `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS`. Entryway follows no redirect to the storage and finds this only after it has deactivated the account, so the move stops half-way. Turn the setting off on the source; Entryway then goes on by itself.
 - **Bytes.** At most 256 MiB for the repository and the blobs together. Entryway learns the size only while it copies, after it has deactivated the account; see `MigrationLimitExceeded` below.
 
+The rules on blobs also hold for a move that the owner starts. Entryway checks them before it mails the code and again before it uses the code, at most 10 times in 10 minutes for each account, and then answers `RateLimitExceeded`.
+
 The limits on blobs and bytes are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it. The limit on bytes also applies to each [repository read](#read-repositories).
 
 #### What the move does

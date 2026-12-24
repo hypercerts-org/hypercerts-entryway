@@ -2112,6 +2112,9 @@ export async function createAccountMigration({
     if (row.pdsId === pdsId)
       throw error("InvalidPds", "Choose another configured PDS");
     await assertEligibleTarget(pdsId);
+    const saved = await read(row.did);
+    if (!saved || ["complete", "refused"].includes(saved.phase))
+      await assertOwnerMovableBlobs(principal, row);
     return await security.requestMigrationProof(principal, { pdsId });
   };
   /** The one admission for a managed move. `authorize` runs inside the
@@ -2389,10 +2392,22 @@ export async function createAccountMigration({
       "Entryway could not check the account's DID or its PDS, so nothing was moved. Try again later.",
       503,
     );
+  /** The words of a refusal for a blob that a move cannot copy, for whoever
+   * can act on it: an administrator or a drain, or the account's owner. */
+  const blobText = {
+    limit: (audience, count) =>
+      audience === "owner"
+        ? `The account has ${count} blobs (images and other files), and a move may copy ${maxBlobs}. Nothing was changed and no code was used up. Delete posts with images or files until it has fewer, or ask whoever runs this service to raise its limit. Then try again.`
+        : `The account has ${count} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, ask whoever runs this Entryway to raise migrationMaxBlobs in the service configuration file of every node and to restart the nodes.`,
+    unavailable: (audience, takenDown, missing) =>
+      audience === "owner"
+        ? `Your PDS does not hand out ${takenDown + missing} of the account's blobs (images and other files): ${takenDown} taken down, ${missing} missing. Nothing was changed and no code was used up. Delete the posts, or change the profile images, that use them, or ask whoever runs your PDS to restore them. Then try again.`
+        : `The PDS does not hand out ${takenDown + missing} of the account's blobs: ${takenDown} taken down, ${missing} missing. Nothing was moved. Restore those that are taken down, or have the records that use the blobs deleted. Then start the move again.`,
+  };
   /** Refuses an account with more blobs than a move may copy, which the move
    * itself finds only after it has deactivated the account. No method of the
    * PDS tells the size in bytes. */
-  const assertBlobCount = async (row) => {
+  const assertBlobCount = async (row, audience) => {
     const source = await sourceOf(row);
     let expectedBlobs;
     try {
@@ -2408,7 +2423,7 @@ export async function createAccountMigration({
     if (expectedBlobs > maxBlobs)
       throw error(
         "MigrationLimitExceeded",
-        `The account has ${expectedBlobs} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, ask whoever runs this Entryway to raise migrationMaxBlobs in the service configuration file of every node and to restart the nodes.`,
+        blobText.limit(audience, expectedBlobs),
         409,
       );
     return { source, expectedBlobs };
@@ -2417,9 +2432,14 @@ export async function createAccountMigration({
    * the source lists and does not hand out. The move itself would find that
    * only after it has deactivated the account, and could not go on. With
    * `isCounted` the refusal says how many blobs there are, for a person who then
-   * looks for them; without it the first one ends the check. */
-  const assertMovableBlobs = async (row, { isCounted }) => {
-    const { source, expectedBlobs } = await assertBlobCount(row);
+   * looks for them; without it the first one ends the check. `audience` is
+   * `"owner"` for the account's owner, whose refusal says what an owner can do;
+   * otherwise the refusal is for an administrator. */
+  const assertMovableBlobs = async (
+    row,
+    { isCounted, audience = "operator" },
+  ) => {
+    const { source, expectedBlobs } = await assertBlobCount(row, audience);
     if (expectedBlobs === 0) return;
     const { did } = row;
     const cids = listSourceBlobs(did, source);
@@ -2450,9 +2470,17 @@ export async function createAccountMigration({
     if (takenDown + missing > 0)
       throw error(
         "MigrationBlobsUnavailable",
-        `The PDS does not hand out ${takenDown + missing} of the account's blobs: ${takenDown} taken down, ${missing} missing. Nothing was moved. Restore those that are taken down, or have the records that use the blobs deleted. Then start the move again.`,
+        blobText.unavailable(audience, takenDown, missing),
         409,
       );
+  };
+  /** The check of a move that its owner is about to start, at the request for
+   * the code and again before the code is used. Each run reads the source once
+   * for every blob, so it is charged to the account first: a wrong code cannot
+   * repeat it without end. A saved move is resumed without it. */
+  const assertOwnerMovableBlobs = async (principal, row) => {
+    await security.chargeBlobCheck(principal);
+    await assertMovableBlobs(row, { isCounted: true, audience: "owner" });
   };
   /** Refuses a DID that is leaving Entryway, or that Entryway cannot sign for.
    * A failed read refuses as well: the drain worker goes on and retries, but
@@ -2637,6 +2665,9 @@ export async function createAccountMigration({
             sourcePdsRevision: row.pdsRevision,
             sourcePdsUrl: row.pdsUrl,
           });
+          // Before the proof is used up, so that a refused owner can try
+          // again with the same code.
+          await assertOwnerMovableBlobs(principal, row);
           return await admit({
             row,
             target,

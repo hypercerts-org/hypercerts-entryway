@@ -229,6 +229,9 @@ export async function fixture(
     requestMigrationProof() {
       return {};
     },
+    chargeBlobCheck(actor) {
+      assert.equal(actor.did, row.did);
+    },
     confirmMigrationProof(actor, { token, pdsId }) {
       if (
         proofUsed ||

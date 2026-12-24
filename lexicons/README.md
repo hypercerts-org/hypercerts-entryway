@@ -15,7 +15,7 @@ The `com.atproto.*` methods Entryway also serves (`server.createSession`, `ident
 Entryway accepts and returns more than the upstream lexicon declares. A client that sends none of these behaves as against a stock PDS.
 
 - **`pdsId`** (input, optional string): the host to place a new account on, or the destination of a migration. An ineligible host is refused with `PdsLifecycleIneligible` and never replaced by another.
-- **`did` with `pdsId` and `token`** (input): instead of creating an account, move the caller's existing account to `pdsId`. `token` is the proof that `org.hypercerts.entryway.migration.requestMigration` emails. The answer is the new session plus a **`migration`** object (output) with at least `status` and `pdsId`.
+- **`did` with `pdsId` and `token`** (input): instead of creating an account, move the caller's existing account to `pdsId`. `token` is the proof that `org.hypercerts.entryway.migration.requestMigration` emails. The answer is the new session plus a **`migration`** object (output) with at least `status` and `pdsId`. A new move is refused, before anything is changed and before the proof is used up, with `MigrationBlobsUnavailable` or `MigrationLimitExceeded` (409) when it could not copy the account's blobs, with `UpstreamUnavailable` (503) when that cannot be checked, and with `RateLimitExceeded` (429) after 10 such checks of the account in 10 minutes.
 - **`verificationCode`** (input): the code `org.hypercerts.entryway.signup.requestCode` emails, when the caller has no verified browser session for the address.
 
 ## Administrator API

@@ -508,6 +508,7 @@ export async function movement(
     // namespaces the reference proof never reads.
     security: {
       summary: async () => ({}),
+      chargeBlobCheck: async () => {},
       confirmMigrationProof: async () => ({ operationId: randomUUID() }),
       revokeAccount: async () => {},
     },

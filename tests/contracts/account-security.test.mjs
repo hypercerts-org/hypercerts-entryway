@@ -372,8 +372,9 @@ async function fixture(
   return f;
 }
 
-test("a browser-authorized managed move excludes a later move to another destination", async (t) => {
-  const f = await fixture(t, { thirdHost: true });
+/** The owner's moves with the real one-time codes. The source answers with
+ * `source.blobs`, and every other request to a PDS fails. */
+async function ownerMoves(t, f) {
   const ownership = createOperationOwnership({
     store: createOperationOwnershipStore(f.db),
   });
@@ -393,13 +394,22 @@ test("a browser-authorized managed move excludes a later move to another destina
   });
   const originalFetch = globalThis.fetch;
   const calls = [];
+  const source = { blobs: 0 };
   globalThis.fetch = async (url) => {
     calls.push(String(url));
+    if (String(url).endsWith("/com.atproto.server.checkAccountStatus"))
+      return Response.json({ expectedBlobs: source.blobs });
     throw new Error("destination unavailable");
   };
   t.after(() => {
     globalThis.fetch = originalFetch;
   });
+  return { migration, calls, source };
+}
+
+test("a browser-authorized managed move excludes a later move to another destination", async (t) => {
+  const f = await fixture(t, { thirdHost: true });
+  const { migration, calls } = await ownerMoves(t, f);
 
   await migration.requestMigration(f.actor, { pdsId: "pds2" });
   const firstToken = await f.token(f.alice.email);
@@ -425,9 +435,16 @@ test("a browser-authorized managed move excludes a later move to another destina
   assert.equal(winner.id, firstChallenge.data.operationId);
   assert.ok(firstChallenge.consumedAt);
   const callsAfterWinner = [...calls];
-  assert.equal(callsAfterWinner.length, 1);
+  // The source is asked for its blobs before the code is mailed and before it is
+  // used, and not again while a move is saved.
+  assert.equal(callsAfterWinner.length, 3);
+  for (const url of callsAfterWinner.slice(0, 2))
+    assert.match(
+      url,
+      /^https:\/\/pds1\.entryway\.atmosbox\.test\/xrpc\/com\.atproto\.server\.checkAccountStatus$/,
+    );
   assert.match(
-    callsAfterWinner[0],
+    callsAfterWinner[2],
     /^https:\/\/pds2\.entryway\.atmosbox\.test\//,
   );
 
@@ -463,6 +480,54 @@ test("a browser-authorized managed move excludes a later move to another destina
   assert.deepEqual(await f.db.read("active_did_transfers"), [
     { did: f.alice.did, operation_id: winner.id, transfer_kind: "managed" },
   ]);
+});
+
+test("an owner's move that its blobs stop leaves the code unused, and the same code works later", async (t) => {
+  const f = await fixture(t);
+  const { migration, calls, source } = await ownerMoves(t, f);
+  await migration.requestMigration(f.actor, { pdsId: "pds2" });
+  const token = await f.token(f.alice.email);
+  const challenge = () => f.db.get("security:challenges", token.split(".")[0]);
+  const issued = await challenge();
+  const move = () =>
+    migration.importAccount(f.actor, {
+      did: f.alice.did,
+      pdsId: "pds2",
+      token,
+    });
+  source.blobs = 1001;
+  await assert.rejects(move(), { error: "MigrationLimitExceeded" });
+  assert.deepEqual(await challenge(), issued);
+  assert.deepEqual(await f.db.list("migration:history"), []);
+  assert.ok(calls.every((url) => url.endsWith(".checkAccountStatus")));
+
+  source.blobs = 0;
+  await assert.rejects(move(), /destination unavailable/);
+  assert.ok((await challenge()).consumedAt);
+  assert.equal((await f.db.list("migration:history")).length, 1);
+});
+
+test("wrong codes cannot repeat the look at an account's blobs without end", async (t) => {
+  const f = await fixture(t);
+  const { migration, calls } = await ownerMoves(t, f);
+  const attempt = () =>
+    migration.importAccount(f.actor, {
+      did: f.alice.did,
+      pdsId: "pds2",
+      token: "unknown.00000000",
+    });
+  // The budget is counted in windows of ten minutes of the clock.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  for (let count = 0; count < 10; count += 1)
+    await assert.rejects(attempt(), { error: "InvalidToken" });
+  assert.equal(calls.length, 10);
+  const limited = { status: 429, error: "RateLimitExceeded" };
+  await assert.rejects(attempt(), limited);
+  await assert.rejects(
+    migration.requestMigration(f.actor, { pdsId: "pds2" }),
+    limited,
+  );
+  assert.equal(calls.length, 10);
 });
 
 async function bindSiblingToSharedEmail(f, sharedUserId) {

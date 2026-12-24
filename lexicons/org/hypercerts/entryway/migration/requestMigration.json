@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Email a one-time proof to the account's address that authorizes moving the account to another configured PDS. The caller is a verified browser session (with its CSRF token) or an Entryway-issued account credential; a PDS service token is refused. Present the proof as token, with pdsId, to com.atproto.server.createAccount.",
+      "description": "Email a one-time proof to the account's address that authorizes moving the account to another configured PDS. The caller is a verified browser session (with its CSRF token) or an Entryway-issued account credential; a PDS service token is refused. Before it sends the code, Entryway checks that a move can copy the account's blobs. Present the proof as token, with pdsId, to com.atproto.server.createAccount.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -41,6 +41,22 @@
         {
           "name": "PdsLifecycleIneligible",
           "description": "The destination is enrolled but its lifecycle is not enabled."
+        },
+        {
+          "name": "MigrationLimitExceeded",
+          "description": "The account has more blobs than a move may copy. No code was sent."
+        },
+        {
+          "name": "MigrationBlobsUnavailable",
+          "description": "The account's PDS lists blobs that it does not hand out, because they are taken down or missing. The message says how many. No code was sent."
+        },
+        {
+          "name": "UpstreamUnavailable",
+          "description": "The account's PDS could not be checked. No code was sent."
+        },
+        {
+          "name": "RateLimitExceeded",
+          "description": "Too many codes or checks of the account's blobs were asked for. Try again later."
         }
       ]
     }
