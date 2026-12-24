@@ -1328,13 +1328,19 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   /** The caller for the features that own the changes. A PDS operator's comes
    * with checks that read the roles and the grants on the transaction they are
    * called in, so one that was revoked since the request was authenticated
-   * counts no more, and an account's own role that was given since counts. */
+   * counts no more, and an account's own role that was given since counts. An
+   * operator who was made a fleet administrator since gets no more hosts. */
   function authorityOf(caller: AdminCaller): AdminAuthority {
     const { did, role } = caller;
     const actor = { did, role };
     if (role === "fleet-admin") return { actor };
     const currentScope = async () =>
       did === null ? null : adminStore.scopeOf(did);
+    const operatorScope = async (subject: "pds" | "move" | "attempt") => {
+      const scope = await currentScope();
+      if (scope?.role !== "pds-operator") throw outOfScope(subject);
+      return scope;
+    };
     return {
       actor,
       hostScoped: true,
@@ -1346,12 +1352,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         );
       },
       async authorizeHosts(hostIds, subject) {
-        if (!covers(await currentScope(), hostIds)) throw outOfScope(subject);
+        if (!covers(await operatorScope(subject), hostIds))
+          throw outOfScope(subject);
       },
       async currentHostIds() {
-        const scope = await currentScope();
-        if (!scope) throw outOfScope("pds");
-        return hostIdsOf(scope);
+        return [...(await operatorScope("pds")).allowedHostIds];
       },
     };
   }

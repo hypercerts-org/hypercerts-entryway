@@ -144,8 +144,7 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
     if (!currentHostIds) return;
     const target = await deps.unfinishedMoveTarget(did);
     if (target === null) return;
-    const hostIds = await currentHostIds();
-    if (hostIds && !hostIds.includes(target))
+    if (!(await currentHostIds()).includes(target))
       throw new HttpError(
         409,
         "MigrationPending",

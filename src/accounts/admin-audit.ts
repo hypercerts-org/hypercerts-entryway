@@ -85,10 +85,10 @@ export type AuthorizeChange = (
   hostId: string | undefined,
 ) => Promise<void>;
 
-/** Throws unless the caller administers every one of the hosts now. An
- * undefined id stands for a host that was not named. It joins the caller's
- * transaction as well. It cannot refuse for an account, which
- * `AuthorizeChange` does. */
+/** Throws unless the caller administers every one of the hosts now, and also
+ * for one who got a higher role during the request. An undefined id stands for a
+ * host that was not named. It joins the caller's transaction as well. It cannot
+ * refuse for an account, which `AuthorizeChange` does. */
 export type AuthorizeHosts = (
   hostIds: readonly (string | undefined)[],
   subject: Exclude<keyof typeof OUT_OF_SCOPE, "account">,
@@ -112,8 +112,9 @@ interface HostScopedAuthority {
   readonly authorizeChange: AuthorizeChange;
   readonly authorizeHosts: AuthorizeHosts;
   /** The hosts that the caller administers now, on the caller's transaction.
-   * Undefined for one who has become a fleet administrator. */
-  readonly currentHostIds: () => Promise<readonly string[] | undefined>;
+   * Throws for one who administers none, or is not limited to hosts any more:
+   * a higher role needs a new sign-in and does not widen the request. */
+  readonly currentHostIds: () => Promise<readonly string[]>;
 }
 
 /** On whose behalf a change is made. */
@@ -126,7 +127,8 @@ type HostChecks = Pick<
 
 /** The named check of a host-scoped caller, or null for a caller who may change
  * every account. Because not every caller is type-checked, it refuses one that
- * is limited to hosts in any way and comes without the check. */
+ * is limited to hosts in any way and comes without the check, and one that does
+ * not say who acts. */
 export function hostCheckOf<Name extends keyof HostChecks>(
   authority: {
     readonly actor: AdminActor;
@@ -136,10 +138,10 @@ export function hostCheckOf<Name extends keyof HostChecks>(
   subject: keyof typeof OUT_OF_SCOPE = "account",
 ): HostChecks[Name] | null {
   const check: Partial<HostChecks>[Name] = authority[name];
-  if (check) return check;
+  if (check && authority.actor) return check;
   if (
     authority.hostScoped ||
-    authority.actor.role !== "fleet-admin" ||
+    authority.actor?.role !== "fleet-admin" ||
     authority.authorizeChange ||
     authority.authorizeHosts ||
     authority.currentHostIds
