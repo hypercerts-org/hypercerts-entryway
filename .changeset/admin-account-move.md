@@ -4,7 +4,7 @@
 
 An administrator can move one account to another PDS of the fleet, from the account's page (`/admin/accounts/<did>`) or with `org.hypercerts.entryway.admin.moveAccount`. It needs neither the owner's proof nor a drain of the whole host.
 
-**Upgrade every node before you use the action.** A node of the previous release finishes such a move correctly, but while the record of the move exists it answers `409 OperationConflict` to every association and retirement of a host, until that node is upgraded. The upgrade itself needs no coordinated stop, and there is no schema change.
+**Upgrade every node before you use the action.** A node of the previous release finishes such a move correctly, but cannot decode the new admin move authorization in `pds-move-reference-proof` and answers `409 OperationConflict` to every association and retirement of a host until that node is upgraded. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes) to roll every node before starting an admin move (no schema change or coordinated stop is required before the first move).
 
 **If your `SERVICE_CONFIG_PATH` file sets `migrationMaxBlobs` or `migrationMaxBytes`, check them before you upgrade.** Each must be a positive whole number without quotes, such as `5000`. Any other value now stops startup with `InvalidServiceConfiguration`; earlier releases accepted it, and then failed or did not limit a move. Most deployments set neither key.
 

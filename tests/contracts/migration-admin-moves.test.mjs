@@ -343,7 +343,7 @@ test("an account with a departure hold is not moved", async (t) => {
       error: "AccountUnavailable",
       status: 409,
     });
-    await assertNothingAdmitted(f, countRead);
+    await assertNothingAdmitted(f);
   };
   await refused();
   // The stored hold refuses the next request before the check.
@@ -437,6 +437,20 @@ test("an account that is leaving, or whose DID cannot be checked, is not moved",
         error: "OperationPending",
         status: 409,
         message: "A departure of this account is in progress",
+      },
+    ],
+    "a newly applied departure": [
+      () => ({ kind: "applied" }),
+      {
+        error: "AccountUnavailable",
+        status: 409,
+      },
+    ],
+    "a newly held departure": [
+      () => ({ kind: "held" }),
+      {
+        error: "AccountUnavailable",
+        status: 409,
       },
     ],
     "a departure check that fails": [

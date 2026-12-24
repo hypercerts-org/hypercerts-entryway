@@ -2203,6 +2203,36 @@ export async function createAccountMigration({
       );
     return Boolean(await accounts.readCurrentDepartureHold(did));
   };
+  const planPriorMove = async ({
+    did,
+    transferId,
+    prior,
+    savedMove,
+    refusal,
+  }) => {
+    if (!savedMove(prior))
+      throw error(
+        "OperationConflict",
+        "The transfer id names a different move",
+        409,
+      );
+    if (prior.phase === "complete") return { complete: prior };
+    if (prior.phase === "refused") {
+      if (prior.placementRefused === true) throw refusal.spent();
+      throw error("OperationConflict", "The transfer id was already used", 409);
+    }
+    const current = await read(did);
+    if (current?.id !== transferId)
+      throw error("OperationConflict", "Saved migration changed", 409);
+    await managedAccount(did);
+    return { resume: current };
+  };
+  const isIneligibleAccount = async (row, { did, isSource, targetPdsId }) =>
+    !isSource(row.pdsId) ||
+    row.pdsId === targetPdsId ||
+    row.status !== "active" ||
+    isTakenDown(row) ||
+    (await isDepartureHeld(did));
   /** What a move without the owner's proof, a drain's or an administrator's,
    * must do for this id. One id names one move for good: a replay answers that
    * move's saved outcome and never admits a second move. A caller that names
@@ -2223,28 +2253,8 @@ export async function createAccountMigration({
       saved.targetPdsId === targetPdsId &&
       (authorizedBy === undefined ||
         saved.authorization?.kind === authorizedBy);
-    if (prior) {
-      if (!savedMove(prior))
-        throw error(
-          "OperationConflict",
-          "The transfer id names a different move",
-          409,
-        );
-      if (prior.phase === "complete") return { complete: prior };
-      if (prior.phase === "refused") {
-        if (prior.placementRefused === true) throw refusal.spent();
-        throw error(
-          "OperationConflict",
-          "The transfer id was already used",
-          409,
-        );
-      }
-      const current = await read(did);
-      if (current?.id !== transferId)
-        throw error("OperationConflict", "Saved migration changed", 409);
-      await managedAccount(did);
-      return { resume: current };
-    }
+    if (prior)
+      return planPriorMove({ did, transferId, prior, savedMove, refusal });
     const current = await read(did);
     if (current && !["complete", "refused"].includes(current.phase))
       throw error(
@@ -2253,13 +2263,7 @@ export async function createAccountMigration({
         409,
       );
     const row = await managedAccount(did);
-    if (
-      !isSource(row.pdsId) ||
-      row.pdsId === targetPdsId ||
-      row.status !== "active" ||
-      isTakenDown(row) ||
-      (await isDepartureHeld(did))
-    ) {
+    if (await isIneligibleAccount(row, { did, isSource, targetPdsId })) {
       // The account may have completed this very move since the history
       // was read.
       const saved = await db.get("migration:history", transferId);
@@ -2367,12 +2371,11 @@ export async function createAccountMigration({
    * A failed read refuses as well: the drain worker goes on and retries, but
    * an administrator's request is made once. */
   const assertMovableIdentity = async (did) => {
-    let departure, head;
+    let departure;
     try {
       departure = await accounts.observeDeparture(did, {
         deferTransientHolds: true,
       });
-      head = await accounts.plcClient.getLastOp(did);
     } catch (error_) {
       // Entryway's own refusal, such as another pending operation.
       if (error_ instanceof DomainError) throw error_;
@@ -2384,6 +2387,19 @@ export async function createAccountMigration({
         "A departure of this account is in progress",
         409,
       );
+    if (["applied", "already-settled", "held"].includes(departure.kind))
+      throw error(
+        "AccountUnavailable",
+        "Only an active, unheld account can be moved to another PDS",
+        409,
+      );
+    let head;
+    try {
+      head = await accounts.plcClient.getLastOp(did);
+    } catch (error_) {
+      if (error_ instanceof DomainError) throw error_;
+      throw uncheckedAccount();
+    }
     if (
       head.type === "plc_tombstone" ||
       !plc
