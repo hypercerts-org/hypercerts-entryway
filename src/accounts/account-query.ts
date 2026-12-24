@@ -41,14 +41,21 @@ export function accountSearchTerm(raw: string): string | null {
     : null;
 }
 
-/** A term that is an email address, or the start of one; null for any other. */
+/** Every address that starts with the term, also when the term could be a whole
+ * address; null for a term that starts none. */
+export function parseEmailPrefix(term: string): AccountSearch | null {
+  return EMAIL_START_PATTERN.test(term)
+    ? { by: "emailPrefix", prefix: term.toLowerCase() }
+    : null;
+}
+
+/** What could be a whole address matches that address only; otherwise as
+ * `parseEmailPrefix`. */
 export function parseEmailSearch(term: string): AccountSearch | null {
   try {
     return { by: "email", email: normalizeEmail(term) };
   } catch {
-    return EMAIL_START_PATTERN.test(term)
-      ? { by: "emailPrefix", prefix: term.toLowerCase() }
-      : null;
+    return parseEmailPrefix(term);
   }
 }
 

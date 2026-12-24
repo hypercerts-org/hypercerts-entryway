@@ -5,7 +5,7 @@ import {
   accountSearchTerm,
   parseAccountLimit,
   parseAccountPosition,
-  parseEmailSearch,
+  parseEmailPrefix,
   queryText,
 } from "../../accounts/account-query.js";
 import { DomainError } from "../../accounts/errors.js";
@@ -206,7 +206,7 @@ export function createAccountInfo({
  * without it the search would list every account. */
 function emailOf(query: Record<string, unknown>) {
   const term = accountSearchTerm(queryText(query, "email") ?? "");
-  const search = term === null ? null : parseEmailSearch(term);
+  const search = term === null ? null : parseEmailPrefix(term);
   if (search === null)
     throw invalid("Search by an email address or the start of one");
   return search;

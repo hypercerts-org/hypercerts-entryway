@@ -1313,8 +1313,12 @@ test("a key searches the accounts of its PDS only, page by page", async () => {
     ),
     [elsewhere.did],
   );
-  const start = elsewhere.email.split("@")[0];
-  assert.deepEqual(await search({ email: start }), { accounts: [] });
+  // The start of an address can look like a whole one.
+  const start = found[2].email.replace(/\.com$/, ".co");
+  assert.notEqual(start, found[2].email);
+  assert.deepEqual(didsIn(await search({ email: start })), [found[2].did]);
+  const localPart = elsewhere.email.split("@")[0];
+  assert.deepEqual(await search({ email: localPart }), { accounts: [] });
   assert.ok(
     didsIn(await search({ email: found[4].email.split("@")[0] })).includes(
       found[4].did,
