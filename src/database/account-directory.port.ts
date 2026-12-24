@@ -24,6 +24,8 @@ export type AccountAttention = (typeof ACCOUNT_ATTENTION)[number];
  * `email` is normalized. */
 export type AccountSearch =
   | { by: "did"; did: string }
+  /** Any of at most 100 DIDs. */
+  | { by: "dids"; dids: readonly string[] }
   | { by: "didPrefix"; prefix: string }
   | { by: "email"; email: string }
   | { by: "emailPrefix"; prefix: string }

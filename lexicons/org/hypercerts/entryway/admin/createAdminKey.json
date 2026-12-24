@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods at Entryway as HTTP Basic admin:<key>. The answer is the only place where the key is given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
+      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods and revokeAccountSessions at Entryway as HTTP Basic admin:<key>. The answer is the only place where the key is given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -24,7 +24,7 @@
             },
             "preset": {
               "type": "string",
-              "description": "A named set of capabilities. account-write does not include reading the status of an account. A preset also covers what later releases add to it: read account details, search and repositories, account-write handle changes and ending sessions, moderation records and blobs, invite the listing and disabling of codes, and full everything.",
+              "description": "A named set of capabilities. account-write does not include reading the status of an account. A preset also covers what later releases add to it, such as records and blobs to moderation, and repositories to read.",
               "knownValues": [
                 "full",
                 "read",

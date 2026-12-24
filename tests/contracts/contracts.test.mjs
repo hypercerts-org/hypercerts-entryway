@@ -902,9 +902,10 @@ integration(
   async () => {
     const basic = (password) =>
       `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
-    const call = async (origin, password, method, { body, did } = {}) => {
+    const call = async (origin, password, method, { body, ...query } = {}) => {
       const url = new URL(endpoint(origin, method));
-      if (did) url.searchParams.set("did", did);
+      for (const [name, value] of Object.entries(query))
+        url.searchParams.set(name, value);
       const response = await fetch(url, {
         method: body ? "POST" : "GET",
         headers: {
@@ -989,5 +990,71 @@ integration(
     const ended = await setTakedown(here, true);
     assert.deepEqual([ended.status, ended.body.error], [401, "AuthRequired"]);
     assert.equal(await statusAtPds(), false);
+
+    // The methods that Entryway answers from its own data and the PDS's.
+    const reader = await asAdministrator("createAdminKey", {
+      hostId: here.hostId,
+      label: "Live contract, accounts and invites",
+      capabilities: ["/atproto/admin/read", "/atproto/admin/invite"],
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    const ask = (name, options) =>
+      call(config.issuer, reader.secret, `com.atproto.${name}`, options);
+    let code;
+    try {
+      const atPds = await call(
+        host.url,
+        host.adminPassword,
+        "com.atproto.admin.getAccountInfo",
+        { did: here.did },
+      );
+      const info = await ask("admin.getAccountInfo", { did: here.did });
+      assert.equal(info.status, 200, info.body.message);
+      assert.equal(info.body.email, here.email);
+      assert.equal(info.body.handle, here.handle);
+      assert.ok(Date.parse(atPds.body.indexedAt));
+      assert.equal(info.body.indexedAt, atPds.body.indexedAt);
+      assert.equal(info.body.emailConfirmed, here.emailConfirmed);
+      const found = await ask("admin.searchAccounts", { email: here.email });
+      assert.deepEqual(
+        found.body.accounts.map(({ did }) => did),
+        [here.did],
+      );
+      const several = await ask("admin.getAccountInfos", { dids: here.did });
+      assert.deepEqual(
+        several.body.infos.map(({ did }) => did),
+        [here.did],
+      );
+
+      const created = await ask("server.createInviteCodes", {
+        body: { codeCount: 1, useCount: 1, forAccounts: [here.did] },
+      });
+      assert.equal(created.status, 200, created.body.message);
+      [code] = created.body.codes[0].codes;
+      const listed = await ask("admin.getInviteCodes", { limit: 500 });
+      assert.equal(
+        listed.body.codes.find((invite) => invite.code === code).hostId,
+        here.hostId,
+      );
+
+      const { did } = elsewhere;
+      for (const [name, options] of [
+        ["admin.getAccountInfo", { did }],
+        ["admin.disableAccountInvites", { body: { account: did } }],
+        [
+          "server.createInviteCodes",
+          { body: { codeCount: 1, useCount: 1, forAccounts: [did] } },
+        ],
+      ]) {
+        const { status, body } = await ask(name, options);
+        assert.deepEqual([status, body.error], [403, "Forbidden"], name);
+      }
+      const none = await ask("admin.getAccountInfos", { dids: did });
+      assert.deepEqual([none.status, none.body], [200, { infos: [] }]);
+    } finally {
+      if (code)
+        await ask("admin.disableInviteCodes", { body: { codes: [code] } });
+      await asAdministrator("revokeAdminKey", { keyId: reader.key.id });
+    }
   },
 );

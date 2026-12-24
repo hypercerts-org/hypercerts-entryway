@@ -396,4 +396,54 @@ test("a call with a delegated admin key logs no part of the credential, and a ch
   });
   assert.equal(read.status, 200);
   assert.deepEqual(read.lines, []);
+
+  // The one method of the console that takes a key logs in the same way.
+  const REVOKE = "revokeAccountSessions";
+  const revoke = (password, named = did) =>
+    logged(password, `org.hypercerts.entryway.admin.${REVOKE}`, {
+      body: { did: named },
+    });
+  assert.deepEqual(actionOf(await revoke(secret)), {
+    ...byKey,
+    action: REVOKE,
+    outcome: "Forbidden",
+  });
+  const full = await world.succeeds(
+    "org.hypercerts.entryway.admin.createAdminKey",
+    {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "a label that is not logged",
+        preset: "full",
+        expiresAt: Date.now() + 60 * 60_000,
+      },
+    },
+  );
+  const byFullKey = { ...byKey, keyId: full.key.id };
+  for (const [named, outcome] of [
+    [did, "ok"],
+    ["did:plc:nobodynobodynobodynobody", "Forbidden"],
+  ])
+    assert.deepEqual(actionOf(await revoke(full.secret, named)), {
+      ...byFullKey,
+      action: REVOKE,
+      outcome,
+    });
+
+  const note = "a note about the person";
+  for (const action of [
+    "com.atproto.admin.disableAccountInvites",
+    "com.atproto.admin.enableAccountInvites",
+  ]) {
+    const changed = await logged(full.secret, action, {
+      body: { account: did, note },
+    });
+    assert.ok(!changed.text.includes(note));
+    assert.deepEqual(actionOf(changed), {
+      ...byFullKey,
+      action,
+      outcome: "ok",
+    });
+  }
 });

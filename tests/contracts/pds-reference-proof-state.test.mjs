@@ -144,7 +144,18 @@ async function ordinaryState({ db, accounts, signups }) {
     hostId: "three",
     actor: { did: null, role: "fleet-admin" },
   });
-  written.add("entryway:invites").add("entryway:invite-reservations");
+  await invites.setAccountInvitesDisabled({
+    did,
+    disabled: true,
+    note: "a note",
+    actor: { did: null, role: "fleet-admin" },
+  });
+  for (const namespace of [
+    "invites",
+    "invite-reservations",
+    "invites-disabled",
+  ])
+    written.add(`entryway:${namespace}`);
 
   const mail = createMailFeature({
     outbox: createMailOutbox(db),

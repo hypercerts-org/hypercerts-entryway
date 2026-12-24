@@ -34,7 +34,7 @@ Administrators manage the fleet through the web UI at `/admin` by signing in wit
 - **Delegated admin keys.** A script or an admin tool that works with the accounts of one PDS needs no `ADMIN_PASSWORD`: create a [delegated admin key](#delegated-admin-keys) for it.
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
 - **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials or a [delegated key](#delegated-admin-keys) for that PDS; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
-- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, move, cancelled move, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
+- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, move, cancelled move, deletion, email change, handle change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -108,6 +108,7 @@ Removing a member or revoking a PDS takes effect at the operator's next request.
   3. Change the email to the user's address. An address that another account has is refused; ask the user for a different one.
   4. Set a new password, reverse the takedown and give the user the password. The user confirms the address with it at `/recover/email`.
   5. Check the rotation keys of the DID in the PLC directory. Whoever received the account's mail can have had a key of their own added, and its holder can move the DID to another server. Entryway does not remove such a key. A change that was signed before can still be published until the DID document changes in another way, for example when the user changes the handle. Check again after that.
+- Look for `admin-handle-change` with their DID as `actorDid` as well. The record holds the former handle in `previousHandle`. That handle was free as soon as the change was finished, so another account can have taken it and can be mistaken for the user: find its holder with the search on the **Accounts** page. To give it back, first change the handle of an account that took it, then [change the user's handle](#account-deletion-and-handle-changes). If that account was deleted or has departed, the handle stays reserved for it and cannot be given back this way.
 
 A new role needs a new sign-in. Adding an administrator ends every console session of that DID. Adding a member, or granting a PDS to a group, ends the sessions of the DIDs that had no role until then.
 
@@ -134,10 +135,10 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 | Preset | Commands | Methods now | Later releases add |
 | --- | --- | --- | --- |
-| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` | The details of an account with its email address and invite codes, the search for accounts, the status of records and blobs, and reading repositories |
+| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus`, `getAccountInfo`, `getAccountInfos` and `searchAccounts` | The status of records and blobs, and reading repositories |
 | `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown and deactivation), `com.atproto.admin.getSubjectStatus` | The takedown of records and blobs, and their status |
-| `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `sendEmail` and `deleteAccount` | Changing a handle, and ending the sessions of an account |
-| `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode`; the code is bound to the key's PDS | Creating several codes at once, listing and disabling codes, and stopping new codes for an account |
+| `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions` | None known yet |
+| `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode` and `createInviteCodes`, whose codes are bound to the key's PDS, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites` | None known yet |
 | `full` | `/atproto/admin` | All of these | All of these, and every other method that a later release opens to keys |
 
 For a key that gets no further method, give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The method itself can still learn more, as the two status methods will with records and blobs.
@@ -152,8 +153,17 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | Answer | Meaning |
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
-| `403 Forbidden` | The key does not allow the method, or the account is not on the key's PDS. An account that does not exist gets the same answer |
+| `403 Forbidden` | The key does not allow the method, or the account is not on the key's PDS. An account that does not exist gets the same answer. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
 | `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+
+**Read accounts.** `getAccountInfo`, `getAccountInfos` (up to 100 `dids`) and `searchAccounts` answer from Entryway's data and from the PDS of each account:
+
+- **`email`, `handle` and the invite fields** are Entryway's. The PDS holds no address of an account that was created behind Entryway.
+- **`emailConfirmed`** is added to the stock fields and says whether the address is confirmed. `emailConfirmedAt` is present only when it is. Entryway does not keep the time, so it is the PDS's when the PDS has the same address, and otherwise the same as `indexedAt`.
+- **`indexedAt` and `deactivatedAt`** are the PDS's. An account that the PDS does not have is left out, and so is one that is not set up yet, has departed or is deleted. `getAccountInfo` answers `400 NotFound` for it.
+- **`invites` and `invitedBy`** name for a key only codes that are bound to its PDS. Other codes of the account can still admit accounts to other PDSes.
+- **`searchAccounts`** takes in `email` a whole address or the start of one, such as `alice@example`; without `email` it lists all accounts. Follow `cursor` until it is missing: a page can hold fewer accounts than `limit`, also none. The address travels in the URL, so a proxy in front of Entryway that logs request URLs records it.
+- **A PDS that cannot be read** fails the whole request, with `503 UpstreamUnavailable` or, when the PDS refuses or its answer is not valid, `502 AccountUnavailable`. With `ADMIN_PASSWORD` one request can need several PDSes, and one of them is enough to fail it.
 
 What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change a takedown while a move takes the account to another PDS. Entryway checks the key and the account's PDS again in the transaction that makes the change.
 
@@ -171,7 +181,7 @@ An operator's key belongs to one group. If the operator has the PDS through seve
 
 **What stays when a key ends.** Everything that was done with it. If the key was leaked, revoke it first, then:
 
-- **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles).
+- **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles). A changed handle stays too: for each `admin-handle-change`, the old handle in `previousHandle` was free at once and another account can have taken it; the same section says how to give it back.
 - **Invite codes.** Codes that were made with the key still admit accounts. The **Invites** page and `listInviteCodes` name the key of each code, in `createdByKeyId`; everyone who may list the code sees it. Disable these codes on the page one by one, or all of them with this script, which needs `jq`:
 
   ```sh
@@ -193,7 +203,7 @@ An operator's key belongs to one group. If the operator has the PDS through seve
 
   The accounts that already used a code stay. The list names them.
 
-**What a key can never do.** It opens no page of `/admin` and no method under `org.hypercerts.entryway.*`, so it cannot create or revoke keys, read the list of accounts, move an account or change the registry. It does not work for `/_operations/*`, `/_ready` or `/admin/pds-registry` either.
+**What a key can never do.** It opens no page of `/admin`, and under `org.hypercerts.entryway.*` only `admin.revokeAccountSessions`, because the stock methods have none that ends the sessions of an account. So it cannot create or revoke keys, move an account or change the registry. It does not work for `/_operations/*`, `/_ready` or `/admin/pds-registry` either.
 
 An operator sees all the keys of their PDSes, but who made or revoked one only when it was the operator.
 
@@ -885,7 +895,7 @@ While the address is unconfirmed, browser Email OTP sign-in and password reset c
 
 ### Invite codes
 
-Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` creates one code at a time: for any PDS with Entryway's admin password, and for the key's PDS with a [delegated key](#delegated-admin-keys).
+Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. The stock methods for invite codes work at Entryway as well; see [below](#stock-methods-for-invite-codes).
 
 A [PDS operator](#roles) creates, sees and disables only codes that are bound to one of their PDSes.
 
@@ -903,13 +913,28 @@ Once any code exists, the browser sign-up form shows a field for one, also when 
 
 **Several nodes.** Until every node runs a release that has the Invites page, create no bound code and no code for an account. A node of an earlier release ignores the binding and accepts the code for any PDS. It also shows an account every stored field of the account's codes, including the DID of the administrator who created them. Both apply again if you go back to an earlier release.
 
-Neither Entryway nor the PDS serves these stock methods; the PDS refuses them as managed by Entryway:
+#### Stock methods for invite codes
 
-- `createInviteCodes`
-- `admin.getInviteCodes`
-- `admin.disableInviteCodes`
-- `admin.disableAccountInvites`
-- `admin.enableAccountInvites`
+Entryway serves the stock methods in this table, because the PDS refuses them as managed by Entryway. Call them at Entryway with its admin password, or with a [delegated key](#delegated-admin-keys) that allows `invite`:
+
+| Method | With `ADMIN_PASSWORD` | With a key |
+| --- | --- | --- |
+| `com.atproto.server.createInviteCode`, `createInviteCodes` | Codes for any PDS | Codes bound to the key's PDS. An account elsewhere is refused with `403`, and then no code is created |
+| `com.atproto.admin.getInviteCodes` | Every code | The codes bound to the key's PDS |
+| `com.atproto.admin.disableInviteCodes` | Any code | The codes bound to the key's PDS; others are left as they are, without a word |
+| `com.atproto.admin.disableAccountInvites`, `enableAccountInvites` | Any account | An account on the key's PDS; any other gets `403` |
+
+- `createInviteCodes` and `disableInviteCodes` refuse a field that the stock method does not have. To bind a code to a PDS with the admin password, use `org.hypercerts.entryway.admin.createInviteCodes`.
+- `getInviteCodes` adds `hostId` to each code: the PDS it is bound to, or `null`. `sort` is `recent` (newest first) or `usage` (most used first). Codes that are used while you read the pages by `usage` can appear twice or be missed.
+- **Stop new codes for an account.** At Entryway an account gets a code only when an administrator creates one for it. After `disableAccountInvites`, creating a code for the account is refused with `400`, by every method and on the **Invites** page. Its existing codes still admit; disable them with `disableInviteCodes` and its DID in `accounts`. `enableAccountInvites` allows new codes again. `invitesDisabled` in `getAccountInfo` shows the state. A repeated `disableAccountInvites` with another `note` replaces the note.
+- **What is kept.** Each change leaves an [audit record](deployment.md#observe), `admin-invites-disabled` or `admin-invites-enabled`, with the optional `note` and who made it. The records stay after the invites are enabled again and after the account is deleted, and no method shows them. A repeat that changes nothing leaves none.
+- **Accounts that are gone.** The invites of a deleted or departed account can still be enabled, which removes the entry that they are disabled. They cannot be disabled any more.
+
+**Several nodes.** Use `disableAccountInvites` only after every node runs a release that has it. An earlier release still creates codes for the account, and while an account is disabled it refuses to associate or retire a PDS. Before you go back to an earlier release, call `enableAccountInvites` for every account that is disabled, also for deleted and departed ones. No method lists them; this query on the database does:
+
+```sql
+SELECT key AS did FROM key_value_state WHERE namespace = 'entryway:invites-disabled';
+```
 
 ### Service authentication setting
 
@@ -925,7 +950,14 @@ When it is on, takedown, handle sync, deletion and sign-up fail because the PDS 
 Do not delete accounts or change handles on the PDS directly:
 
 - **`com.atproto.admin.deleteAccount`** on the PDS removes the account there and leaves it active at Entryway.
-- **`com.atproto.admin.updateAccountHandle`** on the PDS only records a change that the DID document already shows. It cannot start one; users change handles at Entryway.
+- **`com.atproto.admin.updateAccountHandle`** on the PDS only records a change that the DID document already shows. It cannot start one; handles are changed at Entryway.
+
+**Change a handle for a user.** Call `com.atproto.admin.updateAccountHandle` with `did` and `handle` at Entryway, with its admin password or a [delegated key](#delegated-admin-keys) for that PDS that allows `account-write`. The console has no form for it. Entryway signs the change of the DID document with its own rotation key, publishes it and tells the PDS.
+
+- **The user's rules hold.** Reserved names, the length and form of a name under a hosted domain, and the proof that an own domain names the account apply as they do to the user. The stock method of a PDS without an Entryway lets an administrator skip the rules for its domains; Entryway does not.
+- **Refusals.** `409 AccountUnavailable` for an account that is taken down: reverse the takedown first. `409 AuthorityNotDelegated` when Entryway's rotation key is not in the DID document. `409 HandleNotAvailable` and `400 InvalidHandle` as for the user.
+- **Unfinished changes.** When the PLC directory or the PDS does not confirm a change that was saved, the answer is `409 OperationRecoveryRequired`: authorize the recovery on the account's page, then repeat the change. `409 OperationPending` means that it is saved and Entryway keeps trying, or that another change of the account is unfinished; the message says which.
+- **Roles stay with the DID.** A new handle does not change who can sign in to `/admin`. But `addAdmin` and `addOperatorGroupMember` look up a handle at the moment you use it, and the holder of a key for a PDS can give any free handle to an account there. Add administrators and operators by their DID.
 
 ## Activate a fresh registry authority
 

@@ -1,0 +1,14 @@
+---
+"hypercerts-entryway": minor
+---
+
+Nine more stock administrator methods work at Entryway, which answers them from its own data. A PDS behind an Entryway refuses them or does not have the data. Call them with `ADMIN_PASSWORD`, for every PDS, or with a [delegated admin key](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#delegated-admin-keys), for the accounts and invite codes of its PDS only.
+
+- **Accounts (`read`).** `com.atproto.admin.getAccountInfo`, `getAccountInfos` and `searchAccounts`, by an email address or the start of one. The answer has the added field `emailConfirmed`. Entryway does not keep when an address was confirmed: `emailConfirmedAt` is the PDS's time when the PDS has the same address, and otherwise the time the account was indexed. When the PDS of an account cannot be read, the request fails.
+- **Invite codes (`invite`).** `com.atproto.server.createInviteCodes`, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites`. After `disableAccountInvites` nobody can create a code for the account, also not on the **Invites** page. Its existing codes stay valid. Each change in either direction leaves an audit record, `admin-invites-disabled` or `admin-invites-enabled`, with the note of the request.
+- **Handles (`account-write`).** `com.atproto.admin.updateAccountHandle` changes the handle of an account and signs the change of its DID document. The rules are the user's: reserved names, hosted domains and the proof of an own domain hold, and nothing skips them. When the PDS refuses an own domain before the change is saved, the administrator, and now also the user, gets a fixed text instead of the PDS's own. Add administrators and operators by their DID, not by a handle that an administrator of a PDS can give away.
+- **Sessions (`account-write`).** A key can also call `org.hypercerts.entryway.admin.revokeAccountSessions`. It ends the sessions of the account and keeps its passwords and the person's browser sign-in. No other `org.hypercerts.entryway.*` method takes a key.
+
+**Existing keys gain these methods** when a preset or a command above them was chosen: a `read` key can now read the email addresses and invite codes of its PDS, and an `account-write` key can change handles. Revoke a key that must not.
+
+**Use `disableAccountInvites` only after every node runs this release.** A node of the previous release still creates codes for the account, and while an account is disabled it refuses to associate or retire a PDS. Before you go back to an earlier release, call `enableAccountInvites` for every account that is disabled, also for deleted and departed ones; the [guide](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#stock-methods-for-invite-codes) says how to find them. There is no schema change.

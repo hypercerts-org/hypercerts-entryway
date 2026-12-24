@@ -859,16 +859,28 @@ test("an OAuth token of a taken-down account is refused", async (t) => {
   assert.deepEqual(f.statusChanges, []);
 });
 
-// The only routes that take a delegated admin key.
-const keyRoutes = [
-  "POST /xrpc/com.atproto.admin.updateSubjectStatus",
-  "GET /xrpc/com.atproto.admin.getSubjectStatus",
-  "POST /xrpc/com.atproto.admin.updateAccountEmail",
-  "POST /xrpc/com.atproto.admin.updateAccountPassword",
-  "POST /xrpc/com.atproto.admin.sendEmail",
-  "POST /xrpc/com.atproto.admin.deleteAccount",
-  "POST /xrpc/com.atproto.server.createInviteCode",
-];
+// The only routes that take a delegated admin key, with the answer to a key when
+// the request holds nothing else: an account that is not named is not on the
+// key's PDS, and a list needs no parameter.
+const keyRoutes = new Map([
+  ["POST /xrpc/com.atproto.admin.updateSubjectStatus", 400],
+  ["GET /xrpc/com.atproto.admin.getSubjectStatus", 400],
+  ["GET /xrpc/com.atproto.admin.getAccountInfo", 400],
+  ["GET /xrpc/com.atproto.admin.getAccountInfos", 400],
+  ["GET /xrpc/com.atproto.admin.searchAccounts", 200],
+  ["POST /xrpc/com.atproto.admin.updateAccountEmail", 403],
+  ["POST /xrpc/com.atproto.admin.updateAccountPassword", 403],
+  ["POST /xrpc/com.atproto.admin.sendEmail", 403],
+  ["POST /xrpc/com.atproto.admin.deleteAccount", 400],
+  ["POST /xrpc/com.atproto.admin.updateAccountHandle", 400],
+  ["POST /xrpc/com.atproto.server.createInviteCode", 400],
+  ["POST /xrpc/com.atproto.server.createInviteCodes", 400],
+  ["GET /xrpc/com.atproto.admin.getInviteCodes", 200],
+  ["POST /xrpc/com.atproto.admin.disableInviteCodes", 200],
+  ["POST /xrpc/com.atproto.admin.disableAccountInvites", 400],
+  ["POST /xrpc/com.atproto.admin.enableAccountInvites", 400],
+  ["POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions", 400],
+]);
 
 test("a delegated admin key opens its own methods and no other mounted route", async (t) => {
   const world = await createProtocolWorld();
@@ -901,7 +913,8 @@ test("a delegated admin key opens its own methods and no other mounted route", a
       : [],
   );
   const mounted = routes.map((route) => route.join(" "));
-  for (const route of keyRoutes) assert.ok(mounted.includes(route), route);
+  for (const route of keyRoutes.keys())
+    assert.ok(mounted.includes(route), route);
 
   /** What the route says to a caller, without what differs by request. */
   const visit = async ([method, path], authorization) => {
@@ -923,10 +936,10 @@ test("a delegated admin key opens its own methods and no other mounted route", a
     const unknown = await visit(route, newAdminKey().key);
     const known = await visit(route, secret);
     const password = await visit(route, world.config.adminPassword);
-    if (keyRoutes.includes(name)) {
+    if (keyRoutes.has(name)) {
       // The empty request is refused for what it lacks, and not for who asks.
       assert.equal(unknown.status, 401, name);
-      assert.ok([400, 403].includes(known.status), `${name} ${known.status}`);
+      assert.equal(known.status, keyRoutes.get(name), name);
       assert.ok(![401, 403].includes(password.status), name);
       continue;
     }
@@ -940,8 +953,13 @@ test("a delegated admin key opens its own methods and no other mounted route", a
   const takesPassword = mounted.filter(
     (name) =>
       / \/(_operations|_ready$|admin\/pds-registry)/.test(name) ||
-      / \/xrpc\/org\.hypercerts\.entryway\.admin\./.test(name),
+      (/ \/xrpc\/org\.hypercerts\.entryway\.admin\./.test(name) &&
+        !keyRoutes.has(name)),
   );
   assert.ok(takesPassword.length > 80, `${takesPassword.length} routes`);
+  assert.deepEqual(
+    [...keyRoutes.keys()].filter((name) => /hypercerts/.test(name)),
+    ["POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions"],
+  );
   assert.deepEqual(passwordRoutes.sort(), takesPassword.sort());
 });

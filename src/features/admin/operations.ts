@@ -13,9 +13,17 @@ import type {
   ExternalAttempt,
   OperatorRecovery,
 } from "../../database/operation-ownership.port.js";
+import {
+  ACCOUNT_LIST_CHANGED,
+  accountCursor,
+  accountSearchTerm,
+  parseAccountLimit,
+  parseAccountPosition,
+  parseEmailSearch,
+  queryText,
+} from "../../accounts/account-query.js";
 import { outOfScope, type AdminAuthority } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
-import { normalizeEmail } from "../../accounts/rules.js";
 import {
   MAX_APP_PASSWORDS,
   normalizeImportedAppPassword,
@@ -292,14 +300,7 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
     ],
     ["NotFound", [404, "NotFound", "Unknown PDS host"]],
-    [
-      "AccountCursorNotFound",
-      [
-        400,
-        "InvalidRequest",
-        "The list changed. Start again from its first page.",
-      ],
-    ],
+    ["AccountCursorNotFound", [400, "InvalidRequest", ACCOUNT_LIST_CHANGED]],
     [
       "OperatorGroupNotFound",
       [404, "OperatorGroupNotFound", "Operator group not found"],
@@ -478,29 +479,12 @@ function assertHostId(value: unknown): string {
   return value;
 }
 
-const DEFAULT_ACCOUNT_PAGE = 50;
-const MAX_ACCOUNT_PAGE = 100;
-const MAX_SEARCH_LENGTH = 320;
 // Also keeps LIKE wildcards out of the prefix; see AccountSearch.
 const HANDLE_PREFIX_PATTERN = /^[a-z0-9][a-z0-9.-]{0,252}$/;
 // The start of a DID is nearly always a valid DID itself, so only a DID of
 // known length can be told from the start of a longer one.
 const WHOLE_PLC_DID_PATTERN = /^did:plc:[a-z2-7]{24}$/;
 const DID_PREFIX_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]{4,}$/;
-const EMAIL_PREFIX_PATTERN = /^[^@\s]+@[^@\s]*$/;
-const LOCAL_PART_PREFIX_PATTERN = /^[^@\s]+$/;
-
-/** One query parameter. A form submits an empty field for "not set". */
-function queryText(
-  query: Record<string, unknown>,
-  name: string,
-): string | undefined {
-  const value = query[name];
-  if (value === undefined || value === "") return undefined;
-  if (typeof value !== "string")
-    throw invalid("Provide each query parameter once");
-  return value;
-}
 
 // The refusal never repeats the term, which can be an email address.
 const searchRefusal = () =>
@@ -515,55 +499,19 @@ function parseDidSearch(term: string): AccountSearch {
   return { by: "did", did: term };
 }
 
-function parseEmailSearch(term: string): AccountSearch {
-  try {
-    return { by: "email", email: normalizeEmail(term) };
-  } catch {
-    if (!EMAIL_PREFIX_PATTERN.test(term)) throw searchRefusal();
-    return { by: "emailPrefix", prefix: term.toLowerCase() };
-  }
-}
-
 function parseAccountSearch(raw: string): AccountSearch {
-  const term = raw.trim();
-  // PostgreSQL text cannot hold NUL, and no term needs a control character.
-  if (!term || term.length > MAX_SEARCH_LENGTH || /\p{Cc}/u.test(term))
-    throw searchRefusal();
+  const term = accountSearchTerm(raw);
+  if (term === null) throw searchRefusal();
   if (term.startsWith("did:")) return parseDidSearch(term);
   // A single leading "@" is the written form of a handle.
-  if (term.lastIndexOf("@") > 0) return parseEmailSearch(term);
-  const prefix = normalizeHandleInput(term);
-  if (HANDLE_PREFIX_PATTERN.test(prefix))
-    return { by: "handleOrEmail", prefix };
-  if (LOCAL_PART_PREFIX_PATTERN.test(term))
-    return { by: "emailPrefix", prefix: term.toLowerCase() };
-  throw searchRefusal();
-}
-
-function parseAccountLimit(raw: string | undefined): number {
-  if (raw === undefined) return DEFAULT_ACCOUNT_PAGE;
-  const limit = /^[1-9]\d{0,2}$/.test(raw) ? Number(raw) : 0;
-  if (limit < 1 || limit > MAX_ACCOUNT_PAGE)
-    throw invalid("Provide a limit from 1 to 100");
-  return limit;
-}
-
-function parseAccountCursor(raw: string): number {
-  const before = /^[1-9]\d{0,15}$/.test(raw) ? Number(raw) : 0;
-  if (!isPositiveSafeInt(before))
-    throw invalid("Provide the cursor of an earlier page");
-  return before;
-}
-
-/** The position of the next page. An operator's cursor is the last account
- * shown, because the number would tell how many accounts the fleet has. */
-function parseAccountPosition(
-  raw: string,
-  { role }: AdminScope,
-): { before: number } | { beforeDid: string } {
-  if (role === "fleet-admin") return { before: parseAccountCursor(raw) };
-  if (!isValidDid(raw)) throw invalid("Provide the cursor of an earlier page");
-  return { beforeDid: raw };
+  if (term.lastIndexOf("@") <= 0) {
+    const prefix = normalizeHandleInput(term);
+    if (HANDLE_PREFIX_PATTERN.test(prefix))
+      return { by: "handleOrEmail", prefix };
+  }
+  const search = parseEmailSearch(term);
+  if (search === null) throw searchRefusal();
+  return search;
 }
 
 const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
@@ -2045,14 +1993,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const hostId = queryText(rawQuery, "hostId");
       if (hostId !== undefined) assertAdministers(scope, assertHostId(hostId));
       const hostIds = hostIdsOf(scope);
+      const hostScoped = hostIds !== undefined;
       const cursor = queryText(rawQuery, "cursor");
       const status = queryText(rawQuery, "status");
       const attention = queryText(rawQuery, "attention");
       const emailConfirmed = queryText(rawQuery, "emailConfirmed");
       const search = queryText(rawQuery, "q");
-      const { accounts, next } = await accountDirectory.list({
+      const page = await accountDirectory.list({
         limit: parseAccountLimit(queryText(rawQuery, "limit")),
-        ...(cursor === undefined ? {} : parseAccountPosition(cursor, scope)),
+        ...(cursor === undefined
+          ? {}
+          : parseAccountPosition(cursor, hostScoped)),
         ...(hostIds === undefined ? {} : { hostIds }),
         ...(hostId === undefined ? {} : { hostId }),
         ...(status === undefined
@@ -2085,10 +2036,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             }),
         ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
       });
-      const last = accounts.at(-1);
-      if (next === null || !last) return { accounts };
-      const isFleetAdmin = scope.role === "fleet-admin";
-      return { accounts, cursor: isFleetAdmin ? String(next) : last.did };
+      const nextCursor = accountCursor(page, hostScoped);
+      return {
+        accounts: page.accounts,
+        ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
+      };
     },
 
     async getAccount(
@@ -2207,6 +2159,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
       await actions.revokeSessions(authorityOf(caller), did);
+      return {};
+    },
+
+    /** The authority of a key refuses an account elsewhere by itself. */
+    async revokeAccountSessionsWithKey(
+      body: unknown,
+      authority: AdminAuthority,
+    ) {
+      const did = requireDid(isObjectRecord(body) ? body.did : undefined);
+      await requireAccountActions().revokeSessions(authority, did);
       return {};
     },
 

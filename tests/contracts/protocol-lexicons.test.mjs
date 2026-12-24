@@ -256,6 +256,70 @@ test("operator methods", async () => {
   });
 });
 
+test("operator methods that Entryway answers from its own data", async () => {
+  const kate = await signUp("kate");
+  const { codes } = await succeeds("com.atproto.server.createInviteCodes", {
+    ...asAdmin(),
+    body: { codeCount: 1, useCount: 2, forAccounts: [kate.did] },
+  });
+  const [code] = codes[0].codes;
+  // A code as the one that kate signed up with, used by kate.
+  const invite = await world.db.get("entryway:invites", code);
+  await world.db.set("entryway:invites", code, {
+    ...invite,
+    uses: [{ usedBy: kate.did, usedAt: new Date().toISOString() }],
+  });
+  const listed = await succeeds("com.atproto.admin.getInviteCodes", {
+    ...asAdmin(),
+    query: { sort: "usage", limit: 1 },
+  });
+  assert.deepEqual(
+    listed.codes.map((found) => found.code),
+    [code],
+  );
+  assert.ok(listed.cursor);
+  await succeeds("com.atproto.admin.disableAccountInvites", {
+    ...asAdmin(),
+    body: { account: kate.did, note: "a note" },
+  });
+  const info = await succeeds("com.atproto.admin.getAccountInfo", {
+    ...asAdmin(),
+    query: { did: kate.did },
+  });
+  assert.equal(info.invitedBy.code, code);
+  assert.equal(info.invites.length, 1);
+  assert.equal(info.invitesDisabled, true);
+  await succeeds("com.atproto.admin.enableAccountInvites", {
+    ...asAdmin(),
+    body: { account: kate.did },
+  });
+  const { infos } = await succeeds("com.atproto.admin.getAccountInfos", {
+    ...asAdmin(),
+    query: [
+      ["dids", kate.did],
+      ["dids", accounts.alice.did],
+    ],
+  });
+  assert.equal(infos.length, 2);
+  const found = await succeeds("com.atproto.admin.searchAccounts", {
+    ...asAdmin(),
+    query: { email: "k", limit: 1 },
+  });
+  assert.equal(found.accounts.length, 1);
+  await succeeds("com.atproto.admin.disableInviteCodes", {
+    ...asAdmin(),
+    body: { codes: [code], accounts: [kate.did] },
+  });
+  await succeeds("com.atproto.admin.updateAccountHandle", {
+    ...asAdmin(),
+    body: { did: kate.did, handle: "kate-two.example.test" },
+  });
+  assert.equal(
+    world.stock.accounts.get(kate.did).handle,
+    "kate-two.example.test",
+  );
+});
+
 test("temporary methods", async () => {
   const session = await signIn(accounts.alice);
   await succeeds("com.atproto.temp.checkSignupQueue", asSession(session));
@@ -366,6 +430,8 @@ test("refusals, declared by the lexicons or listed as differences", async () => 
   world.stock.failNext("com.atproto.admin.updateSubjectStatus");
   const olga = await signUp("olga");
   world.stock.failNext("com.atproto.admin.deleteAccount");
+  world.stock.failNext("com.atproto.admin.getAccountInfos");
+  const unknown = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
   const refusals = [
     [
       "server.createAccount",
@@ -471,6 +537,71 @@ test("refusals, declared by the lexicons or listed as differences", async () => 
       { ...asAdmin(), body: takedown },
       503,
       "PdsTakedownPending",
+    ],
+    [
+      "admin.getAccountInfo",
+      { ...asAdmin(), query: { did: alice.did } },
+      503,
+      "UpstreamUnavailable",
+    ],
+    [
+      "admin.getAccountInfo",
+      { ...asAdmin(), query: { did: unknown } },
+      400,
+      "NotFound",
+    ],
+    [
+      "admin.getAccountInfo",
+      { query: { did: alice.did } },
+      401,
+      "AuthRequired",
+    ],
+    ["admin.getAccountInfos", {}, 401, "AuthRequired"],
+    ["admin.searchAccounts", {}, 401, "AuthRequired"],
+    ["admin.getInviteCodes", {}, 401, "AuthRequired"],
+    ["server.createInviteCodes", { body: {} }, 401, "AuthRequired"],
+    [
+      "server.createInviteCodes",
+      {
+        ...asAdmin(),
+        body: { codeCount: 1, useCount: 1, forAccounts: [unknown] },
+      },
+      400,
+      "AccountNotFound",
+    ],
+    ["admin.disableInviteCodes", { body: {} }, 401, "AuthRequired"],
+    ["admin.disableAccountInvites", { body: {} }, 401, "AuthRequired"],
+    [
+      "admin.disableAccountInvites",
+      { ...asAdmin(), body: { account: unknown } },
+      404,
+      "AccountNotFound",
+    ],
+    ["admin.enableAccountInvites", { body: {} }, 401, "AuthRequired"],
+    [
+      "admin.enableAccountInvites",
+      { ...asAdmin(), body: { account: unknown } },
+      404,
+      "AccountNotFound",
+    ],
+    ["admin.updateAccountHandle", { body: {} }, 401, "AuthRequired"],
+    [
+      "admin.updateAccountHandle",
+      { ...asAdmin(), body: { did: unknown, handle: "x.example.test" } },
+      404,
+      "AccountNotFound",
+    ],
+    [
+      "admin.updateAccountHandle",
+      { ...asAdmin(), body: { did: alice.did, handle: "ab.example.test" } },
+      400,
+      "InvalidHandle",
+    ],
+    [
+      "admin.updateAccountHandle",
+      { ...asAdmin(), body: { did: alice.did, handle: "grace.example.test" } },
+      409,
+      "HandleNotAvailable",
     ],
     ["admin.deleteAccount", { body: { did: olga.did } }, 401, "AuthRequired"],
     [
