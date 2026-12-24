@@ -135,6 +135,30 @@ test("a delegate of the holder can do what every link allows, and no more", asyn
     assert.deepEqual(await ask(wide, INFO, info(did)), NOT_YOURS);
 });
 
+test("a read is logged with the id of the root, also one beyond the chain", async (t) => {
+  const { holder, keys } = await newGrant();
+  const reader = await holder.delegate(await newDelegate(), {
+    cmd: "/atproto/admin/read",
+    pol: [["==", ".input.did", one.did]],
+  });
+  const lines = [];
+  t.mock.method(console, "info", (line) => lines.push(JSON.parse(line)));
+  await ask(reader, INFO, { query: { did: one.did } });
+  await ask(reader, INFO, { query: { did: two.did } });
+  assert.deepEqual(
+    lines.map(({ operationId: _, ...line }) => line),
+    ["ok", "Forbidden"].map((outcome) => ({
+      event: "admin.read",
+      action: INFO,
+      actorDid: null,
+      actorRole: "delegated-key",
+      keyId: keys[0].id,
+      hostId: HERE,
+      outcome,
+    })),
+  );
+});
+
 test("one key is made for each command, and each is revoked on its own", async () => {
   const { keys, delegations, holder } = await newGrant({
     preset: "moderation",

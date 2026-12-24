@@ -182,19 +182,24 @@ const refusedKeyAddress = (req) => ipKeyGenerator(req.ip ?? "");
 
 const givenInput = (req) => (req.method === "POST" ? req.body : req.query);
 
-/** The log line of a change by a delegated key, made or refused. */
-function logKeyAction({ adminKey, method, res }, nsid, outcome) {
-  if (!adminKey || method === "GET") return;
+/** The log line of a request with a delegated key, answered or refused. A read
+ * is no change, so it has an event of its own, with the PDS of the key. Neither
+ * says what was asked for: that can be an address. */
+function logKeyRequest({ adminKey, method, res }, nsid, outcome) {
+  if (!adminKey) return;
+  const action = adminActionEvent({
+    action: nsid,
+    actorDid: adminKey.createdByDid,
+    actorRole: "delegated-key",
+    keyId: adminKey.id,
+    operationId: res.locals.operationId,
+    outcome,
+  });
   console.info(
     JSON.stringify(
-      adminActionEvent({
-        action: nsid,
-        actorDid: adminKey.createdByDid,
-        actorRole: "delegated-key",
-        keyId: adminKey.id,
-        operationId: res.locals.operationId,
-        outcome,
-      }),
+      method === "POST"
+        ? action
+        : { ...action, event: "admin.read", hostId: adminKey.hostId },
     ),
   );
 }
@@ -520,10 +525,10 @@ export async function createProtocolRouting({
         req.body ??= {};
         res.set("Cache-Control", "no-store");
         const answer = (await fn(req)) ?? {};
-        logKeyAction(req, nsid, "ok");
+        logKeyRequest(req, nsid, "ok");
         res.json(answer);
       } catch (e) {
-        logKeyAction(req, nsid, e.error ?? e.code ?? "RequestFailed");
+        logKeyRequest(req, nsid, e.error ?? e.code ?? "RequestFailed");
         next(e);
       }
     });

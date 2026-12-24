@@ -391,11 +391,34 @@ test("a call with a delegated admin key logs no part of the credential, and a ch
       action: nsid,
       outcome: "Forbidden",
     });
-  const read = await logged(secret, "com.atproto.admin.getSubjectStatus", {
-    query: { did },
-  });
-  assert.equal(read.status, 200);
-  assert.deepEqual(read.lines, []);
+  const byReader = { ...byKey, event: "admin.read", hostId: "pds1" };
+  const readOf = async (password, nsid, query) => {
+    const { text, lines: written } = await logged(password, nsid, { query });
+    for (const value of Object.values(query))
+      assert.ok(!text.includes(value), nsid);
+    return written
+      .filter(({ event }) => event !== "request.failed")
+      .map(({ operationId, ...line }) => {
+        assert.ok(operationId);
+        return line;
+      });
+  };
+  const STATUS = "com.atproto.admin.getSubjectStatus";
+  const SEARCH = "com.atproto.admin.searchAccounts";
+  const nobody = "did:plc:nobodynobodynobodynobody";
+  for (const [nsid, query, outcome] of [
+    [STATUS, { did }, "ok"],
+    [STATUS, { did: nobody }, "Forbidden"],
+    // Not in the capabilities of the key.
+    [SEARCH, { email: "someone@example.com" }, "Forbidden"],
+  ])
+    assert.deepEqual(await readOf(secret, nsid, query), [
+      { ...byReader, action: nsid, outcome },
+    ]);
+  assert.deepEqual(
+    await readOf(world.config.adminPassword, STATUS, { did }),
+    [],
+  );
 
   // The one method of the console that takes a key logs in the same way.
   const REVOKE = "revokeAccountSessions";
@@ -421,6 +444,17 @@ test("a call with a delegated admin key logs no part of the credential, and a ch
     },
   );
   const byFullKey = { ...byKey, keyId: full.key.id };
+  for (const [name, query] of [
+    ["getAccountInfo", { did }],
+    ["getAccountInfos", { dids: did }],
+    ["searchAccounts", { email: "logged@example" }],
+    ["getInviteCodes", { sort: "recent" }],
+  ]) {
+    const action = `com.atproto.admin.${name}`;
+    assert.deepEqual(await readOf(full.secret, action, query), [
+      { ...byReader, keyId: full.key.id, action, outcome: "ok" },
+    ]);
+  }
   for (const [named, outcome] of [
     [did, "ok"],
     ["did:plc:nobodynobodynobodynobody", "Forbidden"],

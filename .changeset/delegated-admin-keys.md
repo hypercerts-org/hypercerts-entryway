@@ -18,7 +18,7 @@ Administrators can create **admin keys** for one PDS, so a script or a stock adm
 - **What stays.** Invite codes, passwords and addresses that were set with a key stay when the key ends. The **Invites** page and `listInviteCodes` show the id of the key that created a code (`createdByKeyId`).
 - **Limits.** A PDS can have 100 keys that are neither revoked nor expired. After 60 requests with a refused key from one client address within 15 minutes, a node answers `429` to every key from that address. Requests with a valid key do not count there. All valid keys of one PDS together can make 600 requests a minute in one process, and have 20 requests at the same time that call the PDS; more get `429` with `Retry-After`. The password is not affected.
 
-`ADMIN_PASSWORD` works as before. Audit records name the key in `keyId` with the role `delegated-key`, and each change with a key writes an `admin.action` log line.
+`ADMIN_PASSWORD` works as before. Audit records name the key in `keyId` with the role `delegated-key`, and each change with a key writes an `admin.action` log line. Each `getAccountInfo`, `getAccountInfos`, `searchAccounts`, `getSubjectStatus` and `getInviteCodes` with a key writes an `admin.read` line, which has the key and the PDS but nothing of what was asked for. If you alert on unknown log events, add it.
 
 How to create, use and revoke keys is in [Delegated admin keys](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#delegated-admin-keys).
 
