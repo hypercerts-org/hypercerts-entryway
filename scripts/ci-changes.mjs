@@ -92,7 +92,7 @@ const RULES = [
     patterns: [
       /^src\/features\/admin\//,
       /^src\/database\/admin-store\.port\.ts$/,
-      /^src\/database\/drizzle\/admin-store\.ts$/,
+      /^src\/database\/drizzle\/admin-(?:sign-in|store)\.ts$/,
       /^src\/database\/drizzle\/pds-/,
       /^src\/database\/pds-/,
       /^src\/pds\//,

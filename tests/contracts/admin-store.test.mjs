@@ -11,6 +11,19 @@ const SEED_DID = "did:plc:seedadmin123456789012345";
 const SECOND_DID = "did:plc:secondadmin1234567890123";
 const OTHER_DID = "did:plc:notanadmin12345678901234";
 
+/** A session of the DID, which Entryway signed in. Who else can do so is in
+ * `admin-sign-in.test.mjs`. */
+const signIn = (store, did, handle) =>
+  store.createSession({
+    did,
+    handle,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
+
+const adminDids = async (store) =>
+  (await store.listAdmins()).map((row) => row.did);
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -28,7 +41,7 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
 
   const first = await store.seedInitialAdmin(SEED_DID);
   assert.equal(first.seeded, true);
-  assert.equal(await store.isAdmin(SEED_DID), true);
+  assert.deepEqual(await adminDids(store), [SEED_DID]);
 
   // Idempotent repeat seeding does nothing.
   const second = await store.seedInitialAdmin(SEED_DID);
@@ -41,16 +54,12 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
 
   const removed = await store.removeAdmin(SEED_DID);
   assert.deepEqual(removed, { removed: true, remaining: 1 });
-  assert.equal(await store.isAdmin(SEED_DID), false);
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 
   // Simulating a restart with ADMIN_SEED_DID still set must NOT re-add it.
   const afterRestart = await store.seedInitialAdmin(SEED_DID);
   assert.equal(afterRestart.seeded, false);
-  assert.equal(await store.isAdmin(SEED_DID), false);
-  assert.deepEqual(
-    (await store.listAdmins()).map((row) => row.did),
-    [SECOND_DID],
-  );
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 });
 
 test("removeAdmin rejects removing the last remaining admin atomically", async (t) => {
@@ -60,7 +69,7 @@ test("removeAdmin rejects removing the last remaining admin atomically", async (
     () => store.removeAdmin(SEED_DID),
     /LastAdminCannotBeRemoved/,
   );
-  assert.equal(await store.isAdmin(SEED_DID), true);
+  assert.deepEqual(await adminDids(store), [SEED_DID]);
   await assert.rejects(() => store.removeAdmin(OTHER_DID), /AdminNotFound/);
   await assert.rejects(
     () => store.addAdmin(SEED_DID, SEED_DID),
@@ -78,14 +87,11 @@ test("admin sessions require active admin membership and revoke on admin removal
   await store.addAdmin(SECOND_DID, SEED_DID);
 
   await assert.rejects(
-    () => store.createSession({ did: OTHER_DID, handle: "other.test" }),
+    () => signIn(store, OTHER_DID, "other.test"),
     /AdminNotAuthorized/,
   );
 
-  const session = await store.createSession({
-    did: SEED_DID,
-    handle: "seed.test",
-  });
+  const session = await signIn(store, SEED_DID, "seed.test");
   assert.equal(session.did, SEED_DID);
   assert.equal(session.handle, "seed.test");
   assert.ok(session.csrf.length >= 32);
@@ -98,26 +104,46 @@ test("admin sessions require active admin membership and revoke on admin removal
   assert.equal(await store.readSession(session.id), null);
 
   // Logout deletes the session cleanly.
-  const secondSession = await store.createSession({ did: SECOND_DID });
+  const secondSession = await signIn(store, SECOND_DID);
   await store.deleteSession(secondSession.id);
   assert.equal(await store.readSession(secondSession.id), null);
 });
 
-test("oauth state and session stores isolate kinds and expire entries", async (t) => {
+test("the oauth state store keeps, replaces, deletes and expires entries", async (t) => {
   const { store } = await openFixture(t);
-  const stateStore = store.oauthStateStore(60_000);
-  const sessionStore = store.oauthSessionStore(60_000);
+  const states = store.oauthStateStore(60_000);
 
-  await stateStore.set("k1", { verifier: "abc" });
-  await sessionStore.set("k1", { token: "xyz" });
+  await states.set("k1", { verifier: "abc" });
+  assert.deepEqual(await states.get("k1"), { verifier: "abc" });
 
-  assert.deepEqual(await stateStore.get("k1"), { verifier: "abc" });
-  assert.deepEqual(await sessionStore.get("k1"), { token: "xyz" });
+  await states.set("k1", { verifier: "updated" });
+  assert.deepEqual(await states.get("k1"), { verifier: "updated" });
 
-  await stateStore.set("k1", { verifier: "updated" });
-  assert.deepEqual(await stateStore.get("k1"), { verifier: "updated" });
+  await states.del("k1");
+  assert.equal(await states.get("k1"), undefined);
 
-  await stateStore.del("k1");
-  assert.equal(await stateStore.get("k1"), undefined);
-  assert.deepEqual(await sessionStore.get("k1"), { token: "xyz" });
+  await store.oauthStateStore(-1).set("k1", { verifier: "expired" });
+  assert.equal(await states.get("k1"), undefined);
+});
+
+test("tokens that an earlier release stored are not read, and are deleted when they expire", async (t) => {
+  const { db, store } = await openFixture(t);
+  const now = await db.databaseTime();
+  for (const [key, expires_at] of [
+    ["expired", now - 1],
+    ["current", now + 60_000],
+  ])
+    await db.insert("admin_oauth_store", {
+      kind: "session",
+      key,
+      value: "{}",
+      expires_at,
+    });
+  const states = store.oauthStateStore();
+  assert.equal(await states.get("current"), undefined);
+  await states.set("k1", {});
+  assert.deepEqual(
+    (await db.read("admin_oauth_store")).map(({ key }) => key).sort(),
+    ["current", "k1"],
+  );
 });

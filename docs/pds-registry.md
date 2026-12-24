@@ -28,6 +28,7 @@ Entryway stores every Personal Data Server (PDS) host in its database registry:
 
 Operators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table:
 
+- **Who signs you in.** An account on a PDS of this Entryway signs in through Entryway, and an account anywhere else through its own PDS; see [Who can sign in to the console](#who-can-sign-in-to-the-console).
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including the seed DID.
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
@@ -47,6 +48,31 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
+
+#### Who can sign in to the console
+
+Which server may sign an administrator in depends on where the account is:
+
+| The account | Signs in through |
+| --- | --- |
+| On a PDS of this Entryway | Entryway only, and only while the account is active |
+| Deleted here | Nobody. Give the role to another DID |
+| Arriving here, or gone from here | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until an arrival is finished |
+| Unknown to Entryway | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until the account is imported |
+
+A PDS counts as one of this Entryway from its association to its retirement.
+
+When another server is named for an account that only Entryway may sign in, the page says so with status `403`, nobody is signed in, and the log has a `request.failed` line with the code `AdminSignInElsewhere`. Look for one of these causes first:
+
+- **The PDS does not name this Entryway.** Run the outbound check on the PDS's page. If it reports `metadata-mismatch`, have the PDS operator correct the `PDS_ENTRYWAY_*` settings and restart the PDS.
+- **The account has moved to a server elsewhere, and Entryway has not recorded that.** Run `org.hypercerts.entryway.admin.reconcile` with its `did`. If the account then has a departure hold, give the role to another DID: no tool clears a hold yet.
+- **The account was deleted here.** Give the role to another DID.
+
+If none of them applies, ask whoever runs the PDS why it names another server.
+
+Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
+
+A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of an administrator at once, remove the administrator. Adding the DID again does not bring them back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
 
 ## Stage a PDS configuration
 
