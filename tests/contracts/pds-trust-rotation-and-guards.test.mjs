@@ -366,7 +366,7 @@ test("authority-backup verify validates DB, trust, and AES-GCM decryption on bot
     nonce: "",
     ciphertext: "abcd",
     tag: "ef01",
-    updated_at: new Date().toISOString(),
+    updated_at: Date.now(),
     updated_by_did: "did:plc:operator",
   });
   await assert.rejects(
