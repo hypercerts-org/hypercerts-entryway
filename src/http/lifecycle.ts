@@ -139,12 +139,19 @@ export function createLifecycle({
         // An aborted connection is NOT proof its async authority work finished.
         // Without finish, drain reaches the explicit process deadline instead of
         // prematurely closing storage beneath a still-running request.
-        response.once("close", () => admitted.delete(response));
-        response.once("finish", () => {
+        let isCounted = true;
+        const release = () => {
+          if (!isCounted) return;
+          isCounted = false;
           admitted.delete(response);
           activeRequests--;
           changed();
-        });
+        };
+        response.once("close", () => admitted.delete(response));
+        response.once("finish", release);
+        // A response that is cut off never finishes. Its handler calls this when
+        // all of its work is over.
+        response.locals.release = release;
         next();
       })
       .catch(next);

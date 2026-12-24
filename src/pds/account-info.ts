@@ -1,17 +1,14 @@
 import { isValidDatetime } from "@atproto/syntax";
 import { z } from "zod";
-import { DomainError } from "../accounts/errors.js";
-import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
-import { HttpError } from "../http/http-error.mjs";
 import type { TakedownPds } from "./account-takedown.js";
 import { registryXrpc } from "./client.mjs";
 import {
-  adminReadFailure,
   invalidAdminResponse,
+  pinnedAdminTargetOf,
+  pinnedReadFailure,
   rejectAdminCredentials,
-  resolvePinnedAdminTarget,
+  type PinnedAdminDependencies,
 } from "./pinned-admin-read.js";
-import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
 import { registryPdsFetch } from "./registry-transport.mjs";
 
 const METHOD = "com.atproto.admin.getAccountInfos";
@@ -38,37 +35,19 @@ export type ReadAccountInfos = (
   dids: readonly string[],
 ) => Promise<Map<string, PdsAccountInfo>>;
 
-/** The failure of the whole read. No text of the PDS or the network is in it. */
-function readFailure(error: unknown): unknown {
-  if (error instanceof DomainError || error instanceof HttpError)
-    return adminReadFailure(error, METHOD);
-  return new DomainError(
-    "UpstreamUnavailable",
-    503,
-    `The source PDS is unavailable for ${METHOD}`,
-  );
-}
-
 /** Reads accounts from their PDS in one request, for at most 100 DIDs. An
  * account that the PDS does not have is missing in the answer. */
-export function createAccountInfoClient(deps: {
-  placement: ReturnType<typeof createPdsPlacement>;
-  registryVerifier: ReturnType<typeof snapshotPdsRegistryVerifier>;
-  registryTransport?: typeof registryPdsFetch | undefined;
-}): ReadAccountInfos {
+export function createAccountInfoClient(
+  deps: PinnedAdminDependencies,
+): ReadAccountInfos {
   return async (pds, dids) => {
     const query = new URLSearchParams(dids.map((did) => ["dids", did]));
     let raw: unknown;
     try {
-      const { internalUrl, authorization } = await resolvePinnedAdminTarget({
-        placement: deps.placement,
-        registryVerifier: deps.registryVerifier,
-        hostId: pds.id,
-        revision: pds.revision,
-        serviceDid: pds.did,
-        publicUrl: pds.url,
-        internalUrl: pds.internalUrl,
-      });
+      const { internalUrl, authorization } = await pinnedAdminTargetOf(
+        deps,
+        pds,
+      );
       raw = await registryXrpc(
         internalUrl,
         `${METHOD}?${query.toString()}`,
@@ -78,7 +57,7 @@ export function createAccountInfoClient(deps: {
         deps.registryTransport ?? registryPdsFetch,
       );
     } catch (error) {
-      throw readFailure(error);
+      throw pinnedReadFailure(error, METHOD);
     }
     rejectAdminCredentials(raw, METHOD);
     const answer = answerSchema.safeParse(raw);

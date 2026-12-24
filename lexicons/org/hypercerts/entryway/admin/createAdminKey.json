@@ -24,7 +24,7 @@
             },
             "preset": {
               "type": "string",
-              "description": "A named set of capabilities. account-write does not include reading the status of an account. A preset also covers what later releases add to it, such as records and blobs to moderation, and repositories to read.",
+              "description": "A named set of capabilities. account-write does not include reading the status of an account. read, and full with it, covers the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated. A preset also covers what later releases add to it.",
               "knownValues": [
                 "full",
                 "read",

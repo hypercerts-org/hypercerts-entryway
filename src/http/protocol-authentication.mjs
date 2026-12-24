@@ -619,6 +619,7 @@ export async function createProtocolRouting({
       },
     };
     return {
+      keyId: key.id,
       hostId: key.hostId,
       hostIds: [key.hostId],
       assertCovers,

@@ -9,6 +9,7 @@ import {
   queryText,
 } from "../../accounts/account-query.js";
 import { DomainError } from "../../accounts/errors.js";
+import { isHosted } from "../../accounts/rules.js";
 import type {
   AccountDirectory,
   AccountDirectoryItem,
@@ -22,8 +23,6 @@ import type {
 import type { TakedownPds } from "../../pds/account-takedown.js";
 
 const MAX_DIDS = 100;
-/** Accounts that are not public yet, or not any more. */
-const HIDDEN_STATUSES = new Set(["provisioning", "departed", "deleted"]);
 
 /** The hosts whose accounts and codes the caller may see; undefined for all. */
 type HostIds = readonly string[] | undefined;
@@ -116,7 +115,7 @@ export function createAccountInfo({
     { accounts: page }: AccountDirectoryPage,
     hostIds: HostIds,
   ) => {
-    const rows = page.filter(({ status }) => !HIDDEN_STATUSES.has(status));
+    const rows = page.filter(isHosted);
     if (!rows.length) return [];
     const infos = await readFromHosts(rows);
     const facts = await readInviteFacts(

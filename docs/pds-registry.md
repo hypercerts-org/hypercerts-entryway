@@ -135,13 +135,15 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 | Preset | Commands | Methods now | Later releases add |
 | --- | --- | --- | --- |
-| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus`, `getAccountInfo`, `getAccountInfos` and `searchAccounts` | The status of records and blobs, and reading repositories |
-| `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown and deactivation), `com.atproto.admin.getSubjectStatus` | The takedown of records and blobs, and their status |
+| `read` | `/atproto/admin/read` | `com.atproto.admin.getSubjectStatus` for accounts, records and blobs, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and the fourteen methods under [Read repositories](#read-repositories) | None known yet |
+| `moderation` | `/atproto/admin/moderation`, `/atproto/admin/read/get-subject-status` | `com.atproto.admin.updateSubjectStatus` (takedown of accounts, records and blobs, and deactivation of accounts), `com.atproto.admin.getSubjectStatus` | None known yet |
 | `account-write` | `/atproto/admin/account/write` | `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions` | None known yet |
 | `invite` | `/atproto/admin/invite` | `com.atproto.server.createInviteCode` and `createInviteCodes`, whose codes are bound to the key's PDS, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites` | None known yet |
 | `full` | `/atproto/admin` | All of these | All of these, and every other method that a later release opens to keys |
 
-For a key that gets no further method, give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The method itself can still learn more, as the two status methods will with records and blobs.
+**`read` covers the full contents of the PDS.** That is the whole repository, every blob and the contents of every Space of each account on the PDS, also of accounts that are taken down or deactivated, and also what is not public. `full` includes it. Give such a key only to someone whom you would let read the storage of the PDS. For a key that reads accounts and no content, give the commands `/atproto/admin/read/get-subject-status`, `/atproto/admin/read/get-account-info`, `/atproto/admin/read/get-account-infos` and `/atproto/admin/read/search-accounts` in `capabilities`.
+
+For a key that gets no further method, give the whole command of each method in `capabilities`. It is the command in the table and the name of the method in small letters with hyphens, for example `/atproto/admin/account/write/send-email` or `/atproto/admin/read/get-subject-status`. The methods under [Read repositories](#read-repositories) have `sync` or `space` before their name: `/atproto/admin/read/sync/get-repo`, or `/atproto/admin/read/space` for all that read Spaces. A method itself can still learn more, as the two status methods did with records and blobs.
 
 **Use a key.** Point the tool at **Entryway's URL, not the PDS's**, with the user name `admin` and the key as the password. The PDS does not know the key and answers `401`.
 
@@ -153,8 +155,8 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | Answer | Meaning |
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
-| `403 Forbidden` | The key does not allow the method, or the account is not on the key's PDS. An account that does not exist gets the same answer. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
-| `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+| `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
+| `429 RateLimitExceeded` | Within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected. [Reading repositories](#read-repositories) has a limit of its own |
 
 **Read accounts.** `getAccountInfo`, `getAccountInfos` (up to 100 `dids`) and `searchAccounts` answer from Entryway's data and from the PDS of each account:
 
@@ -165,9 +167,53 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 - **`searchAccounts`** takes in `email` a whole address or the start of one, such as `alice@example`; without `email` it lists all accounts. Follow `cursor` until it is missing: a page can hold fewer accounts than `limit`, also none. The address travels in the URL, so a proxy in front of Entryway that logs request URLs records it.
 - **A PDS that cannot be read** fails the whole request, with `503 UpstreamUnavailable` or, when the PDS refuses or its answer is not valid, `502 AccountUnavailable`. With `ADMIN_PASSWORD` one request can need several PDSes, and one of them is enough to fail it.
 
-What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change a takedown while a move takes the account to another PDS. Entryway checks the key and the account's PDS again in the transaction that makes the change.
+**Take down records and blobs.** `updateSubjectStatus` and `getSubjectStatus` take the stock subjects. Name a record by its `at://` URI with the DID of the account, not the handle, and a blob by `did` and `cid`:
 
-**End a key.** Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
+```sh
+curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"subject":{"$type":"com.atproto.repo.strongRef","uri":"at://did:plc:.../app.bsky.feed.post/3k...","cid":"bafy..."},"takedown":{"applied":true,"ref":"case-1"}}' \
+  https://entryway.example.org/xrpc/com.atproto.admin.updateSubjectStatus
+```
+
+Send `"applied":false` to restore it. The subject of a blob is `{"$type":"com.atproto.admin.defs#repoBlobRef","did":"did:plc:...","cid":"bafk..."}`. The status is read with `uri`, or with `did` and `blob`. The PDS keeps these takedowns, and a [move](#move-one-account-to-another-host) does not carry them. What each answer means is in [Takedown of a record or a blob](data-custody.md#takedown-of-a-record-or-a-blob).
+
+What a key changes counts as a change by an operator: it leaves the person's browser sign-in, and it cannot change the takedown of an account while a move takes the account to another PDS. Entryway checks the key and the account's PDS again in the transaction that makes the change.
+
+#### Read repositories
+
+Entryway passes these reads on to the PDS of the account, with `ADMIN_PASSWORD` for every PDS or with a key that allows `read` for its own. They work for every account that is on a PDS, also one that is taken down or deactivated:
+
+- **`com.atproto.sync`**, with the account in `did`: `getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, and the deprecated `getCheckout` and `getHead`.
+- **`com.atproto.space`**, with the account in `repo`: `getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs` and `listRecords`.
+
+```sh
+curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" -o repo.car \
+  "https://entryway.example.org/xrpc/com.atproto.sync.getRepo?did=did:plc:..."
+```
+
+These are all the reads that the stock PDS opens to its admin password, besides those of `com.atproto.admin`. Anyone else reads public content from the PDS itself; Entryway answers `401` without a credential.
+
+- **Whole or cut off.** When something goes wrong after the answer has begun, Entryway closes the connection. Check that the transfer was complete; `curl` then ends with a non-zero exit code.
+- **Size.** At most 256 MiB for one answer, or [`migrationMaxBytes`](#what-can-be-moved) when it is set.
+- **Time.** Entryway gives up after 30 seconds in which the PDS sends nothing or the client takes nothing, and after 10 minutes in any case.
+- **Rate.** 60 reads a minute for each key, and for each client address with `ADMIN_PASSWORD`. Each process counts for itself. More get `429 RateLimitExceeded`.
+- **Taken-down blobs.** The PDS hands out a blob that is itself taken down to nobody. A record that is taken down is still in the repository.
+- **Blobs in external storage.** A PDS with `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS` answers `com.atproto.sync.getBlob` with a redirect to its storage. Entryway follows none and answers `502 AccountUnavailable`.
+- **Signed answers.** Entryway does not forward `Accept-Signature`, so commits and records of a Space come without a MAC.
+
+| Answer | Meaning |
+| --- | --- |
+| `400 RepoNotFound` | The account does not exist, is deleted, has departed or is not set up yet; a key learns this of its own PDS only. Or the PDS has no such repository, for a Space also when the account wrote nothing in it |
+| `400` with another name of the method's lexicon, such as `BlobNotFound` | The PDS answered with that name |
+| `400 InvalidRequest` | A parameter is missing, repeated or not valid, or the PDS refused the request without a name of the lexicon, for example because it does not have the content |
+| `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on |
+| `503 UpstreamUnavailable` | The PDS cannot be reached or failed |
+
+The [log line of each read](deployment.md#observe) names who read. What the answer holds, and what a browser is told about it, is in [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator).
+
+#### End a key
+
+Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
 
 | Change | Keys that end |
 | --- | --- |
@@ -181,7 +227,9 @@ An operator's key belongs to one group. If the operator has the PDS through seve
 
 **What stays when a key ends.** Everything that was done with it. If the key was leaked, revoke it first, then:
 
-- **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles). A changed handle stays too: for each `admin-handle-change`, the old handle in `previousHandle` was free at once and another account can have taken it; the same section says how to give it back.
+- **Accounts.** A password or an email address that was set with the key still opens the account, and takedowns, also of records and blobs, deactivations and deletions stay. Look in `security:events` for records with the `id` of the key as `keyId` ([audit records](deployment.md#observe)). For an account whose password or address was changed, follow the steps under [After you remove an operator](#roles). A changed handle stays too: for each `admin-handle-change`, the old handle in `previousHandle` was free at once and another account can have taken it; the same section says how to give it back.
+- **Records and blobs.** Each `admin-content-takedown` with the `id` of the key as `keyId` names what was taken down or restored, and `applied` says which. Reverse the ones that you do not want.
+- **Content.** What was read with a key cannot be called back. The log lines `admin.read_proxy` with the `keyId` say how many reads there were, of which kind and from which PDS, but not of which accounts.
 - **Invite codes.** Codes that were made with the key still admit accounts. The **Invites** page and `listInviteCodes` name the key of each code, in `createdByKeyId`; everyone who may list the code sees it. Disable these codes on the page one by one, or all of them with this script, which needs `jq`:
 
   ```sh
@@ -861,9 +909,9 @@ Accounts created behind Entryway store no email on the PDS and are not affected.
 
 ### Account takedowns
 
-Take accounts down at Entryway, with Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
+Take accounts down at Entryway, with Entryway's admin password or a [delegated key](#delegated-admin-keys) for that PDS, as described in [Account takedown](data-custody.md#account-takedown). Single records and blobs are [taken down](#delegated-admin-keys) at Entryway as well.
 
-A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
+A takedown of an account that is made on the PDS is not reported to Entryway, which keeps signing the user in. A takedown of a record or blob is kept by the PDS alone, so it does not matter where it was made.
 
 ### Deactivating an account
 
@@ -1389,9 +1437,10 @@ Upgrade every node to a release that has this action before you use it. A node o
 - **PLC key.** Entryway's PLC rotation key is one of the DID's rotation keys. An imported account that is still waiting for its [PLC key rotation](#track-plc-key-rotation) is refused with `AuthorityNotDelegated`.
 - **Destination.** It is another host, `enabled` and healthy. The form lists only such hosts. The source host can be draining; it must answer.
 - **Blobs.** At most 1,000. An account with more is refused with `MigrationLimitExceeded`, and nothing is changed.
+- **Taken-down blobs.** None. An account with one stops half-way and stays deactivated until you [restore the blob](data-custody.md#takedown-of-a-record-or-a-blob). Takedowns of records are lost in the move; repeat them afterwards.
 - **Bytes.** At most 256 MiB for the repository and the blobs together. Entryway learns the size only while it copies, after it has deactivated the account; see `MigrationLimitExceeded` below.
 
-Both limits are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it.
+The limits on blobs and bytes are defaults, for every managed move. To change them, set `migrationMaxBlobs` (a count) or `migrationMaxBytes` (bytes) as positive whole numbers, without quotes, in the [`SERVICE_CONFIG_PATH` file](deployment.md#variables) of every node, then restart the nodes. Any other value stops startup with `InvalidServiceConfiguration`. No environment variable sets them. Entryway keeps the copy in its database, so make room for it. The limit on bytes also applies to each [repository read](#read-repositories).
 
 #### What the move does
 

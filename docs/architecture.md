@@ -433,7 +433,7 @@ The console enforces reconfirmation at action time through protected pages (`GET
 
 ### Account takedown
 
-An operator can take an account down at Entryway; the PDS follows and an import keeps the state. Sign-in, OAuth, the account console and every account change refuse a taken-down account, except password reset by email and the three methods (`requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount`) a migration away needs from Entryway. Entryway applies the state first, with the revocation of every session, and a worker tells the PDS until it confirms. See [Account takedown](data-custody.md#account-takedown) for the state, the order and what a taken-down account can still do.
+An operator can take an account down at Entryway; the PDS follows and an import keeps the state. Sign-in, OAuth, the account console and every account change refuse a taken-down account, except password reset by email and the three methods (`requestPlcOperationSignature`, `signPlcOperation`, `deactivateAccount`) a migration away needs from Entryway. Entryway applies the state first, with the revocation of every session, and a worker tells the PDS until it confirms. See [Account takedown](data-custody.md#account-takedown) for the state, the order and what a taken-down account can still do. The takedown of a single record or blob is the PDS's alone: Entryway authorizes, records and forwards it.
 
 ## PDS integration and fleet lifecycle
 
@@ -449,6 +449,16 @@ Entryway answers these stock administrator methods from its own data, because th
 | `com.atproto.admin.getInviteCodes`, `disableInviteCodes` | No | `hostId` of a code | None of their own |
 | `com.atproto.admin.disableAccountInvites`, `enableAccountInvites` | No | None | `404 AccountNotFound`; `403 Forbidden` as above |
 | `com.atproto.admin.updateAccountHandle` | Yes, as in a user's change | None | `404 AccountNotFound`; `403 Forbidden` as above; those of a user's change; `409 AccountUnavailable`, `OperationPending`, `OperationRecoveryRequired` |
+
+Entryway forwards these methods to the PDS of the account, with the PDS admin password that it stores. The credentials and the `401` and `403` answers are the same as above; `403 Forbidden` is also the answer to a key for any account that is not on its PDS. The query is built anew from the parameters that the lexicon declares, an error of the PDS keeps only a name that the lexicon declares, and no text of the PDS reaches the caller. No other method is forwarded for an administrator.
+
+| Method | Answer | Errors |
+| --- | --- | --- |
+| `com.atproto.admin.updateSubjectStatus`, `getSubjectStatus` for a record (`com.atproto.repo.strongRef`) or a blob (`com.atproto.admin.defs#repoBlobRef`) | Stock; the update answers what the PDS confirmed | `400 InvalidRequest`, `NotFound`; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
+| `com.atproto.sync.getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, `getCheckout`, `getHead` | The bytes and the media type of the PDS, as they arrive | `400 InvalidRequest`, `RepoNotFound` and the names of the lexicon; `429 RateLimitExceeded`; `503 UpstreamUnavailable`, `502 AccountUnavailable` |
+| `com.atproto.space.getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` | As above | As above |
+
+An answer that fails after it has begun closes the connection. See [Read repositories](pds-registry.md#read-repositories) for the limits and [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator) for what keeps the content of a PDS from acting as a page of Entryway.
 
 ### Operator onboarding
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { MIMEType } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
@@ -1056,5 +1057,239 @@ integration(
         await ask("admin.disableInviteCodes", { body: { codes: [code] } });
       await asAdministrator("revokeAdminKey", { keyId: reader.key.id });
     }
+  },
+);
+
+integration(
+  "a delegated admin key takes down records and blobs and reads what a PDS shows its administrator",
+  async () => {
+    const { readCarWithRoot } = await import("@atproto/repo");
+    const asAdmin = (password) => ({
+      authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+    });
+    const post = async (origin, headers, nsid, body) => {
+      const response = await fetch(endpoint(origin, nsid), {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const get = (origin, headers, nsid, query) =>
+      fetch(`${endpoint(origin, nsid)}?${new URLSearchParams(query)}`, {
+        headers,
+        redirect: "manual",
+      });
+    const asAdministrator = async (method, body) => {
+      const answer = await post(
+        config.issuer,
+        asAdmin(config.adminPassword),
+        `org.hypercerts.entryway.admin.${method}`,
+        body,
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    const listed = await get(
+      config.issuer,
+      asAdmin(config.adminPassword),
+      "org.hypercerts.entryway.admin.listAccounts",
+      { limit: 100 },
+    );
+    const { accounts } = await listed.json();
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [{ did }, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    const [host] = config.pds;
+
+    // Public content of the account: a page as a blob, and a record with it.
+    const token = await access({ sub: did, aud: host.did });
+    const page = "<script>document.title = 'chosen by a user'</script>";
+    const upload = endpoint(host.url, "com.atproto.repo.uploadBlob");
+    const send = async () =>
+      fetch(upload, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${token}`,
+          dpop: await proof(upload, token, "POST"),
+          "content-type": "text/html",
+        },
+        body: page,
+      });
+    let uploaded = await send();
+    nonces.set(host.url, uploaded.headers.get("dpop-nonce"));
+    if (uploaded.status === 401) uploaded = await send();
+    assert.equal(uploaded.status, 200, await uploaded.clone().text());
+    const { blob } = await uploaded.json();
+    const collection = "org.hypercerts.spike.note";
+    const written = await request(
+      endpoint(host.url, "com.atproto.repo.createRecord"),
+      token,
+      {
+        method: "POST",
+        body: {
+          repo: did,
+          collection,
+          validate: false,
+          record: { $type: collection, text: "Content", attachment: blob },
+        },
+      },
+    );
+    assert.equal(written.status, 200, await written.clone().text());
+    const { uri, cid } = await written.json();
+    const rkey = uri.split("/").at(-1);
+    const blobCid = blob.ref.$link;
+
+    const newKey = (preset) =>
+      asAdministrator("createAdminKey", {
+        hostId: host.id,
+        label: `Live contract, ${preset}`,
+        preset,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+    const moderator = await newKey("moderation");
+    const reader = await newKey("read");
+    const setTakedown = (subject, takedown) =>
+      post(
+        config.issuer,
+        asAdmin(moderator.secret),
+        "com.atproto.admin.updateSubjectStatus",
+        { subject, takedown },
+      );
+    const read = (nsid, query) =>
+      get(config.issuer, asAdmin(reader.secret), `com.atproto.${nsid}`, query);
+    try {
+      for (const [subject, status, isPublic] of [
+        [
+          { $type: "com.atproto.repo.strongRef", uri, cid },
+          { uri },
+          () =>
+            get(host.url, {}, "com.atproto.repo.getRecord", {
+              repo: did,
+              collection,
+              rkey,
+            }),
+        ],
+        [
+          { $type: "com.atproto.admin.defs#repoBlobRef", did, cid: blobCid },
+          { did, blob: blobCid },
+          () =>
+            get(host.url, {}, "com.atproto.sync.getBlob", {
+              did,
+              cid: blobCid,
+            }),
+        ],
+      ]) {
+        assert.equal((await isPublic()).status, 200);
+        for (const takedown of [
+          { applied: true, ref: "live-1" },
+          { applied: false },
+        ]) {
+          const answer = { subject, takedown };
+          assert.deepEqual(await setTakedown(subject, takedown), {
+            status: 200,
+            body: answer,
+          });
+          // What the PDS says to its own password, and Entryway to a key.
+          for (const response of [
+            await get(
+              host.url,
+              asAdmin(host.adminPassword),
+              "com.atproto.admin.getSubjectStatus",
+              status,
+            ),
+            await read("admin.getSubjectStatus", status),
+          ])
+            assert.deepEqual(await response.json(), answer);
+          assert.equal((await isPublic()).status, takedown.applied ? 400 : 200);
+        }
+      }
+      const absent = await setTakedown(
+        { $type: "com.atproto.repo.strongRef", uri: `${uri}x`, cid },
+        { applied: true },
+      );
+      assert.deepEqual([absent.status, absent.body.error], [400, "NotFound"]);
+
+      const direct = await get(host.url, {}, "com.atproto.sync.getBlob", {
+        did,
+        cid: blobCid,
+      });
+      const file = await read("sync.getBlob", { did, cid: blobCid });
+      assert.equal(file.status, 200);
+      assert.equal(await file.text(), page);
+      assert.deepEqual(
+        [
+          "content-type",
+          "x-content-type-options",
+          "content-security-policy",
+          "content-disposition",
+          "cache-control",
+        ].map((name) => file.headers.get(name)),
+        [
+          new MIMEType(direct.headers.get("content-type")).toString(),
+          "nosniff",
+          "default-src 'none'; sandbox",
+          "attachment",
+          "private, no-store",
+        ],
+      );
+      for (const [nsid, query] of [
+        ["sync.getRepo", { did: elsewhere.did }],
+        [
+          "space.listRecords",
+          { repo: elsewhere.did, space: `at:space/${did}/${collection}/main` },
+        ],
+      ]) {
+        const refused = await read(nsid, query);
+        assert.equal(refused.status, 403, nsid);
+        assert.equal((await refused.json()).error, "Forbidden", nsid);
+      }
+
+      const repository = { $type: "com.atproto.admin.defs#repoRef", did };
+      const taken = await setTakedown(repository, { applied: true });
+      assert.equal(taken.status, 200, taken.body.message);
+      try {
+        const refused = await get(host.url, {}, "com.atproto.sync.getRepo", {
+          did,
+        });
+        assert.equal((await refused.json()).error, "RepoTakendown");
+        const latest = await read("sync.getLatestCommit", { did });
+        assert.equal(latest.status, 200);
+        const car = await read("sync.getRepo", { did });
+        assert.equal(car.status, 200);
+        assert.equal(
+          car.headers.get("content-type"),
+          "application/vnd.ipld.car",
+        );
+        const { root } = await readCarWithRoot(
+          new Uint8Array(await car.arrayBuffer()),
+        );
+        assert.equal(root.toString(), (await latest.json()).cid);
+        const space = `at:space/${did}/${collection}/main`;
+        const records = await read("space.listRecords", { repo: did, space });
+        assert.deepEqual(
+          [records.status, await records.json()],
+          [200, { records: [] }],
+        );
+        const none = await read("space.getRepo", { repo: did, space });
+        assert.deepEqual(
+          [none.status, (await none.json()).error],
+          [400, "RepoNotFound"],
+        );
+      } finally {
+        const restored = await setTakedown(repository, { applied: false });
+        assert.equal(restored.status, 200, restored.body.message);
+      }
+    } finally {
+      for (const { key } of [moderator, reader])
+        await asAdministrator("revokeAdminKey", { keyId: key.id });
+    }
+    assert.equal((await read("sync.getRepo", { did })).status, 401);
   },
 );

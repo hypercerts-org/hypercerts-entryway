@@ -55,6 +55,7 @@ export interface AdminAuthority {
 export type AdminAuditType =
   | "admin-takedown"
   | "admin-takedown-reversed"
+  | "admin-content-takedown"
   | "admin-delete"
   | "admin-email-change"
   | "admin-handle-change"

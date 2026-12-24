@@ -103,6 +103,27 @@ export async function loadProtocolLexicons() {
         }
       );
     },
+    /** Each parameter by name: whether it is optional, and whether a list. */
+    parametersOf(nsid) {
+      const { shape } = method(nsid, "query").parameters;
+      return Object.fromEntries(
+        Object.entries(shape).map(([name, schema]) => {
+          const isOptional = schema.type === "optional";
+          const { type } = isOptional ? schema.validator : schema;
+          return [name, { isOptional, isList: type === "array" }];
+        }),
+      );
+    },
+    /** Whether the server of the PDS accepts the pairs of a query string. */
+    acceptsQuery(nsid, pairs) {
+      const { parameters } = method(nsid, "query");
+      try {
+        parameters.fromURLSearchParams(new URLSearchParams(pairs));
+        return true;
+      } catch {
+        return false;
+      }
+    },
     assertValidXrpcParams(nsid, query) {
       const { parameters } = method(nsid, "query", "procedure");
       const search = new URLSearchParams();
@@ -116,7 +137,8 @@ export async function loadProtocolLexicons() {
     },
     assertValidXrpcOutput(nsid, body) {
       const { output } = method(nsid, "query", "procedure");
-      if (output.encoding) assertValid(output.schema.safeParse(body));
+      // One that is not JSON, such as a CAR file, has no schema.
+      if (output.schema) assertValid(output.schema.safeParse(body));
     },
   };
 }

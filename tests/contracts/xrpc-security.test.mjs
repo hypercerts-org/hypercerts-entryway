@@ -880,6 +880,20 @@ const keyRoutes = new Map([
   ["POST /xrpc/com.atproto.admin.disableAccountInvites", 400],
   ["POST /xrpc/com.atproto.admin.enableAccountInvites", 400],
   ["POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions", 400],
+  ["GET /xrpc/com.atproto.sync.getRepo", 400],
+  ["GET /xrpc/com.atproto.sync.getBlob", 400],
+  ["GET /xrpc/com.atproto.sync.getBlocks", 400],
+  ["GET /xrpc/com.atproto.sync.getLatestCommit", 400],
+  ["GET /xrpc/com.atproto.sync.getRecord", 400],
+  ["GET /xrpc/com.atproto.sync.listBlobs", 400],
+  ["GET /xrpc/com.atproto.sync.getCheckout", 400],
+  ["GET /xrpc/com.atproto.sync.getHead", 400],
+  ["GET /xrpc/com.atproto.space.getRepo", 400],
+  ["GET /xrpc/com.atproto.space.getBlob", 400],
+  ["GET /xrpc/com.atproto.space.getLatestCommit", 400],
+  ["GET /xrpc/com.atproto.space.getRecord", 400],
+  ["GET /xrpc/com.atproto.space.listBlobs", 400],
+  ["GET /xrpc/com.atproto.space.listRecords", 400],
 ]);
 
 test("a delegated admin key opens its own methods and no other mounted route", async (t) => {

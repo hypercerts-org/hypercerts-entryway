@@ -3,6 +3,7 @@ import { HttpError } from "../http/http-error.mjs";
 import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { authorizeRegistryTarget } from "./registry-policy.mjs";
 import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
+import type { registryPdsFetch } from "./registry-transport.mjs";
 
 const credentialFields = new Set([
   "password",
@@ -59,6 +60,18 @@ export function adminReadFailure(error: unknown, method: string): unknown {
     "AccountUnavailable",
     502,
     `The source PDS could not complete ${method}`,
+  );
+}
+
+/** The error of a pinned admin read that failed at any point. No text of the PDS
+ * or the network is in it. */
+export function pinnedReadFailure(error: unknown, method: string): unknown {
+  if (error instanceof DomainError || error instanceof HttpError)
+    return adminReadFailure(error, method);
+  return new DomainError(
+    "UpstreamUnavailable",
+    503,
+    `The source PDS is unavailable for ${method}`,
   );
 }
 
@@ -129,3 +142,34 @@ export async function resolvePinnedAdminTarget(
     authorization: `Basic ${Buffer.from(`admin:${credentials.adminPassword}`).toString("base64")}`,
   };
 }
+
+/** A host as placement resolves it. */
+export interface PlacedPds {
+  id: string;
+  did: string;
+  url: string;
+  internalUrl: string;
+  revision: number;
+}
+
+/** What a client of the administrator methods of a PDS is made with. */
+export interface PinnedAdminDependencies {
+  placement: ReturnType<typeof createPdsPlacement>;
+  registryVerifier: ReturnType<typeof snapshotPdsRegistryVerifier>;
+  registryTransport?: typeof registryPdsFetch | undefined;
+}
+
+/** The pinned target of a host, for one request or a few in a row. */
+export const pinnedAdminTargetOf = (
+  { placement, registryVerifier }: PinnedAdminDependencies,
+  pds: PlacedPds,
+): Promise<PinnedAdminTarget> =>
+  resolvePinnedAdminTarget({
+    placement,
+    registryVerifier,
+    hostId: pds.id,
+    revision: pds.revision,
+    serviceDid: pds.did,
+    publicUrl: pds.url,
+    internalUrl: pds.internalUrl,
+  });

@@ -39,6 +39,10 @@ const passwordLength =
 const undeclared = "the lexicon declares no error for this refusal";
 const unreadPds =
   "the details need the PDS of the account; a stock server is that PDS itself";
+const stockName =
+  "the stock server answers the same name, which its lexicon does not declare";
+const publicRead =
+  "Entryway serves the read to administrators only; anyone else asks the PDS";
 const ignoredAccount =
   "an unknown account is 404 AccountNotFound; a stock server answers 200";
 
@@ -77,11 +81,14 @@ export const differentErrors = refusalTable({
   },
   "com.atproto.admin.updateSubjectStatus": {
     "AuthRequired 401": operatorCredential,
+    "NotFound 400":
+      "a record or blob that the PDS does not have is refused; a stock server answers 200",
     "PdsTakedownPending 503":
       "the takedown is in force at Entryway while the PDS has not confirmed it yet",
   },
   "com.atproto.admin.getSubjectStatus": {
     "AuthRequired 401": operatorCredential,
+    "NotFound 400": stockName,
     "AccountNotFound 404":
       "an unknown account is 404 AccountNotFound; a stock server answers 400 NotFound",
   },
@@ -94,8 +101,7 @@ export const differentErrors = refusalTable({
   },
   "com.atproto.admin.getAccountInfo": {
     "AuthRequired 401": operatorCredential,
-    "NotFound 400":
-      "the stock server answers the same name, which its lexicon does not declare",
+    "NotFound 400": stockName,
     "UpstreamUnavailable 503": unreadPds,
   },
   "com.atproto.admin.getAccountInfos": {
@@ -128,6 +134,33 @@ export const differentErrors = refusalTable({
     "AccountNotFound 404": `an unknown account is refused; ${undeclared}`,
     "InvalidHandle 400": `a handle that the owner could not take is refused; ${undeclared}`,
     "HandleNotAvailable 409": `a handle another account holds is refused; ${undeclared}`,
+  },
+  ...Object.fromEntries(
+    [
+      "sync.getRepo",
+      "sync.getBlob",
+      "sync.getBlocks",
+      "sync.getLatestCommit",
+      "sync.getRecord",
+      "sync.listBlobs",
+      "space.getRepo",
+      "space.getBlob",
+      "space.getLatestCommit",
+      "space.getRecord",
+      "space.listBlobs",
+      "space.listRecords",
+    ].map((name) => [
+      `com.atproto.${name}`,
+      { "AuthRequired 401": publicRead },
+    ]),
+  ),
+  "com.atproto.sync.getCheckout": {
+    "AuthRequired 401": publicRead,
+    "RepoNotFound 400": stockName,
+  },
+  "com.atproto.sync.getHead": {
+    "AuthRequired 401": publicRead,
+    "RepoNotFound 400": stockName,
   },
   "com.atproto.temp.requestPhoneVerification": {
     "InvalidPhoneNumber 400": `a number that is not E.164 is refused; ${undeclared}`,

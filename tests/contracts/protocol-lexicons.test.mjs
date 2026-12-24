@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import express from "express";
+import { REPOSITORY_READS } from "../../dist/src/http/admin-repository-reads.js";
 import {
   differentErrors,
   differentOutput,
@@ -50,6 +51,10 @@ after(async () => {
 });
 
 const accounts = {};
+const cid = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+/** The methods whose answer was compared with what the PDS had sent. They do
+ * not answer with `res.json`, which is what the conformance check sees. */
+const forwarded = new Set();
 
 test("a new account, its sessions and the server description", async () => {
   const alice = (accounts.alice = await signUp("alice"));
@@ -249,6 +254,35 @@ test("operator methods", async () => {
     ...asAdmin(),
     body: { subject, deactivated: { applied: true } },
   });
+  const uri = `at://${judy.did}/app.bsky.feed.post/3jzfcijpj2z2a`;
+  world.stock.accounts.get(judy.did).content = { [uri]: { cid }, [cid]: {} };
+  for (const [content, query] of [
+    [{ $type: "com.atproto.repo.strongRef", uri, cid }, { uri }],
+    [
+      { $type: "com.atproto.admin.defs#repoBlobRef", did: judy.did, cid },
+      { did: judy.did, blob: cid },
+    ],
+  ])
+    for (const takedown of [
+      { applied: true, ref: "case-2" },
+      { applied: false },
+    ]) {
+      const answer = { subject: content, takedown };
+      assert.deepEqual(
+        await succeeds("com.atproto.admin.updateSubjectStatus", {
+          ...asAdmin(),
+          body: answer,
+        }),
+        answer,
+      );
+      assert.deepEqual(
+        await succeeds("com.atproto.admin.getSubjectStatus", {
+          ...asAdmin(),
+          query,
+        }),
+        answer,
+      );
+    }
   const leaver = await signUp("leaver");
   await succeeds("com.atproto.admin.deleteAccount", {
     ...asAdmin(),
@@ -318,6 +352,68 @@ test("operator methods that Entryway answers from its own data", async () => {
     world.stock.accounts.get(kate.did).handle,
     "kate-two.example.test",
   );
+});
+
+test("the repository reads pass on what the PDS sends, which its lexicon describes", async (t) => {
+  const { did } = accounts.alice;
+  const rev = "3jzfcijpj2z2a";
+  const space =
+    "at:space/did:plc:zzzzzzzzzzzzzzzzzzzzzzzz/com.example.space/main";
+  const record = { collection: "app.bsky.feed.post", rkey: rev };
+  const inSpace = { space, repo: did };
+  const commit = (data) => ({
+    commit: { ver: 1, repo: did, space, rev, data },
+  });
+  const [car, star] = ["application/vnd.ipld.car", "application/vnd.dasl.star"];
+  const bytes = Buffer.from([0, 255, 128, 10, 13]);
+  const answers = {
+    "sync.getRepo": [{ did }, bytes, car],
+    "sync.getBlob": [{ did, cid }, bytes, "image/png"],
+    "sync.getBlocks": [{ did, cids: cid }, bytes, car],
+    "sync.getLatestCommit": [{ did }, { cid, rev }],
+    "sync.getRecord": [{ did, ...record }, bytes, car],
+    "sync.listBlobs": [
+      { did, limit: 1 },
+      { cursor: cid, cids: [cid] },
+    ],
+    "sync.getCheckout": [{ did }, bytes, car],
+    "sync.getHead": [{ did }, { root: cid }],
+    "space.getRepo": [inSpace, bytes, star],
+    "space.getBlob": [{ ...inSpace, cid }, bytes, "image/png"],
+    "space.getLatestCommit": [inSpace, commit({ $bytes: "AP+ACg0" })],
+    "space.getRecord": [
+      { ...inSpace, ...record },
+      { uri: `${space}/${did}/${record.collection}/${rev}`, cid, value: {} },
+    ],
+    "space.listBlobs": [inSpace, { cids: [] }],
+    "space.listRecords": [
+      { ...inSpace, excludeValues: true },
+      { records: [{ ...record, cid }] },
+    ],
+  };
+  const { answer } = world.stock;
+  t.after(() => {
+    world.stock.answer = answer;
+  });
+  for (const [name, [query, body, type = "application/json"]] of Object.entries(
+    answers,
+  )) {
+    const nsid = `com.atproto.${name}`;
+    protocol.assertValidXrpcParams(nsid, query);
+    // The lexicon describes bytes, and JSON has a text for them.
+    protocol.assertValidXrpcOutput(nsid, body.commit ? commit(bytes) : body);
+    world.stock.answer = async () => ({ body, type });
+    const { status, headers, text } = await world.request(
+      `/xrpc/${nsid}?${new URLSearchParams(query)}`,
+      { headers: asAdmin() },
+    );
+    assert.equal(status, 200, nsid);
+    assert.equal(headers["content-type"], type, nsid);
+    const sent = Buffer.isBuffer(body) ? body : JSON.stringify(body);
+    assert.equal(text, sent.toString("utf8"), nsid);
+    forwarded.add(nsid);
+  }
+  assert.deepEqual([...forwarded], Object.keys(REPOSITORY_READS));
 });
 
 test("temporary methods", async () => {
@@ -527,6 +623,38 @@ test("refusals, declared by the lexicons or listed as differences", async () => 
     ],
     ["admin.updateSubjectStatus", { body: takedown }, 401, "AuthRequired"],
     [
+      "admin.updateSubjectStatus",
+      {
+        ...asAdmin(),
+        body: {
+          ...takedown,
+          subject: {
+            $type: "com.atproto.admin.defs#repoBlobRef",
+            did: unknown,
+            cid,
+          },
+        },
+      },
+      400,
+      "NotFound",
+    ],
+    [
+      "admin.getSubjectStatus",
+      { ...asAdmin(), query: { did: alice.did, blob: cid } },
+      400,
+      "NotFound",
+    ],
+    ...Object.entries(REPOSITORY_READS).flatMap(([nsid, { account }]) => {
+      const name = nsid.slice("com.atproto.".length);
+      return [[name, { query: { [account]: alice.did } }, 401, "AuthRequired"]];
+    }),
+    ...["sync.getCheckout", "sync.getHead"].map((name) => [
+      name,
+      { ...asAdmin(), query: { did: unknown } },
+      400,
+      "RepoNotFound",
+    ]),
+    [
       "admin.getSubjectStatus",
       { query: { did: mallory.did } },
       401,
@@ -636,7 +764,7 @@ test("every served com.atproto method has a lexicon and a checked success answer
       problems.push(`${nsid}: no lexicon in @atproto/pds ${protocol.version}`);
     else if (verbs.some((verb) => lexiconType[verb] !== type))
       problems.push(`${nsid}: served as ${verbs} but the lexicon is a ${type}`);
-    if (!conformance.exercised.has(nsid))
+    if (!conformance.exercised.has(nsid) && !forwarded.has(nsid))
       problems.push(`${nsid}: no success answer was checked`);
   }
   assert.deepEqual(problems, []);

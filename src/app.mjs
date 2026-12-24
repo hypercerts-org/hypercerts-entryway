@@ -34,8 +34,11 @@ import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { createKeyRotator } from "./features/pds-registry/rotate-keys.js";
 import { isTakenDown } from "./accounts/takedown.js";
 import { createAccountTakedown } from "./features/account-takedown/set-takedown.js";
+import { createContentTakedown } from "./features/account-takedown/content-takedown.js";
 import { createAccountInfoClient } from "./pds/account-info.js";
 import { createTakedownClient } from "./pds/account-takedown.js";
+import { createContentTakedownClient } from "./pds/content-takedown.js";
+import { createRepositoryReader } from "./pds/repository-reader.js";
 import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
@@ -190,21 +193,30 @@ export async function createApp({
     legacy,
     mail,
   });
+  const pdsAdmin = {
+    placement: accounts.placement,
+    registryVerifier: accounts.registryVerifier,
+  };
+  const recordEvent = (event) => db.set("security:events", randomUUID(), event);
   const accountTakedown = createAccountTakedown({
     db,
     storage: accounts.storage,
     get: (id) => accounts.get(id),
     pdsFor: (row) => accounts.pdsFor(row),
-    pds: createTakedownClient({
-      placement: accounts.placement,
-      registryVerifier: accounts.registryVerifier,
-    }),
+    pds: createTakedownClient(pdsAdmin),
     serialized: (did, perform, intent) =>
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
     unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
     revokeAccount: (did, options) => security.revokeAccount(did, options),
-    recordEvent: (event) => db.set("security:events", randomUUID(), event),
+    recordEvent,
+  });
+  const contentTakedown = createContentTakedown({
+    db,
+    get: (did) => accounts.get(did),
+    pdsFor: (row) => accounts.pdsFor(row),
+    pds: createContentTakedownClient(pdsAdmin),
+    recordEvent,
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,
@@ -436,13 +448,15 @@ export async function createApp({
     protocolOperations,
     migration,
     accountTakedown,
+    contentTakedown,
+    forwardRepositoryRead: createRepositoryReader({
+      ...pdsAdmin,
+      maxBytes: config.migrationMaxBytes ?? 256 * 1024 * 1024,
+    }),
     accountInfo: createAccountInfo({
       accounts,
       accountDirectory,
-      readAccountInfos: createAccountInfoClient({
-        placement: accounts.placement,
-        registryVerifier: accounts.registryVerifier,
-      }),
+      readAccountInfos: createAccountInfoClient(pdsAdmin),
       readInviteFacts: protocolOperations.readInviteFacts,
     }),
     adminKeys,

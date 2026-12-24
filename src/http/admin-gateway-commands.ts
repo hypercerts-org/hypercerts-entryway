@@ -8,6 +8,22 @@ const COMMANDS = {
   "com.atproto.admin.getAccountInfo": "/atproto/admin/read/get-account-info",
   "com.atproto.admin.getAccountInfos": "/atproto/admin/read/get-account-infos",
   "com.atproto.admin.searchAccounts": "/atproto/admin/read/search-accounts",
+  "com.atproto.sync.getRepo": "/atproto/admin/read/sync/get-repo",
+  "com.atproto.sync.getBlob": "/atproto/admin/read/sync/get-blob",
+  "com.atproto.sync.getBlocks": "/atproto/admin/read/sync/get-blocks",
+  "com.atproto.sync.getLatestCommit":
+    "/atproto/admin/read/sync/get-latest-commit",
+  "com.atproto.sync.getRecord": "/atproto/admin/read/sync/get-record",
+  "com.atproto.sync.listBlobs": "/atproto/admin/read/sync/list-blobs",
+  "com.atproto.sync.getCheckout": "/atproto/admin/read/sync/get-checkout",
+  "com.atproto.sync.getHead": "/atproto/admin/read/sync/get-head",
+  "com.atproto.space.getRepo": "/atproto/admin/read/space/get-repo",
+  "com.atproto.space.getBlob": "/atproto/admin/read/space/get-blob",
+  "com.atproto.space.getLatestCommit":
+    "/atproto/admin/read/space/get-latest-commit",
+  "com.atproto.space.getRecord": "/atproto/admin/read/space/get-record",
+  "com.atproto.space.listBlobs": "/atproto/admin/read/space/list-blobs",
+  "com.atproto.space.listRecords": "/atproto/admin/read/space/list-records",
   "com.atproto.admin.updateAccountEmail":
     "/atproto/admin/account/write/update-account-email",
   "com.atproto.admin.updateAccountPassword":

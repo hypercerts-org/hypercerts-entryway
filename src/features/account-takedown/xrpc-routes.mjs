@@ -1,6 +1,7 @@
 import { isValidDid } from "@atproto/syntax";
 import { DomainError } from "../../accounts/errors.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { parseContentName, parseContentRef } from "./content-takedown.js";
 
 const REPO_REF = "com.atproto.admin.defs#repoRef";
 
@@ -28,10 +29,7 @@ const assertTakedown = (takedown) => {
     throw invalid("takedown needs applied; ref is 1 to 256 characters");
 };
 
-const parseSubjectStatusUpdate = (body) => {
-  const { subject, takedown, deactivated } = body;
-  if (subject?.$type !== REPO_REF)
-    throw invalid("Only the status of an account is supported here");
+const parseAccountStatusUpdate = ({ subject, takedown, deactivated }) => {
   const parsedSubject = repoSubject(subject.did);
   if (takedown === undefined && deactivated === undefined)
     throw invalid("Provide takedown, deactivated or both");
@@ -99,20 +97,35 @@ const applySubjectDeactivation = async (
   }
 };
 
-/** The stock admin methods for the status of an account. Only the account is
- * covered; records and blobs stay on the PDS. */
+/** The stock admin methods for the status of an account, a record or a blob. */
 export function mountAccountTakedownXrpc({
   accountTakedown,
+  contentTakedown,
   security,
   route,
   adminCaller,
 }) {
+  const updateContent = async (caller, { subject, takedown, deactivated }) => {
+    const owned = await parseContentRef(subject);
+    if (deactivated !== undefined)
+      throw invalid("Only an account can be deactivated");
+    assertTakedown(takedown);
+    const { admin, authorizeHosts } = caller.actorFor(owned.did);
+    return contentTakedown.set(owned, {
+      applied: takedown.applied,
+      ref: takedown.ref,
+      actor: admin,
+      authorizeHosts,
+    });
+  };
   route("post", "admin.updateSubjectStatus", async (req) => {
     const caller = await adminCaller(
       req,
       "com.atproto.admin.updateSubjectStatus",
     );
-    const { subject, takedown, deactivated } = parseSubjectStatusUpdate(
+    if (req.body.subject?.$type !== REPO_REF)
+      return updateContent(caller, req.body);
+    const { subject, takedown, deactivated } = parseAccountStatusUpdate(
       req.body,
     );
     const actor = caller.actorFor(subject.did);
@@ -137,8 +150,10 @@ export function mountAccountTakedownXrpc({
   });
   route("get", "admin.getSubjectStatus", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
-    if (req.query.uri !== undefined || req.query.blob !== undefined)
-      throw invalid("Only an account subject is supported here");
+    if (req.query.uri || req.query.blob) {
+      const owned = await parseContentName(req.query);
+      return contentTakedown.status(owned, caller.actorFor(owned.did));
+    }
     const subject = repoSubject(req.query.did);
     const status = await accountTakedown.status(
       subject.did,

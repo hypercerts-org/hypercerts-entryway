@@ -70,4 +70,4 @@ Store reports and screenshots under `tests/artifacts/`. Keep generated configura
 - **Synthetic external fixture:** The `migration` flow uses a privileged synthetic source adapter and does not test compatibility with `goat` or PDS MOOver.
 - **Mailbox delivery:** Earlier browser cases read the test outbox directly, while newer experience cases read Mailpit.
 - **Reporting:** Record actual command results in the pull request or final handoff, distinguishing the probe from the lifecycle journeys.
-- **Known limits:** Takedowns of records and blobs stay on the PDS, and the [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits) remain open.
+- **Known limits:** Takedowns of records and blobs are kept by the PDS alone, and the [credential-lifetime limits](../../docs/implementation-assessment.md#known-limits) remain open.

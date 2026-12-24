@@ -118,6 +118,22 @@ const newOperator = async () => {
 };
 
 const subject = (did) => ({ $type: "com.atproto.admin.defs#repoRef", did });
+const RECORD = "com.atproto.repo.strongRef";
+const BLOB = "com.atproto.admin.defs#repoBlobRef";
+const CID = "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const BLOB_CID = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+const uriOf = (did) => `at://${did}/app.bsky.feed.post/3jzfcijpj2z2a`;
+const recordOf = (did) => ({ $type: RECORD, uri: uriOf(did), cid: CID });
+const blobOf = (did) => ({ $type: BLOB, did, cid: BLOB_CID });
+/** Gives the account a record and a blob on its PDS. */
+const publish = ({ did }, takedown) => {
+  world.stock.accounts.get(did).content = {
+    [uriOf(did)]: { cid: CID, takedown },
+    [BLOB_CID]: { takedown },
+  };
+};
+const contentTakedown = (did, name) =>
+  world.stock.accounts.get(did).content[name].takedown;
 const accountRow = async (did) =>
   (
     await world.db.read("accounts", {
@@ -156,6 +172,60 @@ const requests = {
     isDone: async ({ did }) =>
       (await accountRow(did)).takedown_ref === "c-1" &&
       world.stock.accounts.get(did).takedown.applied,
+  },
+  "record takedown": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.updateSubjectStatus",
+      body: {
+        subject: recordOf(did),
+        takedown: { applied: true, ref: "c-2" },
+      },
+    }),
+    by: ["moderation"],
+    record: "admin-content-takedown",
+    unknown: "NotFound",
+    prepare: publish,
+    isDone: ({ did }) => contentTakedown(did, uriOf(did))?.ref === "c-2",
+  },
+  "blob takedown": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.updateSubjectStatus",
+      body: { subject: blobOf(did), takedown: { applied: true, ref: "c-3" } },
+    }),
+    by: ["moderation"],
+    record: "admin-content-takedown",
+    unknown: "NotFound",
+    prepare: publish,
+    isDone: ({ did }) => contentTakedown(did, BLOB_CID)?.ref === "c-3",
+  },
+  "record restored": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.updateSubjectStatus",
+      body: { subject: recordOf(did), takedown: { applied: false } },
+    }),
+    by: ["moderation"],
+    record: "admin-content-takedown",
+    unknown: "NotFound",
+    prepare: (account) => publish(account, { applied: true, ref: "c-4" }),
+    isDone: ({ did }) => contentTakedown(did, uriOf(did)).applied === false,
+  },
+  "record status": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.getSubjectStatus",
+      query: { uri: uriOf(did) },
+    }),
+    by: ["read", "moderation"],
+    unknown: "NotFound",
+    prepare: publish,
+  },
+  "blob status": {
+    about: (did) => ({
+      nsid: "com.atproto.admin.getSubjectStatus",
+      query: { did, blob: BLOB_CID },
+    }),
+    by: ["read", "moderation"],
+    unknown: "NotFound",
+    prepare: publish,
   },
   deactivation: {
     about: (did) => ({
@@ -726,6 +796,326 @@ test("a move that takes the account elsewhere keeps its takedown from a key", as
   assert.deepEqual(await everything(), before);
   await run("cancelAccountMove", { did, transferId });
   assert.equal((await ask(secret, about(did))).status, 200);
+});
+
+const UPDATE = "com.atproto.admin.updateSubjectStatus";
+const STATUS = "com.atproto.admin.getSubjectStatus";
+/** The whole requests that a PDS gets from now on. */
+const requestsToPds = (t) => {
+  const { answer } = world.stock;
+  const seen = [];
+  world.stock.answer = (request) => {
+    seen.push(request);
+    return answer(request);
+  };
+  t.after(() => {
+    world.stock.answer = answer;
+  });
+  return seen;
+};
+
+for (const [kind, contentOf, query, name] of [
+  ["record", recordOf, (did) => ({ uri: uriOf(did) }), uriOf],
+  ["blob", blobOf, (did) => ({ did, blob: BLOB_CID }), () => BLOB_CID],
+])
+  test(`a ${kind} is taken down and restored on the PDS of its account, with the password of that PDS`, async (t) => {
+    const account = await newAccount();
+    const { did } = account;
+    publish(account);
+    const before = await accountRow(did);
+    const seen = requestsToPds(t);
+    const key = await newKey({ preset: "moderation" });
+    const content = contentOf(did);
+    const { $type: _type, did: _did, ...named } = content;
+    const status = async () =>
+      await ask(key.secret, { nsid: STATUS, query: query(did) });
+    for (const [password, by] of [
+      [
+        key.secret,
+        { actorDid: null, actorRole: "delegated-key", keyId: key.id },
+      ],
+      [
+        world.config.adminPassword,
+        { actorDid: null, actorRole: "fleet-admin" },
+      ],
+    ])
+      for (const takedown of [
+        { applied: true, ref: "case-7" },
+        { applied: false },
+      ]) {
+        seen.length = 0;
+        const recorded = await auditOf(did);
+        assert.deepEqual(
+          await ask(password, {
+            nsid: UPDATE,
+            body: { subject: content, takedown },
+          }),
+          { status: 200, body: { subject: content, takedown } },
+        );
+        // One write and the read that confirms it, and nothing of the caller's.
+        assert.deepEqual(
+          seen.map(({ host, method, body, headers }) => ({
+            host,
+            method,
+            body,
+            authorization: headers.authorization,
+          })),
+          [
+            { method: UPDATE, body: { subject: content, takedown } },
+            { method: STATUS, body: undefined },
+          ].map((sent) => ({
+            host: HERE,
+            ...sent,
+            authorization: basic(world.hosts[0].adminPassword),
+          })),
+        );
+        assert.deepEqual(contentTakedown(did, name(did)), takedown);
+        assert.deepEqual(await status(), {
+          status: 200,
+          body: { subject: content, takedown },
+        });
+        const added = (await auditOf(did)).filter(
+          (event) =>
+            !recorded.some(
+              (old) => JSON.stringify(old) === JSON.stringify(event),
+            ),
+        );
+        assert.deepEqual(added, [
+          {
+            type: "admin-content-takedown",
+            did,
+            ...by,
+            subjectType: kind,
+            ...named,
+            applied: takedown.applied,
+            ref: takedown.ref ?? null,
+          },
+        ]);
+      }
+    // The account itself is as it was.
+    assert.deepEqual(await accountRow(did), before);
+    assert.equal(world.stock.accounts.get(did).takedown, undefined);
+  });
+
+test("a content takedown that the PDS does not confirm is refused, and its record stays", async (t) => {
+  const { secret } = await newKey({ preset: "moderation" });
+  const request = (did, takedown = { applied: true, ref: "r" }) => ({
+    nsid: UPDATE,
+    body: { subject: recordOf(did), takedown },
+  });
+  const cases = {
+    "it still says the old state": [
+      (did) => ({
+        body: { subject: recordOf(did), takedown: { applied: false } },
+      }),
+      503,
+      "UpstreamUnavailable",
+    ],
+    "it answers about another record": [
+      (did) => ({
+        body: {
+          subject: { ...recordOf(did), uri: uriOf(UNKNOWN) },
+          takedown: { applied: true, ref: "r" },
+        },
+      }),
+      502,
+      "AccountUnavailable",
+    ],
+    "it is down": [
+      () => ({ status: 503, body: { error: "NotFound", message: "own text" } }),
+      503,
+      "UpstreamUnavailable",
+    ],
+    "it refuses with words of its own": [
+      () => ({
+        status: 400,
+        body: { error: "PdsTakedownPending", message: "own text" },
+      }),
+      502,
+      "AccountUnavailable",
+    ],
+    "it does not have the record": [
+      () => ({
+        status: 400,
+        body: { error: "NotFound", message: "own text" },
+      }),
+      400,
+      "NotFound",
+    ],
+  };
+  for (const [name, [answerOf, status, error]] of Object.entries(cases))
+    await t.test(name, async () => {
+      const account = await newAccount();
+      const { did } = account;
+      publish(account);
+      world.stock.failNext(STATUS, answerOf(did));
+      const answer = await ask(secret, request(did));
+      assert.deepEqual([answer.status, answer.body.error], [status, error]);
+      assert.doesNotMatch(JSON.stringify(answer.body), /own text/);
+      assert.deepEqual(
+        (await auditOf(did)).map(({ type, applied }) => [type, applied]),
+        [["admin-content-takedown", true]],
+      );
+      // The request is safe to repeat.
+      assert.equal((await ask(secret, request(did))).status, 200);
+    });
+});
+
+test("content that is not named exactly, or that cannot be taken down, reaches no PDS", async (t) => {
+  const account = await newAccount();
+  const { did, handle } = account;
+  publish(account);
+  const { secret } = await newKey();
+  const calls = watchPds(t);
+  const before = await everything();
+  const takedown = { applied: true };
+  const space = `at:space/${did}/com.example.space/main/${did}/app.bsky.feed.post/3jzfcijpj2z2a`;
+  const record = recordOf(did);
+  const blob = blobOf(did);
+  const refused = [
+    { subject: { ...record, uri: `at://${handle}/app.bsky.feed.post/one` } },
+    { subject: { ...record, uri: `at://${did}` } },
+    { subject: { ...record, uri: `at://${did}/app.bsky.feed.post` } },
+    { subject: { ...record, uri: `${uriOf(did)}/` } },
+    { subject: { ...record, uri: `${uriOf(did)}?a=b` } },
+    { subject: { ...record, uri: `${uriOf(did)}#/a` } },
+    { subject: { ...record, uri: [uriOf(did)] } },
+    { subject: { ...record, cid: "bafy" } },
+    { subject: { ...record, cid: undefined } },
+    { subject: { ...blob, cid: "bafy" } },
+    { subject: { ...blob, did: handle } },
+    { subject: { ...blob, did: undefined } },
+    { subject: { ...record, $type: "com.example.other" } },
+    { subject: null },
+    { subject: record, takedown: undefined },
+    { subject: record, takedown: { applied: "yes" } },
+    { subject: record, takedown: { applied: true, ref: "" } },
+    { subject: record, deactivated: { applied: true } },
+    { subject: blob, takedown: undefined, deactivated: { applied: true } },
+  ];
+  for (const password of [secret, world.config.adminPassword]) {
+    for (const body of refused) {
+      const answer = await ask(password, {
+        nsid: UPDATE,
+        body: { takedown, ...body },
+      });
+      const about = JSON.stringify(body);
+      assert.deepEqual(
+        [answer.status, answer.body.error],
+        [400, "InvalidRequest"],
+        about,
+      );
+    }
+    assert.deepEqual(
+      await ask(password, {
+        nsid: UPDATE,
+        body: { subject: { ...record, uri: space }, takedown },
+      }),
+      {
+        status: 400,
+        body: {
+          error: "InvalidRequest",
+          message: "Space records cannot be taken down",
+        },
+      },
+    );
+    for (const query of [
+      { uri: `at://${handle}/app.bsky.feed.post/one` },
+      { uri: `at://${did}` },
+      { blob: BLOB_CID },
+      { did, blob: "bafy" },
+      [
+        ["uri", uriOf(did)],
+        ["uri", uriOf(UNKNOWN)],
+      ],
+      [
+        ["blob", BLOB_CID],
+        ["did", did],
+        ["did", UNKNOWN],
+      ],
+    ]) {
+      const answer = await ask(password, { nsid: STATUS, query });
+      const about = JSON.stringify(query);
+      assert.deepEqual(
+        [answer.status, answer.body.error],
+        [400, "InvalidRequest"],
+        about,
+      );
+    }
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await everything(), before);
+});
+
+test("the status of a record in a Space is read from its author's PDS", async () => {
+  const { did } = await newAccount();
+  const { secret } = await newKey({ preset: "read" });
+  const uri = `at:space/${UNKNOWN}/com.example.space/main/${did}/app.bsky.feed.post/3jzfcijpj2z2a`;
+  const foreign = `at:space/${did}/com.example.space/main/${UNKNOWN}/app.bsky.feed.post/3jzfcijpj2z2a`;
+  world.stock.accounts.get(did).content = { [uri]: { cid: CID } };
+  world.stock.failNext(STATUS, {
+    body: {
+      subject: { $type: RECORD, uri, cid: CID },
+      takedown: { applied: false },
+    },
+  });
+  assert.deepEqual(await ask(secret, { nsid: STATUS, query: { uri } }), {
+    status: 200,
+    body: {
+      subject: { $type: RECORD, uri, cid: CID },
+      takedown: { applied: false },
+    },
+  });
+  assert.deepEqual(
+    await ask(secret, { nsid: STATUS, query: { uri: foreign } }),
+    NOT_YOURS,
+  );
+});
+
+test("the content of an account that is gone or not set up is not found, and a key is told so for its own PDS only", async (t) => {
+  const key = await newKey();
+  const NOT_FOUND = {
+    status: 400,
+    body: { error: "NotFound", message: "Subject not found" },
+  };
+  for (const status of ["deleted", "departed", "provisioning"])
+    await t.test(status, async (sub) => {
+      const account = await newAccount();
+      const { did } = account;
+      publish(account);
+      await world.db.update(
+        "accounts",
+        { status },
+        eq(world.db.tables.accounts.did, did),
+      );
+      const calls = watchPds(sub);
+      const before = await everything();
+      for (const name of [
+        "record takedown",
+        "blob takedown",
+        "record restored",
+        "record status",
+        "blob status",
+      ]) {
+        const request = requests[name].about(did);
+        assert.deepEqual(await ask(key.secret, request), NOT_FOUND, name);
+        assert.deepEqual(
+          await ask(world.config.adminPassword, request),
+          NOT_FOUND,
+          name,
+        );
+      }
+      await place(did, ELSEWHERE);
+      for (const name of ["record takedown", "blob status"])
+        assert.deepEqual(
+          await ask(key.secret, requests[name].about(did)),
+          NOT_YOURS,
+          name,
+        );
+      await place(did, HERE);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await everything(), before);
+    });
 });
 
 const asked = (password, nsid, query) => ask(password, { nsid, query });

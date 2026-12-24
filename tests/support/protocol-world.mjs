@@ -72,7 +72,7 @@ async function assembleWorld(
 ) {
   // Outbound mail: every message is kept so a test can read its code.
   const mails = [];
-  const { app, config, hosts, db, seeded, mail, listen } =
+  const { app, config, hosts, db, seeded, mail, lifecycle, listen } =
     await assembleApplication({
       cleanup: (close) => closers.push(close),
       configuration,
@@ -107,10 +107,16 @@ async function assembleWorld(
           body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined,
         })
         .then(
-          ({ status = 200, body = {} }) => {
-            const response = Readable.from([Buffer.from(JSON.stringify(body))]);
+          ({ status = 200, body = {}, type = "application/json" }) => {
+            const content = Buffer.isBuffer(body)
+              ? body
+              : Buffer.from(JSON.stringify(body));
+            const response = Readable.from([content]);
             response.statusCode = status;
-            response.headers = { "content-type": "application/json" };
+            response.headers = {
+              "content-type": type,
+              "content-length": String(content.length),
+            };
             callback(response);
           },
           (error) => request.emit("error", error),
@@ -325,6 +331,9 @@ async function assembleWorld(
     config,
     hosts,
     db,
+    seeded,
+    lifecycle,
+    port: server.address().port,
     mail,
     mails,
     stock,
@@ -351,7 +360,8 @@ async function assembleWorld(
  * checked against the reference lexicon, so a relayed body or a request
  * Entryway builds cannot drift unnoticed; `violations` collects the findings.
  * It keeps the repository key of each account, so a test can sign what the
- * PDS would sign.
+ * PDS would sign. An account has the records and blobs that a test puts in
+ * `content`, by URI or by CID, and their takedowns.
  */
 function createStockPds(directory, domains) {
   // Domains whose record this PDS cannot see yet, though Entryway can.
@@ -378,6 +388,16 @@ function createStockPds(directory, domains) {
     emailConfirmedAt,
     deactivatedAt: active ? undefined : "2026-01-02T00:00:00.000Z",
   });
+  const contentAt = (did, name) => accounts.get(did)?.content?.[name];
+  const ownerOf = (uri) => uri.split("/").find((part) => /^did:/.test(part));
+  const statusOf = ({ takedown }) => ({
+    applied: takedown?.applied === true,
+    ...(takedown?.applied ? { ref: takedown.ref ?? "set-by-the-pds" } : {}),
+  });
+  const subjectNotFound = {
+    status: 400,
+    body: { error: "NotFound", message: "Subject not found" },
+  };
   async function reply({ host, method, query, headers, body }) {
     const account = (did) => accounts.get(did);
     switch (method) {
@@ -404,13 +424,35 @@ function createStockPds(directory, domains) {
           },
         };
       case "com.atproto.admin.updateSubjectStatus": {
-        const row = account(body.subject.did);
+        const { uri, did, cid } = body.subject;
+        // The reference PDS says nothing of content that it does not have.
+        if (cid) {
+          const found = uri
+            ? contentAt(ownerOf(uri), uri)
+            : contentAt(did, cid);
+          if (found) found.takedown = body.takedown;
+          return { body: { subject: body.subject, takedown: body.takedown } };
+        }
+        const row = account(did);
         if (body.deactivated) row.active = !body.deactivated.applied;
         if (body.takedown) row.takedown = body.takedown;
         return { body: { subject: body.subject } };
       }
       case "com.atproto.admin.getSubjectStatus": {
-        const row = account(query.get("did"));
+        const [did, uri, blob] = ["did", "uri", "blob"].map((name) =>
+          query.get(name),
+        );
+        if (uri || blob) {
+          const found = blob
+            ? contentAt(did, blob)
+            : contentAt(ownerOf(uri), uri);
+          if (!found) return subjectNotFound;
+          const subject = blob
+            ? { $type: "com.atproto.admin.defs#repoBlobRef", did, cid: blob }
+            : { $type: "com.atproto.repo.strongRef", uri, cid: found.cid };
+          return { body: { subject, takedown: statusOf(found) } };
+        }
+        const row = account(did);
         return {
           body: {
             subject: {

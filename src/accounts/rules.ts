@@ -1,6 +1,12 @@
 import { DomainError } from "./errors.js";
 import type { AccountRow, BindVerifiedIdentity } from "./types.js";
 
+const GONE_OR_UNFINISHED = new Set(["provisioning", "departed", "deleted"]);
+
+/** Whether the account is set up on its PDS and still there. */
+export const isHosted = ({ status }: { status: string }): boolean =>
+  !GONE_OR_UNFINISHED.has(status);
+
 export function normalizeEmail(email: string): string {
   const normalized = email.trim().toLowerCase();
   if (
