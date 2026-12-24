@@ -9,6 +9,7 @@ import {
 } from "@atproto/oauth-client-node";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
 import type {
+  AdminOAuthKvStore,
   AdminSession,
   AdminStore,
 } from "../../database/admin-store.port.js";
@@ -34,7 +35,10 @@ export interface AdminOAuthSession {
   issuer: string;
   /** The PDS that the DID document names. */
   pdsUrl: string;
+  /** Revokes the tokens of this sign-in at their issuer and forgets them. */
   signOut?: () => Promise<void>;
+  /** Forgets the tokens of this sign-in without a request to any server. */
+  discard: () => Promise<void>;
 }
 
 export interface AdminOAuthResult {
@@ -153,6 +157,25 @@ function setHttpCookie(
   });
 }
 
+/** The stored token sets as one sign-in sees them. The client keeps one for each
+ * DID, so another sign-in as the DID can replace this one's at any time. From the
+ * moment it has its own, this sign-in reads and deletes no other. */
+function signInTokenStore(stored: AdminOAuthKvStore<NodeSavedSession>) {
+  let own: NodeSavedSession | undefined;
+  return {
+    get: async (did: string) => own ?? stored.get(did),
+    async set(did: string, tokens: NodeSavedSession) {
+      own = tokens;
+      await stored.set(did, tokens);
+    },
+    async del(did: string) {
+      const current = own && (await stored.get(did));
+      if (current?.tokenSet.access_token === own?.tokenSet.access_token)
+        await stored.del(did);
+    },
+  };
+}
+
 export function createAdminOAuthAdapter(options: {
   config: AdminAuthConfig;
   adminStore: AdminStore;
@@ -177,56 +200,52 @@ export function createAdminOAuthAdapter(options: {
     token_endpoint_auth_method: "none" as const,
     dpop_bound_access_tokens: true,
   };
-  const client = new NodeOAuthClient({
-    clientMetadata,
-    stateStore: adminStore.oauthStateStore<NodeSavedState>(),
-    sessionStore: adminStore.oauthSessionStore<NodeSavedSession>(),
-    requestLock: (name, fn) => requestLocalLock(`admin-oauth:${name}`, fn),
-    ...(config.plcUrl ? { plcDirectoryUrl: config.plcUrl } : {}),
-    allowHttp: isHttp,
-    ...(fetchImpl ? { fetch: fetchImpl } : {}),
-    ...(handleResolver
-      ? {
-          handleResolver: {
-            resolve: async (handle: string) => {
-              const resolved = await handleResolver.resolve(handle);
-              if (
-                resolved &&
-                (resolved.startsWith("did:plc:") ||
-                  resolved.startsWith("did:web:"))
-              ) {
-                return resolved as `did:plc:${string}` | `did:web:${string}`;
-              }
-              return null;
+  const storedTokens = adminStore.oauthSessionStore<NodeSavedSession>();
+  const clientWith = (sessionStore: AdminOAuthKvStore<NodeSavedSession>) =>
+    new NodeOAuthClient({
+      clientMetadata,
+      stateStore: adminStore.oauthStateStore<NodeSavedState>(),
+      sessionStore,
+      requestLock: (name, fn) => requestLocalLock(`admin-oauth:${name}`, fn),
+      ...(config.plcUrl ? { plcDirectoryUrl: config.plcUrl } : {}),
+      allowHttp: isHttp,
+      ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      ...(handleResolver
+        ? {
+            handleResolver: {
+              resolve: async (handle: string) => {
+                const resolved = await handleResolver.resolve(handle);
+                if (
+                  resolved &&
+                  (resolved.startsWith("did:plc:") ||
+                    resolved.startsWith("did:web:"))
+                ) {
+                  return resolved as `did:plc:${string}` | `did:web:${string}`;
+                }
+                return null;
+              },
             },
-          },
-        }
-      : {}),
-  });
+          }
+        : {}),
+    });
+  const client = clientWith(storedTokens);
   return {
     clientMetadata,
     authorize: (input, opts) => client.authorize(input, opts),
     async callback(params) {
-      const { session, state } = await client.callback(params);
-      // From the metadata that the client read at the issuer itself, and used
-      // to get the token.
-      const { issuer } = session.serverMetadata;
-      // The client stores the token set by DID, so another sign-in as the DID
-      // can have replaced it. Then its PDS is not the one verified for this
-      // sign-in.
-      const { iss, aud } = await session.getTokenInfo(false);
-      if (iss !== issuer)
-        throw new HttpError(
-          400,
-          "AdminSignInReplaced",
-          "Another sign-in to this account ran at the same time, so you were not signed in. Try again.",
-        );
+      const tokens = signInTokenStore(storedTokens);
+      const { session, state } = await clientWith(tokens).callback(params);
+      // `aud` is the PDS that the client verified for this sign-in.
+      const { aud } = await session.getTokenInfo(false);
       return {
         session: {
           did: session.did,
-          issuer,
+          // From the metadata that the client read at the issuer itself, and
+          // used to get the token.
+          issuer: session.serverMetadata.issuer,
           pdsUrl: aud,
           signOut: () => session.signOut(),
+          discard: () => tokens.del(session.did),
         },
         state,
       };
@@ -359,8 +378,7 @@ export function createAdminAuth(options: {
       let result: AdminOAuthResult;
       try {
         result = await oauth.callback(params);
-      } catch (error) {
-        if (error instanceof HttpError) throw error;
+      } catch {
         throw new HttpError(
           400,
           "OAuthCallbackFailed",
@@ -389,11 +407,17 @@ export function createAdminAuth(options: {
           pdsUrl,
         });
       } catch (error) {
-        await signOutUnauthorizedSession(result.session);
         const reason = error instanceof Error ? error.message : "";
+        if (reason === "AdminSignInElsewhere") {
+          // The refused server gets no request. Tokens that cannot be deleted
+          // now expire in the store.
+          await result.session.discard().catch(() => undefined);
+          throw signInElsewhere();
+        }
+        await signOutUnauthorizedSession(result.session);
         if (reason === "AdminNotAuthorized")
           return { authorized: false, did, handle: claimedHandle };
-        throw reason === "AdminSignInElsewhere" ? signInElsewhere() : error;
+        throw error;
       }
       setHttpCookie(
         res,

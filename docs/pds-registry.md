@@ -70,8 +70,6 @@ When another server is named for an account that only Entryway may sign in, the 
 
 If none of them applies, ask whoever runs the PDS why it names another server.
 
-The code `AdminSignInReplaced` means that two sign-ins to the same account ran at the same time. Try again. If it was not you both times, ask whoever runs the account's PDS.
-
 Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
 
 A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of an administrator at once, remove the administrator. Adding the DID again does not bring them back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.

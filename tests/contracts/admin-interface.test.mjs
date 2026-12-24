@@ -176,9 +176,9 @@ async function createAdminHarness(
 
   const pendingOAuth = new Map();
   const signedOut = [];
+  const discarded = [];
   // By DID: the server that answers a sign-in, when it is not `OUTSIDE`. Its
-  // `page` is the origin that the browser is sent to, and `failure` is what the
-  // OAuth client's callback ends with.
+  // `page` is the origin that the browser is sent to.
   const servers = new Map();
 
   const oauthAdapter = {
@@ -211,16 +211,17 @@ async function createAdminHarness(
       const saved = pendingOAuth.get(code);
       if (!saved) throw new Error("InvalidCode");
       pendingOAuth.delete(code);
-      const { failure, ...server } = servers.get(saved.did) ?? {};
-      if (failure) throw failure;
       return {
         session: {
           did: saved.did,
           issuer: OUTSIDE.issuer,
           pdsUrl: OUTSIDE.pdsUrl,
-          ...server,
+          ...servers.get(saved.did),
           signOut: async () => {
             signedOut.push(saved.did);
+          },
+          discard: async () => {
+            discarded.push(saved.did);
           },
         },
         state: saved.state,
@@ -321,6 +322,7 @@ async function createAdminHarness(
     db,
     adminStore,
     signedOut,
+    discarded,
     servers,
     loginAs,
     phase,
@@ -637,7 +639,7 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
 });
 
 test("a sign-in by another server than Entryway ends without a session, a cookie or the DID in the log", async (t) => {
-  const { origin, db, servers, signedOut, loginAs } =
+  const { origin, db, servers, signedOut, discarded, loginAs } =
     await createAdminHarness(t);
   await db.insert("accounts", {
     did: SEED_DID,
@@ -684,28 +686,11 @@ test("a sign-in by another server than Entryway ends without a session, a cookie
   assert.ok((await callbackResponse.text()).includes(SIGN_IN_ELSEWHERE));
   assert.equal(jar.entryway_admin_session, undefined);
   assert.deepEqual(await db.read("admin_sessions"), []);
-  assert.deepEqual(signedOut, [SEED_DID]);
+  assert.deepEqual([signedOut, discarded], [[], [SEED_DID]]);
   assert.deepEqual(
     logged.map((line) => JSON.parse(line)),
     [refusal, refusal],
   );
-
-  // Another sign-in as the DID ran at the same time.
-  const replaced = "Another sign-in to this account ran at the same time.";
-  servers.set(SEED_DID, {
-    ...rogue,
-    page: "https://entryway.example",
-    failure: new HttpError(400, "AdminSignInReplaced", replaced),
-  });
-  const { callbackResponse: second } = await loginAs("alice.example.test");
-  assert.equal(second.status, 400);
-  assert.ok((await second.text()).includes(replaced));
-  assert.deepEqual(await db.read("admin_sessions"), []);
-  assert.deepEqual(JSON.parse(logged.at(-1)), {
-    ...refusal,
-    status: 400,
-    code: "AdminSignInReplaced",
-  });
 
   servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
   const alice = await loginAs("alice.example.test");
@@ -2203,6 +2188,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
           issuer: saved.issuer,
           pdsUrl: saved.pdsUrl,
           signOut: async () => {},
+          discard: async () => {},
         },
         state: saved.state,
       };

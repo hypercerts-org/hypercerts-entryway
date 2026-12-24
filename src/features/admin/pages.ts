@@ -116,14 +116,10 @@ function logRejection(res: Response, error: unknown): void {
   );
 }
 
-/** Logs a sign-in that another server than Entryway answered, or during which
- * another one as the DID ran, and returns the status of the page that shows why a
- * sign-in failed. */
+/** Logs a sign-in that another server than Entryway answered, and returns the
+ * status of the page that shows why a sign-in failed. */
 function signInFailureStatus(res: Response, error: unknown): number {
-  if (
-    !(error instanceof HttpError) ||
-    !["AdminSignInElsewhere", "AdminSignInReplaced"].includes(error.error)
-  )
+  if (!(error instanceof HttpError) || error.error !== "AdminSignInElsewhere")
     return 400;
   logRejection(res, error);
   return error.status;
