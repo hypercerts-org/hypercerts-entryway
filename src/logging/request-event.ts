@@ -121,6 +121,8 @@ const safeCodes = new Set([
   "RequiredSignerUnavailable",
   "SchemaConflict",
   "ScopeMissingError",
+  "ServiceStopping",
+  "ServiceUnavailable",
   "SourceChanged",
   "SpaceNotFound",
   "TargetAccountExists",

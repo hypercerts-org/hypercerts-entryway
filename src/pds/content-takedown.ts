@@ -30,6 +30,10 @@ export interface BlobRef {
 }
 export type ContentRef = RecordRef | BlobRef;
 
+/** The longest reference that Entryway accepts for a takedown. One that was set
+ * on the PDS directly can be longer, and is shortened. */
+const MAX_REF_LENGTH = 256;
+
 /** What a status is asked of: a record has one whatever its version is. */
 export type ContentName = Pick<RecordRef, "uri"> | Omit<BlobRef, "$type">;
 
@@ -113,7 +117,12 @@ export function createContentTakedownClient(deps: PinnedAdminDependencies) {
         throw invalidAdminResponse(GET);
       return {
         subject,
-        takedown: { applied, ...(applied && ref !== undefined ? { ref } : {}) },
+        takedown: {
+          applied,
+          ...(applied && ref !== undefined
+            ? { ref: ref.slice(0, MAX_REF_LENGTH) }
+            : {}),
+        },
       };
     },
     /** Sets the whole state, so a repeat is safe. The PDS also accepts content

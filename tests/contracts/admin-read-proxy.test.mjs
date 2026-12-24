@@ -91,7 +91,7 @@ async function startPds() {
   );
   try {
     execFileSync(
-      "openssl",
+      "/usr/bin/openssl",
       [
         ...["req", "-x509", "-newkey", "ec", "-nodes", "-days", "2"],
         ...["-pkeyopt", "ec_paramgen_curve:P-256", "-subj", "/CN=fixture"],
@@ -428,6 +428,12 @@ test("what a PDS answers instead of content is told in Entryway's words, with a 
     "a part of the content": [206, "own text", unusable],
     "no content": [204, "", unusable],
     "a redirect": [307, "own text", unusable, { location: elsewhere }],
+    "compressed content": [
+      200,
+      "own text",
+      unusable,
+      { "content-encoding": "gzip" },
+    ],
     "content whose end cannot be told": [
       200,
       "own text",
@@ -1099,20 +1105,148 @@ test("a read leaves one line that names who read, and no account or content", as
   }
 });
 
-test("a read that was cut off does not hold up the end of the process", async () => {
-  pds.answer = (_req, res) => sendForever(res);
-  const { did } = account;
-  const cut = await read(world.config.adminPassword, GET_REPO, { did });
-  assert.ok(cut.error || !cut.isWhole);
-  // Only what the application waits for: the server itself stays open.
-  const server = {
-    prependListener() {},
-    closeIdleConnections() {},
-    close: (done) => done(),
-  };
-  let isClosed = false;
-  const outcome = await world.lifecycle.stop(server, async () => {
-    isClosed = true;
-  });
-  assert.deepEqual([outcome, isClosed], ["complete", true]);
-});
+test(
+  "one PDS has ten reads open at most, and each way out of one makes room",
+  bounded,
+  async (t) => {
+    const [one, other] = [await newKey(), await newKey()];
+    const foreign = await newAccount();
+    await place(foreign.did, ELSEWHERE);
+    const lines = linesOf(t);
+    const query = { did: account.did };
+    const beginning = (_req, res) => res.write("a beginning");
+    /** Starts a read that stays open. Its answer ends when it is cut. */
+    const open = async (password) => {
+      const begun = Promise.withResolvers();
+      const ended = read(password, GET_REPO, query, {
+        onResponse: (response) => {
+          if (response.statusCode !== 200) return begun.reject(new Error());
+          response.once("data", () => begun.resolve(response));
+        },
+      });
+      const response = await begun.promise;
+      return async () => {
+        response.destroy();
+        await ended;
+      };
+    };
+    const refusedAbove = async (password) => {
+      const asked = pds.requests.length;
+      for (const nsid of [GET_REPO, "com.atproto.space.getRepo"])
+        assert.deepEqual(
+          await refusal(password, nsid, queries[nsid](account.did)),
+          [
+            429,
+            {
+              error: "RateLimitExceeded",
+              message:
+                "Too many repository reads of this PDS are open; try again when one has ended",
+            },
+          ],
+        );
+      assert.equal(pds.requests.length, asked);
+    };
+    pds.answer = beginning;
+    const cut = [];
+    for (let turn = 0; turn < 10; turn += 1)
+      cut.push(await open(turn % 2 ? one.secret : other.secret));
+    for (const password of [one.secret, world.config.adminPassword])
+      await refusedAbove(password);
+    pds.answer = (_req, res) => res.end("content");
+    assert.equal(
+      (await read(world.config.adminPassword, GET_REPO, { did: foreign.did }))
+        .status,
+      200,
+    );
+
+    // Nine stay open, so a place that is not given back is missed at once.
+    lines.length = 0;
+    await cut.pop()();
+    assert.deepEqual(await outcomeOf(lines), ["ClientClosed"]);
+    for (const [answer, outcome] of [
+      [(_req, res) => res.end("content"), "ok"],
+      [(_req, res) => res.writeHead(400).end("{}"), "InvalidRequest"],
+      [(_req, res) => res.destroy(), "UpstreamUnavailable"],
+      [
+        (_req, res) =>
+          res.write("a beginning", () => setTimeout(() => res.destroy(), 20)),
+        "PdsInterrupted",
+      ],
+      [(_req, res) => sendForever(res), "PdsResponseTooLarge"],
+    ]) {
+      lines.length = 0;
+      pds.answer = answer;
+      await read(one.secret, GET_REPO, query);
+      assert.deepEqual(await outcomeOf(lines), [outcome]);
+    }
+    pds.answer = beginning;
+    cut.push(await open(one.secret));
+    await refusedAbove(one.secret);
+    lines.length = 0;
+    await Promise.all(cut.map((end) => end()));
+    for (let turn = 0; lines.length < 10 && turn < 1_000; turn += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(lines.length, 10);
+  },
+);
+
+test(
+  "a stop ends a read that the PDS has not answered yet",
+  bounded,
+  async (t) => {
+    const stopping = new AbortController();
+    const { get, outcomes } = await serveReader(t, {
+      stopping: stopping.signal,
+    });
+    pds.answer = () => stopping.abort();
+    assert.equal((await get()).status, 503);
+    await pds.requests[0].closed;
+    // One that begins after the stop asks no PDS for anything it would keep.
+    pds.answer = (_req, res) => sendForever(res);
+    assert.equal((await get()).status, 503);
+    assert.deepEqual(outcomes, ["ServiceUnavailable", "ServiceUnavailable"]);
+  },
+);
+
+test(
+  "a stop ends the open reads, and storage closes once all their work is over",
+  bounded,
+  async (t) => {
+    const lines = linesOf(t);
+    const { did } = account;
+    const get = (options) =>
+      read(world.config.adminPassword, GET_REPO, { did }, options);
+    // Reads that were cut off before are not waited for.
+    pds.answer = (_req, res) => sendForever(res);
+    await get();
+    assert.deepEqual(await outcomeOf(lines), ["PdsResponseTooLarge"]);
+    lines.length = 0;
+    pds.answer = (_req, res) => res.write("a beginning");
+    await get({
+      onResponse: (response) => response.once("data", () => response.destroy()),
+    });
+    assert.deepEqual(await outcomeOf(lines), ["ClientClosed"]);
+
+    lines.length = 0;
+    const begun = Promise.withResolvers();
+    const cut = get({
+      onResponse: (response) => response.once("data", begun.resolve),
+    });
+    await begun.promise;
+    // Only what the application waits for: the server itself stays open.
+    const server = {
+      prependListener() {},
+      closeIdleConnections() {},
+      close: (done) => done(),
+    };
+    let endedBefore;
+    const outcome = await world.lifecycle.stop(server, async () => {
+      endedBefore = lines.map((line) => line.outcome);
+    });
+    assert.equal(outcome, "complete");
+    assert.deepEqual(endedBefore, ["ServiceStopping"]);
+    const answer = await cut;
+    assert.ok(answer.error || !answer.isWhole);
+    await pds.requests.at(-1).closed;
+  },
+);

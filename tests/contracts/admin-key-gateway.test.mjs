@@ -978,6 +978,25 @@ test("a content takedown that the PDS does not confirm is refused, and its recor
     });
 });
 
+test("a reference that was set on the PDS is shortened to what Entryway accepts", async () => {
+  const account = await newAccount();
+  const { did } = account;
+  publish(account);
+  const { secret } = await newKey({ preset: "moderation" });
+  world.stock.failNext(STATUS, {
+    body: {
+      subject: blobOf(did),
+      takedown: { applied: true, ref: "r".repeat(100_000) },
+    },
+  });
+  const { status, body } = await ask(secret, {
+    nsid: STATUS,
+    query: { did, blob: BLOB_CID },
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(body.takedown, { applied: true, ref: "r".repeat(256) });
+});
+
 test("content that is not named exactly, or that cannot be taken down, reaches no PDS", async (t) => {
   const account = await newAccount();
   const { did, handle } = account;

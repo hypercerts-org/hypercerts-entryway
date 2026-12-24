@@ -139,6 +139,10 @@ export const REPOSITORY_READS = {
   },
 } as const satisfies Partial<Record<GatewayMethod, RepositoryRead>>;
 
+/** How many reads one process keeps open to one PDS. A read can stay open for
+ * minutes, so counting how many begin does not bound them. */
+const MAX_OPEN_READS = 10;
+
 /** The answer is chosen by whoever runs the PDS and leaves from Entryway's
  * origin, where no browser may show it or run it. */
 const UNTRUSTED_CONTENT = {
@@ -202,6 +206,27 @@ export function mountAdminRepositoryReads({
   forwardRepositoryRead: ForwardRepositoryRead;
 }): void {
   const callers = new WeakMap<Request, AdminCaller>();
+  const openReads = new Map<string, number>();
+  const whileOpen = async <T>(
+    hostId: string,
+    read: () => Promise<T>,
+  ): Promise<T> => {
+    const open = openReads.get(hostId) ?? 0;
+    if (open >= MAX_OPEN_READS)
+      throw new HttpError(
+        429,
+        "RateLimitExceeded",
+        "Too many repository reads of this PDS are open; try again when one has ended",
+      );
+    openReads.set(hostId, open + 1);
+    try {
+      return await read();
+    } finally {
+      const left = openReads.get(hostId)! - 1;
+      if (left) openReads.set(hostId, left);
+      else openReads.delete(hostId);
+    }
+  };
   const readLimit = rateLimit({
     windowMs: 60_000,
     limit: 60,
@@ -251,15 +276,17 @@ export function mountAdminRepositoryReads({
           let outcome = "RequestFailed";
           try {
             res.set(UNTRUSTED_CONTENT);
-            outcome = await forwardRepositoryRead(
-              pds,
-              {
-                nsid,
-                query,
-                errors: read.errors,
-                isHead: req.method === "HEAD",
-              },
-              res,
+            outcome = await whileOpen(pds.id, () =>
+              forwardRepositoryRead(
+                pds,
+                {
+                  nsid,
+                  query,
+                  errors: read.errors,
+                  isHead: req.method === "HEAD",
+                },
+                res,
+              ),
             );
           } catch (error) {
             outcome = (error as { error?: string }).error ?? outcome;

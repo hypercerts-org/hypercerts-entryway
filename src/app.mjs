@@ -453,6 +453,7 @@ export async function createApp({
     forwardRepositoryRead: createRepositoryReader({
       ...pdsAdmin,
       maxBytes: config.migrationMaxBytes ?? 256 * 1024 * 1024,
+      stopping: lifecycle?.drainSignal,
     }),
     accountInfo: createAccountInfo({
       accounts,

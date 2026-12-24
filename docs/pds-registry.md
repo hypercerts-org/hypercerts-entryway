@@ -197,6 +197,7 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 - **Size.** At most 256 MiB for one answer, or [`migrationMaxBytes`](#what-can-be-moved) when it is set. `HEAD` gives the size in `Content-Length` when the PDS names it, and no content.
 - **Time.** Entryway gives up after 30 seconds in which the PDS sends nothing or the client takes nothing, and after 10 minutes in any case. No setting changes that, so a slow connection can end before a large answer does, also below the limit on its size.
 - **Rate.** 60 reads a minute for each key, and for each client address with `ADMIN_PASSWORD`. Each process counts for itself. More get `429 RateLimitExceeded`.
+- **Open at the same time.** At most 10 reads of one PDS in each process, whoever makes them. One more gets `429 RateLimitExceeded`; try again when one has ended.
 - **Taken-down blobs.** The PDS hands out a blob that is itself taken down to nobody. A record that is taken down is still in the repository.
 - **Blobs in external storage.** A PDS with `PDS_BLOBSTORE_S3_PRESIGNED_DOWNLOADS` answers `com.atproto.sync.getBlob` with a redirect to its storage. Entryway follows none and answers `502 AccountUnavailable`.
 - **Signed answers.** Entryway does not forward `Accept-Signature`, so commits and records of a Space come without a MAC.
@@ -206,9 +207,11 @@ These are all the reads that the stock PDS opens to its admin password, besides 
 | `400 RepoNotFound` | The account does not exist, is deleted, has departed or is not set up yet; a key learns this of its own PDS only. Or the PDS has no such repository, for a Space also when the account wrote nothing in it |
 | `400` with another name of the method's lexicon, such as `BlobNotFound` | The PDS answered with that name |
 | `400 InvalidRequest` | A parameter is missing, repeated or not valid, or the PDS refused the request without a name of the lexicon, for example because it does not have the content |
-| `429 RateLimitExceeded` | Too many reads at Entryway, or the PDS answered `429`. `Retry-After` says when to try again; the time that a PDS names is passed on, up to one hour |
-| `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on, such as a redirect, or one that does not say where it ends, so that a broken connection would look like the end |
+| `429 RateLimitExceeded` | Too many reads at Entryway in a minute or open at the same time, or the PDS answered `429`. `Retry-After`, when it is there, says when to try again; the time that a PDS names is passed on, up to one hour |
+| `409 AccountUnavailable` | Entryway cannot use its saved connection to the PDS of the account |
+| `502 AccountUnavailable` | The PDS gave an answer that cannot be passed on, such as a redirect, compressed content, or one that does not say where it ends, so that a broken connection would look like the end |
 | `503 UpstreamUnavailable` | The PDS cannot be reached or failed |
+| `503 ServiceUnavailable` | Entryway is stopping |
 
 The [log line of each read](deployment.md#observe) names who read. What the answer holds, and what a browser is told about it, is in [Repository reads by an administrator](data-custody.md#repository-reads-by-an-administrator).
 

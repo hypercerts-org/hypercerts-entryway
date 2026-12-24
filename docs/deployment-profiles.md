@@ -60,7 +60,7 @@ On `SIGTERM` or `SIGINT`, Entryway executes an ordered drain (repeated signals j
 Key shutdown and lease invariants:
 
 - A connection aborted while its readiness check is pending starts no downstream work; normal completed request bodies remain valid.
-- An already-admitted request whose client disconnects stays conservatively tracked, because socket closure does not confirm that authority work finished. A forwarded [repository read](pds-registry.md#read-repositories) that is cut off is released once its request to the PDS is closed.
+- An already-admitted request whose client disconnects stays conservatively tracked, because socket closure does not confirm that authority work finished. A forwarded [repository read](pds-registry.md#read-repositories) that is cut off is released once its request to the PDS is closed. Step 3 cuts off every read that is still open, so that none keeps the process until the deadline; its log line says `ServiceStopping`.
 - A completed drain exits `0`. Reaching `SHUTDOWN_TIMEOUT_MS` exits `1` and leaves durable claims and uncertain external attempts intact without clearing ownership or asserting remote cancellation. The deadline counts from the signal and includes `SHUTDOWN_WITHDRAWAL_MS`, so with the defaults admitted work has 10 seconds after the listener closes.
 - From the stop signal on, every response whose headers are not yet sent carries `Connection: close`, so a proxy or client that reuses connections cannot keep the process from stopping.
 - `GET /_ready` does not report draining. During the withdrawal it is still admitted and still answers `status: "ready"`; `/_readyz` is the endpoint that says `draining`.

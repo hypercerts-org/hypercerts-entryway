@@ -26,7 +26,8 @@ export type ReadOutcome =
   | "ClientClosed"
   | "PdsInterrupted"
   | "PdsResponseTooLarge"
-  | "PdsTimeout";
+  | "PdsTimeout"
+  | "ServiceStopping";
 
 export interface RepositoryRequest {
   nsid: string;
@@ -51,6 +52,10 @@ function mediaType(value: string | null): string {
 const hasEnd = (headers: Headers): boolean =>
   headers.has("content-length") ||
   /(^|[\s,])chunked$/i.test(headers.get("transfer-encoding") ?? "");
+
+/** Whether the PDS sent the content itself, as it was asked to. */
+const isPlain = (headers: Headers): boolean =>
+  /^(identity)?$/i.test(headers.get("content-encoding") ?? "");
 
 /** The seconds of a valid `Retry-After`, at most an hour; null for any other. */
 function retryAfter(value: string | null): number | null {
@@ -122,12 +127,15 @@ export function createRepositoryReader({
   maxBytes,
   idleMs = IDLE_MS,
   totalMs = TOTAL_MS,
+  stopping,
   ...deps
 }: PinnedAdminDependencies & {
   maxBytes: number;
   /** How long nothing may arrive, or be taken by the client. */
   idleMs?: number;
   totalMs?: number;
+  /** Aborted when the process stops: it ends every open read. */
+  stopping?: AbortSignal | undefined;
 }) {
   const open = async (
     pds: PlacedPds,
@@ -172,8 +180,13 @@ export function createRepositoryReader({
     };
     const idle = setTimeout(stop, idleMs, "PdsTimeout");
     const total = setTimeout(stop, totalMs, "PdsTimeout");
+    const onStopping = () => {
+      stop("ServiceStopping");
+    };
     res.once("close", onClose);
+    stopping?.addEventListener("abort", onStopping);
     if (res.destroyed) onClose();
+    else if (stopping?.aborted) onStopping();
     try {
       const response = await open(pds, request, signal);
       if (response.status !== 200) {
@@ -184,7 +197,10 @@ export function createRepositoryReader({
         if (wait !== null) res.setHeader("Retry-After", wait);
         throw await refusal(response, request);
       }
-      if (!request.isHead && !hasEnd(response.headers))
+      if (
+        !isPlain(response.headers) ||
+        (!request.isHead && !hasEnd(response.headers))
+      )
         throw invalidAdminResponse(request.nsid);
       res.statusCode = 200;
       res.setHeader(
@@ -219,6 +235,12 @@ export function createRepositoryReader({
       }
     } catch (error) {
       if (signal.reason === "ClientClosed") return "ClientClosed";
+      if (signal.reason === "ServiceStopping")
+        throw new HttpError(
+          503,
+          "ServiceUnavailable",
+          "Entryway is stopping; try again",
+        );
       // Only `refusal` makes one, and it holds nothing of the PDS but the name.
       throw error instanceof HttpError
         ? error
@@ -227,6 +249,7 @@ export function createRepositoryReader({
       clearTimeout(idle);
       clearTimeout(total);
       res.off("close", onClose);
+      stopping?.removeEventListener("abort", onStopping);
       // Also closes a connection whose answer was not read to its end.
       upstream.abort();
     }
