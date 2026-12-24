@@ -1,7 +1,7 @@
 import {
   adminAuditEvent,
-  type AdminActor,
   type AdminAuditEvent,
+  type AdminAuthority,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
@@ -31,8 +31,14 @@ export interface AccountTakedownDeps {
     intent: { kind: string; request: unknown },
   ): Promise<void>;
   assertNoMigration(did: string): Promise<void>;
-  /** Ends every session and token of the account; keeps its passwords. */
-  revokeAccount(did: string): Promise<void>;
+  /** The host that an unfinished move takes the account to, or null. */
+  unfinishedMoveTarget(did: string): Promise<string | null>;
+  /** Ends every session and token of the account; keeps its passwords. The
+   * person's browser sessions end as well, unless they are preserved. */
+  revokeAccount(
+    did: string,
+    options: { preserveBrowserSessions: boolean },
+  ): Promise<void>;
   /** Stores the audit record on the caller's transaction. */
   recordEvent(event: AdminAuditEvent & { ref: string | null }): Promise<void>;
   now?: () => Date;
@@ -128,17 +134,43 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
     );
   }
 
+  /** The takedown state goes with the account to the destination of a move, so a
+   * PDS operator who does not hold that host waits for the move to end. */
+  async function assertStaysInScope(
+    did: string,
+    currentHostIds: AdminAuthority["currentHostIds"],
+  ): Promise<void> {
+    if (!currentHostIds) return;
+    const target = await deps.unfinishedMoveTarget(did);
+    if (target === null) return;
+    const hostIds = await currentHostIds();
+    if (hostIds && !hostIds.includes(target))
+      throw new HttpError(
+        409,
+        "MigrationPending",
+        "An unfinished move takes this account to a PDS you do not administer, and its takedown state goes with it. Nothing was changed. A fleet administrator can still change it",
+      );
+  }
+
   async function set(
     did: string,
     {
       applied,
       ref,
       actor,
-    }: { applied: boolean; ref?: string | undefined; actor: AdminActor },
+      authorizeHosts,
+      currentHostIds,
+      hostScoped,
+    }: AdminAuthority & {
+      applied: boolean;
+      ref?: string | undefined;
+    },
   ): Promise<TakedownResult> {
     await deps.db.transact(async () => {
       const row = await storage.getByDid(did);
+      await authorizeHosts?.([row?.pdsId]);
       if (!row || row.status === "deleted") throw notFound();
+      await assertStaysInScope(did, currentHostIds);
       const taken = isTakenDown(row);
       if (applied && row.status !== "active" && row.status !== "deactivated")
         throw new HttpError(
@@ -159,7 +191,10 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
           { ref: takedownRef },
         ),
       );
-      if (applied) await deps.revokeAccount(did);
+      if (applied)
+        await deps.revokeAccount(did, {
+          preserveBrowserSessions: hostScoped === true,
+        });
     });
     // A new state is a new intent: an earlier failure's pause no longer applies.
     retryAfter.delete(did);

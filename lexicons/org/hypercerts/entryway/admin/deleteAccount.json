@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Delete an account with its repository and blobs. This cannot be undone and asks for no confirmation. The DID record stays, and the DID cannot return here. Repeating the call for a deleted account succeeds. An audit record names the caller.",
+      "description": "Delete an account with its repository and blobs. This cannot be undone and asks for no confirmation. The DID record stays, and the DID cannot return here. Repeating the call for a deleted account succeeds. An audit record names the caller. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the person's browser sign-in at Entryway.",
       "input": {
         "encoding": "application/json",
         "schema": {

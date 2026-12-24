@@ -10,10 +10,13 @@
     TableHeader,
     TableRow,
   } from "@hypercerts-org/ui-svelte";
+  import type { AdminScope } from "../../database/admin-store.port.js";
   import type { AdminInviteCode } from "./types.js";
 
   interface Props {
     csrf: string;
+    /** A PDS operator works with the codes for single PDSes only. */
+    role: AdminScope["role"];
     /** False on a node that does not serve accounts. */
     available: boolean;
     /** Whether a new account needs a code. */
@@ -28,6 +31,7 @@
 
   let {
     csrf,
+    role,
     available,
     required,
     filter,
@@ -36,6 +40,8 @@
     codes,
     nextHref,
   }: Props = $props();
+
+  const isOperator = $derived(role === "pds-operator");
 
   function formatTime(iso: string): string {
     return `${iso.replace("T", " ").slice(0, 19)} UTC`;
@@ -77,9 +83,11 @@
       <input type="hidden" name="csrf" value={csrf} />
       <label for="invites-host">PDS</label>
       <Select id="invites-host" name="hostId">
-        <option value="" selected={!bindableHostIds.includes(filter)}>
-          Any PDS
-        </option>
+        {#if !isOperator}
+          <option value="" selected={!bindableHostIds.includes(filter)}>
+            Any PDS
+          </option>
+        {/if}
         {#each bindableHostIds as hostId (hostId)}
           <option value={hostId} selected={hostId === filter}>{hostId}</option>
         {/each}
@@ -134,7 +142,9 @@
     >
       <label for="invites-filter-host">Show the codes for</label>
       <Select id="invites-filter-host" name="hostId">
-        <option value="" selected={!filter}>Every PDS, and any PDS</option>
+        <option value="" selected={!filter}>
+          {isOperator ? "All your PDSes" : "Every PDS, and any PDS"}
+        </option>
         {#each hostIds as hostId (hostId)}
           <option value={hostId} selected={hostId === filter}>
             {hostId} only
@@ -179,11 +189,16 @@
                     <ul>
                       {#each invite.uses as { usedBy }, index (index)}
                         <li>
-                          <a
-                            href={`/admin/accounts/${encodeURIComponent(usedBy)}`}
-                          >
+                          {#if isOperator}
+                            <!-- The account can have moved to another PDS. -->
                             <code>{usedBy}</code>
-                          </a>
+                          {:else}
+                            <a
+                              href={`/admin/accounts/${encodeURIComponent(usedBy)}`}
+                            >
+                              <code>{usedBy}</code>
+                            </a>
+                          {/if}
                         </li>
                       {/each}
                     </ul>

@@ -11,7 +11,10 @@
   let { hosts }: Props = $props();
 </script>
 
-<p class="muted">You can read the status and the accounts of these PDSes.</p>
+<p class="muted">
+  You can see the status of these PDSes, manage the accounts on them and issue
+  invite codes for them.
+</p>
 
 <div class="admin-host-list" data-testid="operator-pds-list">
   {#each hosts as host (host.hostId)}

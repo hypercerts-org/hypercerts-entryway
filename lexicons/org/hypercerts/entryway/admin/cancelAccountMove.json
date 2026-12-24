@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Give up a move that an administrator started, while it has reserved, signed and written nothing on a PDS or in the PLC directory. The account stays on its host and the transfer id is spent. An audit record names the caller when the move is given up.",
+      "description": "Give up a move that an administrator started, while it has reserved, signed and written nothing on a PDS or in the PLC directory. The account stays on its host and the transfer id is spent. An audit record names the caller when the move is given up. A PDS operator must administer both hosts of the move and gets Forbidden otherwise.",
       "input": {
         "encoding": "application/json",
         "schema": {

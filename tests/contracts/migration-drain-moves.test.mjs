@@ -12,6 +12,7 @@ import {
   drainMove,
   effects,
   fixture,
+  takeDownBeforeAdmission,
   userMove,
 } from "../support/migration-fixture.mjs";
 
@@ -1196,6 +1197,24 @@ test("with the real drain store a new run started before the next pass no longer
       (call) => call === "pds3/com.atproto.server.createAccount",
     ).length,
     1,
+  );
+});
+
+test("a takedown set after a drain move is planned stops it before its admission, and it runs once the takedown is reversed", async (t) => {
+  const f = await fixture(t);
+  const taken = takeDownBeforeAdmission(f);
+  await assert.rejects(f.migration.moveForDrain(drainMove(f)), {
+    error: "DrainAccountIneligible",
+    status: 409,
+  });
+  assert.ok(taken.state);
+  assert.equal(await effects(f), taken.state);
+  assert.deepEqual(await f.db.list("migration:history"), []);
+
+  await f.db.set("accounts", f.row.did, f.row);
+  assert.deepEqual(
+    await f.migration.moveForDrain(drainMove(f)),
+    completedDrainMove(f),
   );
 });
 

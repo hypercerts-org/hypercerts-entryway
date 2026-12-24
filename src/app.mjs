@@ -199,7 +199,8 @@ export async function createApp({
     serialized: (did, perform, intent) =>
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
-    revokeAccount: (did) => security.revokeAccount(did),
+    unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
+    revokeAccount: (did, options) => security.revokeAccount(did, options),
     recordEvent: (event) => db.set("security:events", randomUUID(), event),
   });
   const protocolOperations = await createProtocolOperations({
@@ -473,7 +474,7 @@ export async function createApp({
       migration,
       pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
-    invites: createAdminInvites({ protocolOperations }),
+    invites: createAdminInvites({ db, protocolOperations }),
     accountDirectory: createAccountDirectory(db),
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([

@@ -2336,7 +2336,7 @@
         "createdByDid": {
           "type": "string",
           "format": "did",
-          "description": "The administrator who created the code. Null for the shared administrator password, and for a code created before this was recorded."
+          "description": "The administrator who created the code. Null for the shared administrator password, for a code created before this was recorded, and in the answer to a PDS operator who did not create the code."
         }
       }
     },

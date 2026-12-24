@@ -1146,6 +1146,7 @@ test("service-auth JWT, DPoP, and remote-PDS/mail/invite/recovery handlers refus
           },
         },
         db: {
+          transact: (run) => run(),
           async set(namespace, _key, value) {
             sideEffects.push({ kind: "record", namespace, value });
           },

@@ -10,8 +10,8 @@
 
   interface Props {
     csrf: string;
-    /** True for a reader who may change nothing. */
-    readOnly: boolean;
+    /** Whether this reader's changes leave the browser sign-in at Entryway. */
+    keepsSignIn: boolean;
     account: AdminAccountDetail;
     /** What to type to confirm a change: the handle, or the DID without one. */
     confirmation: string;
@@ -23,32 +23,33 @@
 
   let {
     csrf,
-    readOnly,
+    keepsSignIn,
     account,
     confirmation,
     actionsAvailable,
     newTransferId,
   }: Props = $props();
 
-  const canAct = $derived(actionsAvailable && !readOnly);
-
   // A taken-down account can be released in any state.
   const isSetUp = $derived(["active", "deactivated"].includes(account.status));
   const canTakeDown = $derived(!account.takedown.applied && isSetUp);
-  const canDelete = $derived(canAct && isSetUp);
+  const canDelete = $derived(actionsAvailable && isSetUp);
   const canReceiveMail = $derived(
     !["deleted", "departed"].includes(account.status),
   );
   const canMove = $derived(
-    canAct &&
+    actionsAvailable &&
       account.status === "active" &&
       !account.takedown.applied &&
       !account.departureHold &&
       !account.transfer &&
       account.moveDestinations.length > 0,
   );
-  const isMoveUnfinished = $derived(
-    account.move !== null &&
+  // An administrator of one of the two PDSes cannot cancel the move.
+  const canCancelMove = $derived(
+    actionsAvailable &&
+      account.move?.authorizedBy === "admin" &&
+      !account.move.otherPds &&
       !["complete", "refused"].includes(account.move.phase),
   );
   const MOVE_AUTHORITIES = {
@@ -207,14 +208,23 @@
       Devices, connected apps and app passwords: not available on this node.
     </p>
   {/if}
-  {#if canAct && isSetUp}
+  {#if actionsAvailable && isSetUp}
     <h3>Revoke all sessions</h3>
-    <p class="muted">
-      This ends the OAuth sessions and grants, the remembered devices, the
-      password sessions and the browser sign-in at Entryway, which is shared by
-      every account of this sign-in identity. The main password and the app
-      passwords still work.
-    </p>
+    {#if keepsSignIn}
+      <p class="muted">
+        This ends the OAuth sessions and grants, the remembered devices and the
+        password sessions of this account, so every browser and app has to sign
+        in to it again. The browser sign-in at Entryway itself does not end. The
+        main password and the app passwords still work.
+      </p>
+    {:else}
+      <p class="muted">
+        This ends the OAuth sessions and grants, the remembered devices, the
+        password sessions and the browser sign-in at Entryway, which is shared
+        by every account of this sign-in identity. The main password and the app
+        passwords still work.
+      </p>
+    {/if}
     <form method="post" action="/admin/accounts/sessions" class="admin-form">
       {@render hidden("csrf", csrf)}
       {@render hidden("did", account.did)}
@@ -227,7 +237,7 @@
   {/if}
 </section>
 
-{#if canAct && isSetUp}
+{#if actionsAvailable && isSetUp}
   <section
     class="admin-card"
     aria-labelledby="account-status-heading"
@@ -236,14 +246,20 @@
     {#if account.status === "active"}
       <h2 id="account-status-heading">Deactivate account</h2>
       <p class="muted">
-        The PDS stops serving the repository, and every session ends. No
-        deletion is scheduled, and the user can reactivate the account. A
-        takedown is the choice that the user cannot undo.
+        The PDS stops serving the repository, and
+        {#if keepsSignIn}
+          every session of the account ends, but not the browser sign-in at
+          Entryway itself.
+        {:else}
+          every session ends.
+        {/if}
+        No deletion is scheduled, and the user can reactivate the account. A takedown
+        is the choice that the user cannot undo.
       </p>
       <p class="muted">
         If the PDS does not confirm the change, authorize its recovery and
         repeat the change. After that, use "Revoke all sessions" to end any
-        sign-in made meanwhile.
+        {keepsSignIn ? "session of the account" : "sign-in"} made meanwhile.
       </p>
     {:else}
       <h2 id="account-status-heading">Reactivate account</h2>
@@ -343,7 +359,7 @@
       <dt>Updated</dt>
       <dd>{formatTime(account.move.updatedAt)}</dd>
     </dl>
-    {#if canAct && isMoveUnfinished && account.move.authorizedBy === "admin"}
+    {#if canCancelMove}
       <p class="muted">
         Only a move that has not started can be cancelled. Entryway keeps trying
         to finish any other one. When a request below has an uncertain outcome,
@@ -405,7 +421,7 @@
       </dl>
       {#if attempt.authorization?.action === "retry-if-safe"}
         <p>Recovery is authorized. Retry the saved operation.</p>
-      {:else if canAct}
+      {:else if actionsAvailable}
         <h4>Authorize recovery</h4>
         <p class="muted">
           First make sure that the process that sent this request can no longer
@@ -510,8 +526,12 @@
         password stays.
       </li>
       <li>
-        The browser sign-in at Entryway ends as well, for every account of this
-        sign-in identity.
+        {#if keepsSignIn}
+          The browser sign-in at Entryway itself does not end.
+        {:else}
+          The browser sign-in at Entryway ends as well, for every account of
+          this sign-in identity.
+        {/if}
       </li>
       <li>
         The repository and its blobs are copied. Spaces data is not copied.
@@ -546,7 +566,7 @@
   </section>
 {/if}
 
-{#if canAct && isSetUp}
+{#if actionsAvailable && isSetUp}
   <section
     class="admin-card"
     aria-labelledby="account-email-heading"
@@ -554,10 +574,17 @@
   >
     <h2 id="account-email-heading">Change email</h2>
     <p class="muted">
-      This removes the password, the app passwords, every session and the
-      browser sign-in link. The new address stays unconfirmed, so an email code
-      cannot sign the user in until they recover through a backup email, or
-      confirm the address with a new password that you set through XRPC.
+      {#if keepsSignIn}
+        This removes the password, the app passwords and every session of the
+        account. The browser sign-in at Entryway itself does not end, but it no
+        longer opens this account.
+      {:else}
+        This removes the password, the app passwords, every session and the
+        browser sign-in link.
+      {/if}
+      The new address stays unconfirmed, so an email code cannot sign the user in
+      until they recover through a backup email, or confirm the address with a new
+      password that you set through XRPC.
     </p>
     <form method="post" action="/admin/accounts/email" class="admin-form">
       {@render hidden("csrf", csrf)}
@@ -580,7 +607,7 @@
   </section>
 {/if}
 
-{#if canAct && canReceiveMail}
+{#if actionsAvailable && canReceiveMail}
   <section
     class="admin-card"
     aria-labelledby="account-mail-heading"
@@ -625,7 +652,9 @@
     and the handle stops resolving here. The stock PDS refuses it the service
     token a move to another PDS needs, so reverse the takedown first to let the
     user move. Takedowns of records and blobs stay on the PDS.
-    {#if canDelete}
+    {#if canDelete && keepsSignIn}
+      Delete an account below, never on the PDS.
+    {:else if canDelete}
       Delete an account below or with com.atproto.admin.deleteAccount at
       Entryway, never on the PDS.
     {/if}
@@ -648,9 +677,7 @@
     </p>
   {/if}
 
-  {#if readOnly}
-    <!-- The state above is all there is to show. -->
-  {:else if !actionsAvailable}
+  {#if !actionsAvailable}
     <p class="muted">
       Takedowns and other account actions are available after the authority is
       activated.

@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Create invite codes, all or none. A code bound to a host puts the new account on that host and is refused for any other. Binding does not make the host eligible. The answer holds the codes, which are secrets until they are used.",
+      "description": "Create invite codes, all or none. A code bound to a host puts the new account on that host and is refused for any other. Binding does not make the host eligible. The answer holds the codes, which are secrets until they are used. A PDS operator must give a hostId, one of its own hosts, and gets Forbidden otherwise.",
       "input": {
         "encoding": "application/json",
         "schema": {

@@ -20,6 +20,7 @@ export function createDeletionAuthorization({
     serialized,
     ownership,
     requireAdmin,
+    authorizeAccount,
   } = proofs;
   const completeDeletion = async (did) => {
     await authority.clearDeletedAccountRecovery(did);
@@ -27,9 +28,12 @@ export function createDeletionAuthorization({
   };
   /** On the caller's transaction: ends every credential and records the
    * operation that the reconciler must finish. */
-  const authorizeDeletion = async (did) => {
+  const authorizeDeletion = async (did, { hostScoped } = {}) => {
     const { operationId } = ownership.currentClaim;
-    await revokeAccount(did, { credentials: true });
+    await revokeAccount(did, {
+      credentials: true,
+      preserveBrowserSessions: hostScoped,
+    });
     await db.set("security:deletion-authorizations", did, { operationId });
     await ownership.checkpoint("deletion-authorized", { did });
     return operationId;
@@ -52,7 +56,8 @@ export function createDeletionAuthorization({
     return {};
   };
   /** Whether an operator's deletion has anything left to do. */
-  const operatorMayDelete = async (did) => {
+  const operatorMayDelete = async (actor, did) => {
+    await authorizeAccount(actor, did);
     await accounts.assertNoMigration(did);
     const row = await accounts.get(did);
     if (!row || row.status === "departed")
@@ -114,15 +119,15 @@ export function createDeletionAuthorization({
     async adminDeleteAccount(actor, { did }) {
       const who = requireAdmin(actor);
       // Checked before admission so that a refusal adds no operation row.
-      if (!(await operatorMayDelete(did))) return {};
+      if (!(await operatorMayDelete(actor, did))) return {};
       const authorize = async () => {
         // Taking over a pending operation that has no saved authorization means
         // a scheduled deletion had already started: it is joined as it is, so
         // the call ends no credential and adds no record.
         if (ownership.currentClaim.resumed) return;
         await db.transact(async () => {
-          if (!(await operatorMayDelete(did))) return;
-          const operationId = await authorizeDeletion(did);
+          if (!(await operatorMayDelete(actor, did))) return;
+          const operationId = await authorizeDeletion(did, actor);
           await db.set(
             "security:events",
             randomUUID(),
@@ -136,7 +141,7 @@ export function createDeletionAuthorization({
         async () => {
           // Re-check under the account lock even when joining an existing
           // deletion, so a concurrent departure hold or migration still refuses.
-          if (!(await operatorMayDelete(did))) return {};
+          if (!(await operatorMayDelete(actor, did))) return {};
           return await finishDeletion(did, authorize, {
             // Once the deletion is authorized, a PDS failure must not look like
             // the operator's credential error (a PDS refusing the stored

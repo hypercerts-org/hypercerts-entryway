@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Deactivate or reactivate an account at Entryway and its PDS. Deactivation ends every session of the account and never schedules a deletion; reactivation cancels a scheduled one. Repeating the current status changes nothing. An audit record names the caller of a change; it is written before the PDS confirms.",
+      "description": "Deactivate or reactivate an account at Entryway and its PDS. Deactivation ends every session of the account and never schedules a deletion; reactivation cancels a scheduled one. Repeating the current status changes nothing. An audit record names the caller of a change; it is written before the PDS confirms. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and a deactivation keeps the person's browser sign-in at Entryway.",
       "input": {
         "encoding": "application/json",
         "schema": {

@@ -163,6 +163,34 @@ test("a takedown that cannot end the sessions changes nothing and leaves no reco
   assert.deepEqual(await auditOf(f), []);
 });
 
+test("a caller who may not act on the account's PDS changes nothing and reaches no PDS", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown, revoked } = operation(f);
+  const asked = [];
+  const refusal = new Error("not this PDS");
+  const authorizeHosts = async (hostIds) => {
+    asked.push(hostIds);
+    await f.db.set("test:authorize", "written", true);
+    throw refusal;
+  };
+  for (const did of [account.did, "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz"])
+    await assert.rejects(
+      takedown.set(did, { actor, authorizeHosts, applied: true }),
+      (error) => error === refusal,
+    );
+  assert.deepEqual(asked, [[alice.pdsId], [undefined]]);
+  // It was asked inside the transaction of the change.
+  assert.deepEqual(await f.db.list("test:authorize"), []);
+  const row = await f.accounts.get(account.did);
+  assert.equal(row.takedownRef, undefined);
+  assert.equal(row.takedownSyncPending, undefined);
+  assert.equal(f.remote.get(account.did).takedown, undefined);
+  assert.deepEqual(revoked, []);
+  assert.deepEqual(await auditOf(f), []);
+  assert.deepEqual(await takedown.reconcile(), []);
+});
+
 test("a takedown and its finished operation leave the host's reference proof decoding every record", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);

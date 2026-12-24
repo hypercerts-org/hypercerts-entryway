@@ -58,7 +58,12 @@ export interface AuthenticationState {
   hasLiveSession(sessionId: string, userId: string): Promise<boolean>;
   revokeLocal(
     did: string,
-    options?: { preserveBrowserSessions?: boolean },
+    options?: {
+      preserveBrowserSessions?: boolean;
+      /** Also ends the sign-ins that proved the account's mailbox and are not
+       * finished, whichever account they chose. */
+      endUnfinishedSignIns?: boolean;
+    },
   ): Promise<void>;
   commitEmailChange(input: {
     did: string;
@@ -68,6 +73,8 @@ export interface AuthenticationState {
     previousEmail: string;
     /** The administrator who makes the change; absent for the account's owner. */
     actor?: AdminActor;
+    /** Keeps the person's browser sessions, for a PDS operator's change. */
+    hostScoped?: boolean;
   }): Promise<void>;
   confirmEmail(input: { did: string; email: string }): Promise<void>;
   reservePendingEmail(input: {
