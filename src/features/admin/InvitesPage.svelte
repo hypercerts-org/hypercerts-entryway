@@ -74,62 +74,70 @@
       PDS accept accounts: while that PDS is disabled, draining or unhealthy,
       the sign-up is refused.
     </p>
-    <form
-      method="post"
-      action="/admin/invites/create"
-      class="admin-form"
-      data-testid="invites-create"
-    >
-      <input type="hidden" name="csrf" value={csrf} />
-      <label for="invites-host">PDS</label>
-      <Select id="invites-host" name="hostId">
-        {#if !isOperator}
-          <option value="" selected={!bindableHostIds.includes(filter)}>
-            Any PDS
-          </option>
-        {/if}
-        {#each bindableHostIds as hostId (hostId)}
-          <option value={hostId} selected={hostId === filter}>{hostId}</option>
-        {/each}
-      </Select>
-      <label for="invites-count">Number of codes (1 to 100)</label>
-      <Input
-        id="invites-count"
-        name="codeCount"
-        type="number"
-        min={1}
-        max={100}
-        value="1"
-        required
-      />
-      <label for="invites-uses">Uses per code (1 to 1000)</label>
-      <Input
-        id="invites-uses"
-        name="useCount"
-        type="number"
-        min={1}
-        max={1000}
-        value="1"
-        required
-      />
-      <label for="invites-account">
-        For the account with this DID (optional)
-      </label>
-      <Input
-        id="invites-account"
-        name="forAccount"
-        type="text"
-        placeholder="did:plc:…"
-        autocomplete="off"
-      />
-      <p class="muted">
-        The account can list its codes and give them away. For a code for one
-        PDS, the account must be on that PDS.
+    {#if isOperator && bindableHostIds.length === 0}
+      <p class="muted" data-testid="invites-no-bindable-pds">
+        None of your PDSes can currently accept invite codes.
       </p>
-      <div class="admin-form-actions">
-        <Button type="submit">Create codes</Button>
-      </div>
-    </form>
+    {:else}
+      <form
+        method="post"
+        action="/admin/invites/create"
+        class="admin-form"
+        data-testid="invites-create"
+      >
+        <input type="hidden" name="csrf" value={csrf} />
+        <label for="invites-host">PDS</label>
+        <Select id="invites-host" name="hostId">
+          {#if !isOperator}
+            <option value="" selected={!bindableHostIds.includes(filter)}>
+              Any PDS
+            </option>
+          {/if}
+          {#each bindableHostIds as hostId (hostId)}
+            <option value={hostId} selected={hostId === filter}>
+              {hostId}
+            </option>
+          {/each}
+        </Select>
+        <label for="invites-count">Number of codes (1 to 100)</label>
+        <Input
+          id="invites-count"
+          name="codeCount"
+          type="number"
+          min={1}
+          max={100}
+          value="1"
+          required
+        />
+        <label for="invites-uses">Uses per code (1 to 1000)</label>
+        <Input
+          id="invites-uses"
+          name="useCount"
+          type="number"
+          min={1}
+          max={1000}
+          value="1"
+          required
+        />
+        <label for="invites-account">
+          For the account with this DID (optional)
+        </label>
+        <Input
+          id="invites-account"
+          name="forAccount"
+          type="text"
+          placeholder="did:plc:…"
+          autocomplete="off"
+        />
+        <p class="muted">
+          The account can list its codes and give them away. For a code for one
+          PDS, the account must be on that PDS.
+        </p>
+        <div class="admin-form-actions">
+          <Button type="submit">Create codes</Button>
+        </div>
+      </form>
+    {/if}
   </section>
 
   <section class="admin-card" aria-labelledby="invites-heading">

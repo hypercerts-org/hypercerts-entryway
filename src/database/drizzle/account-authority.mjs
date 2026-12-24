@@ -367,6 +367,7 @@ export function createAccountAuthority({ db, accounts }) {
           : undefined;
         await revokeLocal(did, {
           preserveBrowserSessions: (verified && !recovery) || hostScoped,
+          endUnfinishedSignIns: hostScoped,
         });
         for (const address of [row.email, email])
           await clearEmailProofs(address);

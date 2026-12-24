@@ -7273,3 +7273,133 @@ test("every change and every refused one writes one line that names who acted an
     );
   }
 });
+
+test("a PDS operator cannot reset credentials of a fleet admin or another operator on their PDS", async (t) => {
+  const updated = [];
+  const h = await operatorHarness(t, {
+    accountActions: {
+      updateEmail: async (authority, did, email) => {
+        await authority.authorizeHosts?.(["pds-a"]);
+        updated.push(["email", did, email]);
+      },
+      updatePassword: async (authority, did) => {
+        await authority.authorizeHosts?.(["pds-a"]);
+        updated.push(["password", did]);
+      },
+    },
+  });
+  await activate(h);
+  // Seed a fleet admin, a broader operator, and a peer operator on pds-a.
+  const broaderDid = "did:plc:broaderoperator000000001";
+  const peerDid = "did:plc:peeroperator000000000001";
+  const ordinaryDid = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "ordinary.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 2,
+    did: SEED_DID,
+    handle: "fleetadmin.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 3,
+    did: broaderDid,
+    handle: "broader.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 4,
+    did: peerDid,
+    handle: "peer.certified.test",
+    pdsId: "pds-a",
+  });
+  const { group: broaderGroup } = await h.xrpc("createOperatorGroup", {
+    name: "Broader Ops",
+  });
+  await h.xrpc("addOperatorGroupMember", {
+    groupId: broaderGroup.id,
+    did: broaderDid,
+  });
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: broaderGroup.id,
+    hostId: "pds-a",
+  });
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: broaderGroup.id,
+    hostId: "pds-b",
+  });
+  await h.xrpc("addOperatorGroupMember", {
+    groupId: h.groupId,
+    did: peerDid,
+  });
+
+  const postXrpc = async (method, body) => {
+    const res = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.${method}`,
+      {
+        method: "POST",
+        headers: {
+          cookie: cookieHeader(h.operator.jar),
+          "content-type": "application/json",
+          "x-admin-csrf": h.operator.csrf,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    return { status: res.status, body: await res.json() };
+  };
+
+  for (const targetDid of [SEED_DID, broaderDid, peerDid]) {
+    const pw = await postXrpc("updateAccountPassword", {
+      did: targetDid,
+      password: "new-password-1234",
+    });
+    assert.deepEqual([pw.status, pw.body.error], [403, "Forbidden"], targetDid);
+    const em = await postXrpc("updateAccountEmail", {
+      did: targetDid,
+      email: "takeover@example.test",
+    });
+    assert.deepEqual([em.status, em.body.error], [403, "Forbidden"], targetDid);
+  }
+  // Browser form POST /admin/accounts/email also refuses another console operator.
+  const formRefused = await fetch(`${h.origin}/admin/accounts/email`, {
+    method: "POST",
+    headers: {
+      cookie: cookieHeader(h.operator.jar),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      csrf: h.operator.csrf,
+      did: peerDid,
+      email: "takeover@example.test",
+      confirm: "peer.certified.test",
+    }),
+    redirect: "manual",
+  });
+  assert.equal(formRefused.status, 403);
+  assert.deepEqual(updated, []);
+
+  // An ordinary account on pds-a still succeeds.
+  const ok = await postXrpc("updateAccountPassword", {
+    did: ordinaryDid,
+    password: "new-password-1234",
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(updated, [["password", ordinaryDid]]);
+});
+
+test("a PDS operator with no bindable PDS sees no invite create form", async (t) => {
+  const h = await operatorHarness(t, { servesInvites: true });
+  await activate(h);
+  await h.db.update(
+    "pds_hosts",
+    { lifecycle: "retired" },
+    eq(h.db.tables.pds_hosts.id, "pds-a"),
+  );
+  const { status, html } = await h.operator.read("/admin/invites");
+  assert.equal(status, 200);
+  assert.match(html, /data-testid="invites-no-bindable-pds"/);
+  assert.doesNotMatch(html, /data-testid="invites-create"/);
+});

@@ -1314,7 +1314,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   /** The caller for the features that own the changes. A PDS operator's comes
    * with a check that reads the grants on the transaction it is called in, so
    * one that was revoked since the request was authenticated counts no more. */
-  function authorityOf(caller: AdminCaller): AdminAuthority {
+  function authorityOf(
+    caller: AdminCaller,
+    options?: { preventPrivilegeEscalationFor?: string },
+  ): AdminAuthority {
     const { did, role } = caller;
     const actor = { did, role };
     if (role === "fleet-admin") return { actor };
@@ -1330,6 +1333,23 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           (scope.role === "fleet-admin" ||
             hostIds.every((id) => id !== undefined && administers(scope, id)));
         if (!isAllowed) throw outOfScope(subject);
+        if (
+          options?.preventPrivilegeEscalationFor &&
+          scope.role === "pds-operator"
+        ) {
+          const targetScope = await adminStore.scopeOf(
+            options.preventPrivilegeEscalationFor,
+          );
+          const targetHasConsoleAccess =
+            targetScope !== null &&
+            options.preventPrivilegeEscalationFor !== did;
+          if (targetHasConsoleAccess)
+            throw new HttpError(
+              403,
+              "Forbidden",
+              "You cannot change the credentials of another console administrator or operator",
+            );
+        }
       },
       async currentHostIds() {
         const scope = await currentScope();
@@ -2077,7 +2097,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const did = requireDid(body.did);
       const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
-      await actions.updateEmail(authorityOf(caller), did, body.email);
+      await actions.updateEmail(
+        authorityOf(caller, { preventPrivilegeEscalationFor: did }),
+        did,
+        body.email,
+      );
       return {};
     },
 
@@ -2087,7 +2111,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const did = requireDid(body.did);
       const actions = requireAccountActions();
       await assertAccountInScope(did, caller);
-      await actions.updatePassword(authorityOf(caller), did, body.password);
+      await actions.updatePassword(
+        authorityOf(caller, { preventPrivilegeEscalationFor: did }),
+        did,
+        body.password,
+      );
       return {};
     },
 
