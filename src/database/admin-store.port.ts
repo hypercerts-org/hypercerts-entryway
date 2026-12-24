@@ -48,10 +48,10 @@ export interface AdminStore {
    * sign it in. An arrival and an account that left do not count: only their DID
    * documents tell. */
   holdsAccount(did: string): Promise<boolean>;
-  /** Refuses a DID without a role with `AdminNotAuthorized`, and with
-   * `AdminSignInElsewhere` one that belongs to a PDS of this Entryway when
-   * another server authenticated it. Both are read in the transaction that
-   * stores the session. */
+  /** Refuses with `AdminSignInElsewhere` a DID that belongs to a PDS of this
+   * Entryway when another server authenticated it, whether or not it has a role,
+   * and then with `AdminNotAuthorized` one without a role. Both are read in the
+   * transaction that stores the session. */
   createSession(input: {
     did: string;
     handle?: string | null;
@@ -66,5 +66,4 @@ export interface AdminStore {
   readSession(sessionId: string): Promise<AdminSession | "no-role" | null>;
   deleteSession(sessionId: string): Promise<void>;
   oauthStateStore<T = unknown>(ttlMs?: number): AdminOAuthKvStore<T>;
-  oauthSessionStore<T = unknown>(ttlMs?: number): AdminOAuthKvStore<T>;
 }

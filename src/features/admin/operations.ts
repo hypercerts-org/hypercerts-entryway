@@ -1295,7 +1295,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       throw new HttpError(
         503,
         "InvalidRequest",
-        "Invite codes are unavailable until the authority is activated",
+        "Invite codes are unavailable until the authority is activated and Entryway is restarted",
       );
     return invites;
   }

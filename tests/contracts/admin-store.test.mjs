@@ -284,21 +284,41 @@ test("admin sessions require active admin membership and end after admin removal
   assert.equal(await store.readSession(secondSession.id), null);
 });
 
-test("oauth state and session stores isolate kinds and expire entries", async (t) => {
+test("the oauth state store keeps, replaces, deletes and expires entries", async (t) => {
   const { store } = await openFixture(t);
-  const stateStore = store.oauthStateStore(60_000);
-  const sessionStore = store.oauthSessionStore(60_000);
+  const states = store.oauthStateStore(60_000);
 
-  await stateStore.set("k1", { verifier: "abc" });
-  await sessionStore.set("k1", { token: "xyz" });
+  await states.set("k1", { verifier: "abc" });
+  assert.deepEqual(await states.get("k1"), { verifier: "abc" });
 
-  assert.deepEqual(await stateStore.get("k1"), { verifier: "abc" });
-  assert.deepEqual(await sessionStore.get("k1"), { token: "xyz" });
+  await states.set("k1", { verifier: "updated" });
+  assert.deepEqual(await states.get("k1"), { verifier: "updated" });
 
-  await stateStore.set("k1", { verifier: "updated" });
-  assert.deepEqual(await stateStore.get("k1"), { verifier: "updated" });
+  await states.del("k1");
+  assert.equal(await states.get("k1"), undefined);
 
-  await stateStore.del("k1");
-  assert.equal(await stateStore.get("k1"), undefined);
-  assert.deepEqual(await sessionStore.get("k1"), { token: "xyz" });
+  await store.oauthStateStore(-1).set("k1", { verifier: "expired" });
+  assert.equal(await states.get("k1"), undefined);
+});
+
+test("tokens that an earlier release stored are not read, and are deleted when they expire", async (t) => {
+  const { db, store } = await openFixture(t);
+  const now = await db.databaseTime();
+  for (const [key, expires_at] of [
+    ["expired", now - 1],
+    ["current", now + 60_000],
+  ])
+    await db.insert("admin_oauth_store", {
+      kind: "session",
+      key,
+      value: "{}",
+      expires_at,
+    });
+  const states = store.oauthStateStore();
+  assert.equal(await states.get("current"), undefined);
+  await states.set("k1", {});
+  assert.deepEqual(
+    (await db.read("admin_oauth_store")).map(({ key }) => key).sort(),
+    ["current", "k1"],
+  );
 });
