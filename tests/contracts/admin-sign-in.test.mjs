@@ -253,6 +253,27 @@ test("a server that is refused gets no request after the refusal", async (t) => 
   assert.ok(!f.network.requested.includes(ROGUE));
 });
 
+test("a callback from another browser leaves no tokens, so its server gets no request when the DID signs in", async (t) => {
+  const f = await fixture(t);
+  await f.hold("active");
+  f.publish(FLEET_PDS, ROGUE);
+  await assert.rejects(
+    signInToConsole({
+      network: f.network,
+      config,
+      adminStore: f.adminStore,
+      did: DID,
+      sameBrowser: false,
+    }),
+    { status: 400, error: "InvalidOAuthState" },
+  );
+  assert.ok(f.network.requested.includes(ROGUE));
+  f.network.requested.length = 0;
+  f.publish(FLEET_PDS, ENTRYWAY);
+  await f.assertSignedIn();
+  assert.ok(!f.network.requested.includes(ROGUE));
+});
+
 test("a sign-in keeps to its own tokens when another one as the DID replaces them", async (t) => {
   // The client stores one token set for each DID. The other sign-in stores its
   // own right after this one did.

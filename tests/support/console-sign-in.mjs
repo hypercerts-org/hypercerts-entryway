@@ -111,7 +111,8 @@ export function createSignInNetwork({ plcUrl }) {
 
 /** Signs the DID in to the console, from the form to the callback. The code is
  * the DID itself, so the server at which the sign-in ends answers for it. With
- * a `handle`, that is typed into the form instead, and leads to the DID.
+ * a `handle`, that is typed into the form instead, and leads to the DID. With
+ * `sameBrowser` false, the callback comes without the cookies of the form.
  * Answers with what the callback answered and the cookies that were left. */
 export async function signInToConsole({
   network,
@@ -119,6 +120,7 @@ export async function signInToConsole({
   adminStore,
   did,
   handle,
+  sameBrowser = true,
 }) {
   const auth = createAdminAuth({
     config,
@@ -134,6 +136,7 @@ export async function signInToConsole({
     clearCookie: (name) => cookies.delete(name),
   };
   const { redirectUrl } = await auth.beginLogin(handle ?? did, res);
+  if (!sameBrowser) cookies.clear();
   const { issuer, state } = network.requestOf(redirectUrl);
   const query = new URLSearchParams({ code: did, state, iss: issuer });
   const outcome = await auth.completeCallback(
