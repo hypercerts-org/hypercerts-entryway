@@ -47,6 +47,7 @@ const oauthBrowserSpecs = [
   "oauth-atmosphere-handoff.spec.mjs",
   "consent-map.spec.mjs",
   "hinted-code-limit.spec.mjs",
+  "admin-console.spec.mjs",
 ];
 const browserGroup = process.env.BROWSER_GROUP ?? "";
 if (browserGroup && !["account", "oauth"].includes(browserGroup))

@@ -995,18 +995,21 @@ export function mountAdminPages(options: {
         hostId: text("hostId"),
         status: text("status"),
         attention: text("attention"),
+        emailConfirmed: text("emailConfirmed"),
       };
       let listed: Awaited<ReturnType<AdminOperations["listAccounts"]>> = {
         accounts: [],
       };
       let refusal: string | null = null;
       try {
-        const { q, hostId, status, attention, cursor } = req.query;
+        const { q, hostId, status, attention, emailConfirmed, cursor } =
+          req.query;
         listed = await operations.listAccounts({
           q,
           hostId,
           status,
           attention,
+          emailConfirmed,
           cursor,
         });
       } catch (error) {
@@ -1092,6 +1095,50 @@ export function mountAdminPages(options: {
     }),
   );
 
+  /** The account a form names, which its checked box must name as well. */
+  const checkedTarget = (body: Record<string, unknown>): string => {
+    const did = stringField(body, "did");
+    if (stringField(body, "target") !== did)
+      throw new HttpError(
+        400,
+        "InvalidRequest",
+        "Check the box that names the account to confirm.",
+      );
+    return did;
+  };
+
+  app.post(
+    "/admin/accounts/status",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = checkedTarget(body);
+      const status = stringField(body, "status");
+      const { changed } = await operations.setAccountStatus(
+        { did, status },
+        fleetAdmin(session.did),
+      );
+      if (!changed)
+        return status === "deactivated"
+          ? 'The account was already deactivated. Nothing was changed. To end sign-ins made since, use "Revoke all sessions".'
+          : "The account was already active. Nothing was changed.";
+      return status === "deactivated"
+        ? "Account deactivated. Its sessions were ended."
+        : "Account reactivated.";
+    }),
+  );
+
+  app.post(
+    "/admin/accounts/sessions",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(accountPage, async (_req, _res, session, body) => {
+      const did = checkedTarget(body);
+      await operations.revokeAccountSessions({ did }, fleetAdmin(session.did));
+      return "Sessions ended. The main password and app passwords still work.";
+    }),
+  );
+
   app.post(
     "/admin/accounts/email",
     adminPageRateLimit,
@@ -1117,13 +1164,7 @@ export function mountAdminPages(options: {
     adminPageRateLimit,
     mailFormParser,
     requireAdminPost(accountPage, async (_req, _res, session, body) => {
-      const did = stringField(body, "did");
-      if (stringField(body, "target") !== did)
-        throw new HttpError(
-          400,
-          "InvalidRequest",
-          "Check the box that names the account to confirm.",
-        );
+      const did = checkedTarget(body);
       const subject = stringField(body, "subject");
       const { sent } = await operations.sendAccountEmail(
         {

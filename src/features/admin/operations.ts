@@ -396,6 +396,12 @@ const MAX_ACCOUNT_PAGE = 100;
 const MAX_SEARCH_LENGTH = 320;
 // Also keeps LIKE wildcards out of the prefix; see AccountSearch.
 const HANDLE_PREFIX_PATTERN = /^[a-z0-9][a-z0-9.-]{0,252}$/;
+// The start of a DID is nearly always a valid DID itself, so only a DID of
+// known length can be told from the start of a longer one.
+const WHOLE_PLC_DID_PATTERN = /^did:plc:[a-z2-7]{24}$/;
+const DID_PREFIX_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]{4,}$/;
+const EMAIL_PREFIX_PATTERN = /^[^@\s]+@[^@\s]*$/;
+const LOCAL_PART_PREFIX_PATTERN = /^[^@\s]+$/;
 
 /** One query parameter. A form submits an empty field for "not set". */
 function queryText(
@@ -410,30 +416,41 @@ function queryText(
 }
 
 // The refusal never repeats the term, which can be an email address.
+const searchRefusal = () =>
+  invalid(
+    "Search by a DID, an email address, or the start of a DID, email address or handle",
+  );
+
+function parseDidSearch(term: string): AccountSearch {
+  if (DID_PREFIX_PATTERN.test(term) && !WHOLE_PLC_DID_PATTERN.test(term))
+    return { by: "didPrefix", prefix: term };
+  if (!isValidDid(term)) throw searchRefusal();
+  return { by: "did", did: term };
+}
+
+function parseEmailSearch(term: string): AccountSearch {
+  try {
+    return { by: "email", email: normalizeEmail(term) };
+  } catch {
+    if (!EMAIL_PREFIX_PATTERN.test(term)) throw searchRefusal();
+    return { by: "emailPrefix", prefix: term.toLowerCase() };
+  }
+}
+
 function parseAccountSearch(raw: string): AccountSearch {
   const term = raw.trim();
-  const refusal = () =>
-    invalid(
-      "Search by a full DID, a full email address or the start of a handle",
-    );
   // PostgreSQL text cannot hold NUL, and no term needs a control character.
   if (!term || term.length > MAX_SEARCH_LENGTH || /\p{Cc}/u.test(term))
-    throw refusal();
-  if (term.startsWith("did:")) {
-    if (!isValidDid(term)) throw refusal();
-    return { by: "did", did: term };
-  }
+    throw searchRefusal();
+  if (term.startsWith("did:")) return parseDidSearch(term);
   // A single leading "@" is the written form of a handle.
-  if (term.lastIndexOf("@") > 0) {
-    try {
-      return { by: "email", email: normalizeEmail(term) };
-    } catch {
-      throw refusal();
-    }
-  }
+  if (term.lastIndexOf("@") > 0) return parseEmailSearch(term);
   const prefix = normalizeHandleInput(term);
-  if (!HANDLE_PREFIX_PATTERN.test(prefix)) throw refusal();
-  return { by: "handle", prefix };
+  if (HANDLE_PREFIX_PATTERN.test(prefix))
+    return { by: "handleOrEmail", prefix };
+  if (LOCAL_PART_PREFIX_PATTERN.test(term))
+    return { by: "emailPrefix", prefix: term.toLowerCase() };
+  throw searchRefusal();
 }
 
 function parseAccountLimit(raw: string | undefined): number {
@@ -1571,6 +1588,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const hostId = queryText(rawQuery, "hostId");
       const status = queryText(rawQuery, "status");
       const attention = queryText(rawQuery, "attention");
+      const emailConfirmed = queryText(rawQuery, "emailConfirmed");
       const search = queryText(rawQuery, "q");
       const { accounts, next } = await accountDirectory.list({
         limit: parseAccountLimit(queryText(rawQuery, "limit")),
@@ -1593,6 +1611,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
                 attention,
                 "Provide a known attention state",
               ),
+            }),
+        ...(emailConfirmed === undefined
+          ? {}
+          : {
+              emailConfirmed:
+                oneOf(
+                  ["true", "false"],
+                  emailConfirmed,
+                  "Provide emailConfirmed as true or false",
+                ) === "true",
             }),
         ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
       });
@@ -1670,6 +1698,29 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         ...(body.subject === undefined ? {} : { subject: body.subject }),
       });
       return { sent };
+    },
+
+    /** `changed` is false when the account already had the status. */
+    async setAccountStatus(
+      body: unknown,
+      actor: AdminActor,
+    ): Promise<{ changed: boolean }> {
+      if (!isObjectRecord(body)) throw invalid("Provide a DID and a status");
+      const did = requireDid(body.did);
+      const { status } = body;
+      if (status !== "active" && status !== "deactivated")
+        throw new HttpError(
+          400,
+          "InvalidStatus",
+          "The status must be active or deactivated",
+        );
+      return requireAccountActions().setStatus(actor, did, status);
+    },
+
+    async revokeAccountSessions(body: unknown, actor: AdminActor) {
+      const did = requireDid(isObjectRecord(body) ? body.did : undefined);
+      await requireAccountActions().revokeSessions(actor, did);
+      return {};
     },
 
     async deleteAccount(body: unknown, actor: AdminActor) {

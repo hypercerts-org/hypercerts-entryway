@@ -47,9 +47,13 @@
               "operation"
             ]
           },
+          "emailConfirmed": {
+            "type": "boolean",
+            "description": "Only accounts whose primary email is confirmed (true) or not (false)."
+          },
           "q": {
             "type": "string",
-            "description": "A DID or an email address (exact match), or the start of a handle.",
+            "description": "A whole email address (exact match), or the start of a handle, an email address or a DID. The start of a DID needs at least four characters after its method and matches by exact case. A term with neither @ nor did: matches handles and email addresses.",
             "minLength": 1,
             "maxLength": 320
           }

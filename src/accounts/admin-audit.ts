@@ -21,6 +21,9 @@ export type AdminAuditType =
   | "admin-email-change"
   | "admin-password-set"
   | "admin-mail"
+  | "admin-deactivate"
+  | "admin-reactivate"
+  | "admin-sessions-revoked"
   | "admin-recovery-authorized";
 
 export interface AdminAuditEvent {

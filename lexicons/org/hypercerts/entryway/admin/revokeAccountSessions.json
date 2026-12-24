@@ -1,0 +1,49 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.revokeAccountSessions",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "End every session of an account: OAuth sessions and grants, remembered devices, password sessions, and the browser sign-in at Entryway, which every account of the same sign-in identity shares. The main password and the app passwords stay. An audit record names the caller.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did"],
+          "properties": {
+            "did": {
+              "type": "string",
+              "format": "did",
+              "description": "The account to act on."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountNotFound",
+          "description": "No such account, or it is not set up yet, is deleted or has departed."
+        },
+        {
+          "name": "OperationPending",
+          "description": "Another operation on the account is unfinished."
+        },
+        {
+          "name": "OperationRecoveryRequired",
+          "description": "An external change of the account has an uncertain outcome; authorize its recovery first."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

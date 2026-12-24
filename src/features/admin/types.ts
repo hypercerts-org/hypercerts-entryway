@@ -82,6 +82,13 @@ export interface AdminAccountActions {
     did: string,
     message: { subject?: string; content: string },
   ): Promise<{ sent: boolean }>;
+  /** `changed` is false when the account already had the status. */
+  setStatus(
+    actor: AdminActor,
+    did: string,
+    status: "active" | "deactivated",
+  ): Promise<{ changed: boolean }>;
+  revokeSessions(actor: AdminActor, did: string): Promise<unknown>;
   deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
   approveRecovery(
     actor: AdminActor,

@@ -1,0 +1,292 @@
+import { readFileSync } from "node:fs";
+import { expect, test } from "@playwright/test";
+import { signInAccount } from "../support/helpers/browser-oauth.mjs";
+import {
+  accountLabel,
+  createSession,
+  hostsHolding,
+} from "../support/helpers/registry-gates.mjs";
+import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
+import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
+import {
+  adminApi,
+  createSandboxAdmin,
+  hasAdminCookie,
+  openAdminConsole,
+} from "./support/admin-session.mjs";
+
+// The administrator console in a real browser, on real hosts. The sessions are
+// stored by the test, because no provider in the sandbox accepts the console as
+// an OAuth client; `support/admin-session.mjs` has the reason.
+
+test.use({ trace: "off", screenshot: "off", video: "off" });
+test.describe.configure({ mode: "serial" });
+
+let config;
+let access;
+let admin;
+let page;
+// Accounts that only this run's searches match: one on each host, and one more.
+const run = accountLabel("adm");
+const accounts = {};
+
+const consoleUrl = (path) => new URL(path, config.issuer).href;
+const accountUrl = ({ did }) =>
+  consoleUrl(`/admin/accounts/${encodeURIComponent(did)}`);
+const rowOf = ({ did }) => page.getByTestId(`account-row-${did}`);
+const statusOf = async (account) => {
+  await page.goto(accountUrl(account));
+  return page.getByTestId("account-status");
+};
+const notice = (text) => expect(page.getByText(text)).toBeVisible();
+
+test.beforeAll(async ({ browser }) => {
+  test.setTimeout(180_000);
+  config = await readSandboxConfig();
+  access = JSON.parse(readFileSync(process.env.INCOMING_ACCESS_PATH, "utf8"));
+  admin = await createSandboxAdmin(config, access);
+  const [first, second] = config.pds;
+  for (const [name, pdsId] of Object.entries({
+    one: first.id,
+    two: second.id,
+    leaver: second.id,
+  }))
+    accounts[name] = await createAccountOnHost(config, access, {
+      email: `${run}${name}@example.com`,
+      handle: `${run}${name}${config.handleDomains[0]}`,
+      pdsId,
+    });
+  page = await openAdminConsole(browser, config, admin);
+});
+test.afterAll(() => page?.context().close());
+
+test("without a session the console asks to sign in and the API refuses", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const visitor = await context.newPage();
+    for (const path of ["/admin", "/admin/accounts", `/admin/accounts/x`]) {
+      await visitor.goto(consoleUrl(path));
+      await expect(visitor).toHaveURL(consoleUrl("/admin/login"));
+    }
+    const listed = await visitor.request.get(
+      consoleUrl("/xrpc/org.hypercerts.entryway.admin.listAccounts"),
+    );
+    expect(listed.status()).toBe(401);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a PDS refuses the console's client_id here, and a sign-in that cannot start creates no session", async ({
+  browser,
+}) => {
+  const metadata = await fetch(consoleUrl("/admin/oauth/client-metadata.json"));
+  expect(metadata.status).toBe(200);
+  const { client_id, redirect_uris } = await metadata.json();
+  // A well-formed request, so the client_id is all there is to refuse.
+  const pushed = await fetch(new URL("/oauth/par", access.sourceUrl), {
+    method: "POST",
+    body: new URLSearchParams({
+      client_id,
+      redirect_uri: redirect_uris[0],
+      response_type: "code",
+      scope: "atproto",
+      state: "state",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      code_challenge_method: "S256",
+    }),
+  });
+  expect({ status: pushed.status, body: await pushed.json() }).toEqual({
+    status: 400,
+    body: {
+      error: "invalid_client_id",
+      error_description: "The client_id's TLD must not be a local hostname",
+    },
+  });
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const visitor = await context.newPage();
+    await visitor.goto(consoleUrl("/admin/login"));
+    await visitor.getByLabel("AT Protocol handle").fill(admin.did);
+    await visitor
+      .getByRole("button", { name: "Continue with AT Protocol" })
+      .click();
+    await expect(
+      visitor.getByText(
+        "Could not find or reach the account's sign-in service. Check the handle or DID, and that its PDS is reachable.",
+      ),
+    ).toBeVisible();
+    expect(await hasAdminCookie(visitor, config)).toBe(false);
+    await visitor.goto(consoleUrl("/admin/accounts"));
+    await expect(visitor).toHaveURL(consoleUrl("/admin/login"));
+  } finally {
+    await context.close();
+  }
+});
+
+test("a session ends when its DID is no longer an administrator", async ({
+  browser,
+}) => {
+  const former = await createSandboxAdmin(config, access);
+  const theirs = await openAdminConsole(browser, config, former);
+  try {
+    await theirs.goto(consoleUrl("/admin/accounts"));
+    await expect(theirs).toHaveURL(consoleUrl("/admin/accounts"));
+    const removed = await adminApi(config, "removeAdmin", {
+      body: { did: former.did },
+    });
+    expect(removed.status).toBe(200);
+    await theirs.reload();
+    await expect(theirs).toHaveURL(consoleUrl("/admin/login"));
+    const listed = await theirs.request.get(
+      consoleUrl("/xrpc/org.hypercerts.entryway.admin.listAccounts"),
+    );
+    expect(listed.status()).toBe(401);
+  } finally {
+    await theirs.context().close();
+  }
+});
+
+test("filters and a search narrow the list, stay in the URL and survive back and forward", async () => {
+  const { one, two, leaver } = accounts;
+  const [first, second] = config.pds;
+  // Gives one account an unconfirmed address and another one a second status.
+  for (const [method, body] of [
+    [
+      "updateAccountEmail",
+      { did: leaver.did, email: `${run}changed@example.com` },
+    ],
+    ["setAccountStatus", { did: two.did, status: "deactivated" }],
+  ])
+    expect((await adminApi(config, method, { body })).status).toBe(200);
+
+  const form = page.getByTestId("accounts-filter");
+  const search = async (fields) => {
+    await page.goto(consoleUrl("/admin/accounts"));
+    await form.getByRole("textbox").fill(run);
+    for (const [label, value] of Object.entries(fields))
+      await form.getByLabel(label, { exact: true }).selectOption(value);
+    await form.getByRole("button", { name: "Search" }).click();
+    await expect(page).toHaveURL(new RegExp(`[?&]q=${run}(?:&|$)`));
+  };
+  const expectRows = async (shown) => {
+    for (const account of Object.values(accounts))
+      await expect(rowOf(account)).toHaveCount(shown.includes(account) ? 1 : 0);
+  };
+
+  await search({});
+  await expectRows([one, two, leaver]);
+  await search({ PDS: first.id });
+  await expectRows([one]);
+  await search({ Status: "deactivated" });
+  await expectRows([two]);
+  await search({ PDS: second.id, Email: "false" });
+  await expectRows([leaver]);
+  const filtered = new URL(page.url()).searchParams;
+  expect(filtered.get("hostId")).toBe(second.id);
+  expect(filtered.get("emailConfirmed")).toBe("false");
+
+  await rowOf(leaver).getByRole("link").first().click();
+  await expect(page).toHaveURL(accountUrl(leaver));
+  await page.goBack();
+  await expectRows([leaver]);
+  await expect(form.getByRole("textbox")).toHaveValue(run);
+  await expect(form.getByLabel("PDS", { exact: true })).toHaveValue(second.id);
+  await expect(form.getByLabel("Email", { exact: true })).toHaveValue("false");
+  await page.goForward();
+  await expect(page).toHaveURL(accountUrl(leaver));
+
+  await page.goto(consoleUrl(`/admin/pds/${first.id}`));
+  await page
+    .locator(`a[href="/admin/accounts?hostId=${first.id}"]`)
+    .first()
+    .click();
+  await expect(rowOf(one)).toHaveCount(1);
+  await expect(rowOf(two)).toHaveCount(0);
+});
+
+test("an email changes only with the account's handle typed", async () => {
+  const { leaver } = accounts;
+  const email = `${run}typed@example.com`;
+  const identity = page.getByTestId("account-identity");
+  const change = async (typed) => {
+    await page.goto(accountUrl(leaver));
+    const section = page.getByTestId("account-email");
+    await section.getByLabel("New email address").fill(email);
+    await section.getByLabel("Type the handle to confirm").fill(typed);
+    await section.getByRole("button", { name: "Change email" }).click();
+  };
+  await change(accounts.one.handle);
+  await notice("Type the account's handle exactly as shown to confirm.");
+  await expect(identity).not.toContainText(email);
+
+  await change(leaver.handle);
+  await notice(/^Email changed\./);
+  await expect(identity).toContainText(email);
+  await expect(identity).toContainText("unconfirmed");
+});
+
+test("deactivating and revoking end the user's own browser session", async ({
+  browser,
+}) => {
+  const { one } = accounts;
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  try {
+    const user = await context.newPage();
+    const expectSignedOut = async () => {
+      await user.goto(consoleUrl("/account"));
+      await expect(user).toHaveURL(/\/login/);
+    };
+    await signInAccount(user, one);
+
+    await expect(await statusOf(one)).toHaveText("active");
+    const change = page.getByTestId("account-status-change");
+    const deactivate = change.getByRole("button", { name: "Deactivate" });
+    // The browser holds the form back until its box is checked.
+    await deactivate.click();
+    await expect(page).toHaveURL(accountUrl(one));
+    await expect(await statusOf(one)).toHaveText("active");
+    await change.getByLabel("Deactivate this account").check();
+    await deactivate.click();
+    await notice("Account deactivated. Its sessions were ended.");
+    await expect(page.getByTestId("account-status")).toHaveText("deactivated");
+    await expectSignedOut();
+
+    await change.getByLabel("Reactivate this account").check();
+    await change.getByRole("button", { name: "Reactivate" }).click();
+    await notice("Account reactivated.");
+    await expect(page.getByTestId("account-status")).toHaveText("active");
+
+    await signInAccount(user, one);
+    await page.goto(accountUrl(one));
+    const sessions = page.getByTestId("account-sessions");
+    await sessions.getByLabel("End the sessions of this account").check();
+    await sessions.getByRole("button", { name: "Revoke all sessions" }).click();
+    await notice(
+      "Sessions ended. The main password and app passwords still work.",
+    );
+    await expectSignedOut();
+    expect((await createSession(config, one)).status).toBe(200);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a deleted account is gone from its PDS and cannot sign in", async () => {
+  const { two } = accounts;
+  expect((await createSession(config, two)).status).toBe(200);
+  expect(await hostsHolding(config, two.did)).toEqual([config.pds[1].id]);
+  await page.goto(accountUrl(two));
+  const section = page.getByTestId("account-delete");
+  await section.getByLabel("Type the handle to confirm").fill(two.handle);
+  await section
+    .getByRole("button", { name: "Delete account permanently" })
+    .click();
+  await notice("Account deleted.");
+  await expect(page.getByTestId("account-status")).toHaveText("deleted");
+  await expect(section).toHaveCount(0);
+  expect((await createSession(config, two)).status).not.toBe(200);
+  expect(await hostsHolding(config, two.did)).toEqual([]);
+});

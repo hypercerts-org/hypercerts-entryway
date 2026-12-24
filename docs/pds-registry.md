@@ -33,7 +33,7 @@ Operators manage the fleet through the web UI at `/admin` by signing in with an 
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
 - **Credential limits.** `ADMIN_PASSWORD` never grants browser `/admin` access, and host callback credentials never grant admin access.
 - **Deleting an account.** Use the form on the account's page, `deleteAccount` in the table below, or `com.atproto.admin.deleteAccount` at Entryway with the same Basic credentials; never delete it on the PDS. See [Account deletion by an operator](data-custody.md#account-deletion-by-an-operator).
-- **Audit records of account actions.** Every takedown, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
+- **Audit records of account actions.** Every takedown, deactivation, reactivation, session revocation, deletion, email change, password set and mail by an administrator leaves a record, and so does a recovery authorized on the account's page or with `authorizeAccountRecovery`. `POST /_operations/recovery` leaves none; its authorization stays with the attempt. See [Observe](deployment.md#observe).
 
 The following table maps each admin area to its web page and XRPC endpoints under `/xrpc/org.hypercerts.entryway.admin.*`:
 
@@ -46,7 +46,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | PLC key rotation | `/admin/pds/<hostId>` | `getPdsKeyRotation`, `setPdsRotationKey`, `discardPdsRotationKey` |
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
-| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `deleteAccount`, `authorizeAccountRecovery` |
+| Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `deleteAccount`, `authorizeAccountRecovery` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
@@ -707,6 +707,18 @@ Accounts created behind Entryway store no email on the PDS and are not affected.
 Take accounts down at Entryway, with Entryway's admin credentials, as described in [Account takedown](data-custody.md#account-takedown). That covers accounts only, not records or blobs.
 
 A takedown made on the PDS is not reported to Entryway, which keeps signing the user in.
+
+### Deactivating an account
+
+Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin credentials. Entryway tells the PDS, and a deactivation ends every session of the account. Before you reactivate the account, reverse a takedown and resolve a departure hold.
+
+If the PDS does not confirm the change, Entryway answers `409 OperationRecoveryRequired`. Authorize the recovery on the account's page, then repeat the change. If something else fails after the change was saved, such as reaching the host's configuration or saving the result, Entryway answers `409 OperationPending` with a message that the change is saved: it keeps trying by itself, and you repeat the change later to check. In both cases, after a deactivation, also use **Revoke all sessions** (`revokeAccountSessions`): the sessions that existed ended with the first request, but the user may have signed in since.
+
+`updateSubjectStatus` with both `takedown` and `deactivated` changes the takedown first. When the second change fails, the message says that the takedown change is in force. `409 OperationPending` means the same, and that an operation on the account is unfinished: authorize its recovery if it needs one, then repeat the request. `503 PdsTakedownPending` means that the PDS has not confirmed the takedown change, and that the deactivation was not changed.
+
+An access token that was already issued, from OAuth or from a password session, stays usable at the PDS until it expires, because the PDS verifies it without asking Entryway. That is at most five minutes, or two hours for the limited session of a taken-down account. This applies to a deactivation, a takedown and **Revoke all sessions**. The token cannot be renewed, and the PDS still refuses what it does not allow a deactivated or taken-down account.
+
+A deactivation made on the PDS is not reported to Entryway, which keeps showing the account as active.
 
 ### Account email and password changes
 

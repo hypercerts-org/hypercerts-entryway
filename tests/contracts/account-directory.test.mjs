@@ -377,3 +377,68 @@ test("an account's detail counts live browser sessions and returns no token", as
   assert.equal(detail.browserSessions, 1);
   assert.doesNotMatch(JSON.stringify(detail), /session-token/);
 });
+
+test("the email filter separates the unconfirmed addresses from all others", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const data = (emailVerified) => ({ data: JSON.stringify({ emailVerified }) });
+  // Rows without the field count as confirmed, as everywhere else.
+  const silent = await add("silent");
+  const unconfirmed = await add("unconfirmed", data(false));
+  const confirmed = await add("confirmed", data(true));
+  const elsewhere = await add("elsewhere", { ...data(false), pds_id: "two" });
+  const newest = await add("newest", data(false));
+
+  const list = async (query) =>
+    didsOf(await directory.list({ limit: 10, ...query }));
+  assert.deepEqual(await list({ emailConfirmed: false }), [
+    newest,
+    elsewhere,
+    unconfirmed,
+  ]);
+  assert.deepEqual(await list({ emailConfirmed: true }), [confirmed, silent]);
+
+  const query = { limit: 1, hostId: "one", emailConfirmed: false };
+  const first = await directory.list(query);
+  assert.deepEqual(didsOf(first), [newest]);
+  assert.equal(first.accounts[0].emailConfirmed, false);
+  const second = await directory.list({ ...query, before: first.next });
+  assert.deepEqual(didsOf(second), [unconfirmed]);
+  assert.equal(second.next, null);
+});
+
+test("the start of an email address or a DID matches itself only, without wildcards", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const underscore = await add("underscore", { email: "a_b@x.test" });
+  const letter = await add("letter", { email: "axb@x.test" });
+  const mixed = await add("mixed", { email: "A_B@Y.test" });
+  const upper = "did:web:Example.test";
+  await add("upper", { did: upper });
+  await add("lower", { did: "did:web:example.test" });
+
+  const search = async (by, prefix) =>
+    didsOf(await directory.list({ limit: 10, search: { by, prefix } }));
+  assert.deepEqual(await search("emailPrefix", "a_b@"), [mixed, underscore]);
+  assert.deepEqual(await search("emailPrefix", "ax"), [letter]);
+  assert.deepEqual(await search("emailPrefix", "a%"), []);
+  assert.deepEqual(await search("emailPrefix", "b@x"), []);
+  assert.deepEqual(await search("didPrefix", "did:web:Exam"), [upper]);
+  assert.deepEqual(await search("didPrefix", didOf("letter").slice(0, 14)), [
+    letter,
+  ]);
+  assert.deepEqual(await search("didPrefix", "did:plc:%"), []);
+});
+
+test("a bare term finds an account by handle or by email once, across pages", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const byHandle = await add("alfa", { email: "other@example.test" });
+  const byBoth = await add("alba");
+  await add("unrelated");
+  const byEmail = await add("bravo", { email: "al@example.test" });
+
+  const query = { limit: 2, search: { by: "handleOrEmail", prefix: "al" } };
+  const first = await directory.list(query);
+  assert.deepEqual(didsOf(first), [byEmail, byBoth]);
+  const second = await directory.list({ ...query, before: first.next });
+  assert.deepEqual(didsOf(second), [byHandle]);
+  assert.equal(second.next, null);
+});
