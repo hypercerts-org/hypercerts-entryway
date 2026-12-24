@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import { SHARED_PASSWORD_ACTOR } from "../../accounts/admin-audit.js";
+import {
+  SHARED_PASSWORD_ACTOR,
+  hostCheckOf,
+} from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
 
 const INVITES = "entryway:invites";
@@ -75,6 +78,10 @@ const invitePosition = ({ code, createdAt }) => ({
   digest: createHash("sha256").update(code).digest("hex"),
 });
 
+/** Without a list, every code; with one, only the codes bound to its hosts. */
+const isBoundTo = (hostIds, invite) =>
+  hostIds === undefined || hostIds.includes(invite.hostId);
+
 const newestFirst = (a, b) =>
   b.createdAt - a.createdAt ||
   (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0);
@@ -97,14 +104,18 @@ export async function createInvites({ db, config, accounts }) {
     )
       fail("AccountNotFound", "Account not found");
   };
-  /** `codeCount` codes for each account. A `hostId` binds them to that host. */
+  /** `codeCount` codes for each account. A `hostId` binds them to that host.
+   * `authority` is the actor, with the checks of a host-scoped one, who must
+   * administer that host. */
   const createInviteCodes = async ({
     codeCount = 1,
     useCount,
     forAccounts = ["admin"],
     hostId = null,
-    actor,
+    ...authority
   }) => {
+    const { actor } = authority;
+    const authorizeHosts = hostCheckOf(authority, "authorizeHosts", "pds");
     if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
     if (!integerBetween(codeCount, 1, MAX_CODES_PER_ACCOUNT))
@@ -126,6 +137,7 @@ export async function createInvites({ db, config, accounts }) {
     if (codeCount * forAccounts.length > MAX_CODES_PER_CALL)
       fail("InvalidRequest", "One request can create at most 1000 codes");
     return await db.transact(async () => {
+      await authorizeHosts?.([hostId ?? undefined], "pds");
       const createdAt = new Date().toISOString();
       const codes = [];
       const entries = [];
@@ -177,8 +189,8 @@ export async function createInvites({ db, config, accounts }) {
       )
       .map(stockInvite),
   });
-  /** Newest first. With a `hostId`, only the codes bound to that host. */
-  const listInviteCodes = async ({ hostId, limit = 100, cursor }) => {
+  /** Newest first. With `hostIds`, only the codes bound to those hosts. */
+  const listInviteCodes = async ({ hostIds, limit = 100, cursor }) => {
     if (!integerBetween(limit, 1, MAX_LIST_PAGE))
       fail("InvalidRequest", "Provide a limit from 1 to 500");
     const after = cursor === undefined ? null : parseInviteCursor(cursor);
@@ -186,7 +198,7 @@ export async function createInvites({ db, config, accounts }) {
       .map(({ value }) => ({ value, position: invitePosition(value) }))
       .filter(
         ({ value, position }) =>
-          (hostId === undefined || value.hostId === hostId) &&
+          isBoundTo(hostIds, value) &&
           (after === null || newestFirst(after, position) < 0),
       )
       .sort((a, b) => newestFirst(a.position, b.position));
@@ -200,12 +212,12 @@ export async function createInvites({ db, config, accounts }) {
     };
   };
   /** Stops the listed codes and every code of the listed accounts. A code that
-   * does not exist, or is not bound to a given `hostId`, is passed over without
-   * a word, so the answer does not tell whether it exists. */
+   * does not exist, or is not bound to one of the given `hostIds`, is passed
+   * over without a word, so the answer does not tell whether it exists. */
   const disableInviteCodes = async ({
     codes = [],
     accounts: owners = [],
-    hostId,
+    hostIds,
     actor,
   }) => {
     if (owners.includes("admin"))
@@ -223,7 +235,7 @@ export async function createInvites({ db, config, accounts }) {
           .filter(
             ({ key, value }) =>
               (listed.has(key) || owned.has(value.forAccount)) &&
-              (hostId === undefined || value.hostId === hostId) &&
+              isBoundTo(hostIds, value) &&
               !value.disabled,
           )
           .map(({ key, value }) => ({

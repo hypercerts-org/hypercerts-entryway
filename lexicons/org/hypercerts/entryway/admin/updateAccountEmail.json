@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Change an account's primary email. The new address is unconfirmed. This removes the password, the app passwords, every session and the browser sign-in link. An audit record names the caller and both addresses.",
+      "description": "Change an account's primary email. The new address is unconfirmed. This removes the password, the app passwords, every session and the browser sign-in link. An audit record names the caller and both addresses. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the person's browser sign-in at Entryway, which no longer opens this account.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -36,6 +36,10 @@
         {
           "name": "AccountNotFound",
           "description": "No such account, or it is not active or deactivated."
+        },
+        {
+          "name": "Forbidden",
+          "description": "For a PDS operator only: the account is not on one of its hosts, or the account has a role in the admin console, the operator's own account included. The message says which. A fleet administrator must make the change then."
         },
         {
           "name": "InvalidEmail"

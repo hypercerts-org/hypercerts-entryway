@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Authorize recovery of an external attempt on the account whose outcome is uncertain. Send the attempt exactly as getAccount returns it. The caller attests that the old dispatcher is isolated and that the old request has ended; Entryway cannot check either. The saved operation then has to be retried. An audit record names the caller.",
+      "description": "Authorize recovery of an external attempt on the account whose outcome is uncertain. Send the attempt exactly as getAccount returns it. The caller attests that the old dispatcher is isolated and that the old request has ended; Entryway cannot check either. The saved operation then has to be retried. An audit record names the caller. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and for an attempt that was not sent to a current address of one of them.",
       "input": {
         "encoding": "application/json",
         "schema": {

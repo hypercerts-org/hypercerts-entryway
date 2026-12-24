@@ -1,0 +1,26 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listPdsHostStatuses",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the state and health of the hosts the caller administers: every host for a fleet administrator, the granted ones for a PDS operator.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hosts"],
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#pdsHostStatus"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

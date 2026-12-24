@@ -5,7 +5,7 @@ import https from "node:https";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { fleetAdmin } from "../../dist/src/accounts/admin-audit.js";
+import { fleetAdmin, outOfScope } from "../../dist/src/accounts/admin-audit.js";
 import { DomainError } from "../../dist/src/accounts/errors.js";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createSecurityPrimitives } from "../../dist/src/accounts/security-primitives.mjs";
@@ -16,6 +16,10 @@ import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/o
 import { createLegacy } from "../../dist/src/oauth/legacy-credentials.mjs";
 import { registryPdsFetch } from "../../dist/src/pds/registry-transport.mjs";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
+import {
+  browserSession,
+  verifiedUser,
+} from "../support/database-inspection.mjs";
 import { departureHold } from "../support/departure-fixture-rows.mjs";
 import {
   countSigns,
@@ -24,6 +28,7 @@ import {
   effects,
   fixture,
   importAccountTo,
+  takeDownBeforeAdmission,
 } from "../support/migration-fixture.mjs";
 
 // A move of one account that an administrator starts, without the owner's proof
@@ -321,6 +326,29 @@ for (const [name, change] of Object.entries(unavailable)) {
   });
 }
 
+test("a takedown set after a move is planned stops it before its admission", async (t) => {
+  for (const [name, overrides] of Object.entries({
+    "a fleet administrator": {},
+    "a PDS operator": asOperator(operatorOf("pds1", "pds2")),
+  }))
+    await t.test(name, async (sub) => {
+      const f = await adminFixture(sub);
+      const taken = takeDownBeforeAdmission(f);
+      await assert.rejects(f.migration.moveForAdmin(adminMove(f, overrides)), {
+        error: "AccountUnavailable",
+        status: 409,
+      });
+      assert.ok(taken.state);
+      assert.equal(await effects(f), taken.state);
+      assert.deepEqual(await f.db.list("migration:history"), []);
+      assert.deepEqual(await audit(f), []);
+
+      await f.db.set("accounts", f.row.did, f.row);
+      const { phase } = await f.migration.moveForAdmin(adminMove(f, overrides));
+      assert.equal(phase, "complete");
+    });
+});
+
 test("an account with a departure hold is not moved", async (t) => {
   const f = await adminFixture(t);
   await createAccountStorage(f.db, async () => true).insertAccount(f.row);
@@ -561,7 +589,8 @@ test("an account with too many bytes stays deactivated until the limit is raised
       ? registryPdsFetch(input, init, limited, 64)
       : answer(input, init),
   );
-  const raise = /stays deactivated\. Raise migrationMaxBytes .* every node/;
+  const raise =
+    /stays deactivated\. Ask whoever runs this Entryway to raise migrationMaxBytes .* every node/;
   await assertStops(f, {}, "MigrationLimitExceeded", raise);
   // The list of blobs has a limit of its own, which nobody can raise.
   method = "listBlobs";
@@ -918,6 +947,255 @@ test("a PDS cannot choose what an administrator is told about a stopped move", a
     await assertStops(f, {}, "OperationRecoveryRequired", /Authorize/);
     assert.equal((await statusOf(f)).lastError, "UpstreamError");
   });
+});
+
+/** The authority of a PDS operator. `held` can change while a request runs, and
+ * `asked` is called before each answer. */
+function operatorOf(...hostIds) {
+  const held = new Set(hostIds);
+  const authorize = (ids, subject) => {
+    authority.asked();
+    if (!ids.every((id) => held.has(id))) throw outOfScope(subject);
+  };
+  const authority = {
+    held,
+    asked: () => {},
+    actor: { did: "did:plc:operatoraaaaaaaaaaaaaaaa", role: "pds-operator" },
+    authorizeChange: async (_change, _did, hostId) =>
+      authorize([hostId], "account"),
+    authorizeHosts: async (ids, subject) => authorize(ids, subject),
+  };
+  return authority;
+}
+const asOperator = (
+  { actor, authorizeChange, authorizeHosts },
+  overrides = {},
+) => ({
+  actor,
+  hostScoped: true,
+  authorizeChange,
+  authorizeHosts,
+  ...overrides,
+});
+const NOT_BOTH = {
+  status: 403,
+  error: "Forbidden",
+  message: "You do not administer both PDSes of this move",
+};
+const NOT_YOURS = {
+  status: 403,
+  error: "Forbidden",
+  message: "This account is not on a PDS you administer",
+};
+
+test("an operator moves an account only while holding both PDSes and the account's own", async (t) => {
+  const f = await adminFixture(t, { thirdHost: true });
+  for (const [hostIds, refusal] of [
+    [["pds1"], NOT_BOTH],
+    [["pds2"], NOT_YOURS],
+    [["pds1", "pds3"], NOT_BOTH],
+    [[], NOT_YOURS],
+  ]) {
+    await assert.rejects(
+      f.migration.moveForAdmin(
+        adminMove(f, asOperator(operatorOf(...hostIds))),
+      ),
+      refusal,
+    );
+    // Neither the account's PDS nor the directory was asked anything.
+    await assertNothingAdmitted(f);
+  }
+
+  const { observeDeparture } = f.accounts;
+  const operator = operatorOf("pds1", "pds2");
+  const losses = [
+    [() => operator.held.delete("pds2"), NOT_BOTH],
+    [() => operator.held.delete("pds1"), NOT_YOURS],
+    [
+      () => f.db.set("accounts", f.row.did, { ...f.row, pdsId: "pds3" }),
+      NOT_YOURS,
+    ],
+  ];
+  for (const [lose, refusal] of losses) {
+    // After the first check, and before the admission.
+    f.accounts.observeDeparture = async (...args) => {
+      await lose();
+      return observeDeparture(...args);
+    };
+    await assert.rejects(
+      f.migration.moveForAdmin(adminMove(f, asOperator(operator))),
+      refusal,
+    );
+    await assertNothingAdmitted(f, countRead);
+    f.state.calls.length = 0;
+    for (const hostId of ["pds1", "pds2"]) operator.held.add(hostId);
+    await f.db.set("accounts", f.row.did, f.row);
+  }
+
+  // The last moment: inside the admission, before the record is stored.
+  f.accounts.observeDeparture = observeDeparture;
+  let asked = 0;
+  operator.asked = () => (asked += 1);
+  await f.migration.moveForAdmin(adminMove(f, asOperator(operator)));
+  const [record] = await audit(f);
+  assert.deepEqual(record, {
+    ...moveRecord(f),
+    actorDid: operator.actor.did,
+    actorRole: "pds-operator",
+  });
+
+  // The account and both PDSes: before the checks that ask a PDS, under the
+  // account's admission, and in the transaction that saves the move.
+  assert.equal(asked, 6);
+  const last = await adminFixture(t);
+  let left = asked;
+  const waning = operatorOf("pds1", "pds2");
+  waning.asked = () => {
+    if ((left -= 1) === 0) waning.held.delete("pds2");
+  };
+  await assert.rejects(
+    last.migration.moveForAdmin(adminMove(last, asOperator(waning))),
+    NOT_BOTH,
+  );
+  await assertNothingAdmitted(last, countRead);
+});
+
+test("a move saved by an administrator is neither resumed, answered nor cancelled for an operator of one of its PDSes", async (t) => {
+  const f = await adminFixture(t, { thirdHost: true });
+  await stopUnstarted(f);
+  const refused = async (operator, refusal) => {
+    const before = await untouched(f);
+    // Also when the request names a destination of the operator's own.
+    for (const targetPdsId of ["pds1", "pds2", "pds3"])
+      await assert.rejects(
+        f.migration.moveForAdmin(
+          adminMove(f, asOperator(operator, { targetPdsId })),
+        ),
+        refusal,
+        targetPdsId,
+      );
+    await assert.rejects(cancel(f, asOperator(operator)), refusal);
+    assert.equal(await untouched(f), before);
+  };
+  await refused(operatorOf("pds1"), NOT_BOTH);
+  await refused(operatorOf("pds1", "pds3"), NOT_BOTH);
+  await refused(operatorOf("pds2"), NOT_YOURS);
+
+  // Lost between the first check and the transaction of the cancel.
+  const before = await untouched(f);
+  const waning = operatorOf("pds1", "pds2");
+  let asked = 0;
+  waning.asked = () => {
+    if ((asked += 1) === 3) waning.held.delete("pds2");
+  };
+  await assert.rejects(cancel(f, asOperator(waning)), NOT_BOTH);
+  assert.equal(await untouched(f), before);
+
+  // Lost while the request waits for its turn on the account.
+  const waiting = operatorOf("pds1", "pds2");
+  asked = 0;
+  waiting.asked = () => {
+    if ((asked += 1) === 5) waiting.held.delete("pds2");
+  };
+  await assert.rejects(
+    f.migration.moveForAdmin(adminMove(f, asOperator(waiting))),
+    NOT_BOTH,
+  );
+  assert.equal(await untouched(f), before);
+
+  // One who holds both resumes it, and gets the answer of a repeat.
+  const operator = operatorOf("pds1", "pds2");
+  const answer = await f.migration.moveForAdmin(
+    adminMove(f, asOperator(operator)),
+  );
+  assert.equal(answer.phase, "complete");
+  assert.deepEqual(
+    await f.migration.moveForAdmin(adminMove(f, asOperator(operator))),
+    answer,
+  );
+  assert.equal(await cancel(f, asOperator(operator)), "kept");
+  // The account is on pds2 now.
+  await refused(operatorOf("pds2"), NOT_BOTH);
+  await refused(operatorOf("pds1"), NOT_YOURS);
+});
+
+test("an operator of both PDSes cancels a move that has not started, and the record names the operator", async (t) => {
+  const f = await adminFixture(t);
+  await stopUnstarted(f);
+  const operator = operatorOf("pds1", "pds2");
+  assert.equal(await cancel(f, asOperator(operator)), "abandoned");
+  const [record] = (await audit(f)).filter(
+    ({ type }) => type === "admin-move-cancelled",
+  );
+  assert.deepEqual(record, {
+    ...cancelRecord(f),
+    actorDid: operator.actor.did,
+    actorRole: "pds-operator",
+  });
+});
+
+test("a move that an operator started keeps the browser sign-in at both ends, also when the worker finishes it", async (t) => {
+  for (const [who, authority, stays] of [
+    ["an operator", asOperator(operatorOf("pds1", "pds2")), true],
+    ["a fleet administrator", {}, false],
+  ])
+    await t.test(who, async (sub) => {
+      const f = await adminFixture(sub);
+      const credentials = await withCredentials(f);
+      const { did } = f.row;
+      const { email } = await f.accounts.get(did);
+      await verifiedUser(f.db, "person", email);
+      await f.accounts.storage.bindVerifiedIdentity({
+        did,
+        email,
+        userId: "person",
+      });
+      const signIn = (id) =>
+        browserSession(f.db, id, "person", Date.now(), Date.now() + 600_000);
+      const sessions = async () =>
+        (await f.db.read("session")).map(({ id }) => id).sort();
+      await signIn("before");
+
+      // Stops right after the source was frozen.
+      const authorize = async () => f.state.failures.set(countRead[0], true);
+      await assertStops(
+        f,
+        { ...authority, authorize },
+        "OperationPending",
+        /keeps trying/,
+      );
+      assert.equal((await statusOf(f)).phase, "source-frozen");
+      assert.deepEqual(await sessions(), stays ? ["before"] : []);
+      const { mainPassword, ...ended } = await credentials();
+      assert.equal(mainPassword, true);
+      assert.deepEqual(ended, { tokens: 0, sessions: 0, appPasswords: 0 });
+
+      await signIn("between");
+      f.state.failures.clear();
+      assert.deepEqual(
+        (await f.migration.reconcile()).map(({ status }) => status),
+        ["complete"],
+      );
+      assert.deepEqual(await sessions(), stays ? ["before", "between"] : []);
+    });
+});
+
+test("a host-scoped caller without its check starts and cancels no move", async (t) => {
+  const f = await adminFixture(t);
+  const before = await untouched(f);
+  for (const caller of [
+    { hostScoped: true },
+    { actor: { ...administrator, role: "pds-operator" } },
+    { authorizeHosts: async () => {} },
+    // Without the check of the two hosts.
+    { hostScoped: true, authorizeChange: async () => {} },
+  ])
+    for (const request of [
+      f.migration.moveForAdmin(adminMove(f, caller)),
+      cancel(f, caller),
+    ])
+      await assert.rejects(request, { status: 403, error: "Forbidden" });
+  assert.equal(await untouched(f), before);
 });
 
 test("the status and the refusal of a stopped move repeat nothing that a PDS wrote", async (t) => {

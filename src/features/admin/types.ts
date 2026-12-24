@@ -1,5 +1,6 @@
-import type { AdminActor } from "../../accounts/admin-audit.js";
+import type { AdminAuthority } from "../../accounts/admin-audit.js";
 import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
+import type { AdminScope } from "../../database/admin-store.port.js";
 import type { OperatorRecovery } from "../../database/operation-ownership.port.js";
 import type {
   PdsImportState,
@@ -24,6 +25,17 @@ export type {
   AccountAttention,
   AccountDirectoryItem as AdminAccountListItem,
 } from "../../database/account-directory.port.js";
+export type {
+  OperatorGroupDetail,
+  OperatorGroupSummary,
+} from "../../database/operator-groups.port.js";
+
+/** Who asks for a change, and for which hosts. The hosts were read when the
+ * request was authenticated, so the change itself reads them again. */
+export type AdminCaller = {
+  /** Null for the shared administrator password, which names no person. */
+  did: string | null;
+} & AdminScope;
 
 export interface AdminAccountCredentialCounts {
   devices: number;
@@ -63,16 +75,36 @@ export interface AdminAccountMove {
   authorizedBy: "owner" | "host-drain" | "admin";
 }
 
-export interface AdminAccountDetail extends AccountDirectoryDetail {
+/** A move as its reader may see it. A PDS that the reader does not administer
+ * is not named: its id is null, and `otherPds` says so. */
+export type AdminAccountMoveView = Omit<
+  AdminAccountMove,
+  "sourceHostId" | "targetHostId"
+> & {
+  sourceHostId: string | null;
+  targetHostId: string | null;
+  otherPds?: true;
+};
+
+export interface AdminAccountDetail extends Omit<
+  AccountDirectoryDetail,
+  "browserSessions"
+> {
+  /** Not given to a PDS operator. The sessions belong to the sign-in identity,
+   * so their number can tell of an account on another PDS. */
+  browserSessions?: number;
   /** Null on a node that does not serve accounts. */
   credentials: AdminAccountCredentialCounts | null;
   /** Null on a node that does not serve accounts. */
   attempts: AdminAccountAttempt[] | null;
+  /** Set when an attempt was left out, because it was not sent to a current
+   * address of a PDS that the reader administers. */
+  attemptsHidden?: true;
   /** Null for an account that never moved, and on a node that does not serve
    * accounts. */
-  move: AdminAccountMove | null;
-  /** The hosts that can take the account now. Empty on a node that does not
-   * serve accounts. */
+  move: AdminAccountMoveView | null;
+  /** The hosts that can take the account now, of those the reader administers.
+   * Empty on a node that does not serve accounts. */
   moveDestinations: string[];
 }
 
@@ -86,54 +118,62 @@ export interface AdminAccountTakedown {
   error?: string;
 }
 
-/** What an administrator can do to an account. Each records who acted. */
+/** What an administrator can do to an account. Each records who acted, and
+ * asks the authority again in the transaction that makes the change. */
 export interface AdminAccountActions {
   setTakedown(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     input: { applied: boolean; ref?: string | undefined },
   ): Promise<AdminAccountTakedown>;
-  updateEmail(actor: AdminActor, did: string, email: string): Promise<unknown>;
+  updateEmail(
+    authority: AdminAuthority,
+    did: string,
+    email: string,
+  ): Promise<unknown>;
   updatePassword(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     password: string,
   ): Promise<unknown>;
   /** `sent` is false when delivery was not confirmed, usually for good. */
   sendEmail(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     message: { subject?: string; content: string },
   ): Promise<{ sent: boolean }>;
   /** `changed` is false when the account already had the status. */
   setStatus(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     status: "active" | "deactivated",
   ): Promise<{ changed: boolean }>;
-  revokeSessions(actor: AdminActor, did: string): Promise<unknown>;
-  deleteAccount(actor: AdminActor, did: string): Promise<unknown>;
+  revokeSessions(authority: AdminAuthority, did: string): Promise<unknown>;
+  deleteAccount(authority: AdminAuthority, did: string): Promise<unknown>;
   /** Answers once the move is complete. A repeat of `transferId` names the same
    * move. */
   moveAccount(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     move: { targetHostId: string; transferId: string },
   ): Promise<AdminAccountMove>;
   /** `kept` when the move cannot be given up; then nothing changed. */
   cancelMove(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     transferId: string,
   ): Promise<"abandoned" | "kept">;
   moveStatus(did: string): Promise<AdminAccountMove | null>;
   /** The ids of the hosts that can take an account now. */
   moveDestinations(): Promise<string[]>;
+  /** `targetHostId` is the host that the attempt was sent to, for a PDS
+   * operator only. */
   approveRecovery(
-    actor: AdminActor,
+    authority: AdminAuthority,
     did: string,
     resource: string,
     recovery: OperatorRecovery,
+    targetHostId?: string,
   ): Promise<void>;
 }
 
@@ -152,14 +192,15 @@ export interface AdminInviteCode {
   uses: { usedBy: string; usedAt: string }[];
   /** The one host the code admits onto. Null admits onto any host. */
   hostId: string | null;
-  /** Null for the shared administrator password, and for an older code. */
+  /** Null for the shared administrator password, and for an older code. A PDS
+   * operator is told only of codes of their own. */
   createdByDid: string | null;
 }
 
 /** Checks the bounds of its input and refuses with `InvalidRequest`. */
 export interface AdminInvites {
   create(
-    actor: AdminActor,
+    authority: AdminAuthority,
     input: {
       codeCount?: unknown;
       useCount: unknown;
@@ -168,12 +209,14 @@ export interface AdminInvites {
     },
   ): Promise<{ codes: { account: string; codes: string[] }[] }>;
   list(query: {
-    hostId?: string;
+    /** Only the codes bound to these hosts. */
+    hostIds?: readonly string[];
     limit?: number;
     cursor?: string;
   }): Promise<{ codes: AdminInviteCode[]; cursor?: string }>;
+  /** For a PDS operator, passes over the codes of other hosts. */
   disable(
-    actor: AdminActor,
+    authority: AdminAuthority,
     input: { codes: string[]; accounts: string[] },
   ): Promise<unknown>;
 }
@@ -204,6 +247,19 @@ export interface AdminIncidentSummary {
   openedAt: number;
   closedAt: number | null;
   notices: { phase: string; role: string; state: string }[];
+}
+
+/** A host as the operator of the PDS sees it. The service DID and the URL are
+ * those of the active revision, and null before there is one. */
+export interface AdminPdsHostStatus {
+  hostId: string;
+  serviceDid: string | null;
+  publicUrl: string | null;
+  association: "unassociated" | "associated";
+  lifecycle: "disabled" | "enabled" | "draining" | "retired";
+  health: AdminHealthSummary | null;
+  /** For a PDS operator, only with the notices to the host's own contact. */
+  incident: AdminIncidentSummary | null;
 }
 
 export interface AdminDrainRunSummary {

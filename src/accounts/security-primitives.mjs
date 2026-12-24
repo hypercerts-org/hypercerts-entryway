@@ -6,6 +6,7 @@ import {
 } from "node:crypto";
 import { HttpError } from "../http/http-error.mjs";
 import { z } from "zod";
+import { hostCheckOf } from "./admin-audit.js";
 import { accountEmailSchema } from "./input-schema.js";
 import { accountTakenDown, isTakenDown } from "./takedown.js";
 
@@ -121,6 +122,19 @@ export function createSecurityPrimitives({
     if (actor?.kind !== "admin" || !actor.admin)
       throw fail(403, "Forbidden", "Administrator authentication required");
     return actor.admin;
+  };
+  /** Refuses an administrator who may not make the change to the account at this
+   * moment. `change` is the type of its audit record. All is read on the caller's
+   * transaction. */
+  const authorizeAccount = async ({ admin, ...scope }, did, change) => {
+    const authorize = hostCheckOf(
+      { ...scope, actor: admin },
+      "authorizeChange",
+    );
+    if (!authorize) return;
+    await db.transact(async () =>
+      authorize(change, did, (await accounts.get(did))?.pdsId),
+    );
   };
   const rate = async (
     email,
@@ -372,9 +386,19 @@ export function createSecurityPrimitives({
       },
     );
   };
-  const revokeAccount = async (did, { credentials = false } = {}) => {
+  /** `preserveBrowserSessions` keeps the browser sign-in of the person, which
+   * can cover accounts on other hosts. All that belongs to the DID ends, and so
+   * do the person's unfinished sign-ins: with a live browser session, each of
+   * them could still choose this account without a new code. */
+  const revokeAccount = async (
+    did,
+    { credentials = false, preserveBrowserSessions = false } = {},
+  ) => {
     await db.transact(async () => {
-      await authority.revokeLocal(did);
+      await authority.revokeLocal(did, {
+        preserveBrowserSessions,
+        endUnfinishedSignIns: preserveBrowserSessions,
+      });
       await legacy.revokeAccount(did, { credentials });
     });
   };
@@ -426,6 +450,7 @@ export function createSecurityPrimitives({
     resendReconfirm,
     completeReconfirm,
     requireAdmin,
+    authorizeAccount,
     rate,
     issue,
     activeChallengeId,

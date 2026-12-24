@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { ADMIN_SESSION_COOKIE } from "../../dist/src/features/admin/auth.js";
 import {
   ROGUE,
@@ -170,6 +171,20 @@ test("a server that the PDS of an account names cannot sign it in, and Entryway 
       f.publish(FLEET_PDS, ENTRYWAY);
       await f.assertSignedIn();
     });
+});
+
+test("the rule holds for an operator as for a fleet administrator", async (t) => {
+  const f = await fixture(t);
+  await f.dropRole();
+  const groups = createOperatorGroupStore(f.db);
+  const { id } = await groups.create({ name: "ops", description: null }, null);
+  await groups.addMember(id, DID, null);
+  await groups.grantHost(id, "pds-a", null);
+  await f.hold("active");
+  f.publish(FLEET_PDS, ROGUE);
+  await f.assertRefused();
+  f.publish(FLEET_PDS, ENTRYWAY);
+  await f.assertSignedIn();
 });
 
 test("a person is not sent to the page of another server for an account of Entryway", async (t) => {

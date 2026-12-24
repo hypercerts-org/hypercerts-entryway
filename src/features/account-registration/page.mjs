@@ -9,7 +9,7 @@ import {
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
 import { handlePickerScript } from "./handle-picker-script.mjs";
-import { readHeldInviteCode } from "./invites.mjs";
+import { readHeldInviteCode, readInviteHost } from "./invites.mjs";
 import {
   createPendingArrivalGuard,
   pendingArrivalMessage,
@@ -175,15 +175,19 @@ export function createSignupForm({
     const initialHandle = retry
       ? pending.handle
       : (requestedHandle ?? assigned ?? prefilledHandle ?? available[0] ?? "");
-    // Only a saved setup is tied to its code. A failed one can leave a code
-    // behind, which the user may replace.
+    // A saved setup is tied to its code. A failed one can leave a code behind.
+    // Another code is then refused while the held one still admits onto every
+    // PDS. One bound to a PDS can be replaced when the account goes elsewhere.
     let reservedInvite;
+    let isInviteFixed = retry;
     if (retry)
       reservedInvite = (
         await db.get("entryway:invite-reservations", flow.authEmail)
       )?.code;
-    else if (flow.authEmail)
+    else if (flow.authEmail) {
       reservedInvite = await readHeldInviteCode(db, flow.authEmail);
+      isInviteFixed = (await readInviteHost(db, reservedInvite)) === null;
+    }
     const invite =
       config.inviteCodeRequired ||
       config.invites ||
@@ -191,7 +195,7 @@ export function createSignupForm({
         ? {
             required: Boolean(config.inviteCodeRequired),
             value: reservedInvite ?? "",
-            readonly: retry && Boolean(reservedInvite),
+            readonly: isInviteFixed && Boolean(reservedInvite),
           }
         : null;
     // Entryway places the account; an unfinished setup keeps its saved server.

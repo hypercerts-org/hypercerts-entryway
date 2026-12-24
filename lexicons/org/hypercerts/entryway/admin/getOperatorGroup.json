@@ -1,0 +1,38 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.getOperatorGroup",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read one operator group with its members and hosts.",
+      "parameters": {
+        "type": "params",
+        "required": ["groupId"],
+        "properties": {
+          "groupId": {
+            "type": "string",
+            "description": "The group's id, a lowercase UUID.",
+            "minLength": 36,
+            "maxLength": 36
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["group"],
+          "properties": {
+            "group": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#operatorGroup"
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "OperatorGroupNotFound", "description": "No such group." }
+      ]
+    }
+  }
+}

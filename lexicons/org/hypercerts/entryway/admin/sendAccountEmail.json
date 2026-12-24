@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Send a mail to an account's primary email. An audit record names the caller and the account, never the subject or the content; it is written before the mail is sent.",
+      "description": "Send a mail to an account's primary email. An audit record names the caller and the account, never the subject or the content; it is written before the mail is sent. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not.",
       "input": {
         "encoding": "application/json",
         "schema": {

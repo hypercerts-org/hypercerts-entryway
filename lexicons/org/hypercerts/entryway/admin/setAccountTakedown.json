@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Apply or reverse an account takedown. Entryway applies it and ends every session at once; the PDS follows and is retried until it confirms. An audit record names the caller when the state changes.",
+      "description": "Apply or reverse an account takedown. Entryway applies it and ends every session at once; the PDS follows and is retried until it confirms. An audit record names the caller when the state changes. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the person's browser sign-in at Entryway.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -65,6 +65,10 @@
         {
           "name": "AccountUnavailable",
           "description": "Only an active or deactivated account can be taken down."
+        },
+        {
+          "name": "MigrationPending",
+          "description": "For a PDS operator only: an unfinished move takes the account to a host that the operator does not hold. Nothing was changed."
         },
         {
           "name": "InvalidCsrf",

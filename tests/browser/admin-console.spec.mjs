@@ -11,9 +11,11 @@ import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   adminApi,
+  createSandboxAccount,
   createSandboxAdmin,
   hasAdminCookie,
   openAdminConsole,
+  shareMailbox,
 } from "./support/admin-session.mjs";
 import {
   expectServedBy,
@@ -143,6 +145,11 @@ test("a session ends when its DID is no longer an administrator", async ({
       body: { did: former.did },
     });
     expect(removed.status).toBe(200);
+    // The first answer says why the session ended.
+    await theirs.reload();
+    await expect(
+      theirs.getByText("This account no longer has administrator access."),
+    ).toBeVisible();
     await theirs.reload();
     await expect(theirs).toHaveURL(consoleUrl("/admin/login"));
     const listed = await theirs.request.get(
@@ -388,6 +395,224 @@ test("a code for one PDS places its account there until it is disabled", async (
   await expect(row).toContainText("disabled");
   await expect(row.getByRole("button")).toHaveCount(0);
   expect((await signUp(code)).error).toBe("InvalidInviteCode");
+});
+
+test("an operator group keeps its member and its PDS until they are removed", async () => {
+  const [{ id: hostId }] = config.pds;
+  const { did } = accounts.one;
+  const name = `Operators ${run}`;
+  await page.goto(consoleUrl("/admin"));
+  await page.getByRole("link", { name: "Operator Groups" }).first().click();
+  const create = page.getByTestId("operator-group-create");
+  await create.getByLabel("Name").fill(name);
+  await create.getByRole("button", { name: "Create group" }).click();
+  await notice("Group created.");
+  await expect(page.getByTestId("operator-group-access")).toBeVisible();
+  const groupUrl = new URL(page.url()).pathname;
+
+  await page.getByLabel("AT Protocol handle or DID").fill(did);
+  await page.getByRole("button", { name: "Add member" }).click();
+  await expect(page.getByTestId("operator-member-preview")).toContainText(did);
+  await page.getByRole("button", { name: "Confirm & add member" }).click();
+  await notice("Member added.");
+  const grant = page.getByTestId("operator-grant-add");
+  await grant.getByLabel("PDS").selectOption(hostId);
+  await grant.getByRole("button", { name: "Grant" }).click();
+  await notice("PDS granted to the group.");
+
+  await page.goto(consoleUrl(groupUrl));
+  const member = page.getByTestId(`operator-member-${did}`);
+  const granted = page.getByTestId(`operator-grant-${hostId}`);
+  await expect(member).toContainText(did);
+  await expect(granted).toContainText(`by ${admin.did}`);
+  await granted.getByRole("button", { name: `Revoke ${hostId}` }).click();
+  await notice("PDS grant revoked.");
+  await expect(granted).toHaveCount(0);
+  await expect(member).toHaveCount(1);
+
+  await page.getByLabel(`Delete the group ${name}`).check();
+  await page.getByRole("button", { name: "Delete group" }).click();
+  await notice("Group deleted.");
+  await expect(page.getByRole("link", { name })).toHaveCount(0);
+  const gone = await page.goto(consoleUrl(groupUrl));
+  expect(gone.status()).toBe(404);
+});
+
+/** A console page of an operator who holds one PDS, and the group's id. */
+async function openOperatorConsole(browser, name, hostId) {
+  const { did } = await createSandboxAccount(access);
+  const api = async (method, body) => {
+    const answer = await adminApi(config, method, { body });
+    expect(answer.status, method).toBe(200);
+    return answer.body;
+  };
+  const { group } = await api("createOperatorGroup", { name });
+  const groupId = group.id;
+  await api("addOperatorGroupMember", { groupId, did });
+  await api("grantOperatorGroupPds", { groupId, hostId });
+  return { groupId, theirs: await openAdminConsole(browser, config, { did }) };
+}
+
+test("an operator sees one PDS and its accounts until the grant is revoked", async ({
+  browser,
+}) => {
+  const { one, two } = accounts;
+  const [granted, other] = config.pds;
+  const { groupId, theirs } = await openOperatorConsole(
+    browser,
+    `Readers ${run}`,
+    granted.id,
+  );
+  const rowFor = (account) => theirs.getByTestId(`account-row-${account.did}`);
+  try {
+    await theirs.goto(consoleUrl("/admin"));
+    const listed = theirs.getByTestId("operator-pds-list").getByRole("link");
+    await expect(listed).toHaveCount(1);
+    await expect(listed).toContainText(granted.id);
+    await expect(
+      theirs
+        .getByRole("navigation", { name: "Administrator navigation" })
+        .first()
+        .getByRole("link"),
+    ).toHaveText(["Your PDSes", "Accounts", "Invites"]);
+    await listed.click();
+    await expect(theirs.getByTestId("pds-operator-status")).toBeVisible();
+    await theirs.getByTestId("pds-accounts-link").click();
+    const search = theirs.getByTestId("accounts-filter");
+    await search.getByRole("textbox").fill(run);
+    await search.getByRole("button", { name: "Search" }).click();
+    await expect(rowFor(one)).toHaveCount(1);
+    await expect(rowFor(two)).toHaveCount(0);
+    await expect(theirs.locator("body")).not.toContainText(other.id);
+    await rowFor(one).getByRole("link").first().click();
+    await expect(theirs.getByTestId("account-identity")).toContainText(one.did);
+    // There is no other PDS of theirs to move it to.
+    await expect(theirs.getByTestId("account-delete")).toBeVisible();
+    await expect(theirs.getByTestId("account-move-form")).toHaveCount(0);
+
+    const refused = await theirs.goto(accountUrl(two));
+    expect(refused.status()).toBe(403);
+    await expect(
+      theirs.getByText("This account is not on a PDS you administer"),
+    ).toBeVisible();
+    await expect(theirs.locator("body")).not.toContainText(two.handle);
+    await theirs.goto(consoleUrl("/admin/invites"));
+    await expect(
+      theirs
+        .getByTestId("invites-create")
+        .getByLabel("PDS", { exact: true })
+        .getByRole("option"),
+    ).toHaveText([granted.id]);
+    const groups = await theirs.goto(consoleUrl("/admin/operators"));
+    expect(groups.status()).toBe(403);
+
+    // The administrator revokes the grant in the other browser.
+    await theirs.goto(consoleUrl("/admin"));
+    await page.goto(consoleUrl(`/admin/operators/${groupId}`));
+    await page
+      .getByTestId(`operator-grant-${granted.id}`)
+      .getByRole("button", { name: `Revoke ${granted.id}` })
+      .click();
+    await notice("PDS grant revoked.");
+    await theirs.getByRole("link", { name: "Accounts" }).first().click();
+    await expect(
+      theirs.getByText("This account no longer has administrator access."),
+    ).toBeVisible();
+    expect(await hasAdminCookie(theirs, config)).toBe(false);
+  } finally {
+    await theirs.context().close();
+  }
+});
+
+test("an operator changes an account of their PDS, and its person stays signed in to one elsewhere", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const [granted, other] = config.pds;
+  // Not of `accounts`, which the list tests count.
+  const label = accountLabel("two");
+  const [here, there] = await Promise.all(
+    [granted, other].map(({ id }) =>
+      createAccountOnHost(config, access, {
+        email: `${label}${id}@example.com`,
+        handle: `${label}${id}${config.handleDomains[0]}`,
+        pdsId: id,
+      }),
+    ),
+  );
+  const context = await browser.newContext({ ignoreHTTPSErrors: false });
+  const { theirs } = await openOperatorConsole(
+    browser,
+    `Managers ${run}`,
+    granted.id,
+  );
+  const said = (text) => expect(theirs.getByText(text)).toBeVisible();
+  try {
+    const person = await context.newPage();
+    await signInAccount(person, there);
+    await shareMailbox(here, there);
+    const expectSignedIn = async () => {
+      await person.goto(
+        consoleUrl(`/account?did=${encodeURIComponent(there.did)}`),
+      );
+      await expect(person.getByTestId("account-did")).toHaveText(there.did);
+    };
+    await expectSignedIn();
+
+    await theirs.goto(accountUrl(here));
+    // The person's other account has this address as well, and is not shown.
+    await expect(theirs.getByTestId("account-identity")).toContainText(
+      there.email,
+    );
+    await expect(theirs.getByTestId("account-shared-email")).toHaveCount(0);
+    await expect(theirs.locator("body")).not.toContainText(there.handle);
+    await theirs.getByRole("button", { name: "Take down account" }).click();
+    await said("Account taken down.");
+    expect((await createSession(config, here)).status).not.toBe(200);
+    await expectSignedIn();
+    await theirs.getByRole("button", { name: "Reverse takedown" }).click();
+    await said("Takedown reversed.");
+    expect((await createSession(config, here)).status).toBe(200);
+
+    const sessions = theirs.getByTestId("account-sessions");
+    await sessions.getByLabel("End the sessions of this account").check();
+    await sessions.getByRole("button", { name: "Revoke all sessions" }).click();
+    await said(/^The sessions of the account ended, but not the browser/);
+    await expectSignedIn();
+
+    const email = `${label}changed@example.com`;
+    const change = theirs.getByTestId("account-email");
+    await change.getByLabel("New email address").fill(email);
+    await change.getByLabel("Type the handle to confirm").fill(here.handle);
+    await change.getByRole("button", { name: "Change email" }).click();
+    await said(/^Email changed\./);
+    await expect(theirs.getByTestId("account-identity")).toContainText(email);
+    await expectSignedIn();
+
+    // A post by hand for the other account, with the operator's own token.
+    const csrf = await theirs
+      .locator('input[name="csrf"]')
+      .first()
+      .inputValue();
+    const refused = await theirs.request.post(
+      consoleUrl("/admin/accounts/takedown"),
+      {
+        form: { csrf, did: there.did, applied: "true" },
+        headers: { origin: config.issuer },
+      },
+    );
+    expect(refused.status()).toBe(403);
+    expect(await refused.text()).not.toContain(there.handle);
+    const { body } = await adminApi(config, "getAccount", {
+      params: { did: there.did },
+    });
+    expect(body.takedown.applied).toBe(false);
+    expect(body.email).toBe(there.email);
+    await expectSignedIn();
+  } finally {
+    await theirs.context().close();
+    await context.close();
+  }
 });
 
 test("a deleted account is gone from its PDS and cannot sign in", async () => {

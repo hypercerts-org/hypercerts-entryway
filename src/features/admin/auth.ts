@@ -10,6 +10,7 @@ import {
 } from "@atproto/oauth-client-node";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
 import type {
+  AdminScope,
   AdminSession,
   AdminStore,
 } from "../../database/admin-store.port.js";
@@ -21,12 +22,41 @@ export const ADMIN_SESSION_COOKIE = "entryway_admin_session";
 export const ADMIN_LOGIN_CSRF_COOKIE = "entryway_admin_login_csrf";
 export const ADMIN_FLOW_COOKIE = "entryway_admin_flow";
 
-export interface AdminPrincipal {
+export type AdminPrincipal = {
   kind: "admin-session" | "admin-password";
+  /** Null for the shared administrator password, which names no person. */
   did: string | null;
   handle: string | null;
   session: AdminSession | null;
+} & AdminScope;
+
+export interface AdminRouteOptions {
+  /** Who may use the route. Only fleet administrators when left out, so a new
+   * route is closed to PDS operators until it is opened here. */
+  roles?: readonly AdminScope["role"][];
 }
+
+/** For a route whose handler limits its answer to the caller's hosts, and whose
+ * change checks them again in the transaction that makes it. */
+export const OPEN_TO_OPERATORS: AdminRouteOptions = {
+  roles: ["fleet-admin", "pds-operator"],
+};
+
+export const admits = (
+  { roles = ["fleet-admin"] }: AdminRouteOptions,
+  { role }: AdminScope,
+): boolean => roles.includes(role);
+
+export function assertRole(
+  options: AdminRouteOptions,
+  scope: AdminScope,
+  message: string,
+): void {
+  if (!admits(options, scope)) throw new HttpError(403, "Forbidden", message);
+}
+
+export const NO_ROLE_MESSAGE =
+  "This account no longer has administrator access";
 
 /** Who signed in, as the OAuth client verified it. */
 export interface AdminOAuthSession {
@@ -447,7 +477,10 @@ export function createAdminAuth(options: {
       return { authorized: true, session };
     },
 
-    async readBrowserSession(req: Request): Promise<AdminSession | null> {
+    /** Answers `no-role` once for a session whose DID lost its last role. */
+    async readBrowserSession(
+      req: Request,
+    ): Promise<AdminSession | "no-role" | null> {
       const cookies = parseCookies(req.headers.cookie);
       const token = cookies.get(ADMIN_SESSION_COOKIE);
       if (!token) return null;
@@ -494,25 +527,29 @@ export function createAdminAuth(options: {
         );
     },
 
-    async authenticateXrpc(
-      req: Request,
-      options: { requireCsrf: boolean },
-    ): Promise<AdminPrincipal> {
+    /** Checks the token that a browser session must send with a change. The
+     * shared password needs none. */
+    assertXrpcCsrf(req: Request, { session }: AdminPrincipal): void {
+      if (!session) return;
+      const headerToken = req.get("x-admin-csrf");
+      const bodyToken =
+        req.body && typeof req.body === "object" && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)._csrf
+          : undefined;
+      this.assertSessionCsrf(session, headerToken ?? bodyToken);
+    },
+
+    async authenticateXrpc(req: Request): Promise<AdminPrincipal> {
       const session = await this.readBrowserSession(req);
+      if (session === "no-role")
+        throw new HttpError(403, "Forbidden", NO_ROLE_MESSAGE);
       if (session) {
-        if (options.requireCsrf) {
-          const headerToken = req.get("x-admin-csrf");
-          const bodyToken =
-            req.body && typeof req.body === "object" && !Array.isArray(req.body)
-              ? (req.body as Record<string, unknown>)._csrf
-              : undefined;
-          this.assertSessionCsrf(session, headerToken ?? bodyToken);
-        }
         return {
           kind: "admin-session",
           did: session.did,
           handle: session.handle,
           session,
+          ...session.scope,
         };
       }
       const suppliedBasic = canonicalBasic(req.headers.authorization);
@@ -522,6 +559,8 @@ export function createAdminAuth(options: {
           did: null,
           handle: null,
           session: null,
+          role: "fleet-admin",
+          allowedHostIds: "all",
         };
       }
       throw new HttpError(

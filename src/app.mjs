@@ -55,6 +55,7 @@ import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { readOtpPolicy } from "./accounts/otp-policy.js";
@@ -200,7 +201,8 @@ export async function createApp({
     serialized: (did, perform, intent) =>
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
-    revokeAccount: (did) => security.revokeAccount(did),
+    unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
+    revokeAccount: (did, options) => security.revokeAccount(did, options),
     recordEvent: (event) => db.set("security:events", randomUUID(), event),
   });
   const protocolOperations = await createProtocolOperations({
@@ -455,6 +457,7 @@ export async function createApp({
     app,
     config,
     adminStore,
+    operatorGroups: createOperatorGroupStore(db),
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),
@@ -481,7 +484,7 @@ export async function createApp({
       migration,
       pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
-    invites: createAdminInvites({ protocolOperations }),
+    invites: createAdminInvites({ db, protocolOperations }),
     accountDirectory: createAccountDirectory(db),
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([

@@ -8,6 +8,7 @@ import {
   createHash,
   generateKeyPairSync,
   randomBytes,
+  randomUUID,
 } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
@@ -19,6 +20,7 @@ import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
 import { createAccountDirectory } from "../../dist/src/database/drizzle/account-directory.js";
@@ -29,6 +31,7 @@ import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.
 import { createPdsOutboundCheckStore } from "../../dist/src/database/drizzle/pds-registry-checks.js";
 import { createPdsEnrollment } from "../../dist/src/database/drizzle/pds-registry-enrollment.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import { createPdsHealthIncidents } from "../../dist/src/database/drizzle/pds-health-incidents.js";
 import { createPdsLifecycle } from "../../dist/src/database/drizzle/pds-lifecycle.js";
 import { createAuthorityPhase } from "../../dist/src/database/drizzle/authority-phase.js";
 import { createPdsDrainStore } from "../../dist/src/database/drizzle/pds-drain.js";
@@ -37,6 +40,7 @@ import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-reti
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { DomainError } from "../../dist/src/accounts/errors.js";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
+import { testLifecycleConfiguration } from "../support/lifecycle-fixture.mjs";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
 import { createApp } from "../../dist/src/app.mjs";
 import {
@@ -119,6 +123,8 @@ async function createAdminHarness(
     pendingExternalAttempt,
     servesInvites = false,
     inviteCodeRequired,
+    operationIds = false,
+    recordsIncidents = false,
   } = {},
 ) {
   const db = await openTestDatabase();
@@ -177,7 +183,11 @@ async function createAdminHarness(
     targets.policyFor(rev),
   );
   const enrollment = createPdsEnrollment(db, registry, checks);
-  const health = createPdsHealthStore(db);
+  // Without contacts, so each notice reports that one is missing.
+  const incidents = recordsIncidents
+    ? createPdsHealthIncidents(db, createMailOutbox(db), { hosts: {} })
+    : undefined;
+  const health = createPdsHealthStore(db, incidents);
   const pdsLifecycle = createPdsLifecycle(db, registry, health, trust, (rev) =>
     targets.policyFor(rev),
   );
@@ -247,6 +257,7 @@ async function createAdminHarness(
   const accountDirectory = createAccountDirectory(db);
   const invites = servesInvites
     ? createAdminInvites({
+        db,
         protocolOperations: await createInvites({
           db,
           config,
@@ -261,11 +272,19 @@ async function createAdminHarness(
     : undefined;
 
   const app = express();
+  // As the application names each request.
+  if (operationIds)
+    app.use((_req, res, next) => {
+      res.locals.operationId = randomUUID();
+      res.setHeader("x-request-id", res.locals.operationId);
+      next();
+    });
   mountAdminFeature({
     app,
     config,
     ...(invites ? { invites } : {}),
     adminStore,
+    operatorGroups: createOperatorGroupStore(db),
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
@@ -284,7 +303,7 @@ async function createAdminHarness(
     outboundCheck: async () => outbound,
     enrollment,
     health,
-    incidents: { status: async () => null },
+    incidents: incidents ?? { status: async () => null },
     retirement: (hostId) => readRetirementBlockers(db, hostId),
     retention,
     drain: {
@@ -348,6 +367,7 @@ async function createAdminHarness(
   }
 
   return {
+    app,
     origin,
     config,
     db,
@@ -636,10 +656,13 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   assert.deepEqual(await removeAlice.json(), { removed: true, remaining: 1 });
 
   // 9. Alice's existing session is immediately invalid.
-  const aliceAfterRemoval = await fetch(`${origin}/admin`, {
-    headers: { cookie: cookieHeader(alice.jar) },
-    redirect: "manual",
-  });
+  const visitAsAlice = () =>
+    fetch(`${origin}/admin`, {
+      headers: { cookie: cookieHeader(alice.jar) },
+      redirect: "manual",
+    });
+  assert.equal((await visitAsAlice()).status, 403);
+  const aliceAfterRemoval = await visitAsAlice();
   assert.equal(aliceAfterRemoval.status, 303);
   assert.equal(aliceAfterRemoval.headers.get("location"), "/admin/login");
 
@@ -647,6 +670,7 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   assert.deepEqual(await adminStore.seedInitialAdmin(SEED_DID), {
     seeded: false,
   });
+  assert.equal(await adminStore.scopeOf(SEED_DID), null);
   assert.deepEqual(
     (await adminStore.listAdmins()).map((row) => row.did),
     [SECOND_DID],
@@ -714,12 +738,28 @@ test("a failed administrator sign-in says what to check and is logged without th
 });
 
 test("a sign-in by another server than Entryway ends without a session, a cookie or the DID in the log", async (t) => {
-  const { origin, db, servers, signedOut, loginAs } =
+  const { origin, db, adminStore, servers, signedOut, loginAs } =
     await createAdminHarness(t);
-  for (const [did, name] of [
-    [SEED_DID, "alice"],
-    [SECOND_DID, "bob"],
-  ])
+  await db.insert("pds_hosts", {
+    id: "pds-a",
+    revision: 1,
+    configured_order: 0,
+    association: "associated",
+    lifecycle: "enabled",
+    lifecycle_version: 1,
+    active_revision: 1,
+    staged_revision: 1,
+  });
+  const groups = createOperatorGroupStore(db);
+  const { id } = await groups.create({ name: "ops", description: null }, null);
+  await groups.grantHost(id, "pds-a", null);
+  await groups.addMember(id, OUTSIDER_DID, null);
+  const people = [
+    { did: SEED_DID, name: "alice", role: "fleet-admin" },
+    { did: OUTSIDER_DID, name: "mallory", role: "pds-operator" },
+    { did: SECOND_DID, name: "bob", role: undefined },
+  ];
+  for (const { did, name } of people)
     await db.insert("accounts", {
       did,
       email: `${name}@example.test`,
@@ -758,27 +798,25 @@ test("a sign-in by another server than Entryway ends without a session, a cookie
   assert.ok((await start.text()).includes(SIGN_IN_ELSEWHERE));
   assert.deepEqual(signedOut, []);
 
-  // A page at Entryway's address does not make Entryway the issuer. Bob, who is
-  // no administrator, gets the same answer as Alice.
+  // A page at Entryway's address does not make Entryway the issuer. The answer
+  // does not tell who has a role.
   const pages = [];
-  for (const [did, handle] of [
-    [SEED_DID, "alice.example.test"],
-    [SECOND_DID, "bob.example.test"],
-  ]) {
+  for (const { did, name, role } of people) {
+    assert.equal((await adminStore.scopeOf(did))?.role, role);
     servers.set(did, { ...rogue, page: "https://entryway.example" });
-    const { callbackResponse, jar } = await loginAs(handle);
+    const { callbackResponse, jar } = await loginAs(`${name}.example.test`);
     assert.equal(callbackResponse.status, 403);
     assert.equal(jar.entryway_admin_session, undefined);
     const html = await callbackResponse.text();
     pages.push(html.replaceAll(extractHiddenInput(html, "csrf"), "csrf"));
   }
   assert.ok(pages[0].includes(SIGN_IN_ELSEWHERE));
-  assert.equal(pages[1], pages[0]);
+  assert.deepEqual(pages, Array(people.length).fill(pages[0]));
   assert.deepEqual(await db.read("admin_sessions"), []);
   assert.deepEqual(signedOut, []);
   assert.deepEqual(
     logged.map((line) => JSON.parse(line)),
-    [refusal, refusal, refusal],
+    [refusal, refusal, refusal, refusal],
   );
 
   servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
@@ -2292,8 +2330,10 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     },
   };
   const adminHandleResolver = {
-    resolve: async (handle) =>
-      handle === "alice.example.test" ? SEED_DID : undefined,
+    resolve: async (handle) => {
+      if (handle === "down.example.test") throw new Error("getaddrinfo");
+      return handle === "alice.example.test" ? SEED_DID : undefined;
+    },
   };
 
   // Mock HTTPS PDS responses for outbound checks and live getAccountInfos verification.
@@ -2344,7 +2384,7 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
 
   const lifecycle = createLifecycle({
     probe: db.probe,
-    configuration: { probeTimeoutMs: 100, shutdownTimeoutMs: 1000 },
+    configuration: testLifecycleConfiguration,
   });
   lifecycle.initialize();
   const runtime = createRegistryBootstrap({
@@ -2608,6 +2648,34 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     status: 503,
   });
   assert.deepEqual(await db.list("entryway:invites"), []);
+
+  // Creates a group on the page and reads the names through XRPC.
+  const groupsOf = async (server, { jar, csrf }, name) => {
+    const created = await requestHost(server, {
+      method: "POST",
+      path: "/admin/operators/create",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ csrf, name }).toString(),
+    });
+    assert.match(created.headers.location, /notice=Group%20created\.$/);
+    const shown = await requestHost(server, {
+      path: created.headers.location,
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(shown.status, 200);
+    const listed = await xrpcCall(server, "GET", "listOperatorGroups", {
+      auth: basic,
+    });
+    assert.equal(listed.status, 200);
+    return listed.json().groups.map((group) => group.name);
+  };
+  assert.deepEqual(
+    await groupsOf(bootstrapServer, bootstrapSession, "Bootstrap"),
+    ["Bootstrap"],
+  );
 
   const emptyStaged = await xrpcCall(bootstrapServer, "POST", "stagePdsHost", {
     auth: basic,
@@ -3392,6 +3460,31 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     asksForRestart: false,
     status: 200,
   });
+  assert.deepEqual(await groupsOf(servingServer, servingSession, "Serving"), [
+    "Bootstrap",
+    "Serving",
+  ]);
+
+  // The application replaces the text of a server error, so only the code can
+  // tell a script that the handle was not looked up.
+  const handle = "down.example.test";
+  const [{ id: groupId }] = await db.read("operator_groups");
+  for (const server of [bootstrapServer, servingServer])
+    for (const [method, name, request] of [
+      ["GET", "resolveHandle", { query: { handle } }],
+      ["POST", "addAdmin", { body: { handle } }],
+      ["POST", "addOperatorGroupMember", { body: { groupId, handle } }],
+    ]) {
+      const response = await xrpcCall(server, method, name, {
+        auth: basic,
+        ...request,
+      });
+      assert.deepEqual(
+        [response.status, response.json().error],
+        [502, "HandleResolutionFailed"],
+        name,
+      );
+    }
 
   assert.deepEqual(await accountActionsOf(servingServer, servingSession), {
     offered: true,
@@ -3886,7 +3979,7 @@ function takedownStub() {
     moveDestinations: async () => [],
     pdsDown: false,
     db: null,
-    async setTakedown(actor, did, { applied, ref }) {
+    async setTakedown({ actor }, did, { applied, ref }) {
       calls.push({ actor, did, applied, ref });
       const state = {
         did,
@@ -4287,7 +4380,10 @@ async function actionHarness(t, { serving = true } = {}) {
   };
   const record =
     (name, answer = () => ({})) =>
-    async (actor, ...input) => {
+    async ({ actor, ...scope }, ...given) => {
+      // Nothing but the actor is there for a fleet administrator.
+      assert.deepEqual(scope, {});
+      const input = given.filter((value) => value !== undefined);
       calls.push({ name, actor, input });
       if (stub.failure) throw stub.failure;
       return answer(...input);
@@ -4671,7 +4767,7 @@ test("the move form states what the move does, names only hosts that can take th
     /key is not one of the DID's rotation keys/,
     /<code>#atproto_kem<\/code>/,
     /Every session and every app password/,
-    /for every account of this\s+sign-in identity/,
+    /for every account\s+of\s+this\s+sign-in identity/,
     /Spaces data is not copied/,
     /at most 1,000 blobs, and 256 MiB/,
     /unless this Entryway is configured otherwise/,
@@ -5544,18 +5640,8 @@ const listedCodes = (html) =>
     ([, code]) => code,
   );
 
-/** A console that serves invite codes, with an account on pds-a. pds-b is
- * staged only, so no code can be bound to it. */
-async function inviteHarness(t, options) {
-  const h = await createPolicyHarness(t, { servesInvites: true, ...options });
-  await h.stage("pds-a");
-  await h.associate("pds-a");
-  await h.stage("pds-b");
-  await activate(h);
-  const did = await insertAccountWithClaim(h.db, {
-    seed: 1,
-    handle: "carol.certified.test",
-  });
+/** Calls XRPC methods with the credentials each call names. */
+async function xrpcCallers(h) {
   const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
   const call = async (name, body, headers) => {
     const response = await fetch(
@@ -5573,13 +5659,26 @@ async function inviteHarness(t, options) {
     "base64",
   );
   return {
-    ...h,
-    did,
     csrf,
     call,
     asPassword: { authorization: `Basic ${basic}` },
     asSession: { cookie: cookieHeader(h.jar), "x-admin-csrf": csrf },
   };
+}
+
+/** A console that serves invite codes, with an account on pds-a. pds-b is
+ * staged only, so no code can be bound to it. */
+async function inviteHarness(t, options) {
+  const h = await createPolicyHarness(t, { servesInvites: true, ...options });
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await h.stage("pds-b");
+  await activate(h);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  return { ...h, did, ...(await xrpcCallers(h)) };
 }
 
 test("the invites page creates, filters, pages and disables codes, and puts none in a URL", async (t) => {
@@ -5864,4 +5963,1790 @@ test("a reserved one-use invite can still be disabled from /admin/invites", asyn
   assert.equal(disabled.status, 303);
   const after = await h.page(inviteUrl);
   assert.match(after, /disabled/);
+});
+
+const groupsUrl = "/admin/operators";
+
+/** A console with two staged hosts and no group. */
+async function groupHarness(t) {
+  const h = await createPolicyHarness(t);
+  await h.stage("pds-a");
+  await h.stage("pds-b");
+  return { ...h, ...(await xrpcCallers(h)) };
+}
+
+test("the operator group methods name their caller, need a credential and refuse malformed input", async (t) => {
+  const h = await groupHarness(t);
+  const groups = [];
+  for (const [credentials, actorDid] of [
+    [h.asPassword, null],
+    [h.asSession, SEED_DID],
+  ]) {
+    const succeed = async (name, body) => {
+      const answer = await h.call(name, body, credentials);
+      assert.equal(answer.status, 200, `${name}: ${answer.body.message}`);
+      return answer.body;
+    };
+    const { group } = await succeed("createOperatorGroup", {
+      name: `  Ops ${groups.length} `,
+      description: "One\r\ntwo",
+    });
+    groups.push(group.id);
+    assert.deepEqual(
+      [group.name, group.description, group.createdByDid],
+      [`Ops ${groups.length - 1}`, "One\ntwo", actorDid],
+    );
+    const groupId = group.id;
+    assert.deepEqual(
+      await succeed("addOperatorGroupMember", {
+        groupId,
+        handle: "bob.example.test",
+      }),
+      { did: SECOND_DID, resolvedHandle: "bob.example.test" },
+    );
+    assert.deepEqual(
+      await succeed("addOperatorGroupMember", { groupId, did: OUTSIDER_DID }),
+      { did: OUTSIDER_DID, resolvedHandle: null },
+    );
+    assert.deepEqual(
+      await succeed("grantOperatorGroupPds", { groupId, hostId: "pds-a" }),
+      {},
+    );
+    const read = await succeed(`getOperatorGroup?groupId=${groupId}`);
+    assert.deepEqual(
+      new Map(read.group.members.map((member) => [member.did, member])),
+      new Map(
+        [SECOND_DID, OUTSIDER_DID].map((did) => [
+          did,
+          {
+            did,
+            addedByDid: actorDid,
+            createdAt: read.group.members.find((member) => member.did === did)
+              .createdAt,
+          },
+        ]),
+      ),
+    );
+    assert.deepEqual(
+      read.group.hosts.map(({ hostId, grantedByDid }) => [
+        hostId,
+        grantedByDid,
+      ]),
+      [["pds-a", actorDid]],
+    );
+    const listed = (await succeed("listOperatorGroups")).groups.find(
+      ({ id }) => id === groupId,
+    );
+    assert.deepEqual([listed.members, listed.hosts], [2, 1]);
+
+    assert.deepEqual(
+      await succeed("removeOperatorGroupMember", {
+        groupId,
+        did: OUTSIDER_DID,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      await succeed("revokeOperatorGroupPds", { groupId, hostId: "pds-a" }),
+      {},
+    );
+    // Without a description, the update removes the stored one.
+    const updated = await succeed("updateOperatorGroup", {
+      groupId,
+      name: `Night ${groups.length}`,
+    });
+    assert.deepEqual(
+      [updated.group.description, updated.group.members.length],
+      [null, 1],
+    );
+    assert.deepEqual(updated.group.hosts, []);
+  }
+
+  const [groupId, otherId] = groups;
+  const before = await h.db.read("operator_groups");
+  const { cookie } = h.asSession;
+  const requests = [
+    ["createOperatorGroup", { name: "New" }],
+    ["updateOperatorGroup", { groupId, name: "New" }],
+    ["deleteOperatorGroup", { groupId }],
+    ["addOperatorGroupMember", { groupId, did: OUTSIDER_DID }],
+    ["removeOperatorGroupMember", { groupId, did: SECOND_DID }],
+    ["grantOperatorGroupPds", { groupId, hostId: "pds-a" }],
+    ["revokeOperatorGroupPds", { groupId, hostId: "pds-a" }],
+  ];
+  for (const [name, body] of requests) {
+    const withoutToken = await h.call(name, body, { cookie });
+    assert.deepEqual(
+      [withoutToken.status, withoutToken.body.error],
+      [403, "InvalidCsrf"],
+      name,
+    );
+    assert.equal((await h.call(name, body, {})).status, 401, name);
+    // An ignored key would hide that the request asked for something else.
+    const unknownKey = await h.call(
+      name,
+      { ...body, scope: "all" },
+      h.asPassword,
+    );
+    assert.equal(unknownKey.status, 400, name);
+  }
+  for (const name of [
+    "listOperatorGroups",
+    `getOperatorGroup?groupId=${groupId}`,
+  ])
+    assert.equal((await h.call(name, undefined, {})).status, 401, name);
+
+  const unknown = "00000000-0000-4000-8000-000000000000";
+  for (const [name, body, status, error] of [
+    ["createOperatorGroup", {}, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: " " }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: "x".repeat(65) }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: "a\nb" }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: ["ops"] }, 400, "InvalidRequest"],
+    [
+      "createOperatorGroup",
+      { name: "New", description: "a\u0000b" },
+      400,
+      "InvalidRequest",
+    ],
+    [
+      "createOperatorGroup",
+      { name: "New", description: "x".repeat(513) },
+      400,
+      "InvalidRequest",
+    ],
+    ["createOperatorGroup", { name: "NIGHT 1" }, 409, "OperatorGroupNameTaken"],
+    [
+      "updateOperatorGroup",
+      { groupId: otherId, name: "night 1" },
+      409,
+      "OperatorGroupNameTaken",
+    ],
+    ["updateOperatorGroup", { name: "New" }, 400, "InvalidRequest"],
+    ["deleteOperatorGroup", { groupId: "../x" }, 400, "InvalidRequest"],
+    ["deleteOperatorGroup", { groupId: unknown }, 404, "OperatorGroupNotFound"],
+    ["addOperatorGroupMember", { groupId }, 400, "InvalidRequest"],
+    ["addOperatorGroupMember", { groupId, did: "bob" }, 400, "InvalidRequest"],
+    [
+      "addOperatorGroupMember",
+      { groupId, did: OUTSIDER_DID, handle: "bob.example.test" },
+      400,
+      "InvalidRequest",
+    ],
+    [
+      "addOperatorGroupMember",
+      { groupId, handle: "nobody.example.test" },
+      404,
+      "HandleNotFound",
+    ],
+    [
+      "addOperatorGroupMember",
+      { groupId, did: SECOND_DID },
+      409,
+      "OperatorGroupMemberExists",
+    ],
+    [
+      "removeOperatorGroupMember",
+      { groupId, did: OUTSIDER_DID },
+      404,
+      "OperatorGroupMemberNotFound",
+    ],
+    [
+      "grantOperatorGroupPds",
+      { groupId, hostId: "../pds-a" },
+      400,
+      "InvalidRequest",
+    ],
+    ["grantOperatorGroupPds", { groupId, hostId: "pds-z" }, 404, "NotFound"],
+    [
+      "revokeOperatorGroupPds",
+      { groupId, hostId: "pds-a" },
+      404,
+      "OperatorGroupGrantNotFound",
+    ],
+  ]) {
+    const refused = await h.call(name, body, h.asPassword);
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [status, error],
+      `${name} ${JSON.stringify(body)}`,
+    );
+  }
+  assert.deepEqual(await h.db.read("operator_groups"), before);
+
+  await h.xrpc("grantOperatorGroupPds", { groupId, hostId: "pds-a" });
+  const twice = await h.call(
+    "grantOperatorGroupPds",
+    { groupId, hostId: "pds-a" },
+    h.asPassword,
+  );
+  assert.deepEqual(
+    [twice.status, twice.body.error],
+    [409, "OperatorGroupGrantExists"],
+  );
+  assert.deepEqual(await h.xrpc("deleteOperatorGroup", { groupId }), {});
+  const gone = await h.call(
+    `getOperatorGroup?groupId=${groupId}`,
+    undefined,
+    h.asPassword,
+  );
+  assert.deepEqual(
+    [gone.status, gone.body.error],
+    [404, "OperatorGroupNotFound"],
+  );
+});
+
+test("the operator group pages create, change and delete a group, and put no name in a URL", async (t) => {
+  const h = await groupHarness(t);
+  const { csrf } = h;
+  assert.match(await h.page(groupsUrl), /data-testid="operator-groups-empty"/);
+  const created = await h.post(`${groupsUrl}/create`, {
+    csrf,
+    name: "<b>Night</b> shift",
+    description: "One\r\ntwo",
+  });
+  assert.equal(created.searchParams.get("notice"), "Group created.");
+  const groupUrl = created.pathname;
+  const groupId = groupUrl.slice(`${groupsUrl}/`.length);
+  const stored = async () =>
+    (await h.xrpc(`getOperatorGroup?groupId=${groupId}`)).group;
+  assert.equal((await stored()).createdByDid, SEED_DID);
+  const page = await h.page(groupUrl);
+  assert.match(page, /They\s+can also delete accounts/);
+  assert.doesNotMatch(page, /<b>Night/);
+  assert.match(page, /&lt;b>Night|&lt;b&gt;Night/);
+
+  const post = async (action, fields) => {
+    const location = await h.post(`${groupUrl}/${action}`, {
+      csrf,
+      ...fields,
+    });
+    assert.doesNotMatch(decodeURIComponent(location.href), /shift/);
+    return (
+      location.searchParams.get("notice") ??
+      `refused: ${location.searchParams.get("error")}`
+    );
+  };
+  assert.equal(
+    await post("update", { name: "Day shift", description: "" }),
+    "Group changed.",
+  );
+  assert.deepEqual(
+    (({ name, description }) => [name, description])(await stored()),
+    ["Day shift", null],
+  );
+
+  // A handle is looked up and a DID is not. Neither is added before it is
+  // confirmed.
+  const preview = async (identifier) => {
+    const response = await fetch(`${h.origin}${groupUrl}/members/resolve`, {
+      method: "POST",
+      headers: { cookie: cookieHeader(h.jar) },
+      body: new URLSearchParams({ csrf, identifier }),
+      redirect: "manual",
+    });
+    if (response.status !== 200)
+      return new URL(
+        response.headers.get("location"),
+        h.origin,
+      ).searchParams.get("error");
+    return formFields(await response.text(), `${groupUrl}/members/add`, ["did"])
+      .did;
+  };
+  assert.equal(await preview("@bob.example.test"), SECOND_DID);
+  assert.equal(await preview("did:plc:unresolvable"), "did:plc:unresolvable");
+  assert.equal(await preview("did:nonsense"), "Provide a valid DID");
+  assert.equal(
+    await preview("nobody.example.test"),
+    "No AT Protocol account was found for that handle",
+  );
+  assert.deepEqual((await stored()).members, []);
+  assert.equal(await post("members/add", { did: SECOND_DID }), "Member added.");
+  assert.equal(
+    await post("members/add", { did: OUTSIDER_DID }),
+    "Member added.",
+  );
+  assert.equal(
+    await post("members/remove", { did: OUTSIDER_DID }),
+    "Member removed.",
+  );
+  assert.equal(
+    await post("grants/add", { hostId: "pds-a" }),
+    "PDS granted to the group.",
+  );
+  const grantForm = (html) => sectionByTestId(html, "operator-grant-add") ?? "";
+  const granted = grantForm(await h.page(groupUrl));
+  assert.doesNotMatch(granted, /value="pds-a"/);
+  assert.match(granted, /value="pds-b"/);
+  assert.equal(
+    await post("grants/add", { hostId: "pds-b" }),
+    "PDS granted to the group.",
+  );
+  assert.equal(grantForm(await h.page(groupUrl)), "");
+  assert.equal(
+    await post("grants/remove", { hostId: "pds-b" }),
+    "PDS grant revoked.",
+  );
+
+  const logged = [];
+  t.mock.method(console, "error", (...line) => logged.push(line.join(" ")));
+  const before = await stored();
+  assert.deepEqual(
+    [
+      before.members.map(({ did }) => did),
+      before.hosts.map(({ hostId }) => hostId),
+    ],
+    [[SECOND_DID], ["pds-a"]],
+  );
+  for (const [action, fields, refusal] of [
+    [
+      "update",
+      { name: "a\tshift", description: "" },
+      "Provide a group name of 1 to 64 characters without control characters",
+    ],
+    [
+      "update",
+      { name: "Night", description: "x".repeat(513) },
+      "Provide a group description of at most 512 characters without control characters",
+    ],
+    ["members/add", { did: "shift" }, "Provide a valid DID"],
+    [
+      "members/add",
+      { did: SECOND_DID },
+      "That DID is already a member of the group",
+    ],
+    ["grants/add", { hostId: "../shift" }, "Provide a valid hostId"],
+    ["grants/add", { hostId: "pds-z" }, "Unknown PDS host"],
+    ["delete", {}, "Check the box that names the group to confirm."],
+  ])
+    assert.equal(await post(action, fields), `refused: ${refusal}`, action);
+  assert.equal(logged.length, 7);
+  for (const [action, fields] of [
+    ["update", { name: "Changed" }],
+    ["members/add", { did: OUTSIDER_DID }],
+    ["members/remove", { did: SECOND_DID }],
+    ["grants/add", { hostId: "pds-b" }],
+    ["grants/remove", { hostId: "pds-a" }],
+    ["delete", { target: groupId }],
+  ])
+    assert.match(
+      await post(action, { ...fields, csrf: "wrong" }),
+      /^refused: /,
+      action,
+    );
+  assert.ok(
+    (
+      await h.post(`${groupsUrl}/create`, { csrf: "", name: "Forged" })
+    ).searchParams.get("error"),
+  );
+  const forged = await fetch(`${h.origin}${groupUrl}/members/resolve`, {
+    method: "POST",
+    headers: { cookie: cookieHeader(h.jar) },
+    body: new URLSearchParams({ identifier: SECOND_DID }),
+  });
+  assert.equal(forged.status, 403);
+  assert.deepEqual(await stored(), before);
+  assert.equal((await h.xrpc("listOperatorGroups")).groups.length, 1);
+  assert.doesNotMatch(logged.join("\n"), /shift|did:plc/);
+
+  for (const [path, status] of [
+    [`${groupsUrl}/not-a-group`, 400],
+    [`${groupsUrl}/00000000-0000-4000-8000-000000000000`, 404],
+  ])
+    assert.equal((await readPage(h, path)).status, status, path);
+  for (const path of [groupsUrl, groupUrl]) {
+    const visitor = await fetch(`${h.origin}${path}`, { redirect: "manual" });
+    assert.equal(visitor.status, 303);
+    assert.equal(visitor.headers.get("location"), "/admin/login");
+  }
+
+  const deleted = await h.post(`${groupUrl}/delete`, { csrf, target: groupId });
+  assert.equal(deleted.pathname, groupsUrl);
+  assert.equal(deleted.searchParams.get("notice"), "Group deleted.");
+  assert.match(await h.page(groupsUrl), /data-testid="operator-groups-empty"/);
+});
+
+// The routes of the console and its API that a PDS operator may use. Every
+// other one must answer 403, including one that is added later. What each
+// change checks is in `admin-account-actions.test.mjs`.
+const publicAdminRoutes = [
+  "GET /admin/oauth/client-metadata.json",
+  "GET /admin/login",
+  "POST /admin/login",
+  "GET /admin/oauth/callback",
+  "POST /admin/logout",
+];
+const operatorRoutes = [
+  "GET /admin",
+  "GET /admin/pds/:hostId",
+  "GET /admin/accounts",
+  "GET /admin/accounts/:did",
+  "GET /admin/invites",
+  "GET /xrpc/org.hypercerts.entryway.admin.listAccounts",
+  "GET /xrpc/org.hypercerts.entryway.admin.getAccount",
+  "GET /xrpc/org.hypercerts.entryway.admin.getAccountMove",
+  "GET /xrpc/org.hypercerts.entryway.admin.listPdsHostStatuses",
+  "GET /xrpc/org.hypercerts.entryway.admin.getPdsHostStatus",
+  "GET /xrpc/org.hypercerts.entryway.admin.listInviteCodes",
+];
+const operatorChanges = [
+  "POST /admin/accounts/takedown",
+  "POST /admin/accounts/status",
+  "POST /admin/accounts/sessions",
+  "POST /admin/accounts/email",
+  "POST /admin/accounts/mail",
+  "POST /admin/accounts/delete",
+  "POST /admin/accounts/move",
+  "POST /admin/accounts/move/cancel",
+  "POST /admin/accounts/recovery",
+  "POST /admin/invites/create",
+  "POST /admin/invites/disable",
+  "POST /xrpc/org.hypercerts.entryway.admin.setAccountTakedown",
+  "POST /xrpc/org.hypercerts.entryway.admin.updateAccountEmail",
+  "POST /xrpc/org.hypercerts.entryway.admin.updateAccountPassword",
+  "POST /xrpc/org.hypercerts.entryway.admin.sendAccountEmail",
+  "POST /xrpc/org.hypercerts.entryway.admin.setAccountStatus",
+  "POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions",
+  "POST /xrpc/org.hypercerts.entryway.admin.deleteAccount",
+  "POST /xrpc/org.hypercerts.entryway.admin.moveAccount",
+  "POST /xrpc/org.hypercerts.entryway.admin.cancelAccountMove",
+  "POST /xrpc/org.hypercerts.entryway.admin.authorizeAccountRecovery",
+  "POST /xrpc/org.hypercerts.entryway.admin.createInviteCodes",
+  "POST /xrpc/org.hypercerts.entryway.admin.disableInviteCodes",
+];
+
+/** Every route that is mounted, as `GET /path`. */
+const mountedRoutes = ({ app }) =>
+  app._router.stack.flatMap(({ route }) =>
+    route
+      ? Object.keys(route.methods).map(
+          (method) => `${method.toUpperCase()} ${route.path}`,
+        )
+      : [],
+  );
+
+const refusedAsForbidden = async (response) => {
+  assert.equal(response.status, 403);
+  return (await response.json()).message;
+};
+
+/** A console with pds-a and pds-b, and Bob signed in as an operator of pds-a. */
+async function operatorHarness(t, options) {
+  const h = await createPolicyHarness(t, options);
+  for (const hostId of ["pds-a", "pds-b"]) {
+    await h.stage(hostId);
+    await h.associate(hostId);
+  }
+  const { group } = await h.xrpc("createOperatorGroup", { name: "Ops" });
+  const groupId = group.id;
+  await h.xrpc("addOperatorGroupMember", { groupId, did: SECOND_DID });
+  await h.xrpc("grantOperatorGroupPds", { groupId, hostId: "pds-a" });
+  const { callbackResponse, jar } = await h.loginAs("bob.example.test");
+  assert.equal(callbackResponse.status, 303);
+  assert.equal(callbackResponse.headers.get("location"), "/admin");
+  const open = (path, init = {}) =>
+    fetch(`${h.origin}${path}`, {
+      redirect: "manual",
+      ...init,
+      headers: { cookie: cookieHeader(jar), ...init.headers },
+    });
+  const read = async (path) => {
+    const response = await open(path);
+    return { status: response.status, html: await response.text() };
+  };
+  const { html } = await read("/admin");
+  const csrf = extractHiddenInput(html, "csrf");
+  assert.ok(csrf);
+  return {
+    ...h,
+    groupId,
+    operator: {
+      jar,
+      csrf,
+      open,
+      read,
+      /** An XRPC query, or a procedure when it has a body. */
+      call: async (name, body) => {
+        const response = await open(
+          `/xrpc/org.hypercerts.entryway.admin.${name}`,
+          body === undefined
+            ? {}
+            : {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-admin-csrf": csrf,
+                },
+                body: JSON.stringify(body),
+              },
+        );
+        return { status: response.status, body: await response.json() };
+      },
+    },
+  };
+}
+
+test("an operator is refused on every mounted route that is not opened to operators", async (t) => {
+  const h = await operatorHarness(t, { servesInvites: true });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const routes = mountedRoutes(h);
+  const opened = [...operatorRoutes, ...operatorChanges];
+  for (const route of [...publicAdminRoutes, ...opened])
+    assert.ok(routes.includes(route), `${route} is not mounted`);
+  // Only Express's own two and the harness's error handler are not routes, so
+  // no part of the console answers outside the walk below.
+  assert.equal(h.app._router.stack.length, routes.length + 3);
+
+  // A granted host and its account, so that only the role can refuse.
+  const pathOf = (pattern) =>
+    pattern
+      .replace(":hostId", "pds-a")
+      .replace(":did", encodeURIComponent(did))
+      .replace(":groupId", h.groupId);
+  const before = await h.xrpc(`getOperatorGroup?groupId=${h.groupId}`);
+  let refused = 0;
+  const visit = (route) => {
+    const [method, pattern] = route.split(" ");
+    return h.operator.open(pathOf(pattern), {
+      method,
+      ...(method === "POST"
+        ? {
+            headers: { "x-admin-csrf": h.operator.csrf },
+            body: new URLSearchParams({ csrf: h.operator.csrf }),
+          }
+        : {}),
+    });
+  };
+  for (const route of routes) {
+    if (publicAdminRoutes.includes(route) || opened.includes(route)) continue;
+    const response = await visit(route);
+    const text = await response.text();
+    assert.equal(response.status, 403, `${route}: ${text}`);
+    if (route.includes(" /xrpc/"))
+      assert.deepEqual(
+        JSON.parse(text),
+        {
+          error: "Forbidden",
+          message: "This method is for fleet administrators",
+        },
+        route,
+      );
+    else assert.match(text, /This section is for fleet administrators/, route);
+    refused += 1;
+  }
+  assert.ok(refused > 0);
+  assert.deepEqual(
+    await h.xrpc(`getOperatorGroup?groupId=${h.groupId}`),
+    before,
+  );
+
+  // The opened ones answer.
+  const query = {
+    getAccount: `?did=${did}`,
+    getPdsHostStatus: "?hostId=pds-a",
+  };
+  for (const route of operatorRoutes) {
+    const pattern = route.split(" ")[1];
+    const name = pattern.split(".").at(-1);
+    // Moves need a node that serves accounts; another test reads one.
+    if (name === "getAccountMove") continue;
+    const response = await h.operator.open(
+      `${pathOf(pattern)}${query[name] ?? ""}`,
+    );
+    assert.equal(response.status, 200, route);
+  }
+  for (const route of operatorChanges)
+    assert.doesNotMatch(
+      await (await visit(route)).text(),
+      /for fleet administrators/,
+      route,
+    );
+
+  const signedOut = await h.operator.open("/admin/logout", {
+    method: "POST",
+    body: new URLSearchParams({ csrf: h.operator.csrf }),
+  });
+  assert.equal(signedOut.headers.get("location"), "/admin/login");
+  assert.equal((await h.operator.call("listAccounts")).status, 401);
+});
+
+test("an operator finds only the accounts of the granted PDS, whatever is asked", async (t) => {
+  const h = await operatorHarness(t);
+  const email = "shared@example.test";
+  const flags = { takedown_ref: "case-1", takedown_sync_pending: true };
+  const add = async (seed, account, columns) => {
+    const did = await insertAccountWithClaim(h.db, { seed, ...account });
+    if (columns)
+      await h.db.update("accounts", columns, eq(h.db.tables.accounts.did, did));
+    return did;
+  };
+  const inside = await add(1, { handle: "carol.certified.test", email }, flags);
+  const outside = await add(
+    2,
+    { handle: "carlos.certified.test", pdsId: "pds-b", email },
+    flags,
+  );
+  const alone = await add(3, {
+    handle: "dora.certified.test",
+    pdsId: "pds-b",
+    email: "dora@example.test",
+  });
+  const pending = await add(
+    4,
+    { handle: "cara.certified.test", status: "deactivated" },
+    { data: JSON.stringify({ emailVerified: false }) },
+  );
+  const hidden = /pds-b|carlos|dora/;
+  const seen = async (query) => {
+    const { status, body } = await h.operator.call(
+      `listAccounts?${new URLSearchParams(query)}`,
+    );
+    assert.equal(status, 200, JSON.stringify(query));
+    const text = JSON.stringify(body);
+    assert.doesNotMatch(text, hidden, JSON.stringify(query));
+    assert.ok(!text.includes(outside) && !text.includes(alone));
+    return body;
+  };
+  const dids = async (query) =>
+    (await seen(query)).accounts.map((account) => account.did);
+  assert.deepEqual(await dids({}), [pending, inside]);
+  for (const [query, expected] of [
+    [{ hostId: "pds-a" }, [pending, inside]],
+    [{ status: "active" }, [inside]],
+    [{ status: "deactivated" }, [pending]],
+    [{ attention: "takenDown" }, [inside]],
+    [{ attention: "takedownPending" }, [inside]],
+    [{ attention: "transfer" }, []],
+    [{ emailConfirmed: "true" }, [inside]],
+    [{ emailConfirmed: "false" }, [pending]],
+    [{ q: email }, [inside]],
+    [{ q: "shared@" }, [inside]],
+    [{ q: "car" }, [pending, inside]],
+    [{ q: "did:plc:aaaa" }, [pending, inside]],
+    [{ q: inside }, [inside]],
+  ])
+    assert.deepEqual(await dids(query), expected, JSON.stringify(query));
+
+  // A search for an account elsewhere answers like one for no account.
+  const nothing = await seen({ q: "nobody@example.test" });
+  for (const q of [outside, alone, "dora@example.test", "dora", "dora@"])
+    assert.deepEqual(await seen({ q }), nothing, q);
+
+  // The cursor names an account that was shown, never a fleet-wide position.
+  const first = await seen({ limit: 1 });
+  assert.deepEqual([first.accounts[0].did, first.cursor], [pending, pending]);
+  const last = await seen({ limit: 1, cursor: first.cursor });
+  assert.deepEqual(
+    [last.accounts.map(({ did }) => did), last.cursor],
+    [[inside], undefined],
+  );
+  const refusedCursors = await Promise.all(
+    [outside, "did:plc:nobody"].map((cursor) =>
+      h.operator.call(`listAccounts?cursor=${cursor}`),
+    ),
+  );
+  assert.equal(refusedCursors[0].status, 400);
+  assert.deepEqual(refusedCursors[0], refusedCursors[1]);
+  const position = (await h.xrpc("listAccounts?limit=1")).cursor;
+  assert.match(position, /^\d+$/);
+  assert.equal(
+    (await h.operator.call(`listAccounts?cursor=${position}`)).status,
+    400,
+  );
+
+  // The same refusal for a PDS that exists and one that does not.
+  for (const name of ["listAccounts", "getPdsHostStatus"]) {
+    const [other, unknown] = await Promise.all(
+      ["pds-b", "pds-z"].map((hostId) =>
+        h.operator.call(`${name}?hostId=${hostId}`),
+      ),
+    );
+    assert.deepEqual(other, {
+      status: 403,
+      body: {
+        error: "Forbidden",
+        message: "That PDS is not one you administer",
+      },
+    });
+    assert.deepEqual(unknown, other);
+  }
+  const { status, body: detail } = await h.operator.call(
+    `getAccount?did=${inside}`,
+  );
+  assert.equal(status, 200);
+  assert.deepEqual(
+    [detail.sharedEmailAccounts, detail.sharedEmailMore],
+    [[], false],
+  );
+  assert.doesNotMatch(JSON.stringify(detail), hidden);
+  const fleetDetail = await h.xrpc(`getAccount?did=${inside}`);
+  assert.deepEqual(
+    fleetDetail.sharedEmailAccounts.map(({ did }) => did),
+    [outside],
+  );
+
+  for (const path of [
+    "/admin",
+    "/admin/pds/pds-a",
+    "/admin/accounts",
+    "/admin/accounts?hostId=pds-a&q=car",
+    accountPath(inside),
+  ]) {
+    const page = await h.operator.read(path);
+    assert.equal(page.status, 200, path);
+    assert.doesNotMatch(page.html, hidden, path);
+    assert.ok(!page.html.includes(outside), path);
+  }
+  for (const path of [
+    "/admin/accounts?hostId=pds-b",
+    "/admin/accounts?hostId=pds-b&status=bogus",
+    "/admin/pds/pds-b",
+  ]) {
+    const page = await h.operator.read(path);
+    assert.equal(page.status, 403, path);
+    assert.doesNotMatch(page.html, hidden, path);
+    assert.ok(!page.html.includes(outside), path);
+  }
+});
+
+test("an operator gets one answer for every account that is not on the granted PDS", async (t) => {
+  const h = await operatorHarness(t, {
+    accountActions: {
+      moveStatus: async () => null,
+      moveDestinations: async () => [],
+    },
+  });
+  const elsewhere = [];
+  for (const status of ["active", "provisioning", "departed", "deleted"])
+    elsewhere.push(
+      await insertAccountWithClaim(h.db, {
+        seed: elsewhere.length + 1,
+        handle: `${status}.certified.test`,
+        pdsId: "pds-b",
+        status,
+      }),
+    );
+  const unknown = importDid(99);
+  const answer = async (path) => {
+    const response = await h.operator.open(path);
+    const headers = Object.fromEntries(response.headers);
+    // They count and date the requests, whatever was asked.
+    for (const name of ["date", "ratelimit", "ratelimit-policy"])
+      delete headers[name];
+    return { status: response.status, headers, text: await response.text() };
+  };
+  for (const pathOf of [
+    (did) => `/xrpc/org.hypercerts.entryway.admin.getAccount?did=${did}`,
+    (did) => `/xrpc/org.hypercerts.entryway.admin.getAccountMove?did=${did}`,
+    accountPath,
+  ]) {
+    const expected = await answer(pathOf(unknown));
+    assert.equal(expected.status, 403);
+    assert.match(expected.text, /This account is not on a PDS you administer/);
+    for (const did of elsewhere)
+      assert.deepEqual(await answer(pathOf(did)), expected);
+  }
+  assert.equal(
+    (
+      await answer(
+        `/xrpc/org.hypercerts.entryway.admin.getAccount?did=${unknown}`,
+      )
+    ).text,
+    JSON.stringify({
+      error: "Forbidden",
+      message: "This account is not on a PDS you administer",
+    }),
+  );
+
+  // A fleet administrator still learns that there is no such account.
+  const { call, asPassword } = await xrpcCallers(h);
+  for (const name of ["getAccount", "getAccountMove"]) {
+    const absent = await call(`${name}?did=${unknown}`, undefined, asPassword);
+    assert.deepEqual(
+      [absent.status, absent.body.error],
+      [404, "AccountNotFound"],
+    );
+  }
+  assert.equal((await readPage(h, accountPath(unknown))).status, 404);
+});
+
+test("the accounts pages of an operator turn without a number of the fleet", async (t) => {
+  const h = await operatorHarness(t);
+  const newestFirst = [];
+  for (let seed = 1; seed <= 51; seed++) {
+    newestFirst.unshift(
+      await insertAccountWithClaim(h.db, {
+        seed,
+        handle: `user${seed}.certified.test`,
+      }),
+    );
+    await insertAccountWithClaim(h.db, {
+      seed: 100 + seed,
+      handle: `elsewhere${seed}.certified.test`,
+      pdsId: "pds-b",
+    });
+  }
+  const first = await h.operator.read("/admin/accounts?status=active");
+  assert.deepEqual(listedDids(first.html), newestFirst.slice(0, 50));
+  const link = /<a href="([^"]+)"[^>]*data-testid="accounts-next"/.exec(
+    first.html,
+  );
+  const next = new URL(link[1].replaceAll("&amp;", "&"), h.origin);
+  assert.deepEqual(
+    [...next.searchParams],
+    [
+      ["status", "active"],
+      ["cursor", newestFirst[49]],
+    ],
+  );
+  const second = await h.operator.read(`${next.pathname}${next.search}`);
+  assert.deepEqual(listedDids(second.html), newestFirst.slice(50));
+  assert.doesNotMatch(second.html, /data-testid="accounts-next"/);
+});
+
+test("a revoked grant and a removed member stop at the next request of the same session", async (t) => {
+  const h = await operatorHarness(t);
+  const { groupId, operator } = h;
+  const onA = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const onB = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "dave.certified.test",
+    pdsId: "pds-b",
+  });
+  const listed = async () => {
+    const { status, body } = await operator.call("listAccounts");
+    assert.equal(status, 200);
+    return body.accounts.map(({ did }) => did);
+  };
+  assert.deepEqual(await listed(), [onA]);
+  await h.xrpc("grantOperatorGroupPds", { groupId, hostId: "pds-b" });
+  assert.deepEqual(await listed(), [onB, onA]);
+
+  await h.xrpc("revokeOperatorGroupPds", { groupId, hostId: "pds-a" });
+  assert.deepEqual(await listed(), [onB]);
+  assert.equal((await operator.call(`getAccount?did=${onA}`)).status, 403);
+  assert.equal((await operator.read("/admin/pds/pds-a")).status, 403);
+
+  await h.xrpc("removeOperatorGroupMember", { groupId, did: SECOND_DID });
+  const ended = await operator.call("listAccounts");
+  assert.deepEqual(
+    [ended.status, ended.body],
+    [
+      403,
+      {
+        error: "Forbidden",
+        message: "This account no longer has administrator access",
+      },
+    ],
+  );
+  assert.equal((await operator.call("listAccounts")).status, 401);
+
+  // On a page, the first answer says why and takes the cookie back.
+  await h.xrpc("addOperatorGroupMember", { groupId, did: SECOND_DID });
+  const { jar } = await h.loginAs("bob.example.test");
+  await h.xrpc("deleteOperatorGroup", { groupId });
+  const visit = () =>
+    fetch(`${h.origin}/admin/accounts`, {
+      headers: { cookie: cookieHeader(jar) },
+      redirect: "manual",
+    });
+  const page = await visit();
+  assert.equal(page.status, 403);
+  assert.match(
+    page.headers.get("set-cookie"),
+    /^entryway_admin_session=;.*Expires=Thu, 01 Jan 1970/,
+  );
+  const html = await page.text();
+  assert.match(html, /This account no longer has administrator access\./);
+  assert.match(html, /href="\/admin\/login"/);
+  assert.equal((await visit()).headers.get("location"), "/admin/login");
+});
+
+test("an operator signs in, and a removed administrator who is an operator stays as one", async (t) => {
+  const h = await operatorHarness(t);
+  assert.ok(h.operator.jar.entryway_admin_session);
+
+  // A member of a group without a PDS has no role.
+  const { group } = await h.xrpc("createOperatorGroup", { name: "Empty" });
+  await h.xrpc("addOperatorGroupMember", {
+    groupId: group.id,
+    did: OUTSIDER_DID,
+  });
+  const refused = await h.loginAs("mallory.example.test");
+  assert.equal(refused.callbackResponse.status, 403);
+  assert.equal(refused.jar.entryway_admin_session, undefined);
+
+  await h.xrpc("addAdmin", { did: SECOND_DID });
+  const { jar } = await h.loginAs("bob.example.test");
+  const call = async (name) =>
+    fetch(`${h.origin}/xrpc/org.hypercerts.entryway.admin.${name}`, {
+      headers: { cookie: cookieHeader(jar) },
+    });
+  assert.equal((await call("listPdsHosts")).status, 200);
+  await h.xrpc("removeAdmin", { did: SECOND_DID });
+  assert.equal(
+    await refusedAsForbidden(await call("listPdsHosts")),
+    "This method is for fleet administrators",
+  );
+  const statuses = await call("listPdsHostStatuses");
+  assert.deepEqual(
+    (await statuses.json()).hosts.map(({ hostId }) => hostId),
+    ["pds-a"],
+  );
+});
+
+test("an operator's pages offer no form and no link that would be refused, and never a password field", async (t) => {
+  const h = await operatorHarness(t, {
+    recordsIncidents: true,
+    servesInvites: true,
+    accountActions: {
+      moveStatus: async () => null,
+      moveDestinations: async () => ["pds-a", "pds-b"],
+    },
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  await activate(h);
+  const { operator } = h;
+  // One sample that reached the PDS at its public address only.
+  const { intended } = await h.xrpc("getPdsPolicy?hostId=pds-a");
+  const sample = await h.health.complete(
+    await h.health.claim("pds-a", 1, 30_000, 0, intended.fingerprint),
+    { publicOk: true, internalOk: false },
+  );
+  const [incident] = await h.db.read("pds_health_incidents");
+  const [reads, changes] = [operatorRoutes, operatorChanges].map((routes) =>
+    routes.map((route) => route.split(" ")[1]),
+  );
+  const offered = new Set();
+  const visited = new Set();
+  const waiting = ["/admin"];
+  while (waiting.length) {
+    const path = waiting.pop();
+    if (visited.has(path)) continue;
+    visited.add(path);
+    const { status, html } = await operator.read(path);
+    assert.equal(status, 200, path);
+    assert.doesNotMatch(html, /type="password"|name="password"/, path);
+    for (const [, action] of html.matchAll(/<form[^>]*action="([^"]+)"/g)) {
+      assert.ok(
+        [...reads, ...changes, "/admin/logout"].includes(action),
+        `${path} has a form for ${action}`,
+      );
+      offered.add(action);
+    }
+    for (const [, href] of html.matchAll(/href="(\/admin[^"]*)"/g))
+      waiting.push(href.replaceAll("&amp;", "&"));
+  }
+  for (const path of [
+    "/admin/pds/pds-a",
+    "/admin/accounts?hostId=pds-a",
+    "/admin/invites",
+    accountPath(did),
+  ])
+    assert.ok(visited.has(path), path);
+  // A move needs a second PDS, and the other missing ones an operation.
+  for (const action of ["takedown", "status", "sessions", "email", "mail"])
+    assert.ok(offered.has(`/admin/accounts/${action}`), action);
+  assert.ok(offered.has("/admin/accounts/delete"));
+  assert.ok(offered.has("/admin/invites/create"));
+  assert.ok(!offered.has("/admin/accounts/move"));
+
+  const page = (await operator.read("/admin/pds/pds-a")).html;
+  const utc = (ms) =>
+    `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
+  const textOf = (heading) => {
+    const start = page.indexOf(`aria-labelledby="${heading}"`);
+    assert.notEqual(start, -1, heading);
+    // Each part but the first begins with a tag or a comment. A tag separates
+    // words, and a comment does not.
+    const [before, ...parts] = page
+      .slice(page.indexOf(">", start) + 1, page.indexOf("</section>", start))
+      .split("<");
+    const texts = parts.map(
+      (part) =>
+        (part.startsWith("!--") ? "" : " ") + part.slice(part.indexOf(">") + 1),
+    );
+    return [before, ...texts]
+      .join("")
+      .replaceAll(/\s+/g, " ")
+      .replaceAll(/ ([,:])/g, "$1")
+      .trim();
+  };
+  assert.equal(
+    textOf("pds-status-heading"),
+    "Status Service DID did:web:pds-a.example Public URL https://pds-a.example/ Association associated Lifecycle disabled View accounts on this PDS",
+  );
+  assert.equal(
+    textOf("pds-health-heading"),
+    `Health Split probe Public address Passed Internal address Failed Last check ${utc(sample.observedAt)} Open incident: probe-failed, since ${utc(incident.opened_at)}`,
+  );
+
+  const { body } = await operator.call("getPdsHostStatus?hostId=pds-a");
+  const hostNotice = { phase: "open", role: "host", state: "missing-contact" };
+  assert.deepEqual(body, {
+    host: {
+      hostId: "pds-a",
+      serviceDid: "did:web:pds-a.example",
+      publicUrl: "https://pds-a.example/",
+      association: "associated",
+      lifecycle: "disabled",
+      health: {
+        revision: 1,
+        state: "unknown",
+        fresh: true,
+        split: true,
+        publicOk: true,
+        internalOk: false,
+        failures: 1,
+        successes: 0,
+        observedAt: sample.observedAt,
+        completedAt: sample.completedAt,
+      },
+      incident: {
+        id: incident.id,
+        state: "open",
+        cause: "probe-failed",
+        openedAt: incident.opened_at,
+        closedAt: null,
+        notices: [hostNotice],
+      },
+    },
+  });
+  assert.deepEqual((await operator.call("listPdsHostStatuses")).body, {
+    hosts: [body.host],
+  });
+  // A fleet administrator reads every host, and the notices to the fleet too.
+  const fleet = await h.xrpc("listPdsHostStatuses");
+  assert.deepEqual(
+    fleet.hosts.map(({ hostId }) => hostId),
+    ["pds-a", "pds-b"],
+  );
+  const { host } = await h.xrpc("getPdsHostStatus?hostId=pds-a");
+  assert.deepEqual(host.incident.notices.map(({ role }) => role).sort(), [
+    "fleet",
+    "host",
+  ]);
+  assert.deepEqual(
+    { ...host, incident: { ...host.incident, notices: [hostNotice] } },
+    body.host,
+  );
+  // What ends, and nothing of other accounts.
+  const account = (await operator.read(accountPath(did))).html.replaceAll(
+    /\s+/g,
+    " ",
+  );
+  assert.match(account, /data-testid="account-sessions"/);
+  assert.match(
+    account,
+    /password sessions of this account, so every browser and app has to sign in to it again\. The browser sign-in at Entryway itself does not end\./,
+  );
+  assert.doesNotMatch(account, /Browser sessions|every account|other account/i);
+  const full = await h.page(accountPath(did));
+  assert.match(
+    full,
+    /Browser sessions<\/dt>\s*<dd>\s*0\. Shared by every account/,
+  );
+  assert.match(
+    full,
+    /browser sign-in at Entryway, which is shared\s+by every account of this sign-in identity/,
+  );
+  // The number is left out of every account, so its absence tells nothing.
+  const detail = await operator.call(`getAccount?did=${did}`);
+  assert.equal(detail.status, 200);
+  assert.ok(!("browserSessions" in detail.body));
+  assert.equal((await h.xrpc(`getAccount?did=${did}`)).browserSessions, 0);
+});
+
+test("an operator's page of an account with a role in the console says why it has no form that would be refused", async (t) => {
+  const h = await operatorHarness(t, {
+    accountActions: {
+      moveStatus: async () => null,
+      moveDestinations: async () => ["pds-a", "pds-b"],
+    },
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  await activate(h);
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: h.groupId,
+    hostId: "pds-b",
+  });
+  const reason =
+    "This account has a role in the admin console, so this needs a fleet administrator.";
+  const formsOf = (html) =>
+    [...html.matchAll(/<form[^>]*action="\/admin\/accounts\/([^"]+)"/g)]
+      .map(([, form]) => form)
+      .sort();
+  const all = [
+    "delete",
+    "email",
+    "mail",
+    "move",
+    "sessions",
+    "status",
+    "takedown",
+  ];
+  const assertOffers = (html, forms) => {
+    assert.deepEqual(formsOf(html), forms);
+    for (const section of ["account-email", "account-delete"])
+      assert.equal(
+        sectionByTestId(html, section).includes(reason),
+        forms !== all,
+        section,
+      );
+    assert.equal(html.includes("Delete an account below"), forms === all);
+  };
+  const seen = async () => (await h.operator.read(accountPath(did))).html;
+
+  assertOffers(await seen(), all);
+  const rest = all.filter((form) => !["email", "delete"].includes(form));
+  await h.xrpc("addAdmin", { did });
+  assertOffers(await seen(), rest);
+  assertOffers(await h.page(accountPath(did)), all);
+  await h.xrpc("removeAdmin", { did });
+  assertOffers(await seen(), all);
+  // A group without a PDS gives no access yet.
+  const { group } = await h.xrpc("createOperatorGroup", { name: "Later" });
+  await h.xrpc("addOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), rest);
+  await h.xrpc("removeOperatorGroupMember", { groupId: group.id, did });
+  assertOffers(await seen(), all);
+  // The same PDSes as the reader's own.
+  await h.xrpc("addOperatorGroupMember", { groupId: h.groupId, did });
+  assertOffers(await seen(), rest);
+});
+
+test("on a node that does not serve accounts, an account that the operator does not administer is refused as elsewhere", async (t) => {
+  const h = await operatorHarness(t);
+  const [own, foreign] = await Promise.all(
+    ["pds-a", "pds-b"].map((pdsId, seed) =>
+      insertAccountWithClaim(h.db, {
+        seed: seed + 1,
+        handle: `${pdsId}.certified.test`,
+        pdsId,
+      }),
+    ),
+  );
+  const requests = {
+    getAccountMove: null,
+    setAccountTakedown: { applied: true },
+    updateAccountEmail: { email: "new@example.test" },
+    updateAccountPassword: { password: "a new password" },
+    sendAccountEmail: { content: "Text" },
+    setAccountStatus: { status: "deactivated" },
+    revokeAccountSessions: {},
+    deleteAccount: {},
+    moveAccount: { targetHostId: "pds-a", transferId: TRANSFER },
+    cancelAccountMove: { transferId: TRANSFER },
+    authorizeAccountRecovery: {
+      operationId: "operation-1",
+      externalAttemptId: "external-1",
+      executionAttemptId: "execution-1",
+      target: "https://pds-a.example",
+      dispatcherIsolationReference: "test/isolated",
+      upstreamDrainReference: "test/drained",
+      action: "observe",
+    },
+  };
+  for (const [name, input] of Object.entries(requests)) {
+    const ask = (did) =>
+      input === null
+        ? h.operator.call(`${name}?did=${did}`)
+        : h.operator.call(name, {
+            did,
+            ...input,
+            ...(input.action && { resource: did }),
+          });
+    for (const did of [foreign, "did:plc:nobodynobodynobodynobody"])
+      assert.deepEqual(
+        await ask(did),
+        {
+          status: 403,
+          body: {
+            error: "Forbidden",
+            message: "This account is not on a PDS you administer",
+          },
+        },
+        name,
+      );
+    assert.equal((await ask(own)).status, 503, name);
+  }
+
+  const createCode = async (hostId) => {
+    const { status, body } = await h.operator.call("createInviteCodes", {
+      useCount: 1,
+      ...(hostId && { hostId }),
+    });
+    return [status, body.message];
+  };
+  for (const hostId of ["pds-b", "pds-z"])
+    assert.deepEqual(await createCode(hostId), [
+      403,
+      "That PDS is not one you administer",
+    ]);
+  assert.equal((await createCode())[0], 403);
+  assert.equal((await createCode("pds-a"))[0], 503);
+
+  // Such a page asks for the restart, also about an account with a role.
+  await activate(h);
+  await h.xrpc("addAdmin", { did: own });
+  const { status, html } = await h.operator.read(accountPath(own));
+  assert.equal(status, 200);
+  assert.doesNotMatch(html, /action="\/admin\/accounts\//);
+  assert.match(
+    sectionByTestId(html, "account-actions-unavailable"),
+    /Restart Entryway to use takedowns/,
+  );
+  assert.doesNotMatch(html, /this needs a fleet administrator/);
+});
+
+test("an operator sees a move and an attempt without the other PDS", async (t) => {
+  const pending = new Map();
+  let move = null;
+  const h = await operatorHarness(t, {
+    accountActions: {
+      moveStatus: async () => move,
+      moveDestinations: async () => ["pds-a", "pds-b"],
+    },
+    pendingExternalAttempt: async (resource) => pending.get(resource) ?? null,
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  move = moveOf(did, { phase: "source-frozen" });
+  const { operator } = h;
+  const view = async () => {
+    const { status, body } = await operator.call(`getAccount?did=${did}`);
+    assert.equal(status, 200);
+    assert.doesNotMatch(JSON.stringify(body), /pds-b/);
+    const page = await operator.read(accountPath(did));
+    assert.equal(page.status, 200);
+    assert.doesNotMatch(page.html, /pds-b/);
+    return { ...body, html: page.html };
+  };
+
+  const outgoing = { ...move, targetHostId: null, otherPds: true };
+  const shown = await view();
+  assert.deepEqual(shown.move, outgoing);
+  assert.deepEqual(shown.moveDestinations, []);
+  assert.match(
+    sectionByTestId(shown.html, "account-operations"),
+    /another PDS/,
+  );
+  assert.deepEqual((await operator.call(`getAccountMove?did=${did}`)).body, {
+    move: outgoing,
+  });
+  const fleet = await h.xrpc(`getAccount?did=${did}`);
+  assert.deepEqual([fleet.move, fleet.moveDestinations], [move, ["pds-b"]]);
+  move = moveOf(did, { sourceHostId: "pds-b", targetHostId: "pds-a" });
+  assert.deepEqual((await view()).move, {
+    ...move,
+    sourceHostId: null,
+    otherPds: true,
+  });
+
+  // A move between two other hosts, from before the account came to pds-a.
+  move = moveOf(did, {
+    sourceHostId: "pds-b",
+    targetHostId: "pds-c",
+    authorizedBy: "host-drain",
+  });
+  const earlier = await view();
+  assert.equal(earlier.move, null);
+  assert.doesNotMatch(earlier.html, /data-testid="account-move"|host drain/);
+  assert.deepEqual((await operator.call(`getAccountMove?did=${did}`)).body, {
+    move: null,
+  });
+  assert.deepEqual((await h.xrpc(`getAccountMove?did=${did}`)).move, move);
+
+  const attempt = (id, target) => uncertainAttempt({ id, target });
+  const hiddenNote = /data-testid="account-attempts-hidden"/;
+  // Another PDS, and a service that is no PDS.
+  for (const target of ["https://pds-b.example", "https://plc.example"]) {
+    pending.set(did, attempt("external-far", target));
+    const { attempts, attemptsHidden, html } = await view();
+    assert.deepEqual([attempts, attemptsHidden], [[], true], target);
+    assert.match(html, hiddenNote);
+    assert.ok(!html.includes(target) && !html.includes("external-far"));
+  }
+  pending.set(
+    `arrival:${did}`,
+    attempt("external-near", "https://pds-a.internal.example/"),
+  );
+  const mixed = await view();
+  assert.deepEqual(
+    mixed.attempts.map(({ externalAttemptId }) => externalAttemptId),
+    ["external-near"],
+  );
+  assert.equal(mixed.attemptsHidden, true);
+  pending.set(did, attempt("external-own", "https://pds-a.example"));
+  const own = await view();
+  assert.equal(own.attempts.length, 2);
+  assert.ok(!("attemptsHidden" in own));
+  assert.doesNotMatch(own.html, hiddenNote);
+});
+
+test("an operator authorizes the recovery of an attempt at the granted PDS only", async (t) => {
+  const pending = new Map();
+  const calls = [];
+  const h = await operatorHarness(t, {
+    accountActions: {
+      approveRecovery: async ({ actor }, ...input) => {
+        calls.push({ actor, input });
+      },
+    },
+    pendingExternalAttempt: async (resource) => pending.get(resource) ?? null,
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const authorize = (target, overrides) => {
+    pending.set(did, { ...awaitedAttempt, target });
+    return h.operator.call(
+      "authorizeAccountRecovery",
+      recoveryRequest(did, { target, ...overrides }),
+    );
+  };
+  // Another PDS, and a service that is no PDS; right identifiers or wrong ones.
+  for (const target of ["https://pds-b.example", "https://plc.example"])
+    for (const overrides of [{}, { operationId: "operation-2" }])
+      assert.deepEqual(await authorize(target, overrides), {
+        status: 403,
+        body: {
+          error: "Forbidden",
+          message: "This request was not sent to a PDS you administer",
+        },
+      });
+  assert.deepEqual(calls, []);
+  const target = "https://pds-a.internal.example/";
+  assert.deepEqual(await authorize(target), {
+    status: 200,
+    body: { status: "recovery-authorized" },
+  });
+  const [{ actor, input }, ...more] = calls;
+  assert.deepEqual(more, []);
+  assert.deepEqual(actor, { did: SECOND_DID, role: "pds-operator" });
+  assert.deepEqual([input[0], input.at(-1)], [did, "pds-a"]);
+});
+
+test("an operator works with the invite codes of the granted PDS and learns of no other", async (t) => {
+  const h = await operatorHarness(t, { servesInvites: true });
+  const add = (seed, pdsId) =>
+    insertAccountWithClaim(h.db, {
+      seed,
+      handle: `user${seed}.certified.test`,
+      pdsId,
+    });
+  const [onA, onB] = [await add(1, "pds-a"), await add(2, "pds-b")];
+  const createAsFleet = async (input) =>
+    (await h.xrpc("createInviteCodes", { useCount: 1, ...input })).codes[0]
+      .codes[0];
+  const onOther = await createAsFleet({ hostId: "pds-b" });
+  const unbound = await createAsFleet({});
+  const ownedOnOther = await createAsFleet({
+    hostId: "pds-b",
+    forAccounts: [onB],
+  });
+  const { operator } = h;
+  const before = await h.db.list("entryway:invites");
+
+  const create = (input) =>
+    operator.call("createInviteCodes", { useCount: 1, ...input });
+  const [foreign, unknown] = [
+    await create({ hostId: "pds-b" }),
+    await create({ hostId: "pds-z" }),
+  ];
+  assert.deepEqual(foreign, {
+    status: 403,
+    body: { error: "Forbidden", message: "That PDS is not one you administer" },
+  });
+  assert.deepEqual(unknown, foreign);
+  const anywhere = await create({});
+  assert.deepEqual([anywhere.status, anywhere.body.error], [403, "Forbidden"]);
+  assert.match(anywhere.body.message, /^Name one of your PDSes\./);
+  // The same answer for an account of another PDS and for none.
+  const elsewhere = await create({ hostId: "pds-a", forAccounts: [onB] });
+  assert.equal(elsewhere.body.error, "AccountNotFound");
+  assert.deepEqual(
+    await create({ hostId: "pds-a", forAccounts: [importDid(99)] }),
+    elsewhere,
+  );
+  assert.deepEqual(await h.db.list("entryway:invites"), before);
+
+  const created = await create({ hostId: "pds-a", forAccounts: [onA] });
+  assert.equal(created.status, 200, created.body.message);
+  const [own] = created.body.codes[0].codes;
+  assert.deepEqual(
+    (({ hostId, createdByDid, createdByRole }) => [
+      hostId,
+      createdByDid,
+      createdByRole,
+    ])(await h.db.get("entryway:invites", own)),
+    ["pds-a", SECOND_DID, "pds-operator"],
+  );
+  const codesOf = async (query = "") => {
+    const { status, body } = await operator.call(`listInviteCodes${query}`);
+    assert.equal(status, 200);
+    return body.codes.map(({ code }) => code);
+  };
+  assert.deepEqual(await codesOf(), [own]);
+  assert.deepEqual(await codesOf("?hostId=pds-a"), [own]);
+  // A fleet administrator's code for the PDS is listed, but not who made it.
+  const { asSession, call } = await xrpcCallers(h);
+  const byAdministrator = (
+    await call("createInviteCodes", { useCount: 1, hostId: "pds-a" }, asSession)
+  ).body.codes[0].codes[0];
+  const creators = ({ codes }) =>
+    Object.fromEntries(
+      codes.map(({ code, createdByDid }) => [code, createdByDid]),
+    );
+  const listedAs = async (credentials) =>
+    creators((await call("listInviteCodes", undefined, credentials)).body);
+  assert.equal((await listedAs(asSession))[byAdministrator], SEED_DID);
+  assert.deepEqual(creators((await operator.call("listInviteCodes")).body), {
+    [own]: SECOND_DID,
+    [byAdministrator]: null,
+  });
+  const page = await operator.read(inviteUrl);
+  assert.ok(page.html.includes(SECOND_DID));
+  assert.ok(!page.html.includes(SEED_DID));
+  assert.equal(
+    (await operator.call("disableInviteCodes", { codes: [byAdministrator] }))
+      .status,
+    200,
+  );
+  await h.db.delete("entryway:invites", byAdministrator);
+  assert.deepEqual(
+    await operator.call("listInviteCodes?hostId=pds-b"),
+    await operator.call("listInviteCodes?hostId=pds-z"),
+  );
+  assert.equal(
+    (await operator.call("listInviteCodes?hostId=pds-b")).status,
+    403,
+  );
+
+  // Passed over without a word, like a code that does not exist.
+  assert.deepEqual(
+    await operator.call("disableInviteCodes", {
+      codes: [onOther, unbound, "spike-unknown"],
+      accounts: [onB],
+    }),
+    { status: 200, body: {} },
+  );
+  for (const code of [onOther, unbound, ownedOnOther])
+    assert.equal((await h.db.get("entryway:invites", code)).disabled, false);
+
+  const { html } = await operator.read(inviteUrl);
+  assert.deepEqual(listedCodes(html), [own]);
+  assert.doesNotMatch(html, /Any PDS|any PDS<|pds-b/);
+  assert.equal((await operator.read(`${inviteUrl}?hostId=pds-b`)).status, 403);
+  const disable = async (code) => {
+    const response = await operator.open(`${inviteUrl}/disable`, {
+      method: "POST",
+      body: new URLSearchParams({ csrf: operator.csrf, code }),
+    });
+    return new URL(response.headers.get("location"), h.origin).searchParams.get(
+      "notice",
+    );
+  };
+  const notice = await disable(own);
+  assert.match(notice, /^A code for one of your PDSes can no longer start/);
+  assert.equal((await h.db.get("entryway:invites", own)).disabled, true);
+  assert.equal(await disable(onOther), notice);
+  assert.equal((await h.db.get("entryway:invites", onOther)).disabled, false);
+});
+
+test("every change and every refused one writes one line that names who acted and nothing that was sent", async (t) => {
+  const h = await operatorHarness(t, {
+    operationIds: true,
+    accountActions: {
+      updateEmail: async () => ({}),
+      revokeSessions: async () => ({}),
+      deleteAccount: async () => ({}),
+    },
+  });
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  const elsewhere = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "dave.certified.test",
+    pdsId: "pds-b",
+  });
+  const { asPassword, csrf } = await xrpcCallers(h);
+  const lines = [];
+  for (const level of ["info", "error"])
+    t.mock.method(console, level, (line) => lines.push(line));
+  const marker = "marker.person@example.test";
+  const fields = {
+    csrf,
+    did,
+    email: marker,
+    confirm: "carol.certified.test",
+    target: marker,
+    name: marker,
+    ref: marker,
+    content: marker,
+    hostId: marker,
+    code: marker,
+    domains: marker,
+    clientId: marker,
+  };
+  const pathOf = (pattern) =>
+    pattern.replace(":hostId", "pds-a").replace(":groupId", h.groupId);
+  /** Sends one change and returns what was logged about it. */
+  const logged = async (path, headers, body) => {
+    lines.length = 0;
+    const response = await fetch(`${h.origin}${path}`, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      body,
+    });
+    await response.arrayBuffer();
+    const text = lines.join("\n");
+    assert.doesNotMatch(text, /marker|person|example\.test/, path);
+    assert.ok(!text.includes(did), path);
+    const actions = lines
+      .map((line) => JSON.parse(line))
+      .filter(({ event }) => event === "admin.action");
+    assert.equal(actions.length, 1, path);
+    assert.ok(actions[0].operationId);
+    assert.equal(
+      actions[0].operationId,
+      response.headers.get("x-request-id"),
+      path,
+    );
+    const { event: _event, operationId: _id, ...action } = actions[0];
+    return action;
+  };
+
+  const session = { cookie: cookieHeader(h.jar) };
+  const operator = { cookie: cookieHeader(h.operator.jar) };
+  // The two look a member up and change nothing.
+  const lookups = [
+    "POST /admin/admins/resolve",
+    "POST /admin/operators/:groupId/members/resolve",
+  ];
+  const posts = mountedRoutes(h).filter(
+    (route) =>
+      route.startsWith("POST ") &&
+      !publicAdminRoutes.includes(route) &&
+      !lookups.includes(route),
+  );
+  assert.ok(posts.includes("POST /admin/authority/activate"));
+  for (const route of posts) {
+    const pattern = route.slice("POST ".length);
+    const isXrpc = pattern.startsWith("/xrpc/");
+    const action = isXrpc ? pattern.split(".").at(-1) : pattern;
+    const [type, body] = isXrpc
+      ? ["application/json", JSON.stringify({ did, email: marker })]
+      : ["application/x-www-form-urlencoded", new URLSearchParams(fields)];
+    const line = await logged(
+      pathOf(pattern),
+      { ...session, "content-type": type, "x-admin-csrf": csrf },
+      body,
+    );
+    assert.deepEqual(
+      [line.action, line.actorDid, line.actorRole],
+      [action, SEED_DID, "fleet-admin"],
+    );
+    assert.match(line.outcome, /^(ok|[A-Z][A-Za-z]+)$/);
+  }
+
+  const change = "/xrpc/org.hypercerts.entryway.admin.updateAccountEmail";
+  const json = { "content-type": "application/json" };
+  const body = JSON.stringify({ did, email: marker });
+  assert.deepEqual(await logged(change, { ...json, ...asPassword }, body), {
+    action: "updateAccountEmail",
+    actorDid: null,
+    actorRole: "fleet-admin",
+    outcome: "ok",
+  });
+  assert.deepEqual(
+    await logged("/admin/accounts/email", session, new URLSearchParams(fields)),
+    {
+      action: "/admin/accounts/email",
+      actorDid: SEED_DID,
+      actorRole: "fleet-admin",
+      outcome: "ok",
+    },
+  );
+  // A session without its token: who tried is known, so it is logged.
+  for (const token of [{}, { "x-admin-csrf": "wrong" }])
+    assert.deepEqual(
+      await logged(change, { ...json, ...session, ...token }, body),
+      {
+        action: "updateAccountEmail",
+        actorDid: SEED_DID,
+        actorRole: "fleet-admin",
+        outcome: "InvalidCsrf",
+      },
+    );
+  const byOperator = { actorDid: SECOND_DID, actorRole: "pds-operator" };
+  for (const [named, outcome] of [
+    [did, "ok"],
+    [elsewhere, "Forbidden"],
+  ]) {
+    assert.deepEqual(
+      await logged(
+        change,
+        { ...json, ...operator, "x-admin-csrf": h.operator.csrf },
+        JSON.stringify({ did: named, email: marker }),
+      ),
+      { action: "updateAccountEmail", ...byOperator, outcome },
+    );
+    assert.deepEqual(
+      await logged(
+        "/admin/accounts/email",
+        operator,
+        new URLSearchParams({ ...fields, csrf: h.operator.csrf, did: named }),
+      ),
+      { action: "/admin/accounts/email", ...byOperator, outcome },
+    );
+  }
+});
+
+test("a PDS operator cannot reset credentials of a fleet admin or another operator on their PDS", async (t) => {
+  const updated = [];
+  const h = await operatorHarness(t, {
+    accountActions: {
+      updateEmail: async (authority, did, email) => {
+        await authority.authorizeChange?.("admin-email-change", did, "pds-a");
+        updated.push(["email", did, email]);
+      },
+      updatePassword: async (authority, did) => {
+        await authority.authorizeChange?.("admin-password-set", did, "pds-a");
+        updated.push(["password", did]);
+      },
+    },
+  });
+  await activate(h);
+  // Seed a fleet admin, a broader operator, and a peer operator on pds-a.
+  const broaderDid = "did:plc:broaderoperator000000001";
+  const peerDid = "did:plc:peeroperator000000000001";
+  const ordinaryDid = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "ordinary.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 2,
+    did: SEED_DID,
+    handle: "fleetadmin.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 3,
+    did: broaderDid,
+    handle: "broader.certified.test",
+    pdsId: "pds-a",
+  });
+  await insertAccountWithClaim(h.db, {
+    seed: 4,
+    did: peerDid,
+    handle: "peer.certified.test",
+    pdsId: "pds-a",
+  });
+  const { group: broaderGroup } = await h.xrpc("createOperatorGroup", {
+    name: "Broader Ops",
+  });
+  await h.xrpc("addOperatorGroupMember", {
+    groupId: broaderGroup.id,
+    did: broaderDid,
+  });
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: broaderGroup.id,
+    hostId: "pds-a",
+  });
+  await h.xrpc("grantOperatorGroupPds", {
+    groupId: broaderGroup.id,
+    hostId: "pds-b",
+  });
+  await h.xrpc("addOperatorGroupMember", {
+    groupId: h.groupId,
+    did: peerDid,
+  });
+
+  const postXrpc = async (method, body) => {
+    const res = await fetch(
+      `${h.origin}/xrpc/org.hypercerts.entryway.admin.${method}`,
+      {
+        method: "POST",
+        headers: {
+          cookie: cookieHeader(h.operator.jar),
+          "content-type": "application/json",
+          "x-admin-csrf": h.operator.csrf,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    return { status: res.status, body: await res.json() };
+  };
+
+  for (const targetDid of [SEED_DID, broaderDid, peerDid]) {
+    const pw = await postXrpc("updateAccountPassword", {
+      did: targetDid,
+      password: "new-password-1234",
+    });
+    assert.deepEqual([pw.status, pw.body.error], [403, "Forbidden"], targetDid);
+    const em = await postXrpc("updateAccountEmail", {
+      did: targetDid,
+      email: "takeover@example.test",
+    });
+    assert.deepEqual([em.status, em.body.error], [403, "Forbidden"], targetDid);
+  }
+  // Browser form POST /admin/accounts/email also refuses another console operator.
+  const formRefused = await fetch(`${h.origin}/admin/accounts/email`, {
+    method: "POST",
+    headers: {
+      cookie: cookieHeader(h.operator.jar),
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      csrf: h.operator.csrf,
+      did: peerDid,
+      email: "takeover@example.test",
+      confirm: "peer.certified.test",
+    }),
+    redirect: "manual",
+  });
+  assert.equal(formRefused.status, 403);
+  assert.deepEqual(updated, []);
+
+  // An ordinary account on pds-a still succeeds.
+  const ok = await postXrpc("updateAccountPassword", {
+    did: ordinaryDid,
+    password: "new-password-1234",
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(updated, [["password", ordinaryDid]]);
+});
+
+test("a PDS operator with no bindable PDS sees no invite create form", async (t) => {
+  const h = await operatorHarness(t, { servesInvites: true });
+  await activate(h);
+  await h.db.update(
+    "pds_hosts",
+    { lifecycle: "retired" },
+    eq(h.db.tables.pds_hosts.id, "pds-a"),
+  );
+  const { status, html } = await h.operator.read("/admin/invites");
+  assert.equal(status, 200);
+  assert.match(html, /data-testid="invites-no-bindable-pds"/);
+  assert.doesNotMatch(html, /data-testid="invites-create"/);
 });

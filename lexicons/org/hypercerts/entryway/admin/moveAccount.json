@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Move an active account to another managed host without asking its owner. Entryway signs the change of the DID document. Every session and app password of the account ends, and so does the browser sign-in at Entryway of every account of the same sign-in identity. The repository and its blobs are copied; Spaces data is not. The call answers when the move is complete. A move that stops after it was saved goes on by itself: read it with getAccountMove. An audit record names the caller; it is written when the move is saved, so it does not prove that the move completed.",
+      "description": "Move an active account to another managed host without asking its owner. Entryway signs the change of the DID document. Every session and app password of the account ends, and so does the browser sign-in at Entryway of every account of the same sign-in identity. The repository and its blobs are copied; Spaces data is not. The call answers when the move is complete. A move that stops after it was saved goes on by itself: read it with getAccountMove. An audit record names the caller; it is written when the move is saved, so it does not prove that the move completed. A PDS operator must administer both hosts, also of a saved move that the call resumes or answers, and gets Forbidden otherwise. A move that a PDS operator started keeps the browser sign-in at Entryway.",
       "input": {
         "encoding": "application/json",
         "schema": {

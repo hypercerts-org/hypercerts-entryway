@@ -176,13 +176,17 @@ export function createAccountPrimitives({
       ...event,
       authorityOperationId: ownership.currentClaim.operationId,
     });
-  const assertNoMigration = async (did) => {
+  /** Where an unfinished move takes the account, or null without one. */
+  const unfinishedMoveTarget = async (did) => {
     const operation = await db.get("migration:operations", `migrate:${did}`);
+    return operation && !["complete", "refused"].includes(operation.phase)
+      ? operation.targetPdsId
+      : null;
+  };
+  const assertNoMigration = async (did) => {
+    const target = await unfinishedMoveTarget(did);
     const external = await storage.hasPendingExternalMigration(did);
-    if (
-      (operation && !["complete", "refused"].includes(operation.phase)) ||
-      external
-    )
+    if (target !== null || external)
       throw new HttpError(
         409,
         "MigrationPending",
@@ -394,6 +398,7 @@ export function createAccountPrimitives({
     admin,
     journal,
     assertNoMigration,
+    unfinishedMoveTarget,
     validateHandle,
     proveOwnDomain,
     assertArrivalHandle,

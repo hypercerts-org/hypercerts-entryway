@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Delete an account with its repository and blobs. This cannot be undone and asks for no confirmation. The DID record stays, and the DID cannot return here. Repeating the call for a deleted account succeeds. An audit record names the caller.",
+      "description": "Delete an account with its repository and blobs. This cannot be undone and asks for no confirmation. The DID record stays, and the DID cannot return here. Repeating the call for a deleted account succeeds. An audit record names the caller. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the person's browser sign-in at Entryway.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -34,6 +34,10 @@
         {
           "name": "AccountUnavailable",
           "description": "The account is not set up yet."
+        },
+        {
+          "name": "Forbidden",
+          "description": "For a PDS operator only: the account is not on one of its hosts, or the account has a role in the admin console, the operator's own account included. The message says which. A fleet administrator must make the change then."
         },
         {
           "name": "MigrationPending",

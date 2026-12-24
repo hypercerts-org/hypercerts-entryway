@@ -37,6 +37,7 @@ import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
@@ -278,6 +279,7 @@ export function createRegistryBootstrap({
     app,
     config,
     adminStore,
+    operatorGroups: createOperatorGroupStore(db),
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, registryKeyring),
     trust: () => pdsPublicTrust(config),

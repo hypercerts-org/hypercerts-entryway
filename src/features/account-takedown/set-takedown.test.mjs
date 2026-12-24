@@ -163,6 +163,69 @@ test("a takedown that cannot end the sessions changes nothing and leaves no reco
   assert.deepEqual(await auditOf(f), []);
 });
 
+test("a host-scoped caller without its check changes nothing", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown } = operation(f);
+  for (const caller of [
+    { actor, hostScoped: true },
+    { actor: { ...actor, role: "pds-operator" } },
+    { actor, authorizeHosts: async () => {} },
+    { actor, currentHostIds: async () => [alice.pdsId] },
+    // Without the check for the destination of a move.
+    { actor, hostScoped: true, authorizeChange: async () => {} },
+  ])
+    for (const applied of [true, false])
+      await assert.rejects(takedown.set(account.did, { ...caller, applied }), {
+        status: 403,
+        error: "Forbidden",
+      });
+  assert.equal((await f.accounts.get(account.did)).takedownRef, undefined);
+  assert.deepEqual(await auditOf(f), []);
+});
+
+test("a caller who may not act on the account's PDS changes nothing and reaches no PDS", async (t) => {
+  const f = await fixture(t);
+  const account = await f.accounts.create(alice);
+  const { takedown, revoked } = operation(f);
+  const asked = [];
+  const refusal = new Error("not this PDS");
+  const authority = {
+    actor,
+    hostScoped: true,
+    authorizeChange: async (...args) => {
+      asked.push(args);
+      await f.db.set("test:authorize", "written", true);
+      throw refusal;
+    },
+    currentHostIds: async () => [],
+  };
+  const unknown = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+  for (const [did, applied] of [
+    [account.did, true],
+    [account.did, false],
+    [unknown, true],
+  ])
+    await assert.rejects(
+      takedown.set(did, { ...authority, applied }),
+      (error) => error === refusal,
+    );
+  assert.deepEqual(asked, [
+    ["admin-takedown", account.did, alice.pdsId],
+    ["admin-takedown-reversed", account.did, alice.pdsId],
+    ["admin-takedown", unknown, undefined],
+  ]);
+  // It was asked inside the transaction of the change.
+  assert.deepEqual(await f.db.list("test:authorize"), []);
+  const row = await f.accounts.get(account.did);
+  assert.equal(row.takedownRef, undefined);
+  assert.equal(row.takedownSyncPending, undefined);
+  assert.equal(f.remote.get(account.did).takedown, undefined);
+  assert.deepEqual(revoked, []);
+  assert.deepEqual(await auditOf(f), []);
+  assert.deepEqual(await takedown.reconcile(), []);
+});
+
 test("a takedown and its finished operation leave the host's reference proof decoding every record", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);

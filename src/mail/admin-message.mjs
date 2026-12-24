@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent } from "../accounts/admin-audit.js";
+import { adminAuditEvent, hostCheckOf } from "../accounts/admin-audit.js";
 import { fail } from "../accounts/input.mjs";
 import { htmlToPlainText, looksLikeHtml } from "./html-text.js";
 
@@ -56,18 +56,25 @@ export async function createAdminMessage({ mail, db, config, accounts }) {
   /** An administrator's mail. The record is written before the send, so a crash
    * between the two leaves a record of mail that was not sent, never mail
    * without a record. A `senderDid` in `input`, even an undefined one, is
-   * checked as the stock method checks it; without one the actor is the sender. */
-  const sendAdminEmail = async (actor, did, input) => {
-    const row = mailRecipient(await accounts.get(did));
-    const message = composeMessage(row, {
-      senderDid: actor.did ?? config.serviceDid,
-      ...input,
+   * checked as the stock method checks it; without one the actor is the sender.
+   * `scope` is the rest of the authority of a host-scoped actor. */
+  const sendAdminEmail = async (actor, did, input, scope) => {
+    const authorize = hostCheckOf({ ...scope, actor }, "authorizeChange");
+    const message = await db.transact(async () => {
+      const found = await accounts.get(did);
+      await authorize?.("admin-mail", did, found?.pdsId);
+      const row = mailRecipient(found);
+      const composed = composeMessage(row, {
+        senderDid: actor.did ?? config.serviceDid,
+        ...input,
+      });
+      await db.set(
+        "security:events",
+        randomUUID(),
+        adminAuditEvent("admin-mail", row.did, actor),
+      );
+      return composed;
     });
-    await db.set(
-      "security:events",
-      randomUUID(),
-      adminAuditEvent("admin-mail", row.did, actor),
-    );
     return await deliver(message);
   };
   return { sendEmail, sendAdminEmail };

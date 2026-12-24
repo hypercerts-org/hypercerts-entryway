@@ -1041,6 +1041,27 @@ export const effects = async (f) =>
     attempts: await f.db.read("external_operation_attempts"),
   });
 
+/** Takes the account down between the last plan of the next move and its
+ * admission, as another request can. `state` is then what a refusal must leave
+ * as it is. */
+export const takeDownBeforeAdmission = (f) => {
+  const { readCurrentDepartureHold } = f.accounts;
+  const taken = { state: null };
+  let plans = 0;
+  // The last question of a plan. The second plan is the one under the account's
+  // operation.
+  f.accounts.readCurrentDepartureHold = async (did) => {
+    const held = await readCurrentDepartureHold(did);
+    if ((plans += 1) === 2) {
+      const row = await f.db.get("accounts", did);
+      await f.db.set("accounts", did, { ...row, takedownRef: "case-1" });
+      taken.state = await effects(f);
+    }
+    return held;
+  };
+  return taken;
+};
+
 export const completedDrainMove = (f, transferId = "transfer-1") => ({
   did: f.row.did,
   transferId,

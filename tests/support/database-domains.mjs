@@ -68,6 +68,7 @@ export const databaseDomains = {
   registry: [
     "admin-interface",
     "admin-store",
+    "operator-groups",
     "admin-sign-in",
     "runtime-settings-store",
     "resend-webhook-settings",

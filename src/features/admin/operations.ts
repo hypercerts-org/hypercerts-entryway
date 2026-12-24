@@ -5,12 +5,20 @@ import {
   type AccountDirectory,
   type AccountSearch,
 } from "../../database/account-directory.port.js";
-import type { AdminStore } from "../../database/admin-store.port.js";
+import type {
+  AdminScope,
+  AdminStore,
+} from "../../database/admin-store.port.js";
 import type {
   ExternalAttempt,
   OperatorRecovery,
 } from "../../database/operation-ownership.port.js";
-import type { AdminActor } from "../../accounts/admin-audit.js";
+import {
+  HAS_CONSOLE_ACCESS,
+  outOfScope,
+  refuseConsoleAccount,
+  type AdminAuthority,
+} from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { normalizeEmail } from "../../accounts/rules.js";
 import {
@@ -58,6 +66,7 @@ import type {
   ReadImportAccountInfosResult,
 } from "../../pds/import-account-infos.js";
 import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
+import type { OperatorGroupStore } from "../../database/operator-groups.port.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -69,7 +78,13 @@ import type {
   AdminAccountCredentialCounts,
   AdminAccountDetail,
   AdminAccountListItem,
+  AdminAccountMove,
+  AdminCaller,
+  AdminAccountMoveView,
+  AdminHealthSummary,
+  AdminIncidentSummary,
   AdminInvites,
+  AdminPdsHostStatus,
   VerifierPolicyAction,
 } from "./types.js";
 import { MailDeliveryError } from "../../mail/create-mail.js";
@@ -265,6 +280,59 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
     [
       "TrustedClientNotFound",
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
+    ],
+    ["NotFound", [404, "NotFound", "Unknown PDS host"]],
+    [
+      "AccountCursorNotFound",
+      [
+        400,
+        "InvalidRequest",
+        "The list changed. Start again from its first page.",
+      ],
+    ],
+    [
+      "OperatorGroupNotFound",
+      [404, "OperatorGroupNotFound", "Operator group not found"],
+    ],
+    [
+      "OperatorGroupNameTaken",
+      [
+        409,
+        "OperatorGroupNameTaken",
+        "Another operator group already has that name",
+      ],
+    ],
+    [
+      "OperatorGroupMemberExists",
+      [
+        409,
+        "OperatorGroupMemberExists",
+        "That DID is already a member of the group",
+      ],
+    ],
+    [
+      "OperatorGroupMemberNotFound",
+      [
+        404,
+        "OperatorGroupMemberNotFound",
+        "That DID is not a member of the group",
+      ],
+    ],
+    [
+      "OperatorGroupGrantExists",
+      [
+        409,
+        "OperatorGroupGrantExists",
+        "That PDS is already granted to the group",
+      ],
+    ],
+    [
+      "OperatorGroupGrantNotFound",
+      [
+        404,
+        "OperatorGroupGrantNotFound",
+        "That PDS is not granted to the group",
+      ],
     ],
     [
       "AuthorityPhaseImportPending",
@@ -474,6 +542,48 @@ function parseAccountCursor(raw: string): number {
   return before;
 }
 
+/** The position of the next page. An operator's cursor is the last account
+ * shown, because the number would tell how many accounts the fleet has. */
+function parseAccountPosition(
+  raw: string,
+  { role }: AdminScope,
+): { before: number } | { beforeDid: string } {
+  if (role === "fleet-admin") return { before: parseAccountCursor(raw) };
+  if (!isValidDid(raw)) throw invalid("Provide the cursor of an earlier page");
+  return { beforeDid: raw };
+}
+
+const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
+  allowedHostIds === "all" || allowedHostIds.has(hostId);
+
+/** The hosts to constrain a query to; undefined constrains nothing. */
+const hostIdsOf = ({ allowedHostIds }: AdminScope): string[] | undefined =>
+  allowedHostIds === "all" ? undefined : [...allowedHostIds];
+
+/** The same answer for a host that exists and one that does not. */
+function assertAdministers(scope: AdminScope, hostId: string): void {
+  if (!administers(scope, hostId)) throw outOfScope("pds");
+}
+
+function moveInScope(
+  move: AdminAccountMove | null,
+  scope: AdminScope,
+): AdminAccountMoveView | null {
+  if (!move) return null;
+  const { sourceHostId, targetHostId } = move;
+  const [source, target] = [sourceHostId, targetHostId].map((hostId) =>
+    administers(scope, hostId) ? hostId : null,
+  ) as [string | null, string | null];
+  // A move between two other hosts, from before the account came to this one.
+  if (source === null && target === null) return null;
+  return source !== null && target !== null
+    ? move
+    : { ...move, sourceHostId: source, targetHostId: target, otherPds: true };
+}
+
+/** URLs are compared as the stores compare them. */
+const canonicalUrl = (value: string): string => URL.parse(value)?.href ?? value;
+
 function oneOf<T extends string>(
   allowed: readonly T[],
   value: string,
@@ -507,6 +617,43 @@ function assertInviteOwners(accounts: readonly unknown[]): void {
     )
   )
     throw invalid("Name each account by its DID");
+}
+
+export const MAX_GROUP_NAME = 64;
+export const MAX_GROUP_DESCRIPTION = 512;
+
+function requireGroupId(value: unknown): string {
+  if (!isUuid(value))
+    throw invalid("Provide a valid groupId, a lowercase UUID");
+  return value;
+}
+
+/** The text an administrator gives a group. */
+function parseGroupText({ name, description }: Record<string, unknown>): {
+  name: string;
+  description: string | null;
+} {
+  const label = typeof name === "string" ? name.trim() : "";
+  if (!label || label.length > MAX_GROUP_NAME || /\p{Cc}/u.test(label))
+    throw invalid(
+      "Provide a group name of 1 to 64 characters without control characters",
+    );
+  if (description !== undefined && typeof description !== "string")
+    throw invalid("Provide the group description as text");
+  // A form submits each line break as CRLF.
+  const text = (description ?? "").replaceAll("\r\n", "\n").trim();
+  if (text.length > MAX_GROUP_DESCRIPTION || /[^\P{Cc}\n]/u.test(text))
+    throw invalid(
+      "Provide a group description of at most 512 characters without control characters",
+    );
+  return { name: label, description: text || null };
+}
+
+/** Exactly the group and one of its members, or one of its hosts. */
+function parseGroupItem(body: unknown, key: "did" | "hostId") {
+  if (!hasExactKeys(body, ["groupId", key]))
+    throw invalid(`Provide groupId and ${key}, and nothing else`);
+  return { groupId: requireGroupId(body.groupId), item: body[key] };
 }
 
 /** Whether a code can be bound to the host. A disabled or draining host may
@@ -968,6 +1115,7 @@ export interface AdminOperationsDependencies {
     resource: string,
   ) => Promise<ExternalAttempt | null>;
   adminStore: AdminStore;
+  operatorGroups: OperatorGroupStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
   keyRotation?: PdsKeyRotationStore;
@@ -1029,10 +1177,10 @@ export interface AdminOperationsDependencies {
     reauthorize: (hostId: string, body: unknown) => Promise<unknown>;
   };
   health?: {
-    status: (hostId: string) => Promise<unknown>;
+    status: (hostId: string) => Promise<AdminHealthSummary | null>;
   };
   incidents?: {
-    status: (hostId: string) => Promise<unknown>;
+    status: (hostId: string) => Promise<AdminIncidentSummary | null>;
   };
   retirement?: (hostId: string) => Promise<unknown>;
   retention?: {
@@ -1094,6 +1242,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   const {
     config,
     adminStore,
+    operatorGroups,
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
@@ -1151,11 +1300,164 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     return invites;
   }
 
-  async function requireAccount(did: string) {
-    const account = await accountDirectory.read(did);
-    if (!account)
+  /** The DID that a request names, directly or by its handle. */
+  async function resolveNamedDid(
+    named: Record<string, unknown>,
+  ): Promise<{ did: string; resolvedHandle: string | null }> {
+    const keys = Object.keys(named);
+    if (keys.length !== 1 || (keys[0] !== "did" && keys[0] !== "handle"))
+      throw invalid("Provide exactly one of did or handle");
+    if (keys[0] === "did") {
+      if (typeof named.did !== "string" || !isValidDid(named.did.trim()))
+        throw invalid("Provide a valid DID");
+      return { did: named.did.trim(), resolvedHandle: null };
+    }
+    const { did, handle } = await resolveHandle(named.handle);
+    return { did, resolvedHandle: handle };
+  }
+
+  /** The caller for the features that own the changes. A PDS operator's comes
+   * with checks that read the roles and the grants on the transaction they are
+   * called in, so one that was revoked since the request was authenticated
+   * counts no more, and an account's own role that was given since counts. One
+   * who was made a fleet administrator since is refused like one who was
+   * revoked: that ended the session, and the new role needs a new sign-in. */
+  function authorityOf(caller: AdminCaller): AdminAuthority {
+    const { did, role } = caller;
+    const actor = { did, role };
+    if (role === "fleet-admin") return { actor };
+    type Subject = Parameters<typeof outOfScope>[0];
+    const operatorScope = async (subject: Subject) => {
+      const scope = did === null ? null : await adminStore.scopeOf(did);
+      if (scope?.role !== "pds-operator") throw outOfScope(subject);
+      return scope;
+    };
+    const assertHolds = async (
+      hostIds: readonly (string | undefined)[],
+      subject: Subject,
+    ) => {
+      const { allowedHostIds } = await operatorScope(subject);
+      if (!hostIds.every((id) => id !== undefined && allowedHostIds.has(id)))
+        throw outOfScope(subject);
+    };
+    return {
+      actor,
+      hostScoped: true,
+      async authorizeChange(change, account, hostId) {
+        await assertHolds([hostId], "account");
+        await refuseConsoleAccount(change, account, (subject) =>
+          adminStore.consoleRoleOf(subject),
+        );
+      },
+      authorizeHosts: assertHolds,
+      async currentHostIds() {
+        return [...(await operatorScope("pds")).allowedHostIds];
+      },
+    };
+  }
+
+  /** An account that `scope` administers, with only the accounts of its hosts
+   * among those that share the address. */
+  async function requireAccount(did: string, scope: AdminScope) {
+    const account = await accountDirectory.read(did, {
+      hostIds: hostIdsOf(scope),
+    });
+    if (account) return account;
+    if (scope.role === "fleet-admin")
       throw new HttpError(404, "AccountNotFound", "Account not found");
-    return account;
+    // One answer for every DID, because an arrival that is not public yet and a
+    // departed account are known here as well.
+    throw outOfScope("account");
+  }
+
+  /** Refuses a PDS operator before a change can wait for, or tell of, another
+   * operation on an account elsewhere. The transaction that makes the change
+   * checks again. Every other caller learns there whether the account exists. */
+  async function assertAccountInScope(
+    did: string,
+    caller: AdminCaller,
+  ): Promise<void> {
+    if (caller.role === "pds-operator") await requireAccount(did, caller);
+  }
+
+  /** The host of each URL of the active and staged revisions of the hosts. */
+  async function hostUrls(
+    hostIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const urls = new Map<string, string>();
+    for (const hostId of hostIds) {
+      const host = await registry.readHost(hostId);
+      if (!host) continue;
+      for (const number of new Set([
+        host.activeRevision,
+        host.stagedRevision,
+      ])) {
+        if (number === null) continue;
+        const revision = await registry.readHostRevision(hostId, number);
+        if (!revision) continue;
+        urls.set(canonicalUrl(revision.publicUrl), hostId);
+        urls.set(canonicalUrl(revision.internalUrl), hostId);
+      }
+    }
+    return urls;
+  }
+
+  /** The uncertain attempts on an account, or null where none can be read. */
+  async function readAttempts(
+    did: string,
+    scope: AdminScope,
+  ): Promise<Pick<AdminAccountDetail, "attempts" | "attemptsHidden">> {
+    if (!pendingExternalAttempt) return { attempts: null };
+    const pending: [string, ExternalAttempt][] = [];
+    for (const resource of accountResources(did)) {
+      const attempt = await pendingExternalAttempt(resource);
+      if (attempt) pending.push([resource, attempt]);
+    }
+    const hostIds = hostIdsOf(scope);
+    let shown = pending;
+    if (hostIds && pending.length) {
+      const urls = await hostUrls(hostIds);
+      shown = pending.filter(([, { target }]) =>
+        urls.has(canonicalUrl(target)),
+      );
+    }
+    return {
+      attempts: shown.map(([resource, attempt]) =>
+        accountAttemptView(resource, attempt),
+      ),
+      ...(shown.length < pending.length ? { attemptsHidden: true } : {}),
+    };
+  }
+
+  async function hostStatus(
+    host: PdsHost,
+    { role }: AdminScope,
+  ): Promise<AdminPdsHostStatus> {
+    const { hostId, activeRevision, association, lifecycle } = host;
+    const [active, hostHealth, incident] = await Promise.all([
+      activeRevision === null
+        ? null
+        : registry.readHostRevision(hostId, activeRevision),
+      health?.status(hostId) ?? null,
+      incidents?.status(hostId) ?? null,
+    ]);
+    return {
+      hostId,
+      serviceDid: active?.serviceDid ?? null,
+      publicUrl: active?.publicUrl ?? null,
+      association,
+      lifecycle,
+      health: hostHealth,
+      incident:
+        incident && role === "pds-operator"
+          ? {
+              ...incident,
+              notices: incident.notices.filter(
+                (notice) => notice.role === "host",
+              ),
+            }
+          : incident,
+    };
   }
 
   function requirePdsImport(): PdsImportStore {
@@ -1415,6 +1717,28 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
+    async listPdsHostStatuses(
+      scope: AdminScope,
+    ): Promise<{ hosts: AdminPdsHostStatus[] }> {
+      const hosts = (await registry.listHosts()).filter(({ hostId }) =>
+        administers(scope, hostId),
+      );
+      return {
+        hosts: await Promise.all(hosts.map((host) => hostStatus(host, scope))),
+      };
+    },
+
+    async getPdsHostStatus(
+      rawHostId: unknown,
+      scope: AdminScope,
+    ): Promise<{ host: AdminPdsHostStatus }> {
+      const hostId = assertHostId(rawHostId);
+      assertAdministers(scope, hostId);
+      const host = await registry.readHost(hostId);
+      if (!host) throw new HttpError(404, "NotFound", "Host not found");
+      return { host: await hostStatus(host, scope) };
+    },
+
     async stagePdsHost(body: unknown) {
       if (!keyring)
         throw new HttpError(
@@ -1644,18 +1968,22 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async listAccounts(
       rawQuery: unknown,
+      scope: AdminScope,
     ): Promise<{ accounts: AdminAccountListItem[]; cursor?: string }> {
       if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
-      const cursor = queryText(rawQuery, "cursor");
       const hostId = queryText(rawQuery, "hostId");
+      if (hostId !== undefined) assertAdministers(scope, assertHostId(hostId));
+      const hostIds = hostIdsOf(scope);
+      const cursor = queryText(rawQuery, "cursor");
       const status = queryText(rawQuery, "status");
       const attention = queryText(rawQuery, "attention");
       const emailConfirmed = queryText(rawQuery, "emailConfirmed");
       const search = queryText(rawQuery, "q");
       const { accounts, next } = await accountDirectory.list({
         limit: parseAccountLimit(queryText(rawQuery, "limit")),
-        ...(cursor === undefined ? {} : { before: parseAccountCursor(cursor) }),
-        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+        ...(cursor === undefined ? {} : parseAccountPosition(cursor, scope)),
+        ...(hostIds === undefined ? {} : { hostIds }),
+        ...(hostId === undefined ? {} : { hostId }),
         ...(status === undefined
           ? {}
           : {
@@ -1686,15 +2014,19 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             }),
         ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
       });
-      return { accounts, ...(next === null ? {} : { cursor: String(next) }) };
+      const last = accounts.at(-1);
+      if (next === null || !last) return { accounts };
+      const isFleetAdmin = scope.role === "fleet-admin";
+      return { accounts, cursor: isFleetAdmin ? String(next) : last.did };
     },
 
     async getAccount(
       rawDid: unknown,
+      scope: AdminScope,
       options?: { resilientDiagnostics?: boolean },
     ): Promise<AdminAccountDetail> {
       const did = requireDid(rawDid);
-      const account = await requireAccount(did);
+      const { browserSessions, ...account } = await requireAccount(did, scope);
       let credentials: AdminAccountDetail["credentials"] = null;
       if (accountCredentials) {
         try {
@@ -1703,27 +2035,43 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           if (!options?.resilientDiagnostics) throw error;
         }
       }
-      let attempts: AdminAccountAttempt[] | null = null;
-      if (pendingExternalAttempt) {
-        try {
-          const found: AdminAccountAttempt[] = [];
-          for (const resource of accountResources(did)) {
-            const attempt = await pendingExternalAttempt(resource);
-            if (attempt) found.push(accountAttemptView(resource, attempt));
-          }
-          attempts = found;
-        } catch (error) {
-          if (!options?.resilientDiagnostics) throw error;
-        }
+      let attempts: Awaited<ReturnType<typeof readAttempts>> = {
+        attempts: null,
+      };
+      try {
+        attempts = await readAttempts(did, scope);
+      } catch (error) {
+        if (!options?.resilientDiagnostics) throw error;
       }
       const move = (await accountActions?.moveStatus(did)) ?? null;
       const eligible = (await accountActions?.moveDestinations()) ?? [];
-      const moveDestinations = eligible.filter((id) => id !== account.hostId);
-      return { ...account, credentials, attempts, move, moveDestinations };
+      return {
+        ...account,
+        ...(scope.role === "fleet-admin" ? { browserSessions } : {}),
+        credentials,
+        ...attempts,
+        move: moveInScope(move, scope),
+        moveDestinations: eligible.filter(
+          (id) => id !== account.hostId && administers(scope, id),
+        ),
+      };
     },
 
-    async listHostIds(): Promise<string[]> {
-      return (await registry.listHosts()).map((host) => host.hostId);
+    /** Why every protected change of the caller to the account is refused, or
+     * null. For its page only: the change itself checks again. */
+    async protectedChangeRefusal(
+      did: string,
+      { role }: AdminScope,
+    ): Promise<string | null> {
+      return role === "pds-operator" && (await adminStore.consoleRoleOf(did))
+        ? HAS_CONSOLE_ACCESS
+        : null;
+    },
+
+    async listHostIds(scope: AdminScope): Promise<string[]> {
+      return (await registry.listHosts())
+        .map((host) => host.hostId)
+        .filter((hostId) => administers(scope, hostId));
     },
 
     /** Only a process that started after activation can change accounts. */
@@ -1731,8 +2079,12 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     /** Refuses unless `typed` names the account. The console asks before a
      * change that a click on the wrong page would make. */
-    async confirmAccountTarget(rawDid: unknown, typed: string): Promise<void> {
-      const account = await requireAccount(requireDid(rawDid));
+    async confirmAccountTarget(
+      rawDid: unknown,
+      typed: string,
+      scope: AdminScope,
+    ): Promise<void> {
+      const account = await requireAccount(requireDid(rawDid), scope);
       const expected = accountConfirmation(account);
       const byDid = expected === account.did;
       const confirmed = byDid
@@ -1744,7 +2096,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         );
     },
 
-    async updateAccountEmail(body: unknown, actor: AdminActor) {
+    async updateAccountEmail(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.email !== "string" ||
@@ -1754,19 +2106,23 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID and the new email address");
       const did = requireDid(body.did);
-      await requireAccountActions().updateEmail(actor, did, body.email);
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      await actions.updateEmail(authorityOf(caller), did, body.email);
       return {};
     },
 
-    async updateAccountPassword(body: unknown, actor: AdminActor) {
+    async updateAccountPassword(body: unknown, caller: AdminCaller) {
       if (!isObjectRecord(body) || typeof body.password !== "string")
         throw invalid("Provide a DID and the new password");
       const did = requireDid(body.did);
-      await requireAccountActions().updatePassword(actor, did, body.password);
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      await actions.updatePassword(authorityOf(caller), did, body.password);
       return {};
     },
 
-    async sendAccountEmail(body: unknown, actor: AdminActor) {
+    async sendAccountEmail(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.content !== "string" ||
@@ -1774,7 +2130,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       )
         throw invalid("Provide a DID, the content and optionally a subject");
       const did = requireDid(body.did);
-      const { sent } = await requireAccountActions().sendEmail(actor, did, {
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      const { sent } = await actions.sendEmail(authorityOf(caller), did, {
         content: body.content,
         ...(body.subject === undefined ? {} : { subject: body.subject }),
       });
@@ -1784,7 +2142,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     /** `changed` is false when the account already had the status. */
     async setAccountStatus(
       body: unknown,
-      actor: AdminActor,
+      caller: AdminCaller,
     ): Promise<{ changed: boolean }> {
       if (!isObjectRecord(body)) throw invalid("Provide a DID and a status");
       const did = requireDid(body.did);
@@ -1795,50 +2153,71 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "InvalidStatus",
           "The status must be active or deactivated",
         );
-      return requireAccountActions().setStatus(actor, did, status);
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      return actions.setStatus(authorityOf(caller), did, status);
     },
 
-    async revokeAccountSessions(body: unknown, actor: AdminActor) {
+    async revokeAccountSessions(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      await requireAccountActions().revokeSessions(actor, did);
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      await actions.revokeSessions(authorityOf(caller), did);
       return {};
     },
 
-    async deleteAccount(body: unknown, actor: AdminActor) {
+    async deleteAccount(body: unknown, caller: AdminCaller) {
       const did = requireDid(isObjectRecord(body) ? body.did : undefined);
-      await requireAccountActions().deleteAccount(actor, did);
+      await assertAccountInScope(did, caller);
+      const actions = requireAccountActions();
+      await actions.deleteAccount(authorityOf(caller), did);
       return {};
     },
 
-    async moveAccount(body: unknown, actor: AdminActor) {
+    async moveAccount(body: unknown, caller: AdminCaller) {
       const { did, transferId, targetHostId: rawHostId } = parseMove(body);
       const targetHostId = assertHostId(rawHostId);
+      await requireAccount(did, caller);
+      assertAdministers(caller, targetHostId);
       const actions = requireAccountActions();
-      await requireAccount(did);
-      return actions.moveAccount(actor, did, { targetHostId, transferId });
+      return actions.moveAccount(authorityOf(caller), did, {
+        targetHostId,
+        transferId,
+      });
     },
 
-    async getAccountMove(rawDid: unknown) {
+    async getAccountMove(rawDid: unknown, scope: AdminScope) {
       const did = requireDid(rawDid);
+      await requireAccount(did, scope);
       const actions = requireAccountActions();
-      await requireAccount(did);
-      return { move: await actions.moveStatus(did) };
+      return { move: moveInScope(await actions.moveStatus(did), scope) };
     },
 
-    async cancelAccountMove(body: unknown, actor: AdminActor) {
+    async cancelAccountMove(body: unknown, caller: AdminCaller) {
       const { did, transferId } = parseMove(body);
+      await requireAccount(did, caller);
       const actions = requireAccountActions();
-      await requireAccount(did);
-      return { status: await actions.cancelMove(actor, did, transferId) };
+      return {
+        status: await actions.cancelMove(authorityOf(caller), did, transferId),
+      };
     },
 
-    async authorizeAccountRecovery(body: unknown, actor: AdminActor) {
+    async authorizeAccountRecovery(body: unknown, caller: AdminCaller) {
       const { did, resource, recovery } = parseAccountRecovery(body);
+      await requireAccount(did, caller);
       const actions = requireAccountActions();
-      await requireAccount(did);
       // Binds the attempt to this account; the store checks the same
       // identifiers again in the transaction that authorizes the recovery.
       const attempt = await pendingExternalAttempt?.(resource);
+      const hostIds = hostIdsOf(caller);
+      let targetHostId: string | undefined;
+      if (hostIds && attempt) {
+        const urls = await hostUrls(hostIds);
+        targetHostId = urls.get(canonicalUrl(attempt.target));
+        // The account page says only that there is one, so its identifiers are
+        // not compared.
+        if (targetHostId === undefined) throw outOfScope("attempt");
+      }
       if (
         attempt?.operationId !== recovery.operationId ||
         attempt.id !== recovery.externalAttemptId ||
@@ -1850,11 +2229,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           "OperationConflict",
           "The attempt changed. Reload the account page.",
         );
-      await actions.approveRecovery(actor, did, resource, recovery);
+      await actions.approveRecovery(
+        authorityOf(caller),
+        did,
+        resource,
+        recovery,
+        targetHostId,
+      );
       return { status: "recovery-authorized" };
     },
 
-    async setAccountTakedown(body: unknown, actor: AdminActor) {
+    async setAccountTakedown(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         typeof body.did !== "string" ||
@@ -1868,7 +2253,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         throw invalid(
           "Provide a DID, whether to apply the takedown, and optionally a reference of 1 to 256 characters",
         );
-      return requireAccountActions().setTakedown(actor, body.did, {
+      await assertAccountInScope(body.did, caller);
+      const actions = requireAccountActions();
+      return actions.setTakedown(authorityOf(caller), body.did, {
         applied: body.applied,
         ...(body.ref !== undefined ? { ref: body.ref } : {}),
       });
@@ -1876,13 +2263,15 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     invitesAvailable: invites !== undefined,
 
-    async listInviteHostIds(): Promise<string[]> {
+    async listInviteHostIds(scope: AdminScope): Promise<string[]> {
       return (await registry.listHosts())
-        .filter(canBindInvite)
+        .filter(
+          (host) => canBindInvite(host) && administers(scope, host.hostId),
+        )
         .map((host) => host.hostId);
     },
 
-    async createInviteCodes(body: unknown, actor: AdminActor) {
+    async createInviteCodes(body: unknown, caller: AdminCaller) {
       // An ignored key would widen the request: a code meant for one host
       // would admit onto any.
       if (
@@ -1904,13 +2293,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       }
       const hostId =
         body.hostId === undefined ? undefined : assertHostId(body.hostId);
-      const store = requireInvites();
-      if (
-        hostId !== undefined &&
-        !canBindInvite(await registry.readHost(hostId))
-      )
-        throw new HttpError(404, "NotFound", "Unknown PDS host");
-      return store.create(actor, {
+      if (hostId !== undefined) {
+        assertAdministers(caller, hostId);
+        if (!canBindInvite(await registry.readHost(hostId)))
+          throw new HttpError(404, "NotFound", "Unknown PDS host");
+      } else if (caller.role === "pds-operator")
+        throw new HttpError(
+          403,
+          "Forbidden",
+          "Name one of your PDSes. Only a fleet administrator can create a code for any PDS",
+        );
+      return requireInvites().create(authorityOf(caller), {
         useCount,
         ...(codeCount === undefined ? {} : { codeCount }),
         ...(forAccounts === undefined
@@ -1920,22 +2313,34 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       });
     },
 
-    async listInviteCodes(rawQuery: unknown) {
+    async listInviteCodes(rawQuery: unknown, caller: AdminCaller) {
       if (!isObjectRecord(rawQuery)) throw invalid("Provide query parameters");
       const hostId = queryText(rawQuery, "hostId");
+      if (hostId !== undefined) assertAdministers(caller, assertHostId(hostId));
+      const hostIds = hostId === undefined ? hostIdsOf(caller) : [hostId];
       const limit = queryText(rawQuery, "limit");
       const cursor = queryText(rawQuery, "cursor");
-      return requireInvites().list({
-        ...(hostId === undefined ? {} : { hostId: assertHostId(hostId) }),
+      const listed = await requireInvites().list({
+        ...(hostIds === undefined ? {} : { hostIds }),
         // Anything but plain digits is out of the store's bounds.
         ...(limit === undefined
           ? {}
           : { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : 0 }),
         ...(cursor === undefined ? {} : { cursor }),
       });
+      if (caller.role === "fleet-admin") return listed;
+      // Who the other administrators are is not a PDS operator's to know.
+      return {
+        ...listed,
+        codes: listed.codes.map((invite) =>
+          invite.createdByDid === caller.did
+            ? invite
+            : { ...invite, createdByDid: null },
+        ),
+      };
     },
 
-    async disableInviteCodes(body: unknown, actor: AdminActor) {
+    async disableInviteCodes(body: unknown, caller: AdminCaller) {
       if (
         !isObjectRecord(body) ||
         !hasOnlyAllowedKeys(body, [], ["codes", "accounts"])
@@ -1946,7 +2351,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       if (!codes.length && !accounts.length)
         throw invalid("Provide at least one code or account");
       assertInviteOwners(accounts);
-      await requireInvites().disable(actor, { codes, accounts });
+      await requireInvites().disable(authorityOf(caller), { codes, accounts });
       return {};
     },
 
@@ -2339,23 +2744,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     async addAdmin(body: unknown, actorDid: string | null) {
       if (!isObjectRecord(body))
         throw invalid("Provide a DID or AT Protocol handle");
-      const keys = Object.keys(body);
-      if (
-        keys.length !== 1 ||
-        (!Object.hasOwn(body, "did") && !Object.hasOwn(body, "handle"))
-      )
-        throw invalid("Provide exactly one of did or handle");
-      let did: string;
-      let resolvedHandle: string | null = null;
-      if (Object.hasOwn(body, "did")) {
-        if (typeof body.did !== "string" || !isValidDid(body.did.trim()))
-          throw invalid("Provide a valid DID");
-        did = body.did.trim();
-      } else {
-        const resolved = await resolveHandle(body.handle);
-        did = resolved.did;
-        resolvedHandle = resolved.handle;
-      }
+      const { did, resolvedHandle } = await resolveNamedDid(body);
       const admin = await adminStore.addAdmin(did, actorDid);
       return { admin, resolvedHandle };
     },
@@ -2372,6 +2761,74 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async resolveAtprotoHandle(rawHandle: unknown) {
       return resolveHandle(rawHandle);
+    },
+
+    async listOperatorGroups() {
+      return { groups: await operatorGroups.list() };
+    },
+
+    async getOperatorGroup(rawGroupId: unknown) {
+      const group = await operatorGroups.read(requireGroupId(rawGroupId));
+      if (!group) throw new Error("OperatorGroupNotFound");
+      return { group };
+    },
+
+    async createOperatorGroup(body: unknown, actorDid: string | null) {
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(body, ["name"], ["description"])
+      )
+        throw invalid("Provide name and optionally description");
+      return {
+        group: await operatorGroups.create(parseGroupText(body), actorDid),
+      };
+    },
+
+    async updateOperatorGroup(body: unknown) {
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(body, ["groupId", "name"], ["description"])
+      )
+        throw invalid("Provide groupId, name and optionally description");
+      const groupId = requireGroupId(body.groupId);
+      return {
+        group: await operatorGroups.update(groupId, parseGroupText(body)),
+      };
+    },
+
+    async deleteOperatorGroup(body: unknown) {
+      if (!hasExactKeys(body, ["groupId"]))
+        throw invalid("Provide groupId, and nothing else");
+      await operatorGroups.remove(requireGroupId(body.groupId));
+      return {};
+    },
+
+    async addOperatorGroupMember(body: unknown, actorDid: string | null) {
+      if (!isObjectRecord(body))
+        throw invalid("Provide groupId and a DID or AT Protocol handle");
+      const { groupId: rawGroupId, ...named } = body;
+      const groupId = requireGroupId(rawGroupId);
+      const member = await resolveNamedDid(named);
+      await operatorGroups.addMember(groupId, member.did, actorDid);
+      return member;
+    },
+
+    async removeOperatorGroupMember(body: unknown) {
+      const { groupId, item } = parseGroupItem(body, "did");
+      await operatorGroups.removeMember(groupId, requireDid(item));
+      return {};
+    },
+
+    async grantOperatorGroupPds(body: unknown, actorDid: string | null) {
+      const { groupId, item } = parseGroupItem(body, "hostId");
+      await operatorGroups.grantHost(groupId, assertHostId(item), actorDid);
+      return {};
+    },
+
+    async revokeOperatorGroupPds(body: unknown) {
+      const { groupId, item } = parseGroupItem(body, "hostId");
+      await operatorGroups.revokeHost(groupId, assertHostId(item));
+      return {};
     },
 
     async listTrustedClients() {

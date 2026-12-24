@@ -16,6 +16,12 @@ declare module "#entryway-ssr/admin" {
     props: Record<string, unknown>,
   ): RenderedHtml;
   export function renderPdsDetail(props: Record<string, unknown>): RenderedHtml;
+  export function renderOperatorOverview(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
+  export function renderPdsOperatorView(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
   export function renderAuthorityPage(
     props: Record<string, unknown>,
   ): RenderedHtml;
@@ -29,6 +35,12 @@ declare module "#entryway-ssr/admin" {
     props: Record<string, unknown>,
   ): RenderedHtml;
   export function renderAdminsPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
+  export function renderOperatorGroupsPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
+  export function renderOperatorGroupDetail(
     props: Record<string, unknown>,
   ): RenderedHtml;
   export function renderClientsSettingsPage(

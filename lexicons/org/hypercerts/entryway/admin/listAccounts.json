@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List the accounts of the fleet, newest first, one page at a time. All filters combine.",
+      "description": "List the accounts of the fleet, newest first, one page at a time. All filters combine. A PDS operator gets only the accounts on its hosts.",
       "parameters": {
         "type": "params",
         "properties": {
@@ -16,12 +16,12 @@
           },
           "cursor": {
             "type": "string",
-            "description": "The cursor of the previous page. Opaque.",
-            "maxLength": 32
+            "description": "The cursor of the previous page. Opaque, and valid only for the role it was given to.",
+            "maxLength": 2048
           },
           "hostId": {
             "type": "string",
-            "description": "Only accounts placed on this host. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "description": "Only accounts placed on this host. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$. Forbidden for a host the caller does not administer.",
             "minLength": 1,
             "maxLength": 128
           },

@@ -26,7 +26,7 @@ Entryway stores every Personal Data Server (PDS) host in its database registry:
 
 ### Administrator access and XRPC surface
 
-Operators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table:
+Administrators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table. Members of an operator group sign in there as well, and manage the accounts on their PDSes only; see [Roles](#roles).
 
 - **Who signs you in.** An account on a PDS of this Entryway signs in through Entryway, and an account anywhere else through its own PDS; see [Who can sign in to the console](#who-can-sign-in-to-the-console).
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including the seed DID.
@@ -50,11 +50,77 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
 | Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
+| Operator groups | `/admin/operators`, `/admin/operators/<groupId>` | `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds`, `revokeOperatorGroupPds` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
+
+#### Roles
+
+Entryway reads the role of a signed-in DID, and the PDSes it may see, from the database on every request:
+
+- **Fleet administrator.** A DID in the `admins` table, or a script with `ADMIN_PASSWORD`. Every page and method above is open.
+- **PDS operator.** A DID that is in at least one operator group with a PDS. A DID that is also an administrator is a fleet administrator.
+
+An operator can do with the accounts of their PDSes what the administrator of a PDS without an Entryway can do:
+
+| What | Web page | XRPC endpoints |
+| --- | --- | --- |
+| Read the status and health of their PDSes | `/admin`, `/admin/pds/<hostId>` | `listPdsHostStatuses`, `getPdsHostStatus` |
+| Read the accounts on their PDSes | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `getAccountMove` |
+| Take an account down, deactivate or reactivate it, end its sessions, change its email, send it mail, delete it | `/admin/accounts/<did>` | `setAccountTakedown`, `setAccountStatus`, `revokeAccountSessions`, `updateAccountEmail`, `sendAccountEmail`, `deleteAccount` |
+| Set an account's password | none | `updateAccountPassword` |
+| Move an account, or cancel a move that has not started, when they hold both PDSes | `/admin/accounts/<did>` | `moveAccount`, `cancelAccountMove` |
+| Authorize the recovery of an uncertain request to one of their PDSes | `/admin/accounts/<did>` | `authorizeAccountRecovery` |
+| Create, list and disable invite codes for one of their PDSes | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
+
+An operator can set an email address or a password and then sign in as the account, as the administrator of any PDS can. The [audit record](deployment.md#observe) names the operator.
+
+Accounts with a role in the console are the exception. An operator cannot set the email address or the password of a fleet administrator or a PDS operator, because whoever signs in as such an account has its role, and cannot delete the account, because that takes its access to the console away. A member of an operator group counts as well, also while the group has no PDS, because granting one gives the role to every member at once. The rule includes other operators of the same PDSes and the operator's own account; for their own, they use the account settings like every user. The answer is `403` and says so, and the account's page shows the reason in place of the two forms. Everything else in the table works for these accounts too.
+
+An operator can therefore take down or deactivate a fleet administrator's account on their PDS. The administrator can then no longer sign in through Entryway. Console sessions that are open stay open, for at most 12 hours. Every other fleet administrator, a script with `ADMIN_PASSWORD`, and every operator of that PDS can [reverse it](data-custody.md#account-takedown). Keep one administrator whose account is on no PDS of an operator, or `ADMIN_PASSWORD`, so that somebody can always reverse it and remove the operator.
+
+These need a fleet administrator, because they reach beyond the operator's PDSes:
+
+| What | Why |
+| --- | --- |
+| Move an account to or from a PDS the operator does not hold | It changes the accounts and the load of that PDS |
+| Set the email address or the password of an account that has a role in the console, or delete it | Whoever signs in as the account has its role, which can reach other PDSes, and nobody can sign in as a deleted account |
+| Create, list or disable an invite code for any PDS | It can place an account on every PDS |
+| Stage, check, associate, drain, retire or re-key a PDS, or import its accounts | It changes the registry and the keys that all PDSes share |
+| Administrators, operator groups, trusted clients, settings, the authority and its keys | They hold for every PDS |
+| The `com.atproto.admin.*` methods at Entryway | They take the shared `ADMIN_PASSWORD`, which names no operator |
+
+**What an operator's change ends.** Ending sessions, a takedown, a deactivation, a new password, a new email address, a move and a deletion end what belongs to that account: its OAuth sessions and grants, remembered devices, password sessions, pending authorizations and codes, and where the action says so its passwords. They do not end the person's browser sign-in at Entryway, which proves a mailbox and not one account. A browser that keeps it has to sign in again to open the account, and a sign-in of the person that is not finished, also one to another account, has to start again. The same change by a fleet administrator ends the browser sign-in as well.
+
+**When the right is checked.** Entryway reads the operator's PDSes and the account's PDS again in the transaction that makes the change. For a new email address, a new password and a deletion it also reads there whether the account has a role in the console. If the PDS was revoked, the account moved, it got a role, or the operator was made a fleet administrator since the request came in, the answer is `403` and nothing is changed. A new fleet administrator signs in again first. A change that was saved before is finished, also when the PDS follows later.
+
+Everything else answers `403`, and so does a PDS or an account outside their PDSes. An account that does not exist gets the same answer as one on another PDS, so an operator cannot learn which DIDs Entryway knows. A search for either finds nothing. An operator can learn that an email address is in use at Entryway; see [Shared-email and non-enumeration rules](data-custody.md#shared-email-and-non-enumeration-rules).
+
+On an account's page, a move names the operator's own PDSes only and calls the other one "another PDS". A move between two other PDSes is not shown. The number of browser sessions is not shown either, because every account of a sign-in identity shares them. An uncertain request that was not sent to a current address of one of their PDSes is left out, and the page says that one is not shown. A fleet administrator can read it.
+
+An operator group binds the DIDs of its members to the PDSes granted to it. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and nothing else. A grant to a PDS that is later retired stays until you revoke it.
+
+Removing a member or revoking a PDS takes effect at the operator's next request. A DID that has no role left gets `403` once, which ends the session; after that it must sign in again, which is refused. An administrator who is removed but is also an operator stays signed in as an operator.
+
+**Before you give a DID a role in the console.** This applies when you add an administrator, and when you add a member to a group, also to one that has no PDS yet. Look in `security:events` for `admin-password-set` and `admin-email-change` with that DID as `did` ([audit records](deployment.md#observe)). Whoever set the password or the address may still hold the account, and would get the role with it. An operator can have done so while the DID had no role. If there is a record that you cannot explain, first go through the steps for an account below, or give the role to another DID.
+
+- **Look again after you give the role.** From then on no operator can make these changes, but one can have made them after you looked. If there is a new record, remove the role and go through the steps.
+- **An imported account has no such record.** Its address, whether that is confirmed, and its password can come from the PDS, so whoever ran the PDS can have chosen them. Ask the person to confirm the address and to set a new password before you give the role; see [What whoever runs a PDS can do](data-custody.md#what-whoever-runs-a-pds-can-do).
+
+**After you remove an operator.** Nothing that the operator made is undone. Their invite codes still admit accounts, and a password or an address they set still opens the account. If you no longer trust the operator:
+
+- Disable the codes that name their DID as creator on the **Invites** page. One request can make 1,000 codes with 1,000 uses each.
+- Look in `security:events` for `admin-password-set` and `admin-email-change` with their DID as `actorDid` ([audit records](deployment.md#observe)). If one of these accounts has got a role in the console since, remove the role first: the operator may be able to sign in with it. They can also have used it, so check the administrators, the operator groups, and their members and PDSes for entries that you cannot explain. Then, for each account, in this order:
+  1. Take the account down before you check anything. That stops recovery through a backup email.
+  2. Read the backup emails on the account's page. Only the user can remove one in account settings, so for each one that is not the user's, change the account's email to it. That removes it from the list.
+  3. Change the email to the user's address. An address that another account has is refused; ask the user for a different one.
+  4. Set a new password, reverse the takedown and give the user the password. The user confirms the address with it at `/recover/email`.
+  5. Check the rotation keys of the DID in the PLC directory. Whoever received the account's mail can have had a key of their own added, and its holder can move the DID to another server. Entryway does not remove such a key. A change that was signed before can still be published until the DID document changes in another way, for example when the user changes the handle. Check again after that.
+
+A new role needs a new sign-in. Adding an administrator ends every console session of that DID. Adding a member, or granting a PDS to a group, ends the sessions of the DIDs that had no role until then.
 
 #### Who can sign in to the console
 
-Which server may sign an administrator in depends on where the account is:
+Which server may sign a fleet administrator or a PDS operator in depends on where the account is:
 
 | The account | Signs in through |
 | --- | --- |
@@ -75,7 +141,7 @@ If none of them applies, ask whoever runs the PDS why it names another server.
 
 Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
 
-A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of an administrator at once, remove the administrator. Adding the DID again does not bring them back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
+A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of a DID at once, take away every role it has: remove it as an administrator and from every operator group. An administrator who is also a PDS operator and is only removed as an administrator stays signed in as an operator. Giving a role again does not bring ended sessions back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
 
 ## Stage a PDS configuration
 
@@ -737,7 +803,7 @@ A takedown made on the PDS is not reported to Entryway, which keeps signing the 
 
 ### Deactivating an account
 
-Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin credentials. Entryway tells the PDS, and a deactivation ends every session of the account. Before you reactivate the account, reverse a takedown and resolve a departure hold.
+Deactivate and reactivate accounts at Entryway: on the account's page, with `org.hypercerts.entryway.admin.setAccountStatus`, or with `com.atproto.admin.updateSubjectStatus` and its `deactivated` field, using Entryway's admin credentials. Entryway tells the PDS, and a deactivation ends every session of the account. When the user deactivates it through an app, the browser sign-in at Entryway stays. Before you reactivate the account, reverse a takedown and resolve a departure hold.
 
 If the PDS does not confirm the change, Entryway answers `409 OperationRecoveryRequired`. Authorize the recovery on the account's page, then repeat the change. If something else fails after the change was saved, such as reaching the host's configuration or saving the result, Entryway answers `409 OperationPending` with a message that the change is saved: it keeps trying by itself, and you repeat the change later to check. In both cases, after a deactivation, also use **Revoke all sessions** (`revokeAccountSessions`): the sessions that existed ended with the first request, but the user may have signed in since.
 
@@ -754,6 +820,8 @@ Make both changes at Entryway:
 - **Email.** The **Change email** form on the account's page, `org.hypercerts.entryway.admin.updateAccountEmail`, or `com.atproto.admin.updateAccountEmail` with Entryway's admin password. Each sets an unconfirmed address and removes the password, app passwords, sessions and browser sign-in link. The form asks you to type the account's handle.
 - **Password.** `org.hypercerts.entryway.admin.updateAccountPassword`, or `com.atproto.admin.updateAccountPassword` with Entryway's admin password. Each sets the password, ends all sessions and deletes app passwords. The admin console has no form for it.
 
+A [PDS operator](#roles) can use the form and the two `org.hypercerts.entryway.admin` methods, but not for an account that has a role in the console: that needs a fleet administrator. The person's browser sign-in at Entryway then stays. After an email change it no longer opens the account.
+
 Through the PDS, the two `com.atproto.admin` methods always fail with `401 AuthRequired`. The PDS forwards your PDS admin password, which Entryway refuses.
 
 While the address is unconfirmed, browser Email OTP sign-in and password reset cannot restore access (`409` "Account requires repair"). Restore access in one of two ways:
@@ -765,7 +833,9 @@ While the address is unconfirmed, browser Email OTP sign-in and password reset c
 
 Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` with Entryway's admin password still creates one code at a time, for any PDS.
 
-A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator. Entryway writes no code into a URL or a log line.
+A [PDS operator](#roles) creates, sees and disables only codes that are bound to one of their PDSes.
+
+A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator, and a bound code also to the operators of its PDS. An operator sees who created a code only when it was the operator. The list keeps the DIDs of the accounts that used a code, also after an account has moved to another PDS or left Entryway. Entryway writes no code into a URL or a log line.
 
 - **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
 - **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
@@ -775,7 +845,7 @@ A code that still has uses is a secret: whoever holds it can create an account. 
 
 Once any code exists, the browser sign-up form shows a field for one, also when no code is required. The exception is the `random` [handle mode](architecture.md#signup-handle-modes): when no code is required, Entryway creates the account at once, so the user is never asked for a code and the account goes to the default PDS. An application can select that mode. A sign-up through XRPC takes a code in every mode.
 
-**A code held by a failed sign-up.** A sign-up that fails half-way can leave its code reserved for the email address, and the next sign-up of that address uses it again. If the code cannot serve that sign-up, because it was disabled or is bound to another PDS, a different valid code replaces it, and so does no code when none is required. The held code gets its use back. A sign-up or arrival that can still finish keeps its code.
+**A code held by a failed sign-up.** A sign-up that fails half-way can leave its code reserved for the email address, and the next sign-up of that address uses it again. If the code cannot serve that sign-up, because it was disabled or is bound to another PDS, a different valid code replaces it, and so does no code when none is required. The held code gets its use back. The sign-up form shows the held code, and lets the user change it only when it is bound to a PDS. A sign-up or arrival that can still finish keeps its code.
 
 **Several nodes.** Until every node runs a release that has the Invites page, create no bound code and no code for an account. A node of an earlier release ignores the binding and accepts the code for any PDS. It also shows an account every stored field of the account's codes, including the DID of the administrator who created them. Both apply again if you go back to an earlier release.
 
@@ -1215,7 +1285,7 @@ Cancellation is forward-only and bound to the named run:
 
 ### Move one account to another host
 
-An administrator can move a single account to another host. It needs no drain run, and the source host keeps its lifecycle and its other accounts. Use the **Move to another PDS** form on the account's page (`/admin/accounts/<did>`), which asks you to type the account's handle, or `moveAccount`:
+An administrator can move a single account to another host, and so can a [PDS operator](#roles) who holds both hosts. It needs no drain run, and the source host keeps its lifecycle and its other accounts. Use the **Move to another PDS** form on the account's page (`/admin/accounts/<did>`), which asks you to type the account's handle, or `moveAccount`:
 
 ```sh
 curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
@@ -1242,7 +1312,7 @@ Both limits are defaults, for every managed move. To change them, set `migration
 The owner is not asked. Entryway runs the same steps as for a drain:
 
 - It signs the change of the DID document with its own rotation key. The document then names the destination, with a repository signing key and, if that host has one, an `#atproto_kem` key of the destination.
-- It ends every session and grant and deletes the app passwords, when the source is frozen and again when the move completes. The main password stays. The browser sign-in at Entryway also ends, for every account of the same sign-in identity.
+- It ends every session and grant and deletes the app passwords, when the source is frozen and again when the move completes. The main password stays. The browser sign-in at Entryway also ends, for every account of the same sign-in identity, unless a PDS operator started the move.
 - It copies the repository and its blobs. [Spaces data is not copied](data-custody.md#spaces-limitation).
 - It leaves the source PDS with an inactive copy of the account, which blocks the retirement of that host until you [release retention](#release-retained-obligations-and-retire-the-host).
 - It leaves the account `active`.

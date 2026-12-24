@@ -36,7 +36,13 @@ export interface AccountDirectoryQuery {
   limit: number;
   /** Only accounts older than this position. */
   before?: number;
+  /** Only accounts older than this one. Positions count every account of the
+   * fleet, so a caller who may not learn that number pages by DID. A DID
+   * without an account on `hostIds` is refused with `AccountCursorNotFound`. */
+  beforeDid?: string;
   hostId?: string;
+  /** Only accounts on these hosts. An empty list matches no account. */
+  hostIds?: readonly string[];
   status?: AccountStatus;
   attention?: AccountAttention;
   emailConfirmed?: boolean;
@@ -95,7 +101,12 @@ export interface AccountDirectoryDetail {
 }
 
 export interface AccountDirectory {
-  /** Newest first. Never reads more than `limit + 1` account rows. */
+  /** Newest first. Never lists more than `limit + 1` account rows. */
   list(query: AccountDirectoryQuery): Promise<AccountDirectoryPage>;
-  read(did: string): Promise<AccountDirectoryDetail | null>;
+  /** Limited to `hostIds`, the account and those that share its address alike:
+   * an account on another host answers null, like an unknown DID. */
+  read(
+    did: string,
+    options?: { hostIds?: readonly string[] | undefined },
+  ): Promise<AccountDirectoryDetail | null>;
 }

@@ -1262,6 +1262,53 @@
         }
       }
     },
+    "pdsHostStatus": {
+      "type": "object",
+      "description": "The state of a host as the operator of the PDS sees it. Holds no credential and no registry setting.",
+      "required": [
+        "hostId",
+        "serviceDid",
+        "publicUrl",
+        "association",
+        "lifecycle",
+        "health",
+        "incident"
+      ],
+      "nullable": ["serviceDid", "publicUrl", "health", "incident"],
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "serviceDid": {
+          "type": "string",
+          "format": "did",
+          "description": "Of the active revision, or null before there is one."
+        },
+        "publicUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "Of the active revision, or null before there is one."
+        },
+        "association": {
+          "type": "string",
+          "knownValues": ["unassociated", "associated"]
+        },
+        "lifecycle": {
+          "type": "string",
+          "knownValues": ["disabled", "enabled", "draining", "retired"]
+        },
+        "health": {
+          "type": "ref",
+          "ref": "#healthStatus",
+          "description": "Latest health status, or null."
+        },
+        "incident": {
+          "type": "ref",
+          "ref": "#incident",
+          "description": "Latest health incident, or null. A PDS operator gets only the notices of role host."
+        }
+      }
+    },
     "hostDetail": {
       "type": "object",
       "description": "Everything an operator needs to decide the next step for one host.",
@@ -1859,7 +1906,6 @@
         "transfer",
         "departureHold",
         "operationPending",
-        "browserSessions",
         "credentials",
         "attempts",
         "move",
@@ -1921,7 +1967,7 @@
         },
         "sharedEmailAccounts": {
           "type": "array",
-          "description": "Other accounts with the same primary email.",
+          "description": "Other accounts with the same primary email, of those on hosts the caller administers.",
           "maxLength": 50,
           "items": {
             "type": "ref",
@@ -1930,7 +1976,7 @@
         },
         "sharedEmailMore": {
           "type": "boolean",
-          "description": "Whether more accounts share the address than are listed."
+          "description": "Whether more such accounts share the address than are listed."
         },
         "transfer": {
           "type": "ref",
@@ -1948,7 +1994,7 @@
         },
         "browserSessions": {
           "type": "integer",
-          "description": "Unexpired browser sessions of the bound sign-in identity, which every account of that identity shares.",
+          "description": "Unexpired browser sessions of the bound sign-in identity, which every account of that identity shares. Not sent to a PDS operator.",
           "minimum": 0
         },
         "credentials": {
@@ -1964,14 +2010,18 @@
             "ref": "#accountAttempt"
           }
         },
+        "attemptsHidden": {
+          "type": "boolean",
+          "description": "Sent as true to a PDS operator when an attempt is left out of attempts, because it was not sent to a current address of a host the operator administers."
+        },
         "move": {
           "type": "ref",
           "ref": "#accountMove",
-          "description": "The current or latest move between two managed hosts. Null for an account that never moved, and on a node that does not serve accounts."
+          "description": "The current or latest move between two managed hosts. Null for an account that never moved, on a node that does not serve accounts, and when the caller administers neither host."
         },
         "moveDestinations": {
           "type": "array",
-          "description": "The ids of the hosts that can take the account now, without its own. Empty on a node that does not serve accounts.",
+          "description": "The ids of the hosts that can take the account now, without its own, of those the caller administers. Empty on a node that does not serve accounts.",
           "items": {
             "type": "string"
           }
@@ -2047,7 +2097,7 @@
         "abandoned",
         "authorizedBy"
       ],
-      "nullable": ["lastError"],
+      "nullable": ["sourceHostId", "targetHostId", "lastError"],
       "properties": {
         "transferId": {
           "type": "string",
@@ -2075,10 +2125,12 @@
           ]
         },
         "sourceHostId": {
-          "type": "string"
+          "type": "string",
+          "description": "The source host, or null when the caller does not administer it."
         },
         "targetHostId": {
-          "type": "string"
+          "type": "string",
+          "description": "The destination host, or null when the caller does not administer it."
         },
         "lastError": {
           "type": "string",
@@ -2097,6 +2149,10 @@
           "type": "string",
           "description": "owner for the owner's own proof, host-drain for a drain run, admin for moveAccount.",
           "knownValues": ["owner", "host-drain", "admin"]
+        },
+        "otherPds": {
+          "type": "boolean",
+          "description": "Sent as true when one host of the move is left out, because the caller does not administer it."
         }
       }
     },
@@ -2280,7 +2336,7 @@
         "createdByDid": {
           "type": "string",
           "format": "did",
-          "description": "The administrator who created the code. Null for the shared administrator password, and for a code created before this was recorded."
+          "description": "The administrator who created the code. Null for the shared administrator password, for a code created before this was recorded, and in the answer to a PDS operator who did not create the code."
         }
       }
     },
@@ -2312,6 +2368,155 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "operatorGroup": {
+      "type": "object",
+      "description": "A named set of operators and the hosts granted to it.",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "createdByDid",
+        "createdAt",
+        "updatedAt",
+        "members",
+        "hosts"
+      ],
+      "nullable": ["description", "createdByDid"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "A lowercase UUID."
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the group. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "When the name or the description was last set, in Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operatorGroupMember"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operatorGroupGrant"
+          }
+        }
+      }
+    },
+    "operatorGroupSummary": {
+      "type": "object",
+      "description": "An operator group as the list shows it.",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "createdByDid",
+        "createdAt",
+        "updatedAt",
+        "members",
+        "hosts"
+      ],
+      "nullable": ["description", "createdByDid"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "A lowercase UUID."
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the group. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "When the name or the description was last set, in Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "members": {
+          "type": "integer",
+          "description": "Number of members.",
+          "minimum": 0
+        },
+        "hosts": {
+          "type": "integer",
+          "description": "Number of granted hosts.",
+          "minimum": 0
+        }
+      }
+    },
+    "operatorGroupMember": {
+      "type": "object",
+      "required": ["did", "addedByDid", "createdAt"],
+      "nullable": ["addedByDid"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "addedByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who added the member. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "operatorGroupGrant": {
+      "type": "object",
+      "required": ["hostId", "grantedByDid", "createdAt"],
+      "nullable": ["grantedByDid"],
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "grantedByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who granted the host. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
         }
       }
     }

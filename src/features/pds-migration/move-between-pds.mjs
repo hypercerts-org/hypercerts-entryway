@@ -14,7 +14,7 @@ import { importJWK, SignJWT } from "jose";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import { HttpError } from "../../http/http-error.mjs";
-import { adminAuditEvent } from "../../accounts/admin-audit.js";
+import { adminAuditEvent, hostCheckOf } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
@@ -58,8 +58,18 @@ const STOPPED_MOVE = {
   TargetAccountExists:
     "The destination already holds this account in a state that the move cannot use. If the move has not started, cancel it; otherwise it needs operator reconciliation.",
   MigrationLimitExceeded:
-    "The account is larger than a move may copy, so it stays deactivated. Raise migrationMaxBytes or migrationMaxBlobs in the service configuration file of every node, then restart the nodes. Entryway then goes on with the move.",
+    "The account is larger than a move may copy, so it stays deactivated. Ask whoever runs this Entryway to raise migrationMaxBytes or migrationMaxBlobs in the service configuration file of every node and to restart the nodes. Entryway then goes on with the move.",
 };
+/** What a move ends at its source freeze and at its completion. The journal
+ * says who authorized it, because a move can be finished without a caller. A
+ * PDS operator's move leaves the browser sessions of the person, which can
+ * cover accounts on other hosts. */
+const revocationOf = ({ authorization }) => ({
+  credentials: true,
+  preserveBrowserSessions:
+    authorization?.kind === "admin" &&
+    authorization.actorRole === "pds-operator",
+});
 const isStopCode = (code) =>
   typeof code === "string" && Object.hasOwn(STOPPED_MOVE, code);
 const errorCode = /^[A-Za-z][A-Za-z0-9]{0,127}$/;
@@ -1429,7 +1439,7 @@ export async function createAccountMigration({
             ...(await accounts.get(operation.did)),
             status: "deactivated",
           });
-          await security.revokeAccount(operation.did, { credentials: true });
+          await security.revokeAccount(operation.did, revocationOf(operation));
           operation = await journal(operation, { phase: "source-frozen" });
         });
       }
@@ -2037,7 +2047,7 @@ export async function createAccountMigration({
                 409,
               );
           }
-          await security.revokeAccount(operation.did, { credentials: true });
+          await security.revokeAccount(operation.did, revocationOf(operation));
           // A completed move reactivates the account, which cancels a
           // scheduled deletion.
           const { deleteAfter: _cancelled, ...row } = await accounts.get(
@@ -2233,20 +2243,37 @@ export async function createAccountMigration({
     row.status !== "active" ||
     isTakenDown(row) ||
     (await isDepartureHeld(did));
+  /** Refuses a host-scoped `authority` unless it may make `change` to the
+   * account and administers every host in `hostIds`. */
+  const authorizeMove = async (authority, change, did, hostIds) => {
+    const authorizeChange = hostCheckOf(authority, "authorizeChange");
+    const authorizeHosts = hostCheckOf(authority, "authorizeHosts", "move");
+    if (!authorizeChange) return;
+    await db.transact(async () => {
+      await authorizeChange(change, did, (await accounts.get(did))?.pdsId);
+      await authorizeHosts(hostIds, "move");
+    });
+  };
+  const hostsOf = ({ sourcePdsId, targetPdsId }) => [sourcePdsId, targetPdsId];
   /** What a move without the owner's proof, a drain's or an administrator's,
    * must do for this id. One id names one move for good: a replay answers that
    * move's saved outcome and never admits a second move. A caller that names
    * no `sourcePdsId` moves the account from wherever it is. A caller that names
    * `authorizedBy` is answered only for a saved move of that authorization.
+   * `authorizeFor` (optional) throws unless the caller may move the account
+   * between the given hosts. It is asked before anything is answered or resumed,
+   * also for the hosts of a saved move, which can be others than those requested.
    * `refusal.account` makes the error for an account that may not move, and
    * `refusal.spent` the one for an id whose move the destination refused. */
   const planMove = async (
-    { did, sourcePdsId, targetPdsId, transferId, authorizedBy },
+    { did, sourcePdsId, targetPdsId, transferId, authorizedBy, authorizeFor },
     refusal,
   ) => {
     const isSource = (pdsId) =>
       sourcePdsId === undefined || pdsId === sourcePdsId;
+    await authorizeFor?.([targetPdsId]);
     const prior = await db.get("migration:history", transferId);
+    if (prior?.did === did) await authorizeFor?.(hostsOf(prior));
     const savedMove = (saved) =>
       saved.did === did &&
       isSource(saved.sourcePdsId) &&
@@ -2267,8 +2294,10 @@ export async function createAccountMigration({
       // The account may have completed this very move since the history
       // was read.
       const saved = await db.get("migration:history", transferId);
-      if (saved?.phase === "complete" && savedMove(saved))
+      if (saved?.phase === "complete" && savedMove(saved)) {
+        await authorizeFor?.(hostsOf(saved));
         return { complete: saved };
+      }
       throw refusal.account(row);
     }
     return { admit: row };
@@ -2289,7 +2318,8 @@ export async function createAccountMigration({
       sourcePdsUrl: row.pdsUrl,
     });
   /** Starts or resumes the move `request` names and returns its saved journal.
-   * The account rule is checked here, inside the serialized operation.
+   * The account rule is checked here, inside the serialized operation, and the
+   * takedown again inside the admission transaction.
    * `authorize` receives the account's row inside the admission transaction,
    * before the journal's first record, and returns what that record keeps as
    * the move's authorization. It throws to refuse. A move that exists is
@@ -2324,10 +2354,13 @@ export async function createAccountMigration({
                     409,
                   ),
                 };
-              return {
-                id: transferId,
-                fields: { authorization: await authorize(row) },
-              };
+              const authorization = await authorize(row);
+              // A takedown waits for no other operation on the account, so it
+              // can have been set since the plan. The host asked about in
+              // `authorize` comes first: only its operator may be told.
+              if (isTakenDown(await managedAccount(did)))
+                throw refusal.account(row);
+              return { id: transferId, fields: { authorization } };
             },
           });
         }
@@ -2363,7 +2396,7 @@ export async function createAccountMigration({
     if (expectedBlobs > maxBlobs)
       throw error(
         "MigrationLimitExceeded",
-        `The account has ${expectedBlobs} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, raise migrationMaxBlobs in the service configuration file of every node, then restart the nodes.`,
+        `The account has ${expectedBlobs} blobs, and a move may copy ${maxBlobs}. Nothing was moved. To move it, ask whoever runs this Entryway to raise migrationMaxBlobs in the service configuration file of every node and to restart the nodes.`,
         409,
       );
   };
@@ -2638,16 +2671,34 @@ export async function createAccountMigration({
      * their moves are not resumed here. `authorize` (optional) receives
      * `{ did, sourcePdsId, targetPdsId }` inside the admission transaction and
      * throws to refuse. The record of who asked is stored in that transaction.
+     * `authority` is the actor, with the checks of a host-scoped one, who must
+     * administer both hosts: of a new move inside its admission transaction,
+     * and of a saved one before it is resumed or answered.
      * An admitted move that stops is finished by `reconcile`, or given up with
      * `cancelForAdmin` when it has not started. */
-    async moveForAdmin({ did, targetPdsId, transferId, actor, authorize }) {
+    async moveForAdmin({
+      did,
+      targetPdsId,
+      transferId,
+      authorize,
+      ...authority
+    }) {
+      const { actor } = authority;
       for (const value of [did, targetPdsId, transferId])
         if (typeof value !== "string" || !value)
           throw error(
             "InvalidRequest",
             "A move needs did, targetPdsId and transferId",
           );
-      const request = { did, targetPdsId, transferId, authorizedBy: "admin" };
+      const authorizeFor = (hostIds) =>
+        authorizeMove(authority, "admin-move", did, hostIds);
+      const request = {
+        did,
+        targetPdsId,
+        transferId,
+        authorizedBy: "admin",
+        authorizeFor,
+      };
       const refusal = {
         account: (row) =>
           row.pdsId === targetPdsId && row.status === "active"
@@ -2674,6 +2725,7 @@ export async function createAccountMigration({
       try {
         return moveView(
           await performMove(request, refusal, async ({ pdsId }) => {
+            await authorizeFor([pdsId, targetPdsId]);
             await authorize?.({ did, sourcePdsId: pdsId, targetPdsId });
             await db.set(
               "security:events",
@@ -2699,6 +2751,7 @@ export async function createAccountMigration({
           saved.authorization?.kind !== "admin"
         )
           throw error_;
+        await authorizeFor(hostsOf(saved));
         if (saved.phase === "complete") return moveView(saved);
         if (saved.phase === "refused")
           throw saved.placementRefused === true ? refusal.spent() : error_;
@@ -2713,22 +2766,34 @@ export async function createAccountMigration({
     },
     /** Gives up a move that an administrator started, on the terms of
      * `abandonUnstarted`. Answers "abandoned", also for a move given up
-     * before, or "kept". */
-    async cancelForAdmin({ did, transferId, actor }) {
+     * before, or "kept". `authority` is as for `moveForAdmin`. */
+    async cancelForAdmin({ did, transferId, ...authority }) {
       const saved = await db.get("migration:history", transferId);
+      const authorize = () =>
+        authorizeMove(
+          authority,
+          "admin-move-cancelled",
+          did,
+          saved?.did === did ? hostsOf(saved) : [],
+        );
+      await authorize();
       if (saved?.did !== did || saved.authorization?.kind !== "admin")
         throw error(
           "OperationConflict",
           "The transfer id names no move of this account that an administrator started",
           409,
         );
-      const outcome = await this.abandonUnstarted(transferId, () =>
-        db.set(
-          "security:events",
-          randomUUID(),
-          adminAuditEvent("admin-move-cancelled", did, actor, { transferId }),
-        ),
-      );
+      const outcome = await this.abandonUnstarted(transferId, {
+        authorize,
+        record: () =>
+          db.set(
+            "security:events",
+            randomUUID(),
+            adminAuditEvent("admin-move-cancelled", did, authority.actor, {
+              transferId,
+            }),
+          ),
+      });
       if (outcome === "abandoned") return outcome;
       const kept = await db.get("migration:history", transferId);
       return kept.abandoned === true ? "abandoned" : "kept";
@@ -2758,9 +2823,9 @@ export async function createAccountMigration({
      * operation is taken as `reconcile` takes it, so an abandon never runs
      * beside a resume. Nothing is sent to a PDS or the directory. Answers
      * "abandoned", or "kept" when the move cannot be given up: then nothing
-     * has changed. `record` (optional) runs in the transaction that gives the
-     * move up. */
-    async abandonUnstarted(transferId, record) {
+     * has changed. Both options run in the transaction that gives the move up:
+     * `authorize` first, which throws to refuse, and `record` last. */
+    async abandonUnstarted(transferId, { authorize, record } = {}) {
       const saved = await db.get("migration:history", transferId);
       const { did, authorityOperationId, targetPdsId } = saved ?? {};
       if (typeof authorityOperationId !== "string") return "kept";
@@ -2771,6 +2836,7 @@ export async function createAccountMigration({
           { kind: "managed-migration", request: { targetPdsId } },
           () =>
             db.transact(async () => {
+              await authorize?.();
               const reservation = await placement.read(ownership.currentClaim);
               const move = await db.get("migration:history", transferId);
               const current = await read(did);
