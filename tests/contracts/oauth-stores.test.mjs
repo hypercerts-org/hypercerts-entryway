@@ -368,21 +368,62 @@ test("DPoP and PKCE replay records survive process restart and expire", async (t
 
 test("a replay nonce the database cannot store as a key is still recorded once", async (t) => {
   const f = await fixture(t);
+  const longPlain = "y".repeat(600);
   const nonces = [
     "plain",
+    longPlain,
     "with-\u0000-nul",
     "lone-\ud800-surrogate",
     "x".repeat(8000),
     // Distinct text stays distinct once it is hashed.
-    `${"y".repeat(600)}a`,
-    `${"y".repeat(600)}b`,
+    `${"y".repeat(2100)}a`,
+    `${"y".repeat(2100)}b`,
   ];
   for (const nonce of nonces)
     assert.equal(await f.store.unique("dpop", nonce, 60_000), true, nonce);
   for (const nonce of nonces)
     assert.equal(await f.store.unique("dpop", nonce, 60_000), false, nonce);
-  // An ordinary nonce keeps its plain key, which an older node also reads.
+  // Ordinary nonces (including a 600-char ASCII jti) keep their plain key,
+  // which an older node also reads during a rolling upgrade.
   assert.ok((await f.db.get("oauth:replay", "dpop/plain")) > Date.now());
+  assert.ok((await f.db.get("oauth:replay", `dpop/${longPlain}`)) > Date.now());
+
+  // A legacy plain key written by an older node still blocks replay even when
+  // this release hashes the key (between 2049 and 2500 UTF-8 bytes).
+  const legacyNonce = "z".repeat(2200);
+  await f.db.set("oauth:replay", `dpop/${legacyNonce}`, Date.now() + 60_000);
+  assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), false);
+  // Once the legacy plain record expires, the nonce is accepted again.
+  await f.db.set("oauth:replay", `dpop/${legacyNonce}`, Date.now() - 1);
+  assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), true);
+  assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), false);
+});
+
+test("readToken and getDeviceAccount rethrow storage failures instead of returning null", async (t) => {
+  const f = await fixture(t);
+  await createApprovedToken(f, "token-1", { did: f.row.did }, "refresh-1");
+  await f.store.createDevice("device-1", { lastSeenAt: new Date() });
+  await f.store.upsertDeviceAccount("device-1", f.row.did);
+
+  const storageError = new Error("storage unavailable");
+  const originalTransact = f.db.transact.bind(f.db);
+  f.db.transact = async () => {
+    throw storageError;
+  };
+  try {
+    await assert.rejects(
+      () => f.store.readToken("token-1"),
+      (error) => error === storageError,
+    );
+    await assert.rejects(
+      () => f.store.getDeviceAccount("device-1", f.row.did),
+      (error) => error === storageError,
+    );
+  } finally {
+    f.db.transact = originalTransact;
+  }
+  assert.ok(await f.store.readToken("token-1"));
+  assert.ok(await f.store.getDeviceAccount("device-1", f.row.did));
 });
 
 test("historical token IDs persist only for family revocation across restart", async (t) => {

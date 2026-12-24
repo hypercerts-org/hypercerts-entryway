@@ -202,13 +202,20 @@ export async function createProtocolRouting({
       // Tokens are stateless so each PDS can verify them alone, which leaves a
       // revoked token usable until expiry. Calls Entryway serves itself make
       // the same stored-token check as a stock PDS, so revocation is immediate.
-      const stored = await oauth.stores.readToken(payload.jti);
+      const stored = oauth.stores.readStoredToken
+        ? await oauth.stores.readStoredToken(payload.jti)
+        : await oauth.stores.readToken(payload.jti);
       if (!stored || stored.data?.did !== payload.sub)
         throw oauthRefusal(
           req.res,
           new InvalidTokenError("DPoP", "Token has been revoked"),
         );
       const account = await accounts.get(payload.sub);
+      if (account && isTakenDown(account))
+        throw oauthRefusal(
+          req.res,
+          new InvalidTokenError("DPoP", "Token has been revoked"),
+        );
       if (
         !account ||
         ["deleted", "provisioning", "departed"].includes(account.status)

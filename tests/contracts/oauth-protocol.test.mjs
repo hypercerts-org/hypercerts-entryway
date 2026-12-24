@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, mock, test } from "node:test";
+import { eq } from "drizzle-orm";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { decodeJwt } from "jose";
 import { applicationIssuer as issuer } from "../support/application-fixture.mjs";
@@ -285,6 +286,43 @@ test("a storage failure while authenticating a DPoP token keeps its own status",
       failing.mock.restore();
     }
   }
+  // Storage failures in accounts.get and accounts.resourceFor after
+  // oauth:tokens succeeds also keep their own 5xx status.
+  const postTokenFailures = [
+    ["accounts", new Error("accounts unavailable"), 500],
+    ["accounts", busy, 503],
+    ["pds_hosts", new Error("registry unavailable"), 500],
+    ["pds_hosts", busy, 503],
+  ];
+  for (const [table, failure, status] of postTokenFailures) {
+    const what = `read ${table} after oauth:tokens ${failure.message}`;
+    let sawTokenRead = false;
+    const originalGet = world.db.get.bind(world.db);
+    const originalRead = world.db.read.bind(world.db);
+    const spyGet = mock.method(world.db, "get", async (...args) => {
+      const value = await originalGet(...args);
+      if (args[0] === "oauth:tokens") sawTokenRead = true;
+      return value;
+    });
+    const failingRead = mock.method(world.db, "read", async (...args) => {
+      if (sawTokenRead && args[0] === table) throw failure;
+      return originalRead(...args);
+    });
+    try {
+      const answer = await client.resource(getSession, token);
+      assert.equal(sawTokenRead, true, what);
+      assert.equal(answer.status, status, what);
+      assert.notEqual(answer.body?.error, "invalid_token", what);
+      assert.equal(answer.headers["www-authenticate"], undefined, what);
+      if (status === 503) {
+        assert.equal(answer.body?.error, "AuthorityBusy", what);
+        assert.equal(answer.headers["retry-after"], "1", what);
+      }
+    } finally {
+      failingRead.mock.restore();
+      spyGet.mock.restore();
+    }
+  }
   // A failure before the library runs (reading the hosts the token may name)
   // is not the library's to wrap.
   const associatedPds = mock.method(world.db, "transact", async () => {
@@ -298,6 +336,24 @@ test("a storage failure while authenticating a DPoP token keeps its own status",
     associatedPds.mock.restore();
   }
   assert.equal((await client.resource(getSession, token)).status, 200);
+});
+
+test("a valid DPoP token for an account with no current PDS returns 403 AccountUnavailable", async () => {
+  const orphan = await world.signUp("no-pds");
+  const orphanBrowser = createBrowser(world);
+  await orphanBrowser.signIn(orphan.email);
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(orphanBrowser);
+
+  await world.db.update(
+    "accounts",
+    { pds_id: "missing-pds" },
+    eq(world.db.tables.accounts.did, orphan.did),
+  );
+  const answer = await client.resource(getSession, token);
+  assert.equal(answer.status, 403);
+  assert.equal(answer.body?.error, "AccountUnavailable");
+  assert.equal(answer.headers["www-authenticate"], undefined);
 });
 
 test("a proof's jti the database cannot store as a key still works once", async () => {

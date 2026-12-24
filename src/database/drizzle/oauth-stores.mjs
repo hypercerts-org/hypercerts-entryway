@@ -15,15 +15,20 @@ import {
 } from "@atproto/oauth-provider/errors";
 
 /**
- * The replay key for a nonce. Ordinary nonces keep their plain key, so nodes of
- * the old and the new release agree during an upgrade. A nonce is the caller's
- * own text (a DPoP proof's `jti`), so one that PostgreSQL cannot store in a
- * key (a NUL, an unpaired surrogate, or enough length to overflow an index
- * entry) is replaced by a hash of the whole key.
+ * The replay key for a nonce. Ordinary nonces up to 2048 UTF-8 bytes keep
+ * their plain key, so nodes of the old and the new release agree during an
+ * upgrade. A nonce is the caller's own text (a DPoP proof's `jti`), so one
+ * that PostgreSQL cannot store in a B-tree key (a NUL, an unpaired surrogate,
+ * or enough length to approach the 2704-byte index limit) is replaced by a
+ * hash of the whole key.
  */
 function replayKey(namespace, nonce) {
   const key = `${namespace}/${nonce}`;
-  if (key.length <= 512 && !key.includes("\u0000") && key.isWellFormed())
+  if (
+    Buffer.byteLength(key, "utf8") <= 2048 &&
+    !key.includes("\u0000") &&
+    key.isWellFormed()
+  )
     return key;
   // JSON.stringify escapes what the plain string cannot hold, so distinct keys
   // stay distinct.
@@ -95,8 +100,9 @@ export function createOAuthStores(db, accounts) {
         account: await account(did),
         authorizedClients: await authorized(did),
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof InvalidRequestError) return null;
+      throw error;
     }
   };
   const tokenInfo = async (id, row) => {
@@ -109,8 +115,9 @@ export function createOAuthStores(db, accounts) {
         currentRefreshToken: row.currentRefreshToken,
         account: await account(row.data.did),
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof InvalidRequestError) return null;
+      throw error;
     }
   };
   const deleteToken = async (id) => {
@@ -502,6 +509,7 @@ export function createOAuthStores(db, accounts) {
       });
     },
     readToken: (id) => tokenInfo(id),
+    readStoredToken: (id) => get("tokens", id),
     deleteToken,
     async rotateToken(id, newId, refreshToken, input) {
       const newData = { ...input };
@@ -582,10 +590,21 @@ export function createOAuthStores(db, accounts) {
     async unique(namespace, nonce, timeFrame) {
       try {
         return await transaction(async () => {
-          const key = replayKey(namespace, nonce),
+          const plainKey = `${namespace}/${nonce}`,
+            key = replayKey(namespace, nonce),
+            now = Date.now(),
             expiresAt = await get("replay", key);
-          if (expiresAt && expiresAt > Date.now()) return false;
-          await set("replay", key, Date.now() + timeFrame);
+          if (expiresAt && expiresAt > now) return false;
+          if (
+            key !== plainKey &&
+            !plainKey.includes("\u0000") &&
+            plainKey.isWellFormed() &&
+            Buffer.byteLength(plainKey, "utf8") <= 2704
+          ) {
+            const legacyExpiresAt = await get("replay", plainKey);
+            if (legacyExpiresAt && legacyExpiresAt > now) return false;
+          }
+          await set("replay", key, now + timeFrame);
           return true;
         });
       } catch (error) {
