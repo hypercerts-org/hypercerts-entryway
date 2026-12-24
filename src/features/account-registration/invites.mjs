@@ -114,6 +114,15 @@ export async function createInvites({ db, config, accounts }) {
       !integerBetween(forAccounts.length, 1, MAX_ACCOUNTS)
     )
       fail("InvalidRequest", "forAccounts must name 1 to 100 accounts");
+    // An owner that is named again gets codes again, so the entries add up.
+    const entriesOf = new Map();
+    for (const account of forAccounts)
+      entriesOf.set(account, (entriesOf.get(account) ?? 0) + 1);
+    if (codeCount * Math.max(...entriesOf.values()) > MAX_CODES_PER_ACCOUNT)
+      fail(
+        "InvalidRequest",
+        "One request can create at most 100 codes for one account",
+      );
     if (codeCount * forAccounts.length > MAX_CODES_PER_CALL)
       fail("InvalidRequest", "One request can create at most 1000 codes");
     return await db.transact(async () => {

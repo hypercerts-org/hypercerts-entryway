@@ -741,7 +741,7 @@ Create, list and disable invite codes on the **Invites** page (`/admin/invites`)
 
 A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator. Entryway writes no code into a URL or a log line.
 
-- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all, and each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
+- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
 - **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
 - **A bound code does not open its PDS.** While that PDS is disabled, draining, unhealthy or retired, the sign-up is refused with `PdsLifecycleIneligible`. An unused code does not block the retirement of its PDS.
 - **Arrivals.** An account that [arrives from another server](incoming-migration.md) has its destination chosen before it presents a code. A bound code only restricts it: the code is refused when the destination is another PDS.

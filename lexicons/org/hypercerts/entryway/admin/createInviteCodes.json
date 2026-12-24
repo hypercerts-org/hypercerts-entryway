@@ -13,7 +13,7 @@
           "properties": {
             "codeCount": {
               "type": "integer",
-              "description": "How many codes to create for each account. One call creates at most 1000 codes in all.",
+              "description": "How many codes to create for each entry of forAccounts. One call creates at most 100 codes for one account, also when it is named more than once, and 1000 codes in all.",
               "minimum": 1,
               "maximum": 100,
               "default": 1

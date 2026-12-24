@@ -106,7 +106,10 @@ test("a batch creates its codes for each account, bound and signed by who asked"
 
 test("a batch that is out of bounds or names an unfit account creates nothing", async (t) => {
   const { db, create } = await fixture(t);
-  const many = Array.from({ length: 11 }, () => "admin");
+  const many = Array.from(
+    { length: 11 },
+    (_, index) => `did:plc:owner${index}`,
+  );
   for (const input of [
     { useCount: 0 },
     { useCount: 1001 },
@@ -118,6 +121,8 @@ test("a batch that is out of bounds or names an unfit account creates nothing", 
     { forAccounts: "admin" },
     { forAccounts: Array.from({ length: 101 }, () => "admin") },
     { codeCount: 100, forAccounts: many },
+    { codeCount: 100, forAccounts: ["admin", "admin"] },
+    { codeCount: 34, forAccounts: [ONE, "admin", ONE, ONE] },
   ])
     await assert.rejects(create(input), {
       error: "InvalidRequest",
@@ -131,6 +136,12 @@ test("a batch that is out of bounds or names an unfit account creates nothing", 
   ])
     await assert.rejects(create(input), { error: "AccountNotFound" });
   assert.deepEqual(await db.list(INVITES), []);
+  // An account may be named again within the limit of one account.
+  const shared = await create({
+    codeCount: 50,
+    forAccounts: [ONE, "admin", ONE],
+  });
+  assert.equal(shared.length, 150);
 });
 
 test("an account sees the stock fields of its codes and nothing else", async (t) => {
