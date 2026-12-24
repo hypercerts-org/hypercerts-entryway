@@ -13,14 +13,22 @@
     account: AdminAccountDetail;
     /** What to type to confirm a change: the handle, or the DID without one. */
     confirmation: string;
-    /** False before registry serving, when no account can be changed. */
+    /** Whether this process can change accounts. One that started before the
+     * authority was activated cannot. */
     actionsAvailable: boolean;
+    isActivated: boolean;
     /** The id of the move that the form on this page starts. */
     newTransferId: string;
   }
 
-  let { csrf, account, confirmation, actionsAvailable, newTransferId }: Props =
-    $props();
+  let {
+    csrf,
+    account,
+    confirmation,
+    actionsAvailable,
+    isActivated,
+    newTransferId,
+  }: Props = $props();
 
   // A taken-down account can be released in any state.
   const isSetUp = $derived(["active", "deactivated"].includes(account.status));
@@ -631,9 +639,14 @@
   {/if}
 
   {#if !actionsAvailable}
-    <p class="muted">
-      Takedowns and other account actions are available after the authority is
-      activated.
+    <p class="muted" data-testid="account-actions-unavailable">
+      {#if isActivated}
+        The authority is activated, but this Entryway process started before
+        that. Restart Entryway to use takedowns and the other account actions.
+      {:else}
+        Takedowns and other account actions are available after the authority is
+        activated and Entryway is restarted.
+      {/if}
     </p>
   {:else if account.takedown.applied}
     <form method="post" action="/admin/accounts/takedown" class="admin-form">

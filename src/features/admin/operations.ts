@@ -1726,6 +1726,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return (await registry.listHosts()).map((host) => host.hostId);
     },
 
+    /** Only a process that started after activation can change accounts. */
+    accountActionsAvailable: accountActions !== undefined,
+
     /** Refuses unless `typed` names the account. The console asks before a
      * change that a click on the wrong page would make. */
     async confirmAccountTarget(rawDid: unknown, typed: string): Promise<void> {

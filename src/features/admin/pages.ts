@@ -1058,7 +1058,8 @@ export function mountAdminPages(options: {
         csrf: session.csrf,
         account,
         confirmation: accountConfirmation(account),
-        actionsAvailable: (await currentPhase()).phase === "registry-serving",
+        actionsAvailable: operations.accountActionsAvailable,
+        isActivated: (await currentPhase()).phase === "registry-serving",
         // Made with the page, so a form that is sent twice names one move.
         newTransferId: randomUUID(),
       }).body;

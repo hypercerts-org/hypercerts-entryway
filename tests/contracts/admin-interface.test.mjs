@@ -3240,6 +3240,23 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     [200, { phase: "registry-serving", generation: 2 }],
   );
 
+  // The bootstrap process runs on after activation, without account actions.
+  const accountActionsOf = async (server, { jar }) => {
+    const { status, text } = await requestHost(server, {
+      path: accountPath(aConfirmed.did),
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(status, 200);
+    return {
+      offered: /action="\/admin\/accounts\//.test(text),
+      asksForRestart: text.includes("Restart Entryway to use takedowns"),
+    };
+  };
+  assert.deepEqual(await accountActionsOf(bootstrapServer, bootstrapSession), {
+    offered: false,
+    asksForRestart: true,
+  });
+
   // --- Registry-Serving Mode ---
   const { app: servingExpress } = await createApp({
     config,
@@ -3260,6 +3277,11 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   assert.deepEqual(await invitesOf(servingServer, servingSession), {
     offered: true,
     status: 200,
+  });
+
+  assert.deepEqual(await accountActionsOf(servingServer, servingSession), {
+    offered: true,
+    asksForRestart: false,
   });
 
   await assertBrandAssetsServed(servingServer);
@@ -4047,10 +4069,11 @@ test("accounts can be read on a node that does not serve them, and not taken dow
   assert.equal(detail.attempts, null);
 
   await activate(h);
+  // The process still runs what it started with.
   const after = await h.page(path);
-  assert.match(after, /action="\/admin\/accounts\/takedown"/);
+  assert.doesNotMatch(after, /action="\/admin\/accounts\//);
   const refused = await h.post("/admin/accounts/takedown", {
-    csrf: extractHiddenInput(after, "csrf"),
+    csrf: extractHiddenInput(await h.page("/admin/clients"), "csrf"),
     did,
     applied: "true",
   });
@@ -4750,6 +4773,16 @@ test("the mail form needs its box checked and takes the longest content it offer
       [did, { subject: "Notice", content: "one\ntwo" }],
     ],
   );
+
+  // JSON writes this character as six bytes.
+  const escaped = "\u0001".repeat(16_000);
+  const { status } = await h.call(
+    "sendAccountEmail",
+    { did, content: escaped },
+    h.asPassword,
+  );
+  assert.equal(status, 200);
+  assert.equal(h.calls.at(-1).input[1].content, escaped);
 });
 
 test("the account page posts exactly the pending attempt and its earlier authorization", async (t) => {
