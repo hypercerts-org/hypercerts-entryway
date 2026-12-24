@@ -1581,6 +1581,31 @@ test("an administrator's password change records who made it and nothing of the 
   });
 });
 
+test("a host-scoped caller without its check makes no change to an account", async (t) => {
+  const f = await fixture(t);
+  const { did } = f.alice;
+  const before = await f.accounts.get(did);
+  for (const [name, input] of [
+    ["adminUpdateEmail", { email: "operator-set@example.com" }],
+    ["adminUpdatePassword", { password: "a password set by an operator" }],
+    ["adminSetStatus", { status: "deactivated" }],
+    ["adminRevokeSessions", {}],
+    ["adminDeleteAccount", {}],
+  ])
+    for (const caller of [
+      { admin: fleetAdmin(administrator), hostScoped: true },
+      { admin: { did: administrator, role: "pds-operator" } },
+    ])
+      await assert.rejects(
+        f.security[name]({ kind: "admin", did, ...caller }, { did, ...input }),
+        { status: 403, error: "Forbidden" },
+        name,
+      );
+  assert.deepEqual(await f.accounts.get(did), before);
+  assert.equal(await f.legacy.hasPassword(did), false);
+  assert.deepEqual(await auditOf(f), []);
+});
+
 test("ending an account's sessions keeps its passwords, and does nothing without its record", async (t) => {
   const f = await fixture(t);
   const { did } = f.alice;

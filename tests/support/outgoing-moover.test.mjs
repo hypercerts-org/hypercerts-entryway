@@ -1700,9 +1700,11 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
     content: Buffer.from(JSON.stringify(body)),
     headers: new Headers(headers),
   });
+  const revokedChallenge =
+    'DPoP algs="ES256", error="invalid_token", error_description="Token has been revoked"';
   const nonceChallenge = makeResponse(
     401,
-    { error: "InvalidToken" },
+    { error: "use_dpop_nonce" },
     {
       "dpop-nonce": "nonce-1",
       "www-authenticate": 'DPoP error="use_dpop_nonce"',
@@ -1712,26 +1714,61 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
   assert.equal(isRevokedOAuthRefusal(nonceChallenge), false);
   assert.equal(
     isRevokedOAuthRefusal(
-      makeResponse(401, { error: "InvalidToken" }, { "dpop-nonce": "nonce-2" }),
+      makeResponse(
+        401,
+        { error: "invalid_token" },
+        { "dpop-nonce": "nonce-2", "www-authenticate": revokedChallenge },
+      ),
     ),
     true,
   );
-  assert.equal(
-    isRevokedOAuthRefusal(makeResponse(403, { error: "AccountUnavailable" })),
-    false,
-  );
-  assert.equal(
-    isRevokedOAuthRefusal(makeResponse(400, { error: "InvalidToken" })),
-    false,
-  );
-  assert.equal(
-    isRevokedOAuthRefusal(makeResponse(401, { error: "AccountNotFound" })),
-    false,
-  );
-  assert.equal(
-    isRevokedOAuthRefusal(makeResponse(500, { error: "InvalidToken" })),
-    false,
-  );
+  for (const [what, response] of [
+    ["the old name", makeResponse(401, { error: "InvalidToken" })],
+    [
+      "the old name with the header",
+      makeResponse(
+        401,
+        { error: "InvalidToken" },
+        { "www-authenticate": revokedChallenge },
+      ),
+    ],
+    ["no challenge header", makeResponse(401, { error: "invalid_token" })],
+    [
+      "a challenge for another error",
+      makeResponse(
+        401,
+        { error: "invalid_token" },
+        { "www-authenticate": 'DPoP error="invalid_dpop_proof"' },
+      ),
+    ],
+    [
+      "a Bearer challenge",
+      makeResponse(
+        401,
+        { error: "invalid_token" },
+        { "www-authenticate": 'Bearer error="invalid_token"' },
+      ),
+    ],
+    [
+      "another status",
+      makeResponse(
+        403,
+        { error: "invalid_token" },
+        { "www-authenticate": revokedChallenge },
+      ),
+    ],
+    [
+      "a server error",
+      makeResponse(
+        500,
+        { error: "invalid_token" },
+        { "www-authenticate": revokedChallenge },
+      ),
+    ],
+    ["another name", makeResponse(403, { error: "AccountUnavailable" })],
+    ["a missing account", makeResponse(401, { error: "AccountNotFound" })],
+  ])
+    assert.equal(isRevokedOAuthRefusal(response), false, what);
 
   // Failure summaries preserve assertion context while redacting tokens/secrets
   // and passing the runner's safe stdout filter.
@@ -1846,7 +1883,7 @@ test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop
     const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString());
     seenNonces.push(parsed.nonce ?? null);
     if (calls === 1) {
-      return new Response(JSON.stringify({ error: "InvalidToken" }), {
+      return new Response(JSON.stringify({ error: "use_dpop_nonce" }), {
         status: 401,
         headers: {
           "content-type": "application/json",
@@ -1869,7 +1906,7 @@ test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop
     }
     return new Response(
       JSON.stringify({
-        error: "InvalidToken",
+        error: "invalid_token",
         message: "Token has been revoked",
       }),
       {
@@ -1877,6 +1914,8 @@ test("createDpopSigner, callWithDpop and jwtExp verify proofs and retry use_dpop
         headers: {
           "content-type": "application/json",
           "dpop-nonce": "fresh-nonce-3",
+          "www-authenticate":
+            'DPoP algs="ES256", error="invalid_token", error_description="Token has been revoked"',
         },
       },
     );

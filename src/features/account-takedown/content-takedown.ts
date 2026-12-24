@@ -2,8 +2,10 @@ import { isValidCid } from "@atproto/common";
 import { AtUri, isAtUriString, isValidDid } from "@atproto/syntax";
 import {
   adminAuditEvent,
+  changeCheckOf,
   type AdminAuditEvent,
   type AdminAuthority,
+  type AssertHost,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isHosted } from "../../accounts/rules.js";
@@ -119,10 +121,10 @@ export interface ContentTakedownDeps {
 export function createContentTakedown(deps: ContentTakedownDeps) {
   const ownerOf = async (
     did: string,
-    authorizeHosts: AdminAuthority["authorizeHosts"],
+    authorize: (hostId: string | undefined) => void | Promise<void>,
   ): Promise<AccountRow> => {
     const row = await deps.get(did);
-    await authorizeHosts?.([row?.pdsId]);
+    await authorize(row?.pdsId);
     if (!row || !isHosted(row)) throw notFound();
     return row;
   };
@@ -135,15 +137,20 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
         applied,
         ref,
         actor,
-        authorizeHosts,
+        hostScoped,
+        authorizeChange,
       }: AdminAuthority & { applied: boolean; ref?: string | undefined },
     ): Promise<ContentStatus> {
       const takedown = {
         applied,
         ...(applied && ref !== undefined ? { ref } : {}),
       };
+      const change = "admin-content-takedown";
+      const authorize = changeCheckOf({ actor, hostScoped, authorizeChange });
       const row = await deps.db.transact(async () => {
-        const owner = await ownerOf(did, authorizeHosts);
+        const owner = await ownerOf(did, (hostId) =>
+          authorize?.(change, did, hostId),
+        );
         // The move could not copy the blob and would leave the account
         // deactivated. A restore is what lets such a move go on.
         if (
@@ -157,7 +164,7 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
             "An unfinished move takes this account to another PDS, and it cannot copy a blob that is taken down. Nothing was changed. Take the blob down when the move has ended",
           );
         await deps.recordEvent(
-          adminAuditEvent("admin-content-takedown", did, actor, {
+          adminAuditEvent(change, did, actor, {
             ...(content.$type === RECORD_REF
               ? { subjectType: "record", uri: content.uri }
               : { subjectType: "blob" }),
@@ -182,9 +189,9 @@ export function createContentTakedown(deps: ContentTakedownDeps) {
     },
     async status(
       { did, content }: Owned<ContentName>,
-      { authorizeHosts }: Pick<AdminAuthority, "authorizeHosts">,
+      assertHost: AssertHost,
     ): Promise<ContentStatus> {
-      const row = await ownerOf(did, authorizeHosts);
+      const row = await ownerOf(did, assertHost);
       const status = await deps.pds.read(await deps.pdsFor(row), content);
       if (!status) throw notFound();
       return status;

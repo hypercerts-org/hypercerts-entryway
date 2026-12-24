@@ -17,6 +17,16 @@ const operatorOf = (...hostIds) => ({
   allowedHostIds: new Set(hostIds),
 });
 
+/** A session of the DID, which Entryway signed in. Who else can do so is in
+ * `admin-sign-in.test.mjs`. */
+const signIn = (store, did, handle) =>
+  store.createSession({
+    did,
+    handle,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -137,13 +147,10 @@ test("a DID's scope is its administrator role, or the hosts of all its groups", 
 
 test("an operator's session follows each grant and ends with the last one", async (t) => {
   const { db, store, groups, first, second } = await openGroupFixture(t);
-  await assert.rejects(
-    () => store.createSession({ did: OTHER_DID }),
-    /AdminNotAuthorized/,
-  );
+  await assert.rejects(() => signIn(store, OTHER_DID), /AdminNotAuthorized/);
   await groups.addMember(first, OTHER_DID, SEED_DID);
   await groups.addMember(second, OTHER_DID, SEED_DID);
-  const session = await store.createSession({ did: OTHER_DID });
+  const session = await signIn(store, OTHER_DID);
   assert.deepEqual(session.scope, operatorOf("pds-a", "pds-b", "pds-c"));
   const scope = async () => (await store.readSession(session.id)).scope;
 
@@ -167,7 +174,7 @@ test("a removed administrator who is an operator keeps the session with the lowe
   const { store, groups, first } = await openGroupFixture(t);
   await store.addAdmin(OTHER_DID, SEED_DID);
   await groups.addMember(first, OTHER_DID, SEED_DID);
-  const session = await store.createSession({ did: OTHER_DID });
+  const session = await signIn(store, OTHER_DID);
   assert.deepEqual(session.scope, FLEET_ADMIN);
   await store.removeAdmin(OTHER_DID, SECOND_DID);
   assert.deepEqual(await store.readSession(session.id), {
@@ -180,24 +187,24 @@ test("a stored session does not come back with a role that its DID gets again", 
   const { db, store, groups, first, empty } = await openGroupFixture(t);
   const stored = async () =>
     (await db.read("admin_sessions")).map(({ did }) => did).sort();
-  const seed = await store.createSession({ did: SEED_DID });
+  const seed = await signIn(store, SEED_DID);
 
   // No request uses a session between the loss of a role and its return.
   await store.addAdmin(OTHER_DID, SEED_DID);
-  const removed = await store.createSession({ did: OTHER_DID });
+  const removed = await signIn(store, OTHER_DID);
   await store.removeAdmin(OTHER_DID, SECOND_DID);
   await store.addAdmin(OTHER_DID, SEED_DID);
   assert.equal(await store.readSession(removed.id), null);
 
   // A promotion needs a new sign-in, also from the role of an operator.
-  const demoted = await store.createSession({ did: OTHER_DID });
+  const demoted = await signIn(store, OTHER_DID);
   await groups.addMember(first, OTHER_DID, SEED_DID);
   await store.removeAdmin(OTHER_DID, SECOND_DID);
   await store.addAdmin(OTHER_DID, SEED_DID);
   assert.equal(await store.readSession(demoted.id), null);
   await store.removeAdmin(OTHER_DID, SECOND_DID);
 
-  const member = await store.createSession({ did: OTHER_DID });
+  const member = await signIn(store, OTHER_DID);
   await groups.removeMember(first, OTHER_DID, SEED_DID);
   await groups.addMember(first, OTHER_DID, SEED_DID);
   assert.equal(await store.readSession(member.id), null);
@@ -207,8 +214,8 @@ test("a stored session does not come back with a role that its DID gets again", 
   await groups.grantHost(empty, "pds-d", SEED_DID);
   await groups.addMember(empty, SECOND_DID, SEED_DID);
   await groups.addMember(empty, OTHER_DID, SEED_DID);
-  const only = await store.createSession({ did: SECOND_DID });
-  const both = await store.createSession({ did: OTHER_DID });
+  const only = await signIn(store, SECOND_DID);
+  const both = await signIn(store, OTHER_DID);
   await groups.revokeHost(empty, "pds-d", SEED_DID);
   await groups.grantHost(empty, "pds-d", SEED_DID);
   assert.equal(await store.readSession(only.id), null);
@@ -241,7 +248,7 @@ test("an operator who is seeded as the first administrator signs in again", asyn
   const { id } = await groups.create({ name: "ops", description: null }, null);
   await groups.grantHost(id, "pds-a", null);
   await groups.addMember(id, SEED_DID, null);
-  const session = await store.createSession({ did: SEED_DID });
+  const session = await signIn(store, SEED_DID);
   await store.seedInitialAdmin(SEED_DID);
   assert.equal(await store.readSession(session.id), null);
 });
@@ -252,14 +259,11 @@ test("admin sessions require active admin membership and end after admin removal
   await store.addAdmin(SECOND_DID, SEED_DID);
 
   await assert.rejects(
-    () => store.createSession({ did: OTHER_DID, handle: "other.test" }),
+    () => signIn(store, OTHER_DID, "other.test"),
     /AdminNotAuthorized/,
   );
 
-  const session = await store.createSession({
-    did: SEED_DID,
-    handle: "seed.test",
-  });
+  const session = await signIn(store, SEED_DID, "seed.test");
   assert.equal(session.did, SEED_DID);
   assert.equal(session.handle, "seed.test");
   assert.ok(session.csrf.length >= 32);
@@ -273,7 +277,7 @@ test("admin sessions require active admin membership and end after admin removal
   assert.equal(await store.readSession(session.id), null);
 
   // Logout deletes the session cleanly.
-  const secondSession = await store.createSession({ did: SECOND_DID });
+  const secondSession = await signIn(store, SECOND_DID);
   await store.deleteSession(secondSession.id);
   assert.equal(await store.readSession(secondSession.id), null);
 });

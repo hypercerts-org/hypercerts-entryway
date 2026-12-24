@@ -1,7 +1,9 @@
 import {
   adminAuditEvent,
+  changeCheckOf,
   type AdminAuditEvent,
   type AdminAuthority,
+  type AssertHost,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
@@ -158,7 +160,7 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       applied,
       ref,
       actor,
-      authorizeHosts,
+      authorizeChange,
       currentHostIds,
       hostScoped,
     }: AdminAuthority & {
@@ -166,9 +168,11 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       ref?: string | undefined;
     },
   ): Promise<TakedownResult> {
+    const change = applied ? "admin-takedown" : "admin-takedown-reversed";
+    const authorize = changeCheckOf({ actor, hostScoped, authorizeChange });
     await deps.db.transact(async () => {
       const row = await storage.getByDid(did);
-      await authorizeHosts?.([row?.pdsId]);
+      await authorize?.(change, did, row?.pdsId);
       if (!row || row.status === "deleted") throw notFound();
       await assertStaysInScope(did, currentHostIds);
       const taken = isTakenDown(row);
@@ -184,12 +188,7 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       await storage.setTakedown(did, takedownRef, true);
       if (applied === taken) return;
       await deps.recordEvent(
-        adminAuditEvent(
-          applied ? "admin-takedown" : "admin-takedown-reversed",
-          did,
-          actor,
-          { ref: takedownRef },
-        ),
+        adminAuditEvent(change, did, actor, { ref: takedownRef }),
       );
       if (applied)
         await deps.revokeAccount(did, {
@@ -214,10 +213,10 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
 
   async function status(
     id: string,
-    { authorizeHosts }: Pick<AdminAuthority, "authorizeHosts"> = {},
+    assertHost?: AssertHost,
   ): Promise<TakedownStatus> {
     const row = await deps.get(id);
-    await authorizeHosts?.([row?.pdsId]);
+    assertHost?.(row?.pdsId);
     if (!row) throw notFound();
     return {
       ...stateOf(row),

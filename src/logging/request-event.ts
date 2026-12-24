@@ -16,9 +16,13 @@ const safeCodes = new Set([
   "AccountUnavailable",
   "AdminAlreadyExists",
   "AdminNotFound",
+  "AdminSignInElsewhere",
+  "AppPasswordAlreadyExists",
+  "AppPasswordLimit",
   "ArrivalDestinationChanged",
   "ArrivalExpired",
   "ArrivalProofRequired",
+  "AuthFactorTokenUnsupported",
   "AuthRequired",
   "AuthenticationRequired",
   "AuthorityBusy",
@@ -46,6 +50,7 @@ const safeCodes = new Set([
   "IdentityChanged",
   "IdentityConflict",
   "IncompleteImport",
+  "IncorrectKemKey",
   "InsufficientScope",
   "InvalidAccount",
   "InvalidCsrf",
@@ -88,6 +93,7 @@ const safeCodes = new Set([
   "OperatorGroupNameTaken",
   "OperatorGroupNotFound",
   "OwnerBindingChanged",
+  "PayloadTooLarge",
   "PdsDeletionPending",
   "PdsDrainConflict",
   "PdsImportBatchConflict",
@@ -112,6 +118,7 @@ const safeCodes = new Set([
   "PdsTimeout",
   "PdsVerifierPolicyConflict",
   "RateLimitExceeded",
+  "RegistrationProvenanceInvalid",
   "ReauthenticationRequired",
   "RecordNotFound",
   "RepoDeactivated",
@@ -131,8 +138,17 @@ const safeCodes = new Set([
   "TrustedClientAlreadyExists",
   "TrustedClientNotFound",
   "UnexpectedPlcHead",
+  "UnsupportedDomain",
+  "UnsupportedMediaType",
   "UpstreamError",
   "UpstreamUnavailable",
+  // Fixed names of OAuth failures at the DPoP verifier (`authenticateRequest`
+  // of @atproto/oauth-provider and the checks it calls): the stock PDS sends
+  // the same names.
+  "invalid_dpop_proof",
+  "invalid_request",
+  "invalid_token",
+  "use_dpop_nonce",
 ]);
 
 export function requestFailureEvent(

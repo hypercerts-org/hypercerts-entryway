@@ -19,6 +19,7 @@ import { createAccountSecurity } from "./compose-account-security.mjs";
 import { createProtocolOperations } from "./compose-protocol-operations.mjs";
 import { createAccountMigration } from "./features/pds-migration/move-between-pds.mjs";
 import { requestFailureEvent } from "./logging/request-event.js";
+import { bodyParserFailure } from "./http/body-parser-failure.js";
 import {
   instanceStatus,
   operatorStatusAuthorized,
@@ -50,6 +51,7 @@ import {
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
 import { mountPreviewRoutes } from "./features/preview/routes.js";
+import { ADMIN_MESSAGE_BODY_LIMIT } from "./mail/admin-message.mjs";
 import { mountResendWebhook } from "./mail/resend-webhook.js";
 import { renderCodeForm, renderEmailForm } from "#entryway-ssr/email-login";
 import { renderSignup } from "#entryway-ssr/account-registration";
@@ -410,6 +412,14 @@ export async function createApp({
     migration,
     rateLimit: protocolOperations.rateLimit,
   });
+  // The first parser to read a body decides its limit.
+  app.post(
+    [
+      "/xrpc/com.atproto.admin.sendEmail",
+      "/xrpc/org.hypercerts.entryway.admin.sendAccountEmail",
+    ],
+    express.json({ limit: ADMIN_MESSAGE_BODY_LIMIT }),
+  );
   app.use(express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")
@@ -434,6 +444,7 @@ export async function createApp({
     rateLimit: protocolOperations.rateLimit,
     otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
   });
+  const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
   const adminKeys = createAdminKeyStore(db);
   const accountDirectory = createAccountDirectory(db);
   const { admin, adminKeyAccess } = await mountXrpc({
@@ -462,9 +473,9 @@ export async function createApp({
       readInviteFacts: protocolOperations.readInviteFacts,
     }),
     adminKeys,
+    scopeOf: (did) => adminStore.scopeOf(did),
     reconcile,
   });
-  const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
   if (config.adminSeedDid)
     await adminStore.seedInitialAdmin(config.adminSeedDid);
   const retention = createPdsRetention(db);
@@ -584,7 +595,8 @@ export async function createApp({
     res.status(404).json({ error: "NotFound", message: "Unknown endpoint" }),
   );
   // eslint-disable-next-line no-unused-vars -- Express requires four-argument error middleware.
-  app.use((error, req, res, _next) => {
+  app.use((thrown, req, res, _next) => {
+    const error = bodyParserFailure(thrown);
     // Avoid logging requests, credentials, codes, email addresses, or token bodies.
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);

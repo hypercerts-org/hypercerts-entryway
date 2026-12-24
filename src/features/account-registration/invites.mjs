@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import {
   adminAuditEvent,
+  changeCheckOf,
   SHARED_PASSWORD_ACTOR,
 } from "../../accounts/admin-audit.js";
 import { fail, emailAddress } from "../../accounts/input.mjs";
@@ -129,7 +130,7 @@ export async function createInvites({ db, config, accounts }) {
   };
   /** `codeCount` codes for each account. A `hostId` binds them to that host.
    * `authorizeHosts` is given for a PDS operator or a delegated key, who must
-   * administer it. With `authorizeOwners` it is asked about the accounts as
+   * administer it. `assertOwnerHost` is asked about the host of each account as
    * well, so that one elsewhere is refused as an unknown one is. */
   const createInviteCodes = async ({
     codeCount = 1,
@@ -138,7 +139,7 @@ export async function createInvites({ db, config, accounts }) {
     hostId = null,
     actor,
     authorizeHosts,
-    authorizeOwners = false,
+    assertOwnerHost,
   }) => {
     if (!integerBetween(useCount, 1, MAX_USES))
       fail("InvalidRequest", "useCount must be between 1 and 1000");
@@ -149,13 +150,21 @@ export async function createInvites({ db, config, accounts }) {
       !integerBetween(forAccounts.length, 1, MAX_ACCOUNTS)
     )
       fail("InvalidRequest", "forAccounts must name 1 to 100 accounts");
+    // An owner that is named again gets codes again, so the entries add up.
+    const entriesOf = new Map();
+    for (const account of forAccounts)
+      entriesOf.set(account, (entriesOf.get(account) ?? 0) + 1);
+    if (codeCount * Math.max(...entriesOf.values()) > MAX_CODES_PER_ACCOUNT)
+      fail(
+        "InvalidRequest",
+        "One request can create at most 100 codes for one account",
+      );
     if (codeCount * forAccounts.length > MAX_CODES_PER_CALL)
       fail("InvalidRequest", "One request can create at most 1000 codes");
     return await db.transact(async () => {
       await authorizeHosts?.([hostId ?? undefined], "pds");
       const owners = await readOwners(forAccounts);
-      if (authorizeOwners && owners.size)
-        await authorizeHosts?.([...owners.values()].map((row) => row?.pdsId));
+      for (const owner of owners.values()) assertOwnerHost?.(owner?.pdsId);
       for (const owner of owners.values()) assertInviteOwner(owner, hostId);
       await assertMayReceiveCodes(owners);
       const createdAt = new Date().toISOString();
@@ -195,7 +204,12 @@ export async function createInvites({ db, config, accounts }) {
   /** The stock method for one code. */
   const createInviteCode = async (
     { useCount, forAccount = "admin" },
-    { actor = SHARED_PASSWORD_ACTOR, authorizeHosts, hostId = null } = {},
+    {
+      actor = SHARED_PASSWORD_ACTOR,
+      authorizeHosts,
+      assertOwnerHost,
+      hostId = null,
+    } = {},
   ) => {
     const { codes } = await createInviteCodes({
       useCount,
@@ -203,7 +217,7 @@ export async function createInvites({ db, config, accounts }) {
       hostId,
       actor,
       authorizeHosts,
-      authorizeOwners: true,
+      assertOwnerHost,
     });
     return { code: codes[0].codes[0] };
   };
@@ -215,11 +229,15 @@ export async function createInvites({ db, config, accounts }) {
     disabled,
     note,
     actor,
-    authorizeHosts,
-  }) =>
-    await db.transact(async () => {
+    ...scope
+  }) => {
+    const change = disabled
+      ? "admin-invites-disabled"
+      : "admin-invites-enabled";
+    const authorize = changeCheckOf({ ...scope, actor });
+    return await db.transact(async () => {
       const row = await accounts.get(did);
-      await authorizeHosts?.([row?.pdsId]);
+      await authorize?.(change, did, row?.pdsId);
       // The entry of an account that is gone can still be removed: an earlier
       // release associates and retires no PDS while there is one.
       if (!row || (disabled && ["deleted", "departed"].includes(row.status)))
@@ -242,15 +260,11 @@ export async function createInvites({ db, config, accounts }) {
       await db.set(
         "security:events",
         randomUUID(),
-        adminAuditEvent(
-          disabled ? "admin-invites-disabled" : "admin-invites-enabled",
-          did,
-          actor,
-          { note: note ?? null },
-        ),
+        adminAuditEvent(change, did, actor, { note: note ?? null }),
       );
       return {};
     });
+  };
   /** For each account its codes, the code it signed up with, and whether it can
    * be given new ones. With `hostIds`, only codes bound to those hosts: any
    * other can still admit accounts elsewhere. */

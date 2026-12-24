@@ -130,6 +130,7 @@ function mountInviteAdministration({
     return await protocolOperations.createInviteCode(req.body, {
       actor: admin,
       authorizeHosts,
+      assertOwnerHost: caller.assertHost,
       hostId: caller.hostId,
     });
   });
@@ -153,7 +154,7 @@ function mountInviteAdministration({
       hostId: caller.hostId,
       actor: admin,
       authorizeHosts,
-      authorizeOwners: true,
+      assertOwnerHost: caller.assertHost,
     });
   });
   route("get", "admin.getInviteCodes", async (req) => {
@@ -205,13 +206,14 @@ function mountInviteAdministration({
         (note !== undefined && typeof note !== "string")
       )
         throw invalid("Provide the DID of an account and optionally a note");
-      const { admin, authorizeHosts } = caller.actorFor(did);
+      const { admin, hostScoped, authorizeChange } = caller.actorFor(did);
       return await protocolOperations.setAccountInvitesDisabled({
         did,
         disabled,
         note,
         actor: admin,
-        authorizeHosts,
+        hostScoped,
+        authorizeChange,
       });
     });
 }

@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent } from "../accounts/admin-audit.js";
+import { adminAuditEvent, changeCheckOf } from "../accounts/admin-audit.js";
 import { fail } from "../accounts/input.mjs";
 import { htmlToPlainText, looksLikeHtml } from "./html-text.js";
+
+const MAX_CONTENT_LENGTH = 16_000;
+const MAX_SUBJECT_LENGTH = 256;
+/** The largest JSON body, in bytes, that a mail request can need. JSON can
+ * escape each character as six bytes; the rest is for the DIDs and the keys. */
+export const ADMIN_MESSAGE_BODY_LIMIT =
+  (MAX_CONTENT_LENGTH + MAX_SUBJECT_LENGTH) * 6 + 8 * 1024;
 
 /** The account an operator's mail goes to. A deleted or departed one has none. */
 export function mailRecipient(row) {
@@ -17,7 +24,7 @@ function composeMessage(
   if (
     typeof content !== "string" ||
     !content ||
-    content.length > 16_000 ||
+    content.length > MAX_CONTENT_LENGTH ||
     content.includes("\0") ||
     typeof senderDid !== "string"
   )
@@ -25,7 +32,7 @@ function composeMessage(
   if (
     typeof subject !== "string" ||
     !subject ||
-    subject.length > 256 ||
+    subject.length > MAX_SUBJECT_LENGTH ||
     /[\r\n\0]/.test(subject)
   )
     fail("InvalidRequest", "Provide a bounded email subject");
@@ -50,11 +57,12 @@ export async function createAdminMessage({ mail, db, config, accounts }) {
    * between the two leaves a record of mail that was not sent, never mail
    * without a record. A `senderDid` in `input`, even an undefined one, is
    * checked as the stock method checks it; without one the actor is the sender.
-   * `authorizeHosts` is given for a PDS operator. */
-  const sendAdminEmail = async (actor, did, input, { authorizeHosts } = {}) => {
+   * `scope` is the rest of the authority of a host-scoped actor. */
+  const sendAdminEmail = async (actor, did, input, scope) => {
+    const authorize = changeCheckOf({ ...scope, actor });
     const message = await db.transact(async () => {
       const found = await accounts.get(did);
-      await authorizeHosts?.([found?.pdsId]);
+      await authorize?.("admin-mail", did, found?.pdsId);
       const row = mailRecipient(found);
       const composed = composeMessage(row, {
         senderDid: actor.did ?? config.serviceDid,

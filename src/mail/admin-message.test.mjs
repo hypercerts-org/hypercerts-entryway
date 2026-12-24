@@ -75,12 +75,26 @@ for (const [name, actor] of [
     assert.equal((await f.auditOf()).length, 1);
   });
 
+test("a host-scoped caller without its check sends nothing", async (t) => {
+  const f = await fixture(t);
+  for (const [actor, scope] of [
+    [administrator, { hostScoped: true }],
+    [{ ...administrator, role: "pds-operator" }],
+  ])
+    await assert.rejects(f.sendAdminEmail(actor, recipient, message, scope), {
+      status: 403,
+      error: "Forbidden",
+    });
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(await f.auditOf(), []);
+});
+
 test("a caller who may not mail the account sends nothing and learns nothing of it", async (t) => {
   const f = await fixture(t);
   const asked = [];
   const refusal = new Error("not this account");
-  const authorizeHosts = async (hostIds) => {
-    asked.push(hostIds);
+  const authorizeChange = async (...args) => {
+    asked.push(args);
     throw refusal;
   };
   // The refusal comes before that of an unknown account or a bad message.
@@ -90,10 +104,14 @@ test("a caller who may not mail the account sends nothing and learns nothing of 
     ["did:plc:nobody", message],
   ])
     await assert.rejects(
-      f.sendAdminEmail(administrator, did, sent, { authorizeHosts }),
+      f.sendAdminEmail(administrator, did, sent, { authorizeChange }),
       (error) => error === refusal,
     );
-  assert.deepEqual(asked, [["pds1"], ["pds1"], [undefined]]);
+  assert.deepEqual(asked, [
+    ["admin-mail", recipient, "pds1"],
+    ["admin-mail", recipient, "pds1"],
+    ["admin-mail", "did:plc:nobody", undefined],
+  ]);
   assert.deepEqual(f.sends, []);
   assert.deepEqual(await f.auditOf(), []);
 });

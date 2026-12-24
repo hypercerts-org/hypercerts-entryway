@@ -33,8 +33,10 @@ export const databaseDomains = {
   ],
   protocol: [
     "oauth-stores",
+    "oauth-protocol",
     "oauth-request-limits",
     "par-liveness",
+    "protocol-methods",
     "database-boundary",
     "schema-migrations",
     "lifecycle",
@@ -69,6 +71,7 @@ export const databaseDomains = {
     "admin-store",
     "admin-keys",
     "operator-groups",
+    "admin-sign-in",
     "runtime-settings-store",
     "resend-webhook-settings",
     "authority-phase",

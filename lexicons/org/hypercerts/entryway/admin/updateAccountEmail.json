@@ -38,6 +38,10 @@
           "description": "No such account, or it is not active or deactivated."
         },
         {
+          "name": "Forbidden",
+          "description": "For a PDS operator only: the account is not on one of its hosts, or the account has a role in the admin console, the operator's own account included. The message says which. A fleet administrator must make the change then."
+        },
+        {
           "name": "InvalidEmail"
         },
         {

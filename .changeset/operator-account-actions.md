@@ -6,6 +6,10 @@ PDS operators can now manage the accounts on their PDSes, also where another not
 
 **Every member of an operator group that has a PDS gets these rights with the upgrade.** Check the members and the PDSes of your groups on **Operator Groups** first. As at any PDS, someone who can set an account's email or password can sign in as that account. Each change stores an audit record with the operator's DID and the role `pds-operator`.
 
+**An operator cannot take over or delete an account that has a role in the console.** Setting the email or the password of a fleet administrator or a PDS operator, and deleting the account, answers `403` to an operator, also for the operator's own account. A fleet administrator can still do it. An operator can still take such an account down or deactivate it; a fleet administrator can reverse that. Keep one administrator whose account is on no PDS of an operator, or `ADMIN_PASSWORD`.
+
+**Check an account before you give it a role in the console.** An operator can have set its email or password while it had no role, and may still be able to sign in as it. Before you add an administrator or a group member, or grant a PDS to a group, look for `admin-password-set` and `admin-email-change` records of that DID, and look again afterwards. An imported account has no such record, although whoever ran its PDS can have chosen its email and password. See [Roles](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#roles).
+
 - An operator's change ends the sessions, grants and remembered devices of that account. It does not end the person's browser sign-in at Entryway, which can cover accounts on PDSes the operator does not hold. The same change by a fleet administrator still ends it.
 - An operator can reverse a takedown that a fleet administrator applied. While an unfinished move takes an account to a PDS the operator does not hold, the operator can neither take it down nor reverse a takedown.
 - The operator's PDSes and the account's PDS are read again when the change is made. A PDS that was just revoked, or an account that just moved, stops it with `403`.

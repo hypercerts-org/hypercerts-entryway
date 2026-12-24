@@ -12,11 +12,16 @@
     csrf: string;
     /** Whether this reader's changes leave the browser sign-in at Entryway. */
     keepsSignIn: boolean;
+    /** Why this reader may not set the email or the password of the account, or
+     * delete it. Null for a reader who may. */
+    protectedChangeRefusal: string | null;
     account: AdminAccountDetail;
     /** What to type to confirm a change: the handle, or the DID without one. */
     confirmation: string;
-    /** False before registry serving, when no account can be changed. */
+    /** Whether this process can change accounts. One that started before the
+     * authority was activated cannot. */
     actionsAvailable: boolean;
+    isActivated: boolean;
     /** The id of the move that the form on this page starts. */
     newTransferId: string;
   }
@@ -24,16 +29,19 @@
   let {
     csrf,
     keepsSignIn,
+    protectedChangeRefusal,
     account,
     confirmation,
     actionsAvailable,
+    isActivated,
     newTransferId,
   }: Props = $props();
 
   // A taken-down account can be released in any state.
   const isSetUp = $derived(["active", "deactivated"].includes(account.status));
   const canTakeDown = $derived(!account.takedown.applied && isSetUp);
-  const canDelete = $derived(actionsAvailable && isSetUp);
+  const canBeDeleted = $derived(actionsAvailable && isSetUp);
+  const canDelete = $derived(canBeDeleted && protectedChangeRefusal === null);
   const canReceiveMail = $derived(
     !["deleted", "departed"].includes(account.status),
   );
@@ -574,37 +582,41 @@
     data-testid="account-email"
   >
     <h2 id="account-email-heading">Change email</h2>
-    <p class="muted">
-      {#if keepsSignIn}
-        This removes the password, the app passwords and every session of the
-        account. The browser sign-in at Entryway itself does not end, but it no
-        longer opens this account.
-      {:else}
-        This removes the password, the app passwords, every session and the
-        browser sign-in link.
-      {/if}
-      The new address stays unconfirmed, so an email code cannot sign the user in
-      until they recover through a backup email, or confirm the address with a new
-      password that you set through XRPC.
-    </p>
-    <form method="post" action="/admin/accounts/email" class="admin-form">
-      {@render hidden("csrf", csrf)}
-      {@render hidden("did", account.did)}
-      <label for="account-new-email">New email address</label>
-      <Input
-        id="account-new-email"
-        name="email"
-        type="email"
-        required
-        maxlength={254}
-        autocomplete="off"
-      />
-      {@render typedConfirmation("account-email-confirm")}
-      {@render target()}
-      <div class="admin-form-actions">
-        <Button type="submit">Change email</Button>
-      </div>
-    </form>
+    {#if protectedChangeRefusal !== null}
+      <p>{protectedChangeRefusal}. The same holds for its password.</p>
+    {:else}
+      <p class="muted">
+        {#if keepsSignIn}
+          This removes the password, the app passwords and every session of the
+          account. The browser sign-in at Entryway itself does not end, but it
+          no longer opens this account.
+        {:else}
+          This removes the password, the app passwords, every session and the
+          browser sign-in link.
+        {/if}
+        The new address stays unconfirmed, so an email code cannot sign the user in
+        until they recover through a backup email, or confirm the address with a new
+        password that you set through XRPC.
+      </p>
+      <form method="post" action="/admin/accounts/email" class="admin-form">
+        {@render hidden("csrf", csrf)}
+        {@render hidden("did", account.did)}
+        <label for="account-new-email">New email address</label>
+        <Input
+          id="account-new-email"
+          name="email"
+          type="email"
+          required
+          maxlength={254}
+          autocomplete="off"
+        />
+        {@render typedConfirmation("account-email-confirm")}
+        {@render target()}
+        <div class="admin-form-actions">
+          <Button type="submit">Change email</Button>
+        </div>
+      </form>
+    {/if}
   </section>
 {/if}
 
@@ -679,9 +691,14 @@
   {/if}
 
   {#if !actionsAvailable}
-    <p class="muted">
-      Takedowns and other account actions are available after the authority is
-      activated.
+    <p class="muted" data-testid="account-actions-unavailable">
+      {#if isActivated}
+        The authority is activated, but this Entryway process started before
+        that. Restart Entryway to use takedowns and the other account actions.
+      {:else}
+        Takedowns and other account actions are available after the authority is
+        activated and Entryway is restarted.
+      {/if}
     </p>
   {:else if account.takedown.applied}
     <form method="post" action="/admin/accounts/takedown" class="admin-form">
@@ -718,26 +735,30 @@
   {/if}
 </section>
 
-{#if canDelete}
+{#if canBeDeleted}
   <section
     class="admin-card"
     aria-labelledby="account-delete-heading"
     data-testid="account-delete"
   >
     <h2 id="account-delete-heading">Delete account</h2>
-    <p>
-      Deletion cannot be undone. The repository and its blobs are deleted with
-      the account, and this DID cannot return here. A takedown is the choice
-      that can be undone.
-    </p>
-    <form method="post" action="/admin/accounts/delete" class="admin-form">
-      {@render hidden("csrf", csrf)}
-      {@render hidden("did", account.did)}
-      {@render typedConfirmation("account-delete-confirm")}
-      {@render target()}
-      <div class="admin-form-actions">
-        <Button type="submit">Delete account permanently</Button>
-      </div>
-    </form>
+    {#if protectedChangeRefusal !== null}
+      <p>{protectedChangeRefusal}.</p>
+    {:else}
+      <p>
+        Deletion cannot be undone. The repository and its blobs are deleted with
+        the account, and this DID cannot return here. A takedown is the choice
+        that can be undone.
+      </p>
+      <form method="post" action="/admin/accounts/delete" class="admin-form">
+        {@render hidden("csrf", csrf)}
+        {@render hidden("did", account.did)}
+        {@render typedConfirmation("account-delete-confirm")}
+        {@render target()}
+        <div class="admin-form-actions">
+          <Button type="submit">Delete account permanently</Button>
+        </div>
+      </form>
+    {/if}
   </section>
 {/if}

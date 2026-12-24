@@ -167,6 +167,13 @@ function logRejection(res: Response, error: unknown): void {
   );
 }
 
+/** The status of a sign-in page that shows why a sign-in failed. */
+function signInFailureStatus(error: unknown): number {
+  return error instanceof HttpError && error.error === "AdminSignInElsewhere"
+    ? error.status
+    : 400;
+}
+
 function stringField(body: Record<string, unknown>, name: string): string {
   return typeof body[name] === "string" ? body[name].trim() : "";
 }
@@ -423,7 +430,7 @@ export function mountAdminPages(options: {
         }
       } catch (error) {
         logRejection(res, error);
-        // The page to return to is closed to this caller as well.
+        // The page to return to can be closed to this caller as well.
         const mapped = mapAdminHttpError(error);
         const isOutOfScope =
           session.scope.role === "pds-operator" &&
@@ -491,7 +498,7 @@ export function mountAdminPages(options: {
             error: errorText(error),
             phase: phaseInfo.phase,
           }).body,
-          400,
+          signInFailureStatus(error),
           "https:",
         );
       }
@@ -531,7 +538,7 @@ export function mountAdminPages(options: {
             error: errorText(error),
             phase: phaseInfo.phase,
           }).body,
-          400,
+          signInFailureStatus(error),
           "https:",
         );
       }
@@ -1269,9 +1276,14 @@ export function mountAdminPages(options: {
       const content = renderAccountDetail({
         csrf: session.csrf,
         keepsSignIn: keepsSignIn(session),
+        protectedChangeRefusal: await operations.protectedChangeRefusal(
+          account.did,
+          session.scope,
+        ),
         account,
         confirmation: accountConfirmation(account),
-        actionsAvailable: (await currentPhase()).phase === "registry-serving",
+        actionsAvailable: operations.accountActionsAvailable,
+        isActivated: (await currentPhase()).phase === "registry-serving",
         // Made with the page, so a form that is sent twice names one move.
         newTransferId: randomUUID(),
       }).body;

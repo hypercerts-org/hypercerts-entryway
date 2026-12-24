@@ -12,6 +12,7 @@ import { adminActionEvent } from "../../logging/admin-action-event.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
 import type { AdminActor, AdminAuthority } from "../../accounts/admin-audit.js";
 import type { GatewayMethod } from "../../http/admin-gateway-commands.js";
+import { ADMIN_MESSAGE_BODY_LIMIT } from "../../mail/admin-message.mjs";
 import {
   ADMIN_SESSION_COOKIE,
   OPEN_TO_OPERATORS,
@@ -41,6 +42,8 @@ export interface AdminKeyAccess {
 type Payload = Record<string, unknown>;
 
 interface ProcedureOptions extends AdminRouteOptions {
+  /** Another parser than the one for short bodies. */
+  parseBody?: RequestHandler;
   /** Opens the procedure to delegated keys that cover `method`. Without it the
    * procedure takes no key. */
   forKeys?: {
@@ -151,21 +154,25 @@ export function mountAdminXrpcRoutes(options: {
   const { app, operations, authenticateXrpc, assertCsrf, adminKeyAccess } =
     options;
 
-  const jsonBody = express.json({ limit: "64kb" });
-  const parseJsonBody = (req: Request, res: Response, next: NextFunction) => {
-    jsonBody(req, res, (error: unknown) => {
-      if (
-        error &&
-        typeof error === "object" &&
-        "type" in error &&
-        error.type === "entity.parse.failed"
-      )
-        return next(
-          new HttpError(400, "InvalidRequest", "Invalid JSON request body"),
-        );
-      return next(error);
-    });
+  const jsonParser = (limit: string | number) => {
+    const jsonBody = express.json({ limit });
+    return (req: Request, res: Response, next: NextFunction) => {
+      jsonBody(req, res, (error: unknown) => {
+        if (
+          error &&
+          typeof error === "object" &&
+          "type" in error &&
+          error.type === "entity.parse.failed"
+        )
+          return next(
+            new HttpError(400, "InvalidRequest", "Invalid JSON request body"),
+          );
+        return next(error);
+      });
+    };
   };
+  const parseJsonBody = jsonParser("64kb");
+  const parseMailBody = jsonParser(ADMIN_MESSAGE_BODY_LIMIT);
 
   const adminXrpcRateLimit = rateLimit({
     windowMs: 60_000,
@@ -246,7 +253,7 @@ export function mountAdminXrpcRoutes(options: {
       `${NSID_PREFIX}${method}`,
       adminXrpcRateLimit,
       ...(forKeys && adminKeyAccess ? [adminKeyAccess.limit] : []),
-      parseJsonBody,
+      options.parseBody ?? parseJsonBody,
       async (req: Request, res: Response, next: NextFunction) => {
         try {
           const { actor, assertAllowed, make } =
@@ -286,7 +293,7 @@ export function mountAdminXrpcRoutes(options: {
   const accountAction = (
     method: string,
     action: (body: unknown, caller: AdminCaller) => Promise<unknown>,
-    options: Pick<ProcedureOptions, "forKeys"> = {},
+    options: Pick<ProcedureOptions, "forKeys" | "parseBody"> = {},
   ) => procedure(method, action, { ...OPEN_TO_OPERATORS, ...options });
 
   // Authority & keyring
@@ -377,8 +384,10 @@ export function mountAdminXrpcRoutes(options: {
   accountAction("updateAccountPassword", (body, caller) =>
     operations.updateAccountPassword(body, caller),
   );
-  accountAction("sendAccountEmail", (body, caller) =>
-    operations.sendAccountEmail(body, caller),
+  accountAction(
+    "sendAccountEmail",
+    (body, caller) => operations.sendAccountEmail(body, caller),
+    { parseBody: parseMailBody },
   );
   accountAction("setAccountStatus", async (body, caller) => {
     await operations.setAccountStatus(body, caller);

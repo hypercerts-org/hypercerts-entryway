@@ -24,7 +24,7 @@
             },
             "preset": {
               "type": "string",
-              "description": "A named set of capabilities. account-write does not include reading the status of an account. read, and full with it, covers the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated. A preset also covers what later releases add to it.",
+              "description": "A named set of capabilities. account-write does not include reading the status of an account. No key can set the email or the password of an account that has a role in the admin console, or delete it. read, and full with it, covers the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated. A preset also covers what later releases add to it.",
               "knownValues": [
                 "full",
                 "read",

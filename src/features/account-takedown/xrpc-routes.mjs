@@ -49,14 +49,14 @@ const applySubjectTakedown = async (
   takedown,
   hasDeactivated,
 ) => {
-  const { admin, authorizeHosts, currentHostIds, hostScoped } = actor;
+  const { admin, hostScoped, authorizeChange, currentHostIds } = actor;
   const result = await accountTakedown.set(did, {
     applied: takedown.applied,
     ref: takedown.ref,
     actor: admin,
-    authorizeHosts,
-    currentHostIds,
     hostScoped,
+    authorizeChange,
+    currentHostIds,
   });
   // Not a 503, whose text the client never sees: a retry alone may not help.
   if (hasDeactivated && result.error === "OperationPending")
@@ -110,12 +110,13 @@ export function mountAccountTakedownXrpc({
     if (deactivated !== undefined)
       throw invalid("Only an account can be deactivated");
     assertTakedown(takedown);
-    const { admin, authorizeHosts } = caller.actorFor(owned.did);
+    const { admin, hostScoped, authorizeChange } = caller.actorFor(owned.did);
     return contentTakedown.set(owned, {
       applied: takedown.applied,
       ref: takedown.ref,
       actor: admin,
-      authorizeHosts,
+      hostScoped,
+      authorizeChange,
     });
   };
   route("post", "admin.updateSubjectStatus", async (req) => {
@@ -152,13 +153,10 @@ export function mountAccountTakedownXrpc({
     const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
     if (req.query.uri || req.query.blob) {
       const owned = await parseContentName(req.query);
-      return contentTakedown.status(owned, caller.actorFor(owned.did));
+      return contentTakedown.status(owned, caller.assertHost);
     }
     const subject = repoSubject(req.query.did);
-    const status = await accountTakedown.status(
-      subject.did,
-      caller.actorFor(subject.did),
-    );
+    const status = await accountTakedown.status(subject.did, caller.assertHost);
     return {
       subject,
       takedown: takedownOf(status),

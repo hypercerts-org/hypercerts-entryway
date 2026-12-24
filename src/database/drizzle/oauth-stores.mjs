@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { findRequestByCode } from "./oauth-state-rows.js";
 import { isTakenDown } from "../../accounts/takedown.js";
 import {
@@ -13,8 +14,35 @@ import {
   InvalidRequestError,
 } from "@atproto/oauth-provider/errors";
 
+/** The SQLSTATE of the first error in `cause` that carries one. */
+function sqlState(error) {
+  const seen = new Set();
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (typeof current.code === "string" && /^[0-9A-Z]{5}$/.test(current.code))
+      return current.code;
+  }
+  return undefined;
+}
+
+/**
+ * Fallback replay key when PostgreSQL cannot store the plain key itself
+ * (NUL bytes in text, or a B-tree index tuple exceeding 2704 bytes).
+ * `JSON.stringify` escapes NULs and unpaired surrogates so distinct fallback
+ * keys stay distinct, and the `sha256:` form contains no `/` so it can never
+ * collide with any `${namespace}/${nonce}` plain key.
+ */
+function hashedReplayKey(key) {
+  return `sha256:${createHash("sha256").update(JSON.stringify(key)).digest("base64url")}`;
+}
+
 /** Constructor-injected upstream persistence, with database-owned transactions. */
 export function createOAuthStores(db, accounts) {
+  // Failures of this store's own replay check. The provider wraps any error
+  // raised while verifying a request as an invalid token; this lets the caller
+  // tell a storage failure from a bad credential.
+  const replayFailures = new WeakSet();
   const exchange = new AsyncLocalStorage();
   const authorization = new AsyncLocalStorage();
   const admission = new AsyncLocalStorage();
@@ -74,8 +102,9 @@ export function createOAuthStores(db, accounts) {
         account: await account(did),
         authorizedClients: await authorized(did),
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof InvalidRequestError) return null;
+      throw error;
     }
   };
   const tokenInfo = async (id, row) => {
@@ -88,8 +117,9 @@ export function createOAuthStores(db, accounts) {
         currentRefreshToken: row.currentRefreshToken,
         account: await account(row.data.did),
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof InvalidRequestError) return null;
+      throw error;
     }
   };
   const deleteToken = async (id) => {
@@ -481,6 +511,7 @@ export function createOAuthStores(db, accounts) {
       });
     },
     readToken: (id) => tokenInfo(id),
+    readStoredToken: (id) => get("tokens", id),
     deleteToken,
     async rotateToken(id, newId, refreshToken, input) {
       const newData = { ...input };
@@ -561,13 +592,59 @@ export function createOAuthStores(db, accounts) {
       await del("lexicons", nsid);
     },
     async unique(namespace, nonce, timeFrame) {
-      return transaction(async () => {
-        const key = `${namespace}/${nonce}`,
-          expiresAt = await get("replay", key);
-        if (expiresAt && expiresAt > Date.now()) return false;
-        await set("replay", key, Date.now() + timeFrame);
-        return true;
-      });
+      try {
+        return await transaction(async () => {
+          const plainKey = `${namespace}/${nonce}`,
+            now = Date.now(),
+            expiresAt = now + timeFrame;
+          // PostgreSQL refuses NUL bytes in text parameters (22021), so the
+          // previous release could never store or accept a NUL key there; hash
+          // directly. SQLite stores NULs verbatim in TEXT, so keep plainKey
+          // there for full compatibility across upgrades and rollbacks.
+          if (db.backend === "postgresql" && plainKey.includes("\u0000")) {
+            const key = hashedReplayKey(plainKey);
+            const seen = await get("replay", key);
+            if (seen && seen > now) return false;
+            await set("replay", key, expiresAt);
+            return true;
+          }
+          const plainSeen = await get("replay", plainKey);
+          if (plainSeen && plainSeen > now) return false;
+          // Ordinary keys (<= 2048 UTF-8 bytes) always fit PostgreSQL's
+          // 2704-byte B-tree limit, and SQLite has no such limit.
+          if (
+            db.backend !== "postgresql" ||
+            Buffer.byteLength(plainKey, "utf8") <= 2048
+          ) {
+            await set("replay", plainKey, expiresAt);
+            return true;
+          }
+          // Above 2048 UTF-8 bytes on PostgreSQL, keys up to ~2650 bytes and
+          // compressible keys still fit the B-tree, so older nodes can store
+          // and read them as plainKey. Check the fallback hash first so
+          // replays of an oversized incompressible key return false without
+          // triggering 54000 again, then try plainKey inside a savepoint and
+          // fall back to the hash only when PostgreSQL rejects the index row
+          // (54000) — which an older node also refuses.
+          const fallbackKey = hashedReplayKey(plainKey);
+          const fallbackSeen = await get("replay", fallbackKey);
+          if (fallbackSeen && fallbackSeen > now) return false;
+          try {
+            await transaction(() => set("replay", plainKey, expiresAt));
+            return true;
+          } catch (error) {
+            if (sqlState(error) !== "54000") throw error;
+          }
+          await set("replay", fallbackKey, expiresAt);
+          return true;
+        });
+      } catch (error) {
+        if (error && typeof error === "object") replayFailures.add(error);
+        throw error;
+      }
     },
+    /** Whether `error` is a failure of this store's replay check. */
+    isReplayFailure: (error) =>
+      Boolean(error) && typeof error === "object" && replayFailures.has(error),
   };
 }

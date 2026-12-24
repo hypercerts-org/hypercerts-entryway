@@ -244,6 +244,20 @@ The following table defines custody ownership and remaining operational work for
 | OAuth issuer key | Access / provider adapter | Lifecycle distinct from PLC and repository keys |
 | Public custody records | Identity | Public purpose, fingerprint, custodian, lifecycle, and change history |
 
+### What whoever runs a PDS can do
+
+Entryway decides who signs in, but the PDS holds the repository and its signing key, and answers at its own address. Whoever runs the server of a PDS can therefore, for the accounts on it:
+
+- read, change and withhold the repository and its blobs, and sign records as the account;
+- call Entryway as the account with a service token, which the signing key signs. That reaches what a session of the account reaches without a mailed code, such as changing the handle or deactivating the account. A change that needs a mailed code still needs it;
+- name any authorization server for the PDS. Apps that ask the PDS believe it. The admin console does not: it signs an account on a PDS of this Entryway in through Entryway only; see [Who can sign in to the console](pds-registry.md#who-can-sign-in-to-the-console).
+
+They cannot set the email address or the password at Entryway, or open its account settings. A [role as PDS operator](pds-registry.md#roles) is a separate grant.
+
+**Accounts that were imported are the exception.** An import takes the address, whether it is confirmed, and with `--include-passwords` the password from the PDS. Whoever ran the PDS before can have chosen all three, so they may still be able to sign in as an account at Entryway, and nothing records it. If the account has a role in the admin console, they get that role. Give such a role to a DID whose account is not on the PDS before you import it, or have the person confirm the address and set a new password first.
+
+The DID of an imported account can still list the PLC rotation key of its PDS, because no import removes an existing key. Whoever holds that key can point the DID at another server.
+
 ### Departure and inventory limits
 
 Normal departure uses standard PLC confirmation, signing, and publication: a valid destination key set can replace former host authority without separate operator approval or matching source and destination emails. However, a user can leave without a refusing operator only if they independently control or can authorize a valid PLC rotation key—the operator's offline key does not provide that independence. Likewise, PLC identity control cannot restore unavailable repository or blob data; source availability or an external backup remains separate.
@@ -292,7 +306,7 @@ Behind an entryway the PDS hands sign-in, refresh and account management to Entr
 
 - **State.** `accounts.takedown_ref` is null or text, beside the status, so a reversal returns the account to active or deactivated. `takedown_sync_pending` says the PDS has not confirmed the current state. Only `setTakedown` and `confirmTakedown` in account storage write the two columns; `listPendingTakedowns` and the account readers only read them. They never enter the account payload, so a long operation that read a row before the takedown and saves it afterwards cannot erase it (`hosting_generation` works the same way).
 - **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. When a PDS operator or a delegated key takes the account down, the person's browser sign-in at Entryway stays, but it does not open the account: a taken-down DID is refused after the session is checked. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
-- **Who can reverse it.** Every fleet administrator, and every [PDS operator](pds-registry.md#roles) of the account's PDS. An operator can reverse a takedown that a fleet administrator applied, and the audit record names the operator. To keep an account closed against the operator of its PDS, revoke the grant to that PDS as well.
+- **Who can reverse it.** Every fleet administrator, and every [PDS operator](pds-registry.md#roles) of the account's PDS. An operator can reverse a takedown that a fleet administrator applied, and the audit record names the operator. An operator, or a delegated key, can also take down the account of a fleet administrator on their PDS; see [Roles](pds-registry.md#roles). To keep an account closed against the operator of its PDS, revoke the grant to that PDS as well.
 - **During a move.** The takedown state goes with the account to the destination. While an unfinished move takes the account to a PDS that an operator does not hold, that operator, or a delegated key for the account's PDS, can neither take the account down nor reverse a takedown: the answer is `409 MigrationPending`. Fleet administrators, and operators who hold both PDSes, can do both at any time.
 - **Telling the PDS.** The call is an absolute write followed by a read that must match. It is not an external attempt, so a lost reply never leaves the account locked for operator recovery. A worker repeats it until the PDS confirms, skipping an account for five minutes on this node after a failure of the PDS. A takedown set during a move waits for it without that pause and reaches the PDS on the first pass after the move ends. The XRPC method answers `503 PdsTakedownPending` while the PDS has not confirmed; repeating the request is safe.
 - **Audit record.** `security:events`, type `admin-takedown` or `admin-takedown-reversed`, with the DID, the administrator's DID and role, the reference and the time. It is written in the transaction that changes the state, so a repeat that changes nothing leaves no record.
@@ -361,7 +375,7 @@ An operator deletes an account **at Entryway**, in one of three ways: the **Dele
 
 Deletion cannot be undone. A takedown can be undone.
 
-Every listed administrator can delete an account from its page, and so can a PDS operator for the accounts on their PDSes. The form therefore asks for a confirmation: it names the account's handle, DID and PDS, and the administrator types the handle, or the DID when the account has no valid handle. Entryway checks the typed value and the session's CSRF token before it deletes anything. Both methods ask for no confirmation.
+Every listed administrator can delete an account from its page, and so can a PDS operator for the accounts on their PDSes that have no role in the console. The form therefore asks for a confirmation: it names the account's handle, DID and PDS, and the administrator types the handle, or the DID when the account has no valid handle. Entryway checks the typed value and the session's CSRF token before it deletes anything. Both methods ask for no confirmation.
 
 The answers below are those of the two methods; the page shows the same refusals as text.
 
@@ -379,6 +393,7 @@ The answers below are those of the two methods; the page shows the same refusals
 | The same call again before recovery | 409 `OperationRecoveryRequired` |
 | Missing or wrong credential, including a PDS admin password or a service token | 401 `AuthRequired` |
 | A PDS operator or a delegated key names an account that is not on one of their PDSes, or a DID that does not exist | 403 `Forbidden` |
+| A PDS operator or a delegated key names an account that has a [role in the admin console](pds-registry.md#roles), the operator's own included | 403 `Forbidden` |
 | `did` missing or malformed | 400 `InvalidRequest` |
 
 A refusal changes nothing. An account with an unresolved departure hold is refused because the copy at Entryway may be the only complete one; no tool clears a hold yet, so such an account can only be taken down, or deleted by its owner. If a DID may already have moved away, first run `org.hypercerts.entryway.admin.reconcile` with that `did`: a verified departure then answers 404 and the old copy is kept.

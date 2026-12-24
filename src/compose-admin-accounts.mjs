@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { adminAuditEvent } from "./accounts/admin-audit.js";
+import { adminAuditEvent, changeCheckOf } from "./accounts/admin-audit.js";
 
 /** An administrator's work on invite codes.
  * @returns {import("./features/admin/types.js").AdminInvites} */
@@ -32,13 +32,12 @@ export function createAdminAccountActions({
   pdsLifecycle,
 }) {
   // `did` is the account acted on: the security operations lock by it.
-  const asAdmin = ({ actor, authorizeHosts, hostScoped }, did) => ({
+  const asAdmin = ({ actor, ...scope }, did) => ({
+    ...scope,
     kind: "admin",
     did,
     authenticatedAt: new Date(),
     admin: actor,
-    authorizeHosts,
-    hostScoped,
   });
   return {
     setTakedown: (authority, did, { applied, ref }) =>
@@ -47,51 +46,40 @@ export function createAdminAccountActions({
       security.adminUpdateEmail(asAdmin(authority, did), { did, email }),
     updatePassword: (authority, did, password) =>
       security.adminUpdatePassword(asAdmin(authority, did), { did, password }),
-    sendEmail: ({ actor, authorizeHosts }, did, message) =>
-      protocolOperations.sendAdminEmail(actor, did, message, {
-        authorizeHosts,
-      }),
+    sendEmail: ({ actor, ...scope }, did, message) =>
+      protocolOperations.sendAdminEmail(actor, did, message, scope),
     setStatus: (authority, did, status) =>
       security.adminSetStatus(asAdmin(authority, did), { did, status }),
     revokeSessions: (authority, did) =>
       security.adminRevokeSessions(asAdmin(authority, did), { did }),
     deleteAccount: (authority, did) =>
       security.adminDeleteAccount(asAdmin(authority, did), { did }),
-    moveAccount: (
-      { actor, authorizeHosts },
-      did,
-      { targetHostId, transferId },
-    ) =>
+    moveAccount: (authority, did, { targetHostId, transferId }) =>
       migration.moveForAdmin({
+        ...authority,
         did,
         targetPdsId: targetHostId,
         transferId,
-        actor,
-        authorizeHosts,
       }),
-    cancelMove: ({ actor, authorizeHosts }, did, transferId) =>
-      migration.cancelForAdmin({ did, transferId, actor, authorizeHosts }),
+    cancelMove: (authority, did, transferId) =>
+      migration.cancelForAdmin({ ...authority, did, transferId }),
     moveStatus: (did) => migration.moveStatus(did),
     moveDestinations: async () =>
       (await pdsLifecycle.candidates()).map(({ hostId }) => hostId),
-    approveRecovery: (
-      { actor, authorizeHosts },
-      did,
-      resource,
-      recovery,
-      targetHostId,
-    ) =>
+    approveRecovery: (authority, did, resource, recovery, targetHostId) =>
       db.transact(async () => {
-        if (authorizeHosts) {
-          await authorizeHosts([(await accounts.get(did))?.pdsId]);
-          await authorizeHosts([targetHostId], "attempt");
+        const authorize = changeCheckOf(authority);
+        if (authorize) {
+          const row = await accounts.get(did);
+          await authorize("admin-recovery-authorized", did, row?.pdsId);
+          await authority.authorizeHosts([targetHostId], "attempt");
         }
         await accounts.ownership.approveRecovery(recovery);
         const { operationId, externalAttemptId, action } = recovery;
         await db.set(
           "security:events",
           randomUUID(),
-          adminAuditEvent("admin-recovery-authorized", did, actor, {
+          adminAuditEvent("admin-recovery-authorized", did, authority.actor, {
             resource,
             operationId,
             externalAttemptId,

@@ -19,7 +19,7 @@ export function createEmailAuthorityChange({
       recovery = false,
       verified = true,
       actor,
-      authorizeHosts,
+      authorizeChange,
       hostScoped = false,
     } = {},
   ) =>
@@ -28,7 +28,12 @@ export function createEmailAuthorityChange({
       { kind: "email", request: { email, recovery, verified } },
       () =>
         db.transact(async () => {
-          await authorizeAccount({ authorizeHosts }, did);
+          if (actor)
+            await authorizeAccount(
+              { admin: actor, hostScoped, authorizeChange },
+              did,
+              "admin-email-change",
+            );
           const old = await account(did);
           email = await assertEmailAvailable(email, did, {
             allowOwnBackup: recovery,

@@ -30,6 +30,14 @@ const NOT_YOURS = {
     message: "This account is not on a PDS you administer",
   },
 };
+const HAS_ROLE = {
+  status: 403,
+  body: {
+    error: "Forbidden",
+    message:
+      "This account has a role in the admin console, so this needs a fleet administrator",
+  },
+};
 const REFUSED = {
   status: 401,
   body: {
@@ -90,7 +98,11 @@ const newKey = async ({ hostId = HERE, preset = "full" } = {}) => {
 };
 /** A key made in the browser session of `did`. */
 const newKeyOf = async (did) => {
-  const session = await admins.createSession({ did });
+  const session = await admins.createSession({
+    did,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
   const { key, secret } = await world.succeeds(`${ADMIN}createAdminKey`, {
     headers: {
       cookie: `entryway_admin_session=${session.id}`,
@@ -563,54 +575,160 @@ const admitted = [
   "handle change",
   "session revocation",
 ];
+/** Tries a change by a key once for each moment of the request at which `lose`
+ * can take its authorization away, up to the one at which the change is made.
+ * Until then each try is refused and changes nothing. */
+async function assertStoppedUntilMade(t, name, request, prepare) {
+  const { about, isDone, record } = request;
+  const account = await accountFor(request);
+  const { did } = account;
+  const calls = watchPds(t);
+  const before = await everything();
+  // What is stored to admit a change is not the change yet.
+  const isMade = async () =>
+    record
+      ? (await auditOf(did)).some(({ type }) => type === record)
+      : isDone(account);
+  let refusals = 0;
+  let answer;
+  for (let position = 1; ; position += 1) {
+    const { key, lose, restore, refusal = REFUSED } = await prepare(did);
+    let made = false;
+    answer = await interrupted(
+      position,
+      async () => {
+        made = await isMade();
+        if (!made) await lose();
+      },
+      () => ask(key.secret, about(did)),
+    );
+    if (answer === undefined || made) {
+      await keys.revoke(key.id, null);
+      break;
+    }
+    assert.deepEqual(answer, refusal, `before transaction ${position}`);
+    assert.deepEqual(await ask(key.secret, about(did)), refusal);
+    await restore?.();
+    await keys.revoke(key.id, null);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await everything(), before);
+    refusals += 1;
+  }
+  // Before the use of the key was written, before the change, and for a
+  // change that is admitted first, before and after its admission.
+  const moments = admitted.includes(name) ? 4 : 2;
+  assert.ok(refusals >= moments, `${refusals} refusals`);
+  // The last request, which nothing interrupted in time, made the change.
+  assert.ok(await isDone(account));
+  if (name === "email change") await releaseAddress(did);
+}
 for (const [loss, prepare] of Object.entries(losses))
   test(`${loss} stops a key at its next request, and during one before the change is made`, async (t) => {
     for (const [name, request] of changes)
-      await t.test(name, async (sub) => {
-        const { about, isDone, record } = request;
-        const account = await accountFor(request);
-        const { did } = account;
-        const calls = watchPds(sub);
-        const before = await everything();
-        // What is stored to admit a change is not the change yet.
-        const isMade = async () =>
-          record
-            ? (await auditOf(did)).some(({ type }) => type === record)
-            : isDone(account);
-        let refusals = 0;
-        let answer;
-        for (let position = 1; ; position += 1) {
-          const { key, lose, restore, refusal = REFUSED } = await prepare(did);
-          let made = false;
-          answer = await interrupted(
-            position,
-            async () => {
-              made = await isMade();
-              if (!made) await lose();
-            },
-            () => ask(key.secret, about(did)),
-          );
-          if (answer === undefined || made) {
-            await keys.revoke(key.id, null);
-            break;
-          }
-          assert.deepEqual(answer, refusal, `before transaction ${position}`);
-          assert.deepEqual(await ask(key.secret, about(did)), refusal);
-          await restore?.();
-          await keys.revoke(key.id, null);
+      await t.test(name, (sub) =>
+        assertStoppedUntilMade(sub, name, request, prepare),
+      );
+  });
+
+/** What an account with a role in the console cannot have done to it by a key. */
+const isProtected = ([name]) =>
+  ["email change", "password set", "deletion"].includes(name);
+/** The keys that could do it, whoever made them. */
+const makers = {
+  "the password": () => newKey(),
+  "a fleet administrator": () => newKeyOf(FLEET),
+  "an operator": async () => newKeyOf((await newOperator()).did),
+};
+/** The roles that an account can have. */
+const roles = {
+  "a fleet administrator": (did) => admins.addAdmin(did, FLEET),
+  "an operator of another PDS": async (did) => {
+    const name = `of ${did}`;
+    const { id } = await groups.create({ name, description: null }, null);
+    await groups.addMember(id, did, null);
+    await groups.grantHost(id, ELSEWHERE, null);
+  },
+};
+
+test("no key sets the password or the address of an account with a role in the console, or deletes it", async (t) => {
+  const operations = async () =>
+    (await world.db.read("authority_operations")).length;
+  for (const [maker, make] of Object.entries(makers))
+    for (const [who, giveRole] of Object.entries(roles)) {
+      const { secret } = await make();
+      for (const [name, request] of changes.filter(isProtected))
+        await t.test(`${name} of ${who}, key of ${maker}`, async (sub) => {
+          const { did, handle } = await accountFor(request);
+          await giveRole(did);
+          const calls = watchPds(sub);
+          const [before, admittedBefore] = [
+            await everything(),
+            await operations(),
+          ];
+          // The deletion takes a DID only.
+          for (const named of name === "deletion" ? [did] : [did, handle])
+            assert.deepEqual(
+              await ask(secret, request.about(named)),
+              HAS_ROLE,
+              named,
+            );
           assert.deepEqual(calls, []);
           assert.deepEqual(await everything(), before);
-          refusals += 1;
-        }
-        // Before the use of the key was written, before the change, and for a
-        // change that is admitted first, before and after its admission.
-        const moments = admitted.includes(name) ? 4 : 2;
-        assert.ok(refusals >= moments, `${refusals} refusals`);
-        // The last request, which nothing interrupted in time, made the change.
-        assert.ok(await isDone(account));
-        if (name === "email change") await releaseAddress(did);
+          assert.equal(await operations(), admittedBefore);
+        });
+    }
+});
+
+test("a key makes every other change to an account with a role in the console", async (t) => {
+  const { secret } = await newKey();
+  for (const [name, request] of changes.filter((one) => !isProtected(one)))
+    await t.test(name, async () => {
+      const account = await accountFor(request);
+      await roles["a fleet administrator"](account.did);
+      const answer = await ask(secret, request.about(account.did));
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.ok(await request.isDone(account));
+    });
+});
+
+test("an account elsewhere with a role in the console answers a key as an unknown one", async (t) => {
+  const { secret } = await newKey();
+  for (const [name, request] of changes.filter(isProtected))
+    for (const [who, giveRole] of Object.entries(roles))
+      await t.test(`${name} of ${who}`, async () => {
+        const { did } = await accountFor(request);
+        await giveRole(did);
+        await place(did, ELSEWHERE);
+        for (const named of [did, UNKNOWN])
+          assert.deepEqual(await ask(secret, request.about(named)), NOT_YOURS);
       });
-  });
+});
+
+test("a role that the account gets during the request of a key stops each protected change", async (t) => {
+  for (const [name, request] of changes.filter(isProtected))
+    await t.test(name, (sub) =>
+      assertStoppedUntilMade(sub, name, request, async (did) => ({
+        key: await newKey(),
+        lose: () => admins.addAdmin(did, FLEET),
+        restore: () => admins.removeAdmin(did, null),
+        refusal: HAS_ROLE,
+      })),
+    );
+});
+
+test("whoever holds a key cannot sign in as an administrator on its PDS", async () => {
+  const { did, email } = await newAccount();
+  await admins.addAdmin(did, FLEET);
+  const { secret } = await newKey();
+  const { status } = await ask(secret, requests["password set"].about(did));
+  assert.equal(status, 403);
+  // Neither of the ways in to the account is the one of the key.
+  assert.equal(await requests["password set"].isDone({ did }), false);
+  const changed = await ask(secret, requests["email change"].about(did));
+  assert.equal(changed.status, 403);
+  assert.equal((await accountRow(did)).email, email);
+  assert.deepEqual(await auditOf(did), []);
+});
 
 test("a refused key gets the answer of a wrong password, whatever is wrong with it", async () => {
   await forgetRequests();
@@ -1686,7 +1804,11 @@ test("a key that ends the sessions of an account keeps its passwords, and opens 
   assert.equal(listed.status, 401);
 
   // A console session in the browser decides, whatever else the request holds.
-  const browser = await admins.createSession({ did: FLEET });
+  const browser = await admins.createSession({
+    did: FLEET,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
   const { status, body } = await world.call(`${ADMIN}revokeAccountSessions`, {
     headers: { cookie: `entryway_admin_session=${browser.id}` },
     authorization: basic(secret),

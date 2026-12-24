@@ -50,7 +50,7 @@
     moderation:
       "Take down accounts, records and blobs; deactivate and reactivate accounts",
     "account-write":
-      "Change emails, passwords and handles, end sessions, send mail and delete accounts",
+      "Change emails, passwords and handles, end sessions, send mail and delete accounts. Accounts with a role in this console keep their email and password and are not deleted",
     invite: "Create, list and disable invite codes",
     full: "All of these, and all that later releases add",
   };

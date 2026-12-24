@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, mock, test } from "node:test";
+import { eq } from "drizzle-orm";
 import { ScopePermissionsTransition } from "@atproto/oauth-scopes";
 import { decodeJwt } from "jose";
 import { applicationIssuer as issuer } from "../support/application-fixture.mjs";
@@ -10,6 +11,7 @@ import {
   newKey,
   publicKey,
 } from "../support/oauth-client.mjs";
+import { DomainError } from "../../dist/src/accounts/errors.js";
 import { createProtocolWorld } from "../support/protocol-world.mjs";
 
 // What Entryway adds to the OAuth library: how it wires it, stores its data
@@ -178,24 +180,38 @@ test("a DPoP proof works once, for its own request, at Entryway's own methods", 
     "the proof is not recorded",
   );
 
+  // What the stock PDS answers for each refusal: the OAuth error's name.
   const refusals = [
-    ["the same proof again", { dpop: proof }],
-    ["another method", { claims: { htm: "POST" } }],
+    ["the same proof again", { dpop: proof }, "invalid_dpop_proof"],
+    ["another method", { claims: { htm: "POST" } }, "invalid_dpop_proof"],
     [
       "the PDS's address",
       { claims: { htu: `${world.hosts[0].url}xrpc/${getSession}` } },
+      "invalid_dpop_proof",
     ],
-    ["another access token", { claims: { ath: "wrong" } }],
-    ["no token hash", { claims: { ath: undefined } }],
-    ["another key", { key: await newKey() }],
-    ["no proof", { dpop: null }],
+    [
+      "another access token",
+      { claims: { ath: "wrong" } },
+      "invalid_dpop_proof",
+    ],
+    ["no token hash", { claims: { ath: undefined } }, "invalid_dpop_proof"],
+    ["another key", { key: await newKey() }, "invalid_token"],
+    ["no proof", { dpop: null }, "invalid_dpop_proof"],
+    ["a wrong nonce", { nonce: "wrong" }, "use_dpop_nonce"],
   ];
-  for (const [what, options] of refusals) {
+  for (const [what, options, name] of refusals) {
     const refused = await client.resource(getSession, token, options);
     assert.equal(refused.status, 401, what);
+    assert.equal(refused.body?.error, name, what);
     assert.equal(refused.body?.did, undefined, `${what} returned account data`);
     assert.match(refused.headers["www-authenticate"] ?? "", /^DPoP/, what);
   }
+  // An authorization header the OAuth library cannot parse is a bad request.
+  const unparsable = await world.request(`/xrpc/${getSession}`, {
+    headers: { authorization: "DPoP two tokens" },
+  });
+  assert.equal(unparsable.status, 400);
+  assert.equal(JSON.parse(unparsable.text).error, "invalid_request");
   // A DPoP-bound token is no bearer token.
   const bearer = await client.resource(getSession, token, {
     scheme: "Bearer",
@@ -204,6 +220,161 @@ test("a DPoP proof works once, for its own request, at Entryway's own methods", 
   assert.equal(bearer.status, 401);
   assert.equal(bearer.body?.did, undefined);
   assert.equal((await client.resource(getSession, token)).status, 200);
+});
+
+test("a revoked or malformed token is refused as the stock PDS refuses it", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+
+  // Tokens are stateless, so a revoked one still verifies; the stored token
+  // is what Entryway checks.
+  await world.db.delete("oauth:tokens", decodeJwt(token).jti);
+  const revoked = await client.resource(getSession, token);
+  assert.equal(revoked.status, 401);
+  assert.equal(revoked.body?.error, "invalid_token");
+  assert.match(
+    revoked.headers["www-authenticate"] ?? "",
+    /^DPoP .*error="invalid_token"/,
+  );
+
+  const { access_token: live } = await client.signedIn(browser);
+  const forged = `${live.slice(0, -4)}${live.endsWith("AAAA") ? "BBBB" : "AAAA"}`;
+  for (const [what, bad] of [
+    ["a malformed token", "not-a-token"],
+    ["a bad signature", forged],
+  ]) {
+    const refused = await client.resource(getSession, bad);
+    assert.equal(refused.status, 401, what);
+    assert.equal(refused.body?.error, "invalid_token", what);
+    assert.match(refused.headers["www-authenticate"] ?? "", /^DPoP/, what);
+  }
+});
+
+test("a storage failure while authenticating a DPoP token keeps its own status", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+  const busy = new DomainError(
+    "AuthorityBusy",
+    503,
+    "The account authority is busy; retry shortly",
+  );
+  // The replay check runs inside the OAuth library, which reports every
+  // failure it meets as an invalid token; the stored token is read afterwards.
+  const failures = [
+    ["get", "oauth:replay", new Error("storage unavailable"), 500],
+    ["set", "oauth:replay", new Error("storage unavailable"), 500],
+    ["get", "oauth:replay", busy, 503],
+    ["get", "oauth:tokens", new Error("storage unavailable"), 500],
+  ];
+  for (const [method, namespace, failure, status] of failures) {
+    const what = `${method} ${namespace} ${failure.message}`;
+    const original = world.db[method].bind(world.db);
+    const failing = mock.method(world.db, method, async (...args) => {
+      if (args[0] === namespace) throw failure;
+      return original(...args);
+    });
+    try {
+      const answer = await client.resource(getSession, token);
+      assert.equal(answer.status, status, what);
+      assert.notEqual(answer.body?.error, "invalid_token", what);
+      assert.equal(answer.headers["www-authenticate"], undefined, what);
+      if (status === 503) {
+        assert.equal(answer.body?.error, "AuthorityBusy", what);
+        assert.equal(answer.headers["retry-after"], "1", what);
+      }
+    } finally {
+      failing.mock.restore();
+    }
+  }
+  // Storage failures in accounts.get and accounts.resourceFor after
+  // oauth:tokens succeeds also keep their own 5xx status.
+  const postTokenFailures = [
+    ["accounts", new Error("accounts unavailable"), 500],
+    ["accounts", busy, 503],
+    ["pds_hosts", new Error("registry unavailable"), 500],
+    ["pds_hosts", busy, 503],
+  ];
+  for (const [table, failure, status] of postTokenFailures) {
+    const what = `read ${table} after oauth:tokens ${failure.message}`;
+    let sawTokenRead = false;
+    const originalGet = world.db.get.bind(world.db);
+    const originalRead = world.db.read.bind(world.db);
+    const spyGet = mock.method(world.db, "get", async (...args) => {
+      const value = await originalGet(...args);
+      if (args[0] === "oauth:tokens") sawTokenRead = true;
+      return value;
+    });
+    const failingRead = mock.method(world.db, "read", async (...args) => {
+      if (sawTokenRead && args[0] === table) throw failure;
+      return originalRead(...args);
+    });
+    try {
+      const answer = await client.resource(getSession, token);
+      assert.equal(sawTokenRead, true, what);
+      assert.equal(answer.status, status, what);
+      assert.notEqual(answer.body?.error, "invalid_token", what);
+      assert.equal(answer.headers["www-authenticate"], undefined, what);
+      if (status === 503) {
+        assert.equal(answer.body?.error, "AuthorityBusy", what);
+        assert.equal(answer.headers["retry-after"], "1", what);
+      }
+    } finally {
+      failingRead.mock.restore();
+      spyGet.mock.restore();
+    }
+  }
+  // A failure before the library runs (reading the hosts the token may name)
+  // is not the library's to wrap.
+  const associatedPds = mock.method(world.db, "transact", async () => {
+    throw new Error("registry unavailable");
+  });
+  try {
+    const answer = await client.resource(getSession, token);
+    assert.equal(answer.status, 500);
+    assert.equal(answer.headers["www-authenticate"], undefined);
+  } finally {
+    associatedPds.mock.restore();
+  }
+  assert.equal((await client.resource(getSession, token)).status, 200);
+});
+
+test("a valid DPoP token for an account with no current PDS returns 403 AccountUnavailable", async () => {
+  const orphan = await world.signUp("no-pds");
+  const orphanBrowser = createBrowser(world);
+  await orphanBrowser.signIn(orphan.email);
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(orphanBrowser);
+
+  await world.db.update(
+    "accounts",
+    { pds_id: "missing-pds" },
+    eq(world.db.tables.accounts.did, orphan.did),
+  );
+  const answer = await client.resource(getSession, token);
+  assert.equal(answer.status, 403);
+  assert.equal(answer.body?.error, "AccountUnavailable");
+  assert.equal(answer.headers["www-authenticate"], undefined);
+});
+
+test("a proof's jti the database cannot store as a key still works once", async () => {
+  const client = await publicClient();
+  const { access_token: token } = await client.signedIn(browser);
+  const url = `${issuer}/xrpc/${getSession}`;
+  // The jti is the caller's own text. PostgreSQL refuses a NUL in a key and an
+  // index entry of a few kilobytes that does not compress; the header limit
+  // still lets the proof carry about 8 kB.
+  const jtis = [
+    ["a NUL", `nul-\u0000-${randomBytes(8).toString("hex")}`],
+    ["8 kB of random text", randomBytes(6000).toString("base64url")],
+  ];
+  for (const [what, jti] of jtis) {
+    const proof = await client.dpop(url, "GET", { token, claims: { jti } });
+    const first = await client.resource(getSession, token, { dpop: proof });
+    assert.equal(first.status, 200, `${what}: ${JSON.stringify(first.body)}`);
+    const again = await client.resource(getSession, token, { dpop: proof });
+    assert.equal(again.status, 401, what);
+    assert.equal(again.body?.error, "invalid_dpop_proof", what);
+  }
 });
 
 test("a wrong PKCE value is refused for a public client", async () => {

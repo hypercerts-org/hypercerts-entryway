@@ -248,7 +248,7 @@ export function createAccountPrimitives({
     if (!hosted && !ownDomain)
       throw new HttpError(
         400,
-        "InvalidHandle",
+        "UnsupportedDomain",
         "This service does not host that handle domain",
       );
     if (!hosted && !isValidTld(handle))

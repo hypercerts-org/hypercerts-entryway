@@ -19,6 +19,57 @@ export const fleetAdmin = (did: string | null): AdminActor => ({
 
 export const SHARED_PASSWORD_ACTOR: AdminActor = fleetAdmin(null);
 
+/** Every change that an administrator makes to an account, by the name of its
+ * record, and whether it is protected: a caller who administers only some hosts
+ * may not make it to an account that has a role in the admin console. Whoever
+ * sets the password or the address can sign in as the account, and so gets its
+ * role. A deletion takes the role's access to the console away. A new handle does
+ * neither: a role belongs to the DID, and a sign-in ends at the DID. */
+const PROTECTED = {
+  "admin-takedown": false,
+  "admin-takedown-reversed": false,
+  "admin-content-takedown": false,
+  "admin-delete": true,
+  "admin-email-change": true,
+  "admin-handle-change": false,
+  "admin-password-set": true,
+  "admin-mail": false,
+  "admin-deactivate": false,
+  "admin-reactivate": false,
+  "admin-sessions-revoked": false,
+  "admin-invites-disabled": false,
+  "admin-invites-enabled": false,
+  "admin-move": false,
+  "admin-move-cancelled": false,
+  "admin-recovery-authorized": false,
+};
+
+export type AdminAuditType = keyof typeof PROTECTED;
+
+export const HAS_CONSOLE_ACCESS =
+  "This account has a role in the admin console, so this needs a fleet administrator";
+
+/** The refusal of a protected change to an account that has a role in the admin
+ * console. */
+export const hasConsoleAccess = (): HttpError =>
+  new HttpError(403, "Forbidden", HAS_CONSOLE_ACCESS);
+
+/** Throws when the change is protected and the account has a role in the admin
+ * console, which `scopeOf` reads on the caller's transaction. A change that is
+ * not known counts as protected, because not every caller is type-checked.
+ *
+ * Every host-scoped caller asks this in its `AuthorizeChange`, whatever its own
+ * role, and after the check of the host, so that nothing is said about an
+ * account elsewhere. */
+export async function refuseConsoleAccount(
+  change: AdminAuditType,
+  did: string,
+  scopeOf: (did: string) => Promise<unknown | null>,
+): Promise<void> {
+  if (PROTECTED[change] !== false && (await scopeOf(did)) !== null)
+    throw hasConsoleAccess();
+}
+
 const OUT_OF_SCOPE = {
   account: "This account is not on a PDS you administer",
   pds: "That PDS is not one you administer",
@@ -26,49 +77,75 @@ const OUT_OF_SCOPE = {
   attempt: "This request was not sent to a PDS you administer",
 };
 
-/** The refusal of a PDS operator or a delegated key. It never says whether what was named exists. */
+/** The refusal of a PDS operator or a delegated key. It never says whether
+ * what was named exists. */
 export const outOfScope = (subject: keyof typeof OUT_OF_SCOPE): HttpError =>
   new HttpError(403, "Forbidden", OUT_OF_SCOPE[subject]);
 
-/** Throws unless the caller administers every one of the hosts now. An
- * undefined id stands for the host of an account that does not exist. It joins
+/** Throws unless the caller may make the change to the account now. `hostId` is
+ * the host of the account, or undefined when there is no such account. It joins
  * the caller's transaction: call it in the one that makes the change, with the
  * host read there, before anything is written or said about the account. */
-export type AuthorizeHosts = (
-  hostIds: readonly (string | undefined)[],
-  subject?: keyof typeof OUT_OF_SCOPE,
+export type AuthorizeChange = (
+  change: AdminAuditType,
+  did: string,
+  hostId: string | undefined,
 ) => Promise<void>;
 
-/** On whose behalf a change is made. */
-export interface AdminAuthority {
+/** Throws unless the caller administers every one of the hosts now. An
+ * undefined id stands for a host that was not named. It joins the caller's
+ * transaction as well. It cannot refuse for an account, which
+ * `AuthorizeChange` does. */
+export type AuthorizeHosts = (
+  hostIds: readonly (string | undefined)[],
+  subject: Exclude<keyof typeof OUT_OF_SCOPE, "account">,
+) => Promise<void>;
+
+/** A caller who may change every account. */
+interface FleetWideAuthority {
   readonly actor: AdminActor;
-  /** Present for a PDS operator or a delegated key only, like the two below. */
-  readonly authorizeHosts?: AuthorizeHosts;
-  /** The hosts that the operator administers now, on the caller's transaction.
-   * Undefined for one who has become a fleet administrator. */
-  readonly currentHostIds?: () => Promise<readonly string[] | undefined>;
-  /** The change must keep browser sessions: they belong to a person, who can
-   * have accounts on other hosts. */
-  readonly hostScoped?: true;
+  readonly hostScoped?: never;
+  readonly authorizeChange?: never;
+  readonly authorizeHosts?: never;
+  readonly currentHostIds?: never;
 }
 
-export type AdminAuditType =
-  | "admin-takedown"
-  | "admin-takedown-reversed"
-  | "admin-content-takedown"
-  | "admin-delete"
-  | "admin-email-change"
-  | "admin-handle-change"
-  | "admin-password-set"
-  | "admin-mail"
-  | "admin-deactivate"
-  | "admin-reactivate"
-  | "admin-sessions-revoked"
-  | "admin-invites-disabled"
-  | "admin-invites-enabled"
-  | "admin-move"
-  | "admin-move-cancelled"
-  | "admin-recovery-authorized";
+/** A caller who may change only the accounts on the hosts it administers. */
+interface HostScopedAuthority {
+  readonly actor: AdminActor;
+  /** The change must keep browser sessions: they belong to a person, who can
+   * have accounts on other hosts. */
+  readonly hostScoped: true;
+  readonly authorizeChange: AuthorizeChange;
+  readonly authorizeHosts: AuthorizeHosts;
+  /** The hosts that the caller administers now, on the caller's transaction.
+   * Undefined for one who has become a fleet administrator. */
+  readonly currentHostIds: () => Promise<readonly string[] | undefined>;
+}
+
+/** On whose behalf a change is made. */
+export type AdminAuthority = FleetWideAuthority | HostScopedAuthority;
+
+/** Throws for the host of an account that the caller may not read. Undefined
+ * stands for an account that does not exist. */
+export type AssertHost = (hostId: string | undefined) => void;
+
+/** What to ask before a change, or null for a caller who may change every
+ * account. Refuses a host-scoped caller that comes without its check, because
+ * not every caller is type-checked. */
+export function changeCheckOf({
+  actor,
+  hostScoped,
+  authorizeChange,
+}: {
+  readonly actor: AdminActor;
+  readonly hostScoped?: boolean | undefined;
+  readonly authorizeChange?: AuthorizeChange | undefined;
+}): AuthorizeChange | null {
+  if (authorizeChange) return authorizeChange;
+  if (hostScoped || actor.role !== "fleet-admin") throw outOfScope("account");
+  return null;
+}
 
 export interface AdminAuditEvent {
   type: AdminAuditType;

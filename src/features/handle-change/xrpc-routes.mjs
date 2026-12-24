@@ -53,7 +53,8 @@ export function mountHandleChangeXrpc({
     await accounts.updateHandle(did, handle, {
       admin: {
         actor: actor.admin,
-        authorize: () => security.authorizeAccount(actor, did),
+        authorize: () =>
+          security.authorizeAccount(actor, did, "admin-handle-change"),
       },
     });
   });

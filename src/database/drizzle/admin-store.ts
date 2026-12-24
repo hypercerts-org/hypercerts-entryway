@@ -11,6 +11,7 @@ import type {
 } from "../admin-store.port.js";
 import { revokeAdminKeys } from "./admin-keys.js";
 import { readAdminScope } from "./admin-scope.js";
+import { holdsAccount, mustSignInHere } from "./admin-sign-in.js";
 
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60_000;
 const DEFAULT_OAUTH_STATE_TTL_MS = 15 * 60_000;
@@ -209,10 +210,14 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       });
     },
 
+    holdsAccount: (did: string) => holdsAccount(db, did),
+
     async createSession(input: {
       did: string;
       handle?: string | null;
       ttlMs?: number;
+      byEntryway: boolean;
+      pdsUrl: string;
     }): Promise<AdminSession> {
       const normalized = assertDid(input.did);
       const ttlMs = input.ttlMs ?? DEFAULT_SESSION_TTL_MS;
@@ -221,6 +226,11 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       return db.transact(async () => {
         const scope = await readAdminScope(db, normalized);
         if (!scope) throw new Error("AdminNotAuthorized");
+        if (
+          !input.byEntryway &&
+          (await mustSignInHere(db, normalized, input.pdsUrl))
+        )
+          throw new Error("AdminSignInElsewhere");
         const now = await db.databaseTime();
         await db.remove("admin_sessions", lte(sessionsTable.expires_at, now));
         const row = {
