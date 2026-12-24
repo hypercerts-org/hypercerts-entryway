@@ -82,6 +82,7 @@ export function createRegistryBootstrap({
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
   application = readApplicationIdentity({}),
+  adminUcanDid = null,
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   let trust;
@@ -108,6 +109,7 @@ export function createRegistryBootstrap({
     verifier: registryTargets,
     trust,
     plcRecoveryKeyDid: config.plcRecoveryKeyDid,
+    adminUcanDid,
     secretChecks: {
       dpop: secretCheckValue("dpop", config.dpopSecret),
       session: secretCheckValue("session", config.betterAuthSecret),

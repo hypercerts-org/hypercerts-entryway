@@ -42,6 +42,7 @@ const fullInput = (overrides = {}) => ({
     plcRotationKeyDid: "did:key:zRotation",
   },
   plcRecoveryKeyDid: "did:key:zRecovery",
+  adminUcanDid: "did:key:zAdminUcan",
   secretChecks: { dpop: "111111111111", session: "222222222222" },
   trustedClientIds: [
     "https://a.example.test/client-metadata.json",
@@ -102,6 +103,7 @@ test("the fingerprint has exactly the ruled keys in order", () => {
     "jwtPublicKeyHex",
     "plcRotationKeyDid",
     "plcRecoveryKeyDid",
+    "adminUcanDid",
   ]);
   assert.deepEqual(Object.keys(result.secrets), ["dpop", "session"]);
   assert.deepEqual(Object.keys(result.clients), ["trustedDigest"]);
@@ -181,6 +183,8 @@ test("the digest follows every part and ignores insertion order and duplicates",
     jwt: { trust: { ...base.trust, jwtPublicKeyHex: "7".repeat(66) } },
     rotation: { trust: { ...base.trust, plcRotationKeyDid: "did:key:zOther" } },
     recovery: { plcRecoveryKeyDid: "did:key:zOtherRecovery" },
+    "other UCAN key": { adminUcanDid: "did:key:zOtherAdminUcan" },
+    "no UCAN key": { adminUcanDid: null },
     dpop: { secretChecks: { ...base.secretChecks, dpop: "333333333333" } },
     session: {
       secretChecks: { ...base.secretChecks, session: "444444444444" },

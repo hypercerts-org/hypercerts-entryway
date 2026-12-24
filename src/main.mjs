@@ -12,12 +12,17 @@ import { createSmtpMailTransport } from "./mail/smtp.js";
 import { createLifecycle } from "./http/lifecycle.js";
 import { readInstanceLocator } from "./http/instance-status.js";
 import { readApplicationIdentity } from "./http/config-fingerprint.js";
+import { UcanRootSigner } from "./http/ucan/root-signer.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
 import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
 import { createOAuthExpiry } from "./database/drizzle/oauth-state-rows.js";
 
-const config = await loadConfig();
+// The key leaves the configuration here, so nothing that receives `config`
+// can read it.
+const { adminUcanSigningKey, ...config } = await loadConfig();
+const adminUcanSigner =
+  adminUcanSigningKey && (await UcanRootSigner.fromHex(adminUcanSigningKey));
 const dataDir = process.env.STATE_DIRECTORY ?? "/data";
 mkdirSync(dataDir, { recursive: true });
 const db = await openDatabase(config.database);
@@ -64,6 +69,7 @@ let app,
     workerId: lifecycle.instanceId,
     instanceLocator,
     application: readApplicationIdentity(process.env),
+    adminUcanDid: adminUcanSigner?.did(),
   });
   ({ sampleHealth, processHealthNotices, sweepHealth, checkRegistryKeys } =
     runtime);
@@ -91,6 +97,7 @@ let app,
       // deployment.
       testClient: await sandboxTestClientOption(process.env, runtime.placement),
       instanceLocator,
+      adminUcanSigner,
     }));
   }
 }

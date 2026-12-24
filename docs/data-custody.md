@@ -239,6 +239,7 @@ The following table defines custody ownership and remaining operational work for
 | Repository signing private key | Hosting PDS | Distinct from PLC rotation; never copy into Entryway account or workflow state |
 | Registry keyring | Operator, on every node | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys |
 | Delegated admin key | Issued by Entryway to an administrator or an operator, for one PDS | Shown once and stored as a digest only; expires, and ends with the right of its creator. Distinct from the PDS admin password, which Entryway still never hands out. See [Delegated admin keys](pds-registry.md#delegated-admin-keys) |
+| UCAN root signing key | Operator, on every node; used only by the root signer | Signs only the root of an admin grant that is issued to a `did:key`. On its own a stolen key gives no access: a root counts only while its grant is stored. Distinct from the JWT, PLC and repository keys; optional and replaceable. See [Delegated grants](#delegated-grants) |
 | Outbound PDS admin password | Operator, per host revision | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority. Entryway uses it for account changes and moves, and on behalf of an administrator or a delegated key to [take down records and blobs](#takedown-of-a-record-or-a-blob) and to [read repositories](#repository-reads-by-an-administrator) |
 | Inbound callback verifier | Operator, per host revision | Stored as a digest only; distinct from repository signing and PLC rotation authority |
 | OAuth issuer key | Access / provider adapter | Lifecycle distinct from PLC and repository keys |
@@ -257,6 +258,23 @@ They cannot set the email address or the password at Entryway, or open its accou
 **Accounts that were imported are the exception.** An import takes the address, whether it is confirmed, and with `--include-passwords` the password from the PDS. Whoever ran the PDS before can have chosen all three, so they may still be able to sign in as an account at Entryway, and nothing records it. If the account has a role in the admin console, they get that role. Give such a role to a DID whose account is not on the PDS before you import it, or have the person confirm the address and set a new password first.
 
 The DID of an imported account can still list the PLC rotation key of its PDS, because no import removes an existing key. Whoever holds that key can point the DID at another server.
+
+### Delegated grants
+
+An admin grant to a `did:key` (UCAN 1.0) has no secret. Entryway signs its root with the UCAN root signing key, the holder can delegate less to other keys without asking Entryway, and each request carries the whole chain and an Invocation that the caller signed. **The stored grant is the authority**, and the signatures only show who may use it. Entryway checks both on every request.
+
+| Threat | What stops it |
+| --- | --- |
+| The root signing key is stolen | A root that Entryway did not issue has no stored grant and is refused. The thief needs the key of a holder, or write access to the database, to do anything |
+| A holder's key is stolen or misused | Revoking the grant ends it and everything delegated from it at the next request. Entryway cannot revoke one further delegation alone, so holders should give those a short life |
+| A holder widens its authority | Each link can only narrow the command and must lie in its time. The policies of all links must hold for the request |
+| A grant is used on another PDS | The Invocation names the PDS, the root's policy fixes it, and it must be the PDS of the stored grant |
+| A request is altered or repeated | The Invocation repeats the command and the whole input, lives for minutes, and is accepted once across all nodes |
+| Two readings of one token | Only the canonical encoding and canonical signatures are accepted. Fields, algorithms, policy operators and selectors that Entryway does not interpret refuse the request; none is ignored |
+| A small request that costs much | The size, before and after decompression, the depth, the number of tokens and the number of policy statements are limited |
+| A key is replaced | Every grant that the old key signed is refused. See [Replace the UCAN signing key](deployment.md#replace-the-ucan-signing-key) |
+
+The key is separated from the rest of the configuration when the process starts, and only the root signer holds it. It is never logged. Its public `did:key` is part of the configuration fingerprint.
 
 ### Departure and inventory limits
 

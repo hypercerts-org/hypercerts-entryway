@@ -189,6 +189,7 @@ try {
   body.authorityPhase.phase === "bootstrap" &&
   fingerprint.schema.backend === "postgresql" &&
   /^\d+\.\d+\.\d+/.test(fingerprint.application.version) &&
+  fingerprint.signing.adminUcanDid.startsWith("did:key:") &&
   check.test(fingerprint.secrets.dpop) &&
   check.test(fingerprint.secrets.session) &&
   fingerprint.secrets.dpop !== fingerprint.secrets.session &&
@@ -244,7 +245,7 @@ try {
 }
 const text = response + log;
 const failures = [];
-for (const name of ["PLC_ROTATION_KEY_HEX", "OAUTH_DPOP_SECRET", "BETTER_AUTH_SECRET", "ADMIN_PASSWORD", "JWT_SIGNING_KEY_JWK", "PDS_REGISTRY_KEYRING", "PDS_HEALTH_CONTACTS"])
+for (const name of ["PLC_ROTATION_KEY_HEX", "OAUTH_DPOP_SECRET", "BETTER_AUTH_SECRET", "ADMIN_PASSWORD", "ADMIN_UCAN_SIGNING_KEY", "JWT_SIGNING_KEY_JWK", "PDS_REGISTRY_KEYRING", "PDS_HEALTH_CONTACTS"])
   if (!environment.get(name)) failures.push(name);
 if (failures.length) {
   console.log(failures.join("\n"));
@@ -261,7 +262,7 @@ try {
 const fail = (name) => {
   if (!failures.includes(name)) failures.push(name);
 };
-for (const name of ["PLC_ROTATION_KEY_HEX", "OAUTH_DPOP_SECRET", "BETTER_AUTH_SECRET", "ADMIN_PASSWORD"])
+for (const name of ["PLC_ROTATION_KEY_HEX", "OAUTH_DPOP_SECRET", "BETTER_AUTH_SECRET", "ADMIN_PASSWORD", "ADMIN_UCAN_SIGNING_KEY"])
   if (text.includes(environment.get(name))) fail(name);
 if (jwk.d && text.includes(jwk.d)) fail("JWT_SIGNING_KEY_JWK");
 for (const [id, encoded] of Object.entries(keyring.keys)) {

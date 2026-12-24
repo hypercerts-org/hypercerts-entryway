@@ -80,6 +80,8 @@ export async function createApp({
   adminOAuthAdapter,
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
+  // eslint-disable-next-line no-unused-vars -- no route here takes UCAN grants.
+  adminUcanSigner,
 }) {
   if (
     !registryRuntime ||
