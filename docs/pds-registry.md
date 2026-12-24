@@ -1227,7 +1227,7 @@ curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
 
 `transferId` names this move for good. Repeat the same request to resume the move or to read its outcome; use a new UUID for another move. The id of a move that the owner or a drain started answers `OperationConflict`.
 
-Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded.
+Upgrade every node to a release that has this action before you use it. A node of an earlier release finishes such a move correctly, but it answers `OperationConflict` to every association and retirement of a host while the record of the move exists, until that node is upgraded. The same holds again if you go back to an earlier release.
 
 #### What can be moved
 
