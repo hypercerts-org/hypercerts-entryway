@@ -4215,7 +4215,32 @@ test("an account page takes the account down and reverses it", async (t) => {
     seed: 1,
     handle: "carol.certified.test",
   });
+  const other = await insertAccountWithClaim(h.db, {
+    seed: 2,
+    handle: "other.certified.test",
+  });
   const path = accountPath(did);
+  // What the form on the page posts once its box is checked.
+  const formOf = (html) => {
+    const names = ["csrf", "did", "applied", "target"];
+    const fields = formFields(html, "/admin/accounts/takedown", names);
+    assert.deepEqual([fields.did, fields.target], [did, did]);
+    return fields;
+  };
+  const assertNeedsBox = async ({ target, ...fields }) => {
+    const calls = stub.calls.length;
+    for (const box of [{}, { target: other }, { target, did: other }]) {
+      const refused = await h.post("/admin/accounts/takedown", {
+        ...fields,
+        ...box,
+      });
+      assert.equal(
+        refused.searchParams.get("error"),
+        "Check the box that names the account to confirm.",
+      );
+    }
+    assert.equal(stub.calls.length, calls);
+  };
 
   const before = await h.page(path);
   assert.ok(innerOfTestId(before, "account-takedown").includes("None"));
@@ -4223,11 +4248,11 @@ test("an account page takes the account down and reverses it", async (t) => {
   assert.match(before, /Take down account/);
   assert.doesNotMatch(before, /Reverse takedown/);
 
-  const csrf = extractHiddenInput(before, "csrf");
+  const takeDown = formOf(before);
+  assert.equal(takeDown.applied, "true");
+  await assertNeedsBox(takeDown);
   const applied = await h.post("/admin/accounts/takedown", {
-    csrf,
-    did,
-    applied: "true",
+    ...takeDown,
     ref: "case-9",
   });
   assert.equal(applied.pathname, path);
@@ -4243,13 +4268,12 @@ test("an account page takes the account down and reverses it", async (t) => {
   assert.doesNotMatch(taken, /Take down account/);
   assert.doesNotMatch(taken, /not confirmed/);
 
+  const reverse = formOf(taken);
+  assert.equal(reverse.applied, "false");
+  await assertNeedsBox(reverse);
   // A PDS that cannot be reached still leaves the change in force.
   stub.pdsDown = true;
-  const pending = await h.post("/admin/accounts/takedown", {
-    csrf,
-    did,
-    applied: "false",
-  });
+  const pending = await h.post("/admin/accounts/takedown", reverse);
   assert.equal(pending.pathname, path);
   assert.match(
     pending.searchParams.get("notice"),
@@ -4261,11 +4285,7 @@ test("an account page takes the account down and reverses it", async (t) => {
     ),
   );
   stub.pdsDown = false;
-  const reversed = await h.post("/admin/accounts/takedown", {
-    csrf,
-    did,
-    applied: "false",
-  });
+  const reversed = await h.post("/admin/accounts/takedown", reverse);
   assert.equal(reversed.pathname, path);
   assert.equal(reversed.searchParams.get("notice"), "Takedown reversed.");
   assert.ok(
@@ -4275,9 +4295,8 @@ test("an account page takes the account down and reverses it", async (t) => {
   // A form without the session's token changes nothing.
   const callsBefore = stub.calls.length;
   const refused = await h.post("/admin/accounts/takedown", {
+    ...takeDown,
     csrf: "wrong",
-    did,
-    applied: "true",
   });
   assert.equal(refused.pathname, path);
   assert.ok(refused.searchParams.get("error"));
@@ -4285,9 +4304,9 @@ test("an account page takes the account down and reverses it", async (t) => {
 
   // Only a DID is put into the redirect.
   const elsewhere = await h.post("/admin/accounts/takedown", {
-    csrf,
+    ...takeDown,
     did: "../clients",
-    applied: "true",
+    target: "../clients",
   });
   assert.equal(elsewhere.pathname, "/admin/accounts");
   assert.ok(elsewhere.searchParams.get("error"));
@@ -4320,6 +4339,7 @@ test("accounts can be read on a node that does not serve them, and not taken dow
   const refused = await h.post("/admin/accounts/takedown", {
     csrf: extractHiddenInput(await h.page("/admin/clients"), "csrf"),
     did,
+    target: did,
     applied: "true",
   });
   assert.equal(refused.pathname, path);
@@ -4482,6 +4502,11 @@ const recoveryRequest = (did, overrides = {}) => ({
   action: "observe",
   ...overrides,
 });
+/** The same from the form, where `target` is the account that the box names. */
+const recoveryForm = (did) => {
+  const { target: attemptTarget, ...request } = recoveryRequest(did);
+  return { ...request, attemptTarget, target: did };
+};
 const accountProcedures = (did) => [
   ["setAccountTakedown", { did, applied: true, ref: "case-1" }],
   ["updateAccountEmail", { did, email: "new@example.test" }],
@@ -5046,6 +5071,7 @@ test("the account page posts exactly the pending attempt and its earlier authori
     "operationId",
     "externalAttemptId",
     "executionAttemptId",
+    "attemptTarget",
     "target",
     "previousAuthorizationId",
     "previousAuthorizationVersion",
@@ -5066,11 +5092,21 @@ test("the account page posts exactly the pending attempt and its earlier authori
     h.pending.set(resource, attempt);
     h.calls.length = 0;
     const page = await h.page(accountPath(did));
-    const done = await h.submitted("recovery", {
+    const { target, ...fields } = {
       ...formFields(page, "/admin/accounts/recovery", names),
       ...references,
       action,
-    });
+    };
+    assert.equal(target, did);
+    for (const box of [{}, { target: fields.attemptTarget }]) {
+      const refused = await h.submitted("recovery", { ...fields, ...box });
+      assert.equal(
+        refused.error,
+        "Check the box that names the account to confirm.",
+      );
+    }
+    assert.deepEqual(h.calls, []);
+    const done = await h.submitted("recovery", { ...fields, target });
     assert.equal(
       done.notice,
       "Recovery authorized. Retry the saved operation.",
@@ -5165,7 +5201,7 @@ test("a posted address, subject or content reaches no URL, page or log line", as
       /^Mail sent/,
     ],
     ["delete", { confirm: "carol.certified.test" }, /^Account deleted/],
-    ["recovery", recoveryRequest(did), /^Recovery authorized/],
+    ["recovery", recoveryForm(did), /^Recovery authorized/],
   ];
   const logged = [];
   t.mock.method(console, "error", (...line) => logged.push(line.join(" ")));
@@ -5292,7 +5328,7 @@ test("a node that does not serve accounts offers no account action and refuses e
   }
   const confirm = "carol.certified.test";
   for (const [action, fields] of [
-    ["takedown", { applied: "true" }],
+    ["takedown", { applied: "true", target: did }],
     ["email", { email: "new@example.test", confirm }],
     ["mail", { content: "Text", target: did }],
     ["status", { status: "deactivated", target: did }],
@@ -5300,7 +5336,7 @@ test("a node that does not serve accounts offers no account action and refuses e
     ["move", { targetHostId: "pds-b", transferId: TRANSFER, confirm }],
     ["move/cancel", { transferId: TRANSFER, target: did }],
     ["delete", { confirm }],
-    ["recovery", recoveryRequest(did)],
+    ["recovery", recoveryForm(did)],
   ])
     assert.equal(
       (await h.submitted(action, fields)).error,

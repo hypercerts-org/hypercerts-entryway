@@ -1323,6 +1323,18 @@ export function mountAdminPages(options: {
       : "/admin/accounts";
   };
 
+  /** The account a form names, which its checked box must name as well. */
+  const checkedTarget = (body: Record<string, unknown>): string => {
+    const did = stringField(body, "did");
+    if (stringField(body, "target") !== did)
+      throw new HttpError(
+        400,
+        "InvalidRequest",
+        "Check the box that names the account to confirm.",
+      );
+    return did;
+  };
+
   app.post(
     "/admin/accounts/takedown",
     adminPageRateLimit,
@@ -1330,11 +1342,12 @@ export function mountAdminPages(options: {
     requireAdminPost(
       accountPage,
       async (_req, _res, session, body) => {
+        const did = checkedTarget(body);
         const ref = stringField(body, "ref");
         const applied = stringField(body, "applied") === "true";
         const result = await operations.setAccountTakedown(
           {
-            did: stringField(body, "did"),
+            did,
             applied,
             ...(applied && ref ? { ref } : {}),
           },
@@ -1347,18 +1360,6 @@ export function mountAdminPages(options: {
       OPEN_TO_OPERATORS,
     ),
   );
-
-  /** The account a form names, which its checked box must name as well. */
-  const checkedTarget = (body: Record<string, unknown>): string => {
-    const did = stringField(body, "did");
-    if (stringField(body, "target") !== did)
-      throw new HttpError(
-        400,
-        "InvalidRequest",
-        "Check the box that names the account to confirm.",
-      );
-    return did;
-  };
 
   app.post(
     "/admin/accounts/status",
@@ -1539,12 +1540,12 @@ export function mountAdminPages(options: {
         const previousId = text("previousAuthorizationId");
         await operations.authorizeAccountRecovery(
           {
-            did: text("did"),
+            did: checkedTarget(body),
             resource: text("resource"),
             operationId: text("operationId"),
             externalAttemptId: text("externalAttemptId"),
             executionAttemptId: text("executionAttemptId"),
-            target: text("target"),
+            target: text("attemptTarget"),
             dispatcherIsolationReference: text("dispatcherIsolationReference"),
             upstreamDrainReference: text("upstreamDrainReference"),
             action: text("action"),
