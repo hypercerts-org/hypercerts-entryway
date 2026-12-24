@@ -42,8 +42,13 @@ after(async () => {
   await world?.close();
 });
 
-/** A console session of the DID. */
-const signInAs = (did) => store.createSession({ did });
+/** A console session of the DID, which Entryway signed in. */
+const signInAs = (did) =>
+  store.createSession({
+    did,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
 /** Entryway counts requests by address, and all of this file have one. */
 const forgetRequests = async () => {
   const limits = await world.db.list("entryway:limits");
@@ -1840,6 +1845,22 @@ test("an operator changes the invite codes of a granted PDS only, and is told of
         await ask(await newOperator(HERE), moved);
         assert.equal(await isMade(moved), name !== "creation");
       });
+});
+
+test("an operator's codes for an owner who is named again count together", async () => {
+  const { did } = await newAccount();
+  const operator = await newOperator(HERE);
+  const create = (codeCount) =>
+    send(operator, `/xrpc/${ADMIN}createInviteCodes`, {
+      useCount: 1,
+      codeCount,
+      hostId: HERE,
+      forAccounts: [did, did],
+    });
+  assert.equal((await create(51)).status, 400);
+  assert.deepEqual(await codesOf(did), []);
+  assert.equal((await create(50)).status, 200);
+  assert.equal((await codesOf(did)).length, 100);
 });
 
 test("every change that is opened to operators is one of those above", async () => {

@@ -7,6 +7,7 @@ import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import { query } from "../support/database-fixture.mjs";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -364,6 +365,117 @@ test("DPoP and PKCE replay records survive process restart and expire", async (t
   assert.equal(await f.store.unique("pkce", "nonce", 60_000), true);
   await f.db.set("oauth:replay", "dpop/nonce", Date.now() - 1);
   assert.equal(await f.store.unique("dpop", "nonce", 60_000), true);
+});
+
+test("a replay nonce the database cannot store as a key is still recorded once", async (t) => {
+  const f = await fixture(t);
+  const longPlain = "y".repeat(600);
+  const compressible8k = "x".repeat(8000);
+  const midRandom = randomBytes(1875).toString("base64url");
+  const bigRandom = randomBytes(6000).toString("base64url");
+  const nonces = [
+    "plain",
+    longPlain,
+    "with-\u0000-a",
+    "with-\u0000-b",
+    "lone-\ud800-surrogate",
+    compressible8k,
+    midRandom,
+    // Distinct oversized incompressible text stays distinct when hashed on
+    // PostgreSQL (54000 fallback) and verbatim on SQLite.
+    `${bigRandom}a`,
+    `${bigRandom}b`,
+  ];
+  for (const nonce of nonces)
+    assert.equal(await f.store.unique("dpop", nonce, 60_000), true, nonce);
+  for (const nonce of nonces)
+    assert.equal(await f.store.unique("dpop", nonce, 60_000), false, nonce);
+  await f.reopen();
+  for (const nonce of nonces)
+    assert.equal(await f.store.unique("dpop", nonce, 60_000), false, nonce);
+
+  // Every key the previous release could store keeps its plain key in both
+  // rollout directions (upgrade, mixed-version serving, and rollback).
+  for (const plain of [
+    "plain",
+    longPlain,
+    midRandom,
+    compressible8k,
+    "lone-\ufffd-surrogate",
+  ])
+    assert.ok(
+      (await f.db.get("oauth:replay", `dpop/${plain}`)) > Date.now(),
+      plain,
+    );
+  if (f.db.backend === "sqlite") {
+    for (const sqlitePlain of ["with-\u0000-a", `${bigRandom}a`])
+      assert.ok(
+        (await f.db.get("oauth:replay", `dpop/${sqlitePlain}`)) > Date.now(),
+        sqlitePlain,
+      );
+  }
+
+  // Legacy plain records written by an older node block replay on upgrade for
+  // any key the backend could store, including >2048-byte keys and compressible
+  // 8 kB keys, and accept again once expired.
+  for (const legacyNonce of [
+    "z".repeat(2200),
+    randomBytes(1875).toString("base64url"),
+    "q".repeat(8000),
+  ]) {
+    await f.db.set("oauth:replay", `dpop/${legacyNonce}`, Date.now() + 60_000);
+    assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), false);
+    await f.db.set("oauth:replay", `dpop/${legacyNonce}`, Date.now() - 1);
+    assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), true);
+    assert.equal(await f.store.unique("dpop", legacyNonce, 60_000), false);
+    assert.ok(
+      (await f.db.get("oauth:replay", `dpop/${legacyNonce}`)) > Date.now(),
+    );
+  }
+
+  // Non-54000 storage errors on a >2048-byte key must propagate and be flagged
+  // as replay failures rather than falling back to a hashed key.
+  const storageError = new Error("storage unavailable");
+  const originalSet = f.db.set.bind(f.db);
+  f.db.set = async (namespace, ...rest) => {
+    if (namespace === "oauth:replay") throw storageError;
+    return originalSet(namespace, ...rest);
+  };
+  try {
+    await assert.rejects(
+      () => f.store.unique("dpop", "w".repeat(2500), 60_000),
+      (error) => error === storageError && f.store.isReplayFailure(error),
+    );
+  } finally {
+    f.db.set = originalSet;
+  }
+});
+
+test("readToken and getDeviceAccount rethrow storage failures instead of returning null", async (t) => {
+  const f = await fixture(t);
+  await createApprovedToken(f, "token-1", { did: f.row.did }, "refresh-1");
+  await f.store.createDevice("device-1", { lastSeenAt: new Date() });
+  await f.store.upsertDeviceAccount("device-1", f.row.did);
+
+  const storageError = new Error("storage unavailable");
+  const originalTransact = f.db.transact.bind(f.db);
+  f.db.transact = async () => {
+    throw storageError;
+  };
+  try {
+    await assert.rejects(
+      () => f.store.readToken("token-1"),
+      (error) => error === storageError,
+    );
+    await assert.rejects(
+      () => f.store.getDeviceAccount("device-1", f.row.did),
+      (error) => error === storageError,
+    );
+  } finally {
+    f.db.transact = originalTransact;
+  }
+  assert.ok(await f.store.readToken("token-1"));
+  assert.ok(await f.store.getDeviceAccount("device-1", f.row.did));
 });
 
 test("historical token IDs persist only for family revocation across restart", async (t) => {

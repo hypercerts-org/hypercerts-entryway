@@ -248,7 +248,7 @@ Entryway decides who signs in, but the PDS holds the repository and its signing 
 
 - read, change and withhold the repository and its blobs, and sign records as the account;
 - call Entryway as the account with a service token, which the signing key signs. That reaches what a session of the account reaches without a mailed code, such as changing the handle or deactivating the account. A change that needs a mailed code still needs it;
-- name any authorization server for the PDS. Apps that ask the PDS believe it.
+- name any authorization server for the PDS. Apps that ask the PDS believe it. The admin console does not: it signs an account on a PDS of this Entryway in through Entryway only; see [Who can sign in to the console](pds-registry.md#who-can-sign-in-to-the-console).
 
 They cannot set the email address or the password at Entryway, or open its account settings. A [role as PDS operator](pds-registry.md#roles) is a separate grant.
 

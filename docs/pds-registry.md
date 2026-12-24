@@ -28,6 +28,7 @@ Entryway stores every Personal Data Server (PDS) host in its database registry:
 
 Administrators manage the fleet through the web UI at `/admin` by signing in with an AT Protocol handle (OAuth 2.1). Entryway verifies access against the `admins` table. Members of an operator group sign in there as well, and manage the accounts on their PDSes only; see [Roles](#roles).
 
+- **Who signs you in.** An account on a PDS of this Entryway signs in through Entryway, and an account anywhere else through its own PDS; see [Who can sign in to the console](#who-can-sign-in-to-the-console).
 - **Initial seed (`ADMIN_SEED_DID`).** Entryway seeds `ADMIN_SEED_DID` (`adminSeedDid`) once on startup. Any admin can add or remove admins at `/admin/admins`, including the seed DID.
 - **Last admin.** Entryway atomically refuses to remove the last admin.
 - **Headless fallback (`ADMIN_PASSWORD`).** Automation scripts can call `/xrpc/org.hypercerts.entryway.admin.*` with HTTP Basic authentication (`admin:<ADMIN_PASSWORD>`).
@@ -116,6 +117,31 @@ Removing a member or revoking a PDS takes effect at the operator's next request.
   5. Check the rotation keys of the DID in the PLC directory. Whoever received the account's mail can have had a key of their own added, and its holder can move the DID to another server. Entryway does not remove such a key. A change that was signed before can still be published until the DID document changes in another way, for example when the user changes the handle. Check again after that.
 
 A new role needs a new sign-in. Adding an administrator ends every console session of that DID. Adding a member, or granting a PDS to a group, ends the sessions of the DIDs that had no role until then.
+
+#### Who can sign in to the console
+
+Which server may sign a fleet administrator or a PDS operator in depends on where the account is:
+
+| The account | Signs in through |
+| --- | --- |
+| On a PDS of this Entryway | Entryway only, and only while the account is active |
+| Deleted here | Nobody. Give the role to another DID |
+| Arriving here, or gone from here | Its own PDS, as long as its DID document names a PDS that is not one of this Entryway |
+| Unknown to Entryway | Its own PDS, unless its DID document names a PDS of this Entryway |
+
+A PDS counts as one of this Entryway from its association to its retirement.
+
+When another server is named for an account that only Entryway may sign in, the page says so with status `403`, nobody is signed in, and the log has a `request.failed` line with the code `AdminSignInElsewhere`. Look for one of these causes first:
+
+- **The PDS does not name this Entryway.** Run the outbound check on the PDS's page. If it reports `metadata-mismatch`, have the PDS operator correct the `PDS_ENTRYWAY_*` settings and restart the PDS.
+- **The account has moved to a server elsewhere, and Entryway has not recorded that.** Run `org.hypercerts.entryway.admin.reconcile` with its `did`. If the account then has a departure hold, give the role to another DID: no tool clears a hold yet.
+- **The account was deleted here.** Give the role to another DID.
+
+If none of them applies, ask whoever runs the PDS why it names another server.
+
+Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
+
+A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of a DID at once, take away every role it has: remove it as an administrator and from every operator group. An administrator who is also a PDS operator and is only removed as an administrator stays signed in as an operator. Giving a role again does not bring ended sessions back.
 
 ## Stage a PDS configuration
 
@@ -811,7 +837,7 @@ A [PDS operator](#roles) creates, sees and disables only codes that are bound to
 
 A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator, and a bound code also to the operators of its PDS. An operator sees who created a code only when it was the operator. The list keeps the DIDs of the accounts that used a code, also after an account has moved to another PDS or left Entryway. Entryway writes no code into a URL or a log line.
 
-- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all, and each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
+- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all. An account named more than once still gets at most 100. Each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
 - **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
 - **A bound code does not open its PDS.** While that PDS is disabled, draining, unhealthy or retired, the sign-up is refused with `PdsLifecycleIneligible`. An unused code does not block the retirement of its PDS.
 - **Arrivals.** An account that [arrives from another server](incoming-migration.md) has its destination chosen before it presents a code. A bound code only restricts it: the code is refused when the destination is another PDS.

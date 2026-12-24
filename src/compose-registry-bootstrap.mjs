@@ -10,6 +10,7 @@ import {
   readInstanceLocator,
 } from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
+import { bodyParserFailure } from "./http/body-parser-failure.js";
 import { createPdsHealthSweep } from "./database/drizzle/pds-health-sweep.js";
 import { createPdsHealthIncidents } from "./database/drizzle/pds-health-incidents.js";
 import { createMailOutbox } from "./database/drizzle/mail-outbox.js";
@@ -319,7 +320,8 @@ export function createRegistryBootstrap({
     res.status(404).json({ error: "NotFound", message: "Unknown endpoint" }),
   );
   // eslint-disable-next-line no-unused-vars -- Express requires four arguments.
-  app.use((error, req, res, _next) => {
+  app.use((thrown, req, res, _next) => {
+    const error = bodyParserFailure(thrown);
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);
     console.error(JSON.stringify(failure));

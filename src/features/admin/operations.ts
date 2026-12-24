@@ -2076,6 +2076,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         .filter((hostId) => administers(scope, hostId));
     },
 
+    /** Only a process that started after activation can change accounts. */
+    accountActionsAvailable: accountActions !== undefined,
+
     /** Refuses unless `typed` names the account. The console asks before a
      * change that a click on the wrong page would make. */
     async confirmAccountTarget(
