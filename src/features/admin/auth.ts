@@ -10,7 +10,6 @@ import {
 } from "@atproto/oauth-client-node";
 import { isValidDid, isValidHandle } from "@atproto/syntax";
 import type {
-  AdminOAuthKvStore,
   AdminSession,
   AdminStore,
 } from "../../database/admin-store.port.js";
@@ -36,10 +35,8 @@ export interface AdminOAuthSession {
   issuer: string;
   /** The PDS that the DID document names. */
   pdsUrl: string;
-  /** Revokes the tokens of this sign-in at their issuer and forgets them. */
-  signOut?: () => Promise<void>;
-  /** Forgets the tokens of this sign-in without a request to any server. */
-  discard: () => Promise<void>;
+  /** Revokes the tokens of this sign-in at their issuer. */
+  signOut: () => Promise<void>;
 }
 
 export interface AdminOAuthResult {
@@ -98,15 +95,11 @@ const signInElsewhere = () =>
     "This account belongs to a PDS of this Entryway, so only Entryway can sign it in here. Another sign-in server was named for it, so you were not signed in.",
   );
 
-async function signOutUnauthorizedSession(
-  session: Pick<AdminOAuthSession, "signOut">,
-): Promise<void> {
-  if (typeof session.signOut !== "function") return;
-  try {
-    await session.signOut();
-  } catch {
-    // Best-effort cleanup for unauthorized identity.
-  }
+/** Revokes the tokens of a sign-in that is over, at a server that may sign the
+ * DID in. Not awaited, because that server can be slow or fail; the tokens then
+ * expire there. */
+function revokeTokens(session: AdminOAuthSession): void {
+  session.signOut().catch(() => undefined);
 }
 
 export function parseCookies(header: string | undefined): Map<string, string> {
@@ -158,23 +151,26 @@ function setHttpCookie(
   });
 }
 
-/** The stored token sets as one sign-in sees them. The client keeps one for each
- * DID, so another sign-in as the DID can replace this one's at any time. From the
- * moment it has its own, this sign-in reads no other. It can delete one that is
- * stored between the two steps of `del`: that sign-in keeps its own as well, and
- * only the next one does not revoke it. */
-function signInTokenStore(stored: AdminOAuthKvStore<NodeSavedSession>) {
-  let own: NodeSavedSession | undefined;
+/** Sends the requests of one callback, but no revocation before `release`. The
+ * OAuth client revokes the tokens itself when it rejects the server that issued
+ * them, and that server may be one that is refused. A callback posts only to get
+ * the tokens, so a post after that revokes them. */
+function holdRevocation(send: typeof fetch) {
+  let issued = false;
+  let released = false;
+  const heldFetch: typeof fetch = async (input, init) => {
+    const method =
+      init?.method ?? (input instanceof Request ? input.method : "GET");
+    if (method !== "POST" || released) return send(input, init);
+    if (issued) throw new Error("RevocationHeld");
+    const response = await send(input, init);
+    issued = response.ok;
+    return response;
+  };
   return {
-    get: async (did: string) => own ?? stored.get(did),
-    async set(did: string, tokens: NodeSavedSession) {
-      own = tokens;
-      await stored.set(did, tokens);
-    },
-    async del(did: string) {
-      const current = own && (await stored.get(did));
-      if (current?.tokenSet.access_token === own?.tokenSet.access_token)
-        await stored.del(did);
+    fetch: heldFetch,
+    release() {
+      released = true;
     },
   };
 }
@@ -218,25 +214,35 @@ export function createAdminOAuthAdapter(options: {
         },
       }
     : new AtprotoHandleResolverNode(fetchImpl ? { fetch: fetchImpl } : {});
-  const storedTokens = adminStore.oauthSessionStore<NodeSavedSession>();
-  const clientWith = (sessionStore: AdminOAuthKvStore<NodeSavedSession>) =>
-    new NodeOAuthClient({
+  const send = fetchImpl ?? globalThis.fetch;
+  // Each client has its own tokens, in memory: the console uses them for nothing
+  // after the callback, and no other sign-in may find them.
+  const createClient = (clientFetch: typeof fetch) => {
+    const tokens = new Map<string, NodeSavedSession>();
+    return new NodeOAuthClient({
       clientMetadata,
       stateStore: adminStore.oauthStateStore<NodeSavedState>(),
-      sessionStore,
+      sessionStore: {
+        get: (did) => tokens.get(did),
+        set: (did, value) => void tokens.set(did, value),
+        del: (did) => void tokens.delete(did),
+      },
       requestLock: (name, fn) => requestLocalLock(`admin-oauth:${name}`, fn),
       ...(config.plcUrl ? { plcDirectoryUrl: config.plcUrl } : {}),
       allowHttp: isHttp,
-      ...(fetchImpl ? { fetch: fetchImpl } : {}),
+      fetch: clientFetch,
       handleResolver: clientHandleResolver,
     });
-  const client = clientWith(storedTokens);
+  };
+  const client = createClient(send);
   return {
     clientMetadata,
     authorize: (input, opts) => client.authorize(input, opts),
     async callback(params) {
-      const tokens = signInTokenStore(storedTokens);
-      const { session, state } = await clientWith(tokens).callback(params);
+      const requests = holdRevocation(send);
+      const { session, state } = await createClient(requests.fetch).callback(
+        params,
+      );
       // `aud` is the PDS that the client verified for this sign-in.
       const { aud } = await session.getTokenInfo(false);
       return {
@@ -246,8 +252,10 @@ export function createAdminOAuthAdapter(options: {
           // used to get the token.
           issuer: session.serverMetadata.issuer,
           pdsUrl: aud,
-          signOut: () => session.signOut(),
-          discard: () => tokens.del(session.did),
+          signOut() {
+            requests.release();
+            return session.signOut();
+          },
         },
         state,
       };
@@ -389,22 +397,16 @@ export function createAdminAuth(options: {
       }
       const { digest: parsedDigest, handle: claimedHandle } =
         parseCallbackState(result.state);
-      // Without a request to the server, which may be one that is refused. Tokens
-      // that cannot be deleted now expire in the store.
-      const discardTokens = () =>
-        result.session.discard().catch(() => undefined);
       if (
         !expectedFlowId ||
         !parsedDigest ||
         !equalSecret(digestFlowId(expectedFlowId), parsedDigest)
-      ) {
-        await discardTokens();
+      )
         throw new HttpError(
           400,
           "InvalidOAuthState",
           "Sign-in state expired or did not match this browser. Try signing in again.",
         );
-      }
       const { did, issuer, pdsUrl } = result.session;
       let session: AdminSession;
       try {
@@ -416,15 +418,16 @@ export function createAdminAuth(options: {
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
-        if (reason === "AdminSignInElsewhere") {
-          await discardTokens();
-          throw signInElsewhere();
-        }
-        await signOutUnauthorizedSession(result.session);
-        if (reason === "AdminNotAuthorized")
+        if (reason === "AdminNotAuthorized") {
+          revokeTokens(result.session);
           return { authorized: false, did, handle: claimedHandle };
+        }
+        // No request to the server, which is refused or, after any other error,
+        // may be. The tokens expire there.
+        if (reason === "AdminSignInElsewhere") throw signInElsewhere();
         throw error;
       }
+      revokeTokens(result.session);
       setHttpCookie(
         res,
         ADMIN_SESSION_COOKIE,

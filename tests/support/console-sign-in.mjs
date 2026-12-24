@@ -15,8 +15,9 @@ const json = (body, status = 200) =>
 /** `documents` maps a DID to the PDS origin that its document names, and
  * `namedBy` maps a PDS origin to the authorization server that the PDS names.
  * `pages` maps an authorization server to the origin of its sign-in page, when
- * that is another one. `beforeToken` runs before each token is issued.
- * `requested` lists the origins of all requests. */
+ * that is another one. `beforeToken` runs before each token is issued, and
+ * `beforeRevoked` before a revocation is answered. `requested` lists the origins
+ * of all requests, and `revoked` the revoked tokens, each `<server> for <DID>`. */
 export function createSignInNetwork({ plcUrl }) {
   const documents = new Map();
   const namedBy = new Map();
@@ -30,6 +31,7 @@ export function createSignInNetwork({ plcUrl }) {
     revoked,
     requested,
     beforeToken: null,
+    beforeRevoked: null,
   };
   // By `request_uri`: what was asked at an authorization server.
   const requests = new Map();
@@ -98,6 +100,7 @@ export function createSignInNetwork({ plcUrl }) {
       }
       case "/oauth/revoke":
         revoked.push(new URLSearchParams(await request.text()).get("token"));
+        await network.beforeRevoked?.();
         return json({});
       default:
         return json({ error: "NotFound" }, 404);
