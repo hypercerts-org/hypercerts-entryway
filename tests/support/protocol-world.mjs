@@ -185,8 +185,13 @@ async function assembleWorld(
   // the tests of one file can outlast. So a request first renews observations
   // that are getting old, except those of a host that takes no samples. A host
   // with a failed sample is left as the test made it.
+  // Shared, because a host takes one sample at a time.
   let renewal;
-  const renewHealth = async () => {
+  const renewHealth = (maxAge = 15_000) =>
+    (renewal ??= renewOlderThan(maxAge).finally(() => {
+      renewal = undefined;
+    }));
+  const renewOlderThan = async (maxAge) => {
     const now = await db.databaseTime();
     const sampled = await sampledHosts();
     for (const row of await db.read("pds_host_health"))
@@ -194,7 +199,7 @@ async function assembleWorld(
         sampled.has(row.host_id) &&
         row.state === "healthy" &&
         row.failures === 0 &&
-        row.observed_at < now - 15_000
+        row.observed_at < now - maxAge
       )
         await seeded.sampleHealth(
           row.host_id,
@@ -215,11 +220,7 @@ async function assembleWorld(
       signal = AbortSignal.timeout(15_000),
     } = {},
   ) => {
-    // Shared, because a host takes one sample at a time.
-    renewal ??= renewHealth().finally(() => {
-      renewal = undefined;
-    });
-    await renewal;
+    await renewHealth();
     return new Promise((resolve, reject) => {
       const outgoing = http.request(
         {
@@ -357,6 +358,7 @@ async function assembleWorld(
     stock,
     directory,
     setHostHealth,
+    renewHealth,
     request,
     call,
     succeeds,

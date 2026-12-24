@@ -83,6 +83,8 @@ export function createChangeProbes(world) {
    * at `position`, counted from 1. Answers undefined when the request had no such
    * transaction. */
   async function interrupted(position, interrupt, request) {
+    // So that none of the transactions counted is a renewal by the test world.
+    await world.renewHealth(5_000);
     const { transact } = world.db;
     const inside = new AsyncLocalStorage();
     let count = 0;
