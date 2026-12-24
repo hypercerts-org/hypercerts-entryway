@@ -227,6 +227,9 @@
                 {#if invite.createdByDid}
                   <br />by <code>{invite.createdByDid}</code>
                 {/if}
+                {#if invite.createdByKeyId}
+                  <br />with the admin key <code>{invite.createdByKeyId}</code>
+                {/if}
               </TableCell>
               <TableCell>
                 {#if invite.disabled}

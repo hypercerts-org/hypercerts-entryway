@@ -1,6 +1,7 @@
 import { isValidDid } from "@atproto/syntax";
 import { DomainError } from "../../accounts/errors.js";
 import { HttpError } from "../../http/http-error.mjs";
+import { parseContentName, parseContentRef } from "./content-takedown.js";
 
 const REPO_REF = "com.atproto.admin.defs#repoRef";
 
@@ -28,10 +29,7 @@ const assertTakedown = (takedown) => {
     throw invalid("takedown needs applied; ref is 1 to 256 characters");
 };
 
-const parseSubjectStatusUpdate = (body) => {
-  const { subject, takedown, deactivated } = body;
-  if (subject?.$type !== REPO_REF)
-    throw invalid("Only the status of an account is supported here");
+const parseAccountStatusUpdate = ({ subject, takedown, deactivated }) => {
   const parsedSubject = repoSubject(subject.did);
   if (takedown === undefined && deactivated === undefined)
     throw invalid("Provide takedown, deactivated or both");
@@ -46,7 +44,7 @@ const parseSubjectStatusUpdate = (body) => {
 
 const applySubjectTakedown = async (
   accountTakedown,
-  principal,
+  authority,
   did,
   takedown,
   hasDeactivated,
@@ -54,7 +52,7 @@ const applySubjectTakedown = async (
   const result = await accountTakedown.set(did, {
     applied: takedown.applied,
     ref: takedown.ref,
-    actor: principal.admin,
+    ...authority,
   });
   // Not a 503, whose text the client never sees: a retry alone may not help.
   if (hasDeactivated && result.error === "OperationPending")
@@ -74,13 +72,13 @@ const applySubjectTakedown = async (
 
 const applySubjectDeactivation = async (
   security,
-  principal,
+  actor,
   did,
   deactivated,
   hadTakedown,
 ) => {
   try {
-    await security.adminSetStatus(principal, {
+    await security.adminSetStatus(actor, {
       did,
       status: deactivated.applied ? "deactivated" : "active",
     });
@@ -95,44 +93,67 @@ const applySubjectDeactivation = async (
   }
 };
 
-/** The stock admin methods for the status of an account. Only the account is
- * covered; records and blobs stay on the PDS. */
+/** The stock admin methods for the status of an account, a record or a blob. */
 export function mountAccountTakedownXrpc({
   accountTakedown,
+  contentTakedown,
   security,
   route,
-  admin,
+  adminCaller,
 }) {
-  route("post", "admin.updateSubjectStatus", async (req) => {
-    const principal = await admin(req);
-    const { subject, takedown, deactivated } = parseSubjectStatusUpdate(
-      req.body,
-    );
-    const answer = { subject };
-    if (takedown !== undefined)
-      answer.takedown = await applySubjectTakedown(
-        accountTakedown,
-        principal,
-        subject.did,
-        takedown,
-        deactivated !== undefined,
-      );
+  const updateContent = async (caller, { subject, takedown, deactivated }) => {
+    const owned = await parseContentRef(subject);
     if (deactivated !== undefined)
-      await applySubjectDeactivation(
-        security,
-        principal,
-        subject.did,
-        deactivated,
-        Boolean(answer.takedown),
-      );
-    return answer;
+      throw invalid("Only an account can be deactivated");
+    assertTakedown(takedown);
+    return caller.whileCallingPds(() =>
+      contentTakedown.set(owned, {
+        applied: takedown.applied,
+        ref: takedown.ref,
+        ...caller.authority,
+      }),
+    );
+  };
+  route("post", "admin.updateSubjectStatus", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateSubjectStatus",
+    );
+    const { input } = caller;
+    if (input.subject?.$type !== REPO_REF) return updateContent(caller, input);
+    const { subject, takedown, deactivated } = parseAccountStatusUpdate(input);
+    return caller.whileCallingPds(async () => {
+      const answer = { subject };
+      if (takedown !== undefined)
+        answer.takedown = await applySubjectTakedown(
+          accountTakedown,
+          caller.authority,
+          subject.did,
+          takedown,
+          deactivated !== undefined,
+        );
+      if (deactivated !== undefined)
+        await applySubjectDeactivation(
+          security,
+          caller.actorFor(subject.did),
+          subject.did,
+          deactivated,
+          Boolean(answer.takedown),
+        );
+      return answer;
+    });
   });
   route("get", "admin.getSubjectStatus", async (req) => {
-    await admin(req);
-    if (req.query.uri !== undefined || req.query.blob !== undefined)
-      throw invalid("Only an account subject is supported here");
-    const subject = repoSubject(req.query.did);
-    const status = await accountTakedown.status(subject.did);
+    const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
+    const { input } = caller;
+    if (input.uri || input.blob) {
+      const owned = await parseContentName(input);
+      return caller.whileCallingPds(() =>
+        contentTakedown.status(owned, caller.assertHost),
+      );
+    }
+    const subject = repoSubject(input.did);
+    const status = await accountTakedown.status(subject.did, caller.assertHost);
     return {
       subject,
       takedown: takedownOf(status),

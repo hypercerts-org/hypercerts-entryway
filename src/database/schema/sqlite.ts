@@ -1369,6 +1369,36 @@ export const operator_group_pds_grants = table(
   (t) => [primaryKey({ columns: [t.group_id, t.host_id] })],
 );
 
+// `group_id` has no foreign key: a deleted group leaves its revoked keys as
+// history, and a cleared id would read as the key of a fleet administrator.
+export const delegated_admin_keys = table(
+  "delegated_admin_keys",
+  {
+    id: text("id").primaryKey(),
+    label: text("label").notNull(),
+    host_id: text("host_id")
+      .notNull()
+      .references(() => pds_hosts.id),
+    group_id: text("group_id"),
+    created_by_did: text("created_by_did"),
+    audience_did: text("audience_did"),
+    capabilities: text("capabilities").notNull(),
+    secret_hash: text("secret_hash"),
+    created_at: count("created_at").notNull(),
+    expires_at: count("expires_at").notNull(),
+    last_used_at: count("last_used_at"),
+    revoked_at: count("revoked_at"),
+    revoked_by_did: text("revoked_by_did"),
+  },
+  (t) => [
+    index("delegated_admin_keys_host").on(t.host_id),
+    check(
+      "delegated_admin_keys_kind",
+      sql`(${t.secret_hash} IS NULL) <> (${t.audience_did} IS NULL)`,
+    ),
+  ],
+);
+
 export const trusted_clients = table("trusted_clients", {
   client_id: text("client_id").primaryKey(),
   added_by_did: text("added_by_did"),

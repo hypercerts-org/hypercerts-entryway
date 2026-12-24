@@ -27,6 +27,9 @@ export const databaseDomains = {
     "schedule-deletion",
     "admin-delete-account",
     "admin-account-actions",
+    "admin-key-gateway",
+    "admin-read-proxy",
+    "admin-ucan",
     "src/features/account-takedown/set-takedown.test.mjs",
     "src/mail/admin-message.test.mjs",
   ],
@@ -68,6 +71,7 @@ export const databaseDomains = {
   registry: [
     "admin-interface",
     "admin-store",
+    "admin-keys",
     "operator-groups",
     "admin-sign-in",
     "runtime-settings-store",

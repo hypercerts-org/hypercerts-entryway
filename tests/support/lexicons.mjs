@@ -42,6 +42,26 @@ const standardErrors = new Set([
   "InternalServerError",
 ]);
 
+/** What a compiled schema takes: `"value"` or `"did"`, `"list"` or `"dids"` for
+ * several of them, an object by field name, or `{ byType }` for a union. */
+function shapeOf(schema) {
+  const byName = (entries, value) =>
+    Object.fromEntries(entries.map((entry) => [entry[0], value(entry[1])]));
+  if (schema.shape) return byName(Object.entries(schema.shape), shapeOf);
+  if (schema.type === "typedUnion")
+    return {
+      byType: byName(
+        schema.validators.map(({ validator }) => [validator.$type, validator]),
+        shapeOf,
+      ),
+    };
+  const inner = schema.validator ?? schema.schema;
+  if (schema.type === "array")
+    return shapeOf(inner) === "did" ? "dids" : "list";
+  if (inner) return shapeOf(inner);
+  return schema.options?.format === "did" ? "did" : "value";
+}
+
 /** What a stock XRPC server answers for a method without declaring it: the
  * names its server library derives from the HTTP status. */
 export const stockServerErrors = new Set([
@@ -103,6 +123,32 @@ export async function loadProtocolLexicons() {
         }
       );
     },
+    /** Each parameter by name: whether it is optional, and whether a list. */
+    parametersOf(nsid) {
+      const { shape } = method(nsid, "query").parameters;
+      return Object.fromEntries(
+        Object.entries(shape).map(([name, schema]) => {
+          const isOptional = schema.type === "optional";
+          const { type } = isOptional ? schema.validator : schema;
+          return [name, { isOptional, isList: type === "array" }];
+        }),
+      );
+    },
+    /** What the parameters or the body of a method can hold. */
+    inputShapeOf(nsid) {
+      const { type, parameters, input } = method(nsid, "query", "procedure");
+      return shapeOf(type === "query" ? parameters : input.schema);
+    },
+    /** Whether the server of the PDS accepts the pairs of a query string. */
+    acceptsQuery(nsid, pairs) {
+      const { parameters } = method(nsid, "query");
+      try {
+        parameters.fromURLSearchParams(new URLSearchParams(pairs));
+        return true;
+      } catch {
+        return false;
+      }
+    },
     assertValidXrpcParams(nsid, query) {
       const { parameters } = method(nsid, "query", "procedure");
       const search = new URLSearchParams();
@@ -116,8 +162,29 @@ export async function loadProtocolLexicons() {
     },
     assertValidXrpcOutput(nsid, body) {
       const { output } = method(nsid, "query", "procedure");
-      if (output.encoding) assertValid(output.schema.safeParse(body));
+      // One that is not JSON, such as a CAR file, has no schema.
+      if (output.schema) assertValid(output.schema.safeParse(body));
     },
+  };
+}
+
+/** Reads the lexicons, and answers with what tells the input shape of a method,
+ * a stock one or Entryway's. */
+export async function loadInputShapes() {
+  const protocol = await loadProtocolLexicons();
+  const own = new Map(
+    readLexiconDocuments().map(({ document }) => [document.id, document]),
+  );
+  return (nsid) => {
+    const document = own.get(nsid);
+    if (!document) return protocol.inputShapeOf(nsid);
+    const { properties } = document.defs.main.input.schema;
+    return Object.fromEntries(
+      Object.entries(properties).map(([name, { type, format }]) => {
+        if (type !== "string") throw new Error(`Unexpected type of ${name}`);
+        return [name, format === "did" ? "did" : "value"];
+      }),
+    );
   };
 }
 

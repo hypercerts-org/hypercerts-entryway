@@ -560,20 +560,30 @@ async function xrpc(t, takedown, security) {
         next(error);
       }
     });
-  const admin = async (req) => {
+  const adminCaller = async (req) => {
     if (req.headers.authorization !== "Basic admin")
       throw new HttpError(
         401,
         "AuthRequired",
         "Administrator credentials required",
       );
-    return { did: undefined, kind: "admin", admin: SHARED_PASSWORD_ACTOR };
+    const actorFor = (did) => ({
+      did,
+      kind: "admin",
+      admin: SHARED_PASSWORD_ACTOR,
+    });
+    return {
+      input: req.method === "POST" ? req.body : req.query,
+      actorFor,
+      authority: { actor: SHARED_PASSWORD_ACTOR },
+      whileCallingPds: (work) => work(),
+    };
   };
   mountAccountTakedownXrpc({
     accountTakedown: takedown,
     security,
     route,
-    admin,
+    adminCaller,
   });
   // eslint-disable-next-line no-unused-vars -- Express requires 4 args.
   app.use((error, _req, res, _next) =>

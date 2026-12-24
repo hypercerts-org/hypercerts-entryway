@@ -37,6 +37,14 @@ const operatorCredential =
 const passwordLength =
   "Entryway enforces 12 to 256 characters and names the refusal; the lexicon declares no error for it";
 const undeclared = "the lexicon declares no error for this refusal";
+const unreadPds =
+  "the details need the PDS of the account; a stock server is that PDS itself";
+const stockName =
+  "the stock server answers the same name, which its lexicon does not declare";
+const publicRead =
+  "Entryway serves the read to administrators only; anyone else asks the PDS";
+const ignoredAccount =
+  "an unknown account is 404 AccountNotFound; a stock server answers 200";
 
 export const differentErrors = refusalTable({
   "com.atproto.server.createAccount": {
@@ -73,11 +81,14 @@ export const differentErrors = refusalTable({
   },
   "com.atproto.admin.updateSubjectStatus": {
     "AuthRequired 401": operatorCredential,
+    "NotFound 400":
+      "a record or blob that the PDS does not have is refused; a stock server answers 200",
     "PdsTakedownPending 503":
       "the takedown is in force at Entryway while the PDS has not confirmed it yet",
   },
   "com.atproto.admin.getSubjectStatus": {
     "AuthRequired 401": operatorCredential,
+    "NotFound 400": stockName,
     "AccountNotFound 404":
       "an unknown account is 404 AccountNotFound; a stock server answers 400 NotFound",
   },
@@ -87,6 +98,70 @@ export const differentErrors = refusalTable({
       "an unknown account is 404 AccountNotFound; a stock server answers 200",
     "PdsDeletionPending 503":
       "the deletion is in force at Entryway while the PDS has not confirmed it yet",
+  },
+  "com.atproto.admin.getAccountInfo": {
+    "AuthRequired 401": operatorCredential,
+    "NotFound 400": stockName,
+    "UpstreamUnavailable 503": unreadPds,
+  },
+  "com.atproto.admin.getAccountInfos": {
+    "AuthRequired 401": operatorCredential,
+  },
+  "com.atproto.admin.searchAccounts": {
+    "AuthRequired 401": operatorCredential,
+  },
+  "com.atproto.admin.getInviteCodes": {
+    "AuthRequired 401": operatorCredential,
+  },
+  "com.atproto.server.createInviteCodes": {
+    "AuthRequired 401": operatorCredential,
+    "AccountNotFound 400":
+      "a code for an unknown account is refused; a stock server creates it",
+  },
+  "com.atproto.admin.disableInviteCodes": {
+    "AuthRequired 401": operatorCredential,
+  },
+  "com.atproto.admin.disableAccountInvites": {
+    "AuthRequired 401": operatorCredential,
+    "AccountNotFound 404": ignoredAccount,
+  },
+  "com.atproto.admin.enableAccountInvites": {
+    "AuthRequired 401": operatorCredential,
+    "AccountNotFound 404": ignoredAccount,
+  },
+  "com.atproto.admin.updateAccountHandle": {
+    "AuthRequired 401": operatorCredential,
+    "AccountNotFound 404": `an unknown account is refused; ${undeclared}`,
+    "InvalidHandle 400": `a handle that the owner could not take is refused; ${undeclared}`,
+    "HandleNotAvailable 409": `a handle another account holds is refused; ${undeclared}`,
+  },
+  ...Object.fromEntries(
+    [
+      "sync.getRepo",
+      "sync.getBlob",
+      "sync.getBlocks",
+      "sync.getLatestCommit",
+      "sync.getRecord",
+      "sync.listBlobs",
+      "space.getRepo",
+      "space.getBlob",
+      "space.getLatestCommit",
+      "space.getRecord",
+      "space.listBlobs",
+      "space.listRecords",
+      "space.listRepoOps",
+    ].map((name) => [
+      `com.atproto.${name}`,
+      { "AuthRequired 401": publicRead },
+    ]),
+  ),
+  "com.atproto.sync.getCheckout": {
+    "AuthRequired 401": publicRead,
+    "RepoNotFound 400": stockName,
+  },
+  "com.atproto.sync.getHead": {
+    "AuthRequired 401": publicRead,
+    "RepoNotFound 400": stockName,
   },
   "com.atproto.temp.requestPhoneVerification": {
     "InvalidPhoneNumber 400": `a number that is not E.164 is refused; ${undeclared}`,

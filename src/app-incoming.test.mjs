@@ -159,6 +159,7 @@ for (const instanceLocator of [
     assert.deepEqual(serving.fingerprint.signing, {
       ...pdsPublicTrust(app.config),
       plcRecoveryKeyDid: app.config.plcRecoveryKeyDid,
+      adminUcanDid: null,
     });
     assert.deepEqual(serving.fingerprint.secrets, {
       dpop: secretCheckValue("dpop", app.config.dpopSecret),

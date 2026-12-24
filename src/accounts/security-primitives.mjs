@@ -132,9 +132,11 @@ export function createSecurityPrimitives({
       "authorizeChange",
     );
     if (!authorize) return;
-    await db.transact(async () =>
-      authorize(change, did, (await accounts.get(did))?.pdsId),
-    );
+    await db.transact(async () => {
+      const row = await accounts.get(did);
+      // A role belongs to the DID, also when the account was named by handle.
+      await authorize(change, row?.did ?? did, row?.pdsId);
+    });
   };
   const rate = async (
     email,

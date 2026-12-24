@@ -43,7 +43,7 @@ Email-level session revocation remains conservative for a shared user, while OAu
 
 ### Moderation interoperability
 
-The raw interoperability profile passes: Entryway serves `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus` for accounts (see [Account takedown](data-custody.md#account-takedown)). Takedowns of records and blobs remain a matter for the PDS.
+The raw interoperability profile passes: Entryway serves `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus` for accounts (see [Account takedown](data-custody.md#account-takedown)) and forwards those of [records and blobs](data-custody.md#takedown-of-a-record-or-a-blob) to the PDS.
 
 ### Credential lifetime defect
 

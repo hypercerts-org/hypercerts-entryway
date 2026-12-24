@@ -313,6 +313,25 @@ test("search matches a DID and an email exactly and a handle by its start", asyn
   ]);
 });
 
+test("a search for several DIDs finds those that exist on the hosts asked for", async (t) => {
+  const { directory, add } = await openFixture(t);
+  const one = await add("one");
+  await add("other");
+  const two = await add("two", { pds_id: "two" });
+  const dids = [one, two, didOf("absent")];
+  const list = async (query) =>
+    didsOf(
+      await directory.list({
+        limit: 10,
+        search: { by: "dids", dids },
+        ...query,
+      }),
+    );
+  assert.deepEqual(await list(), [two, one]);
+  assert.deepEqual(await list({ hostIds: ["one"] }), [one]);
+  assert.deepEqual(await list({ search: { by: "dids", dids: [] } }), []);
+});
+
 test("a search keeps its filters and position across pages", async (t) => {
   const { directory, add } = await openFixture(t);
   const email = "shared@example.test";

@@ -6,6 +6,8 @@ import {
   readInviteHost,
 } from "../../dist/src/features/account-registration/invites.mjs";
 import { createAdminInvites } from "../../dist/src/compose-admin-accounts.mjs";
+import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createAccountStorage } from "../../dist/src/database/drizzle/account-storage.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import { openTestDatabase } from "../support/database-fixture.mjs";
@@ -199,7 +201,10 @@ test("a bound code admits onto its host only, and the refusal is that of an unkn
   const listed = (await invites.listInviteCodes({})).codes.find(
     ({ code }) => code === old,
   );
-  assert.deepEqual([listed.hostId, listed.createdByDid], [null, null]);
+  assert.deepEqual(
+    [listed.hostId, listed.createdByDid, listed.createdByKeyId],
+    [null, null, null],
+  );
 });
 
 test("a reservation made with a bound code is not reused for another host", async (t) => {
@@ -306,6 +311,96 @@ test("a host-scoped caller without its check creates and disables no code", asyn
     ])
       await assert.rejects(request, { status: 403, error: "Forbidden" });
   assert.deepEqual(await db.list(INVITES), before);
+});
+
+/** Rows as a creation stores them, without creating them one by one. */
+const seedInvites = (db, count, name, fields) =>
+  db.setMany(
+    INVITES,
+    Array.from({ length: count }, (_, index) => {
+      const code = `${name}-${index}`;
+      return {
+        key: code,
+        value: {
+          code,
+          available: 1,
+          remaining: 1,
+          disabled: false,
+          forAccount: "admin",
+          createdBy: "admin",
+          createdAt: new Date().toISOString(),
+          uses: [],
+          ...fields,
+        },
+      };
+    }),
+  );
+const FULL = {
+  error: "OperationConflict",
+  message:
+    "A PDS can have 10000 invite codes that nobody has used, disabled ones included, and this request goes beyond that. Hand out the codes that exist, or ask a fleet administrator, who can create more",
+};
+
+test("a caller limited to a host brings it to 10000 unused codes, and a fleet administrator beyond", async (t) => {
+  const { db, invites, create } = await fixture(t);
+  const operator = {
+    actor: { did: "did:plc:operator", role: "pds-operator" },
+    hostScoped: true,
+    authorizeHosts: async () => {},
+  };
+  const uses = [{ usedBy: TWO, usedAt: new Date().toISOString() }];
+  await seedInvites(db, 5000, "open", { hostId: "one" });
+  await seedInvites(db, 4996, "disabled", { hostId: "one", disabled: true });
+  await seedInvites(db, 20, "used", { hostId: "one", remaining: 0, uses });
+  await seedInvites(db, 20, "unbound", { hostId: null });
+  const add = (input) => create({ ...operator, hostId: "one", ...input });
+  const total = async () => (await db.list(INVITES)).length;
+  const before = await total();
+  // The number asked for counts, for each account it is asked for.
+  const refused = { ...FULL, status: 409 };
+  await assert.rejects(add({ codeCount: 5 }), refused);
+  await assert.rejects(
+    add({ codeCount: 3, forAccounts: ["admin", ONE] }),
+    refused,
+  );
+  assert.equal(await total(), before);
+  const [code] = await add({ codeCount: 2, forAccounts: ["admin", ONE] });
+  await assert.rejects(add(), refused);
+  assert.equal(await total(), before + 4);
+
+  assert.equal((await add({ hostId: "two" })).length, 1);
+  assert.equal((await create({ hostId: "one" })).length, 1);
+  await assert.rejects(add(), refused);
+  // Two codes used make room for one: the administrator is one beyond.
+  for (const used of [code, "open-0"])
+    await db.set(INVITES, used, { ...(await db.get(INVITES, used)), uses });
+  assert.equal((await add()).length, 1);
+  await assert.rejects(add(), refused);
+  await invites.disableInviteCodes({
+    codes: ["open-1"],
+    actor: ADMINISTRATOR,
+  });
+  await assert.rejects(add(), refused);
+});
+
+test("of two creations at once for the last place, one is refused", async (t) => {
+  const { db, create } = await fixture(t);
+  await seedInvites(db, 9999, "open", { hostId: "one" });
+  const add = () =>
+    create({
+      hostId: "one",
+      actor: { did: "did:plc:operator", role: "pds-operator" },
+      hostScoped: true,
+      authorizeHosts: async () => {},
+    });
+  const results = await Promise.allSettled([add(), add()]);
+  assert.deepEqual(results.map(({ status }) => status).sort(), [
+    "fulfilled",
+    "rejected",
+  ]);
+  const { reason } = results.find(({ status }) => status === "rejected");
+  assert.equal(reason.error, "OperationConflict");
+  assert.equal((await db.list(INVITES)).length, 10_000);
 });
 
 test("the list is newest first and keeps its place while codes are added", async (t) => {
@@ -616,7 +711,7 @@ test("through the application, a bound code places its account and never leaves 
 
   const unbound = await world.succeeds("com.atproto.server.createInviteCode", {
     headers: world.asAdmin(),
-    body: { useCount: 1, hostId: "pds2" },
+    body: { useCount: 1 },
   });
   const anywhere = await signUp({ inviteCode: unbound.code });
   assert.equal(await hostOf(anywhere.body.did), "pds1");
@@ -708,4 +803,372 @@ test("a pending sign-up keeps its disabled code, and finishes with it", async (t
     [spent.remaining, spent.uses.map(({ usedBy }) => usedBy)],
     [4, [finished.body.did]],
   );
+});
+
+test("a change of whether an account gets codes is stored with its record or not at all", async (t) => {
+  const { db, invites } = await fixture(t);
+  const state = async () => [
+    await db.get("entryway:invites-disabled", ONE),
+    (await db.list("security:events")).length,
+  ];
+  const change = (disabled) =>
+    invites.setAccountInvitesDisabled({
+      did: ONE,
+      disabled,
+      note: "a note",
+      actor: ADMINISTRATOR,
+    });
+  const { set } = db;
+  for (const disabled of [true, false]) {
+    const before = await state();
+    db.set = async (namespace, ...rest) => {
+      if (namespace === "security:events") throw new Error("no record");
+      return set.call(db, namespace, ...rest);
+    };
+    await assert.rejects(change(disabled), /no record/);
+    db.set = set;
+    assert.deepEqual(await state(), before);
+    await change(disabled);
+    const [entry, records] = await state();
+    assert.equal(entry !== null, disabled);
+    assert.equal(records, before[1] + 1);
+  }
+});
+
+/** The stock administrator methods, with the shared password and with a key for
+ * `pds1` that covers invites and reading accounts. */
+async function administeredWorld(t) {
+  const world = await createProtocolWorld({
+    configuration: { inviteCodeRequired: true },
+  });
+  t.after(world.close);
+  const basic = (secret) => {
+    const credentials = Buffer.from(`admin:${secret}`).toString("base64");
+    return { authorization: `Basic ${credentials}` };
+  };
+  const { secret } = await world.succeeds(
+    "org.hypercerts.entryway.admin.createAdminKey",
+    {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "an invite tool",
+        capabilities: ["/atproto/admin/invite", "/atproto/admin/read"],
+        expiresAt: Date.now() + 60 * 60_000,
+      },
+    },
+  );
+  const callers = { password: world.asAdmin(), key: basic(secret) };
+  const ask = async (who, name, options) => {
+    const { status, body } = await world.call(`com.atproto.${name}`, {
+      ...callers[who],
+      ...options,
+    });
+    return { status, body };
+  };
+  const run = async (...request) => {
+    const { status, body } = await ask(...request);
+    assert.equal(status, 200, JSON.stringify(body));
+    return body;
+  };
+  const signUp = async (inviteCode) => {
+    const label = `u${randomUUID().slice(0, 8)}`;
+    const email = `${label}@example.com`;
+    const since = world.mails.length;
+    await world.succeeds("org.hypercerts.entryway.signup.requestCode", {
+      body: { email },
+    });
+    const { body } = await world.call("com.atproto.server.createAccount", {
+      body: {
+        email,
+        handle: `${label}.example.test`,
+        password,
+        verificationCode: otpIn(await world.mailAfter(since, email)),
+        inviteCode,
+      },
+    });
+    return body;
+  };
+  /** A code that the console creates, bound to a PDS or to none. */
+  const codeFor = async (hostId, extra) =>
+    (
+      await world.succeeds("org.hypercerts.entryway.admin.createInviteCodes", {
+        ...world.asAdmin(),
+        body: { useCount: 5, ...(hostId ? { hostId } : {}), ...extra },
+      })
+    ).codes[0].codes[0];
+  const stored = (code) => world.db.get(INVITES, code);
+  return { world, ask, run, signUp, codeFor, stored };
+}
+
+test("codes that a key creates are bound to its PDS, and none is made for an account elsewhere", async (t) => {
+  const { world, ask, run, signUp, codeFor, stored } =
+    await administeredWorld(t);
+  const here = await signUp(await codeFor("pds1"));
+  const elsewhere = await signUp(await codeFor("pds2"));
+  const create = "server.createInviteCodes";
+  const forAccounts = ["admin", here.did];
+  for (const [who, hostId, listed] of [
+    ["key", "pds1", forAccounts],
+    ["password", null, [...forAccounts, elsewhere.did]],
+  ]) {
+    const { codes } = await run(who, create, {
+      body: { codeCount: 2, useCount: 3, forAccounts: listed },
+    });
+    assert.deepEqual(
+      codes.map(({ account, codes: made }) => [account, made.length]),
+      listed.map((account) => [account, 2]),
+    );
+    for (const code of codes.flatMap(({ codes: made }) => made))
+      assert.equal((await stored(code)).hostId, hostId);
+  }
+  const before = await world.db.list(INVITES);
+  const refusals = [];
+  for (const did of [elsewhere.did, "did:plc:nobodynobodynobodynobody"])
+    refusals.push(
+      await ask("key", create, {
+        body: { codeCount: 1, useCount: 1, forAccounts: [here.did, did] },
+      }),
+    );
+  assert.deepEqual(refusals[0], {
+    status: 403,
+    body: {
+      error: "Forbidden",
+      message: "This account is not on a PDS you administer",
+    },
+  });
+  assert.deepEqual(refusals[1], refusals[0]);
+  // An ignored field would make a code that admits onto any PDS.
+  for (const who of ["key", "password"])
+    for (const extra of [
+      { hostId: "pds2" },
+      { forAccounts: ["alice.example.test"] },
+      { forAccounts: here.did },
+      { useCount: 0 },
+    ]) {
+      const { status, body } = await ask(who, create, {
+        body: { codeCount: 1, useCount: 1, ...extra },
+      });
+      assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+    }
+  // The method for one code ignores what the stock one does not have, but not
+  // what was meant to limit the code.
+  const createOne = "server.createInviteCode";
+  for (const who of ["key", "password"]) {
+    for (const hostId of ["pds1", "pds2", null]) {
+      const { status, body } = await ask(who, createOne, {
+        body: { useCount: 1, hostId },
+      });
+      assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+      assert.match(body.message, /hostId/);
+    }
+    const { status, body } = await ask(who, createOne, {
+      body: { useCount: 1, forAccount: here.handle },
+    });
+    assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+  }
+  assert.deepEqual(await world.db.list(INVITES), before);
+  for (const who of ["key", "password"])
+    for (const forAccount of ["admin", here.did]) {
+      const { code } = await run(who, createOne, {
+        body: { useCount: 1, forAccount, note: "ignored" },
+      });
+      assert.equal((await stored(code)).forAccount, forAccount);
+    }
+});
+
+test("a key and an operator create no code for a full PDS, by any method, and the password does", async (t) => {
+  const { world, ask, run, codeFor } = await administeredWorld(t);
+  await seedInvites(world.db, 10_000, "open", { hostId: "pds1" });
+  const operator = "did:plc:operatorofpdsone";
+  const groups = createOperatorGroupStore(world.db);
+  const { id } = await groups.create({ name: "one", description: null }, null);
+  await groups.addMember(id, operator, null);
+  await groups.grantHost(id, "pds1", null);
+  const session = await createAdminStore(world.db).createSession({
+    did: operator,
+    byEntryway: true,
+    pdsUrl: "https://pds-a.example.org/",
+  });
+  const refused = { status: 409, body: FULL };
+  for (const [name, body] of [
+    ["server.createInviteCode", { useCount: 1 }],
+    ["server.createInviteCodes", { useCount: 1, codeCount: 1 }],
+  ]) {
+    assert.deepEqual(await ask("key", name, { body }), refused, name);
+    await run("password", name, { body });
+  }
+  const { status, body } = await world.call(
+    "org.hypercerts.entryway.admin.createInviteCodes",
+    {
+      headers: {
+        cookie: `entryway_admin_session=${session.id}`,
+        "x-admin-csrf": session.csrf,
+      },
+      body: { useCount: 1, hostId: "pds1" },
+    },
+  );
+  assert.deepEqual({ status, body }, refused);
+  assert.ok(await codeFor("pds1"));
+});
+
+test("a key lists and disables the codes of its PDS only, in both orders", async (t) => {
+  const { run, ask, signUp, codeFor, stored } = await administeredWorld(t);
+  const codes = [];
+  for (let index = 0; index < 5; index += 1) codes.push(await codeFor("pds1"));
+  const elsewhere = await codeFor("pds2");
+  const unbound = await codeFor();
+  for (const code of [codes[3], codes[1], codes[3], elsewhere])
+    await signUp(code);
+  const readAll = async (who, sort) => {
+    const seen = [];
+    let cursor;
+    do {
+      const page = await run(who, "admin.getInviteCodes", {
+        query: { sort, limit: "2", ...(cursor ? { cursor } : {}) },
+      });
+      seen.push(...page.codes);
+      ({ cursor } = page);
+      for (const { code } of page.codes) assert.ok(!cursor?.includes(code));
+    } while (cursor);
+    return seen;
+  };
+  for (const sort of ["recent", "usage"]) {
+    const own = await readAll("key", sort);
+    assert.deepEqual(own.map(({ code }) => code).sort(), codes.toSorted());
+    assert.deepEqual(Object.keys(own[0]).sort(), [
+      "available",
+      "code",
+      "createdAt",
+      "createdBy",
+      "disabled",
+      "forAccount",
+      "hostId",
+      "uses",
+    ]);
+    assert.deepEqual(
+      (await readAll("password", sort)).map(({ code }) => code).sort(),
+      [...codes, elsewhere, unbound].sort(),
+    );
+  }
+  assert.deepEqual(
+    (await readAll("key", "usage")).map(({ uses }) => uses.length),
+    [2, 1, 0, 0, 0],
+  );
+  const created = (await readAll("key", "recent")).map(({ createdAt }) =>
+    Date.parse(createdAt),
+  );
+  assert.deepEqual(
+    created,
+    created.toSorted((a, b) => b - a),
+  );
+  for (const query of [{ sort: "size" }, { limit: "501" }, { cursor: "x" }])
+    assert.equal(
+      (await ask("key", "admin.getInviteCodes", { query })).status,
+      400,
+    );
+
+  const disable = "admin.disableInviteCodes";
+  const body = { codes: [codes[0], elsewhere, unbound, "spike-unknown"] };
+  assert.deepEqual(await run("key", disable, { body }), {});
+  const disabled = async () => {
+    const all = [...codes, elsewhere, unbound];
+    const rows = await Promise.all(all.map(stored));
+    return all.filter((_, index) => rows[index].disabled);
+  };
+  assert.deepEqual(await disabled(), [codes[0]]);
+  assert.match((await stored(codes[0])).disabledByKeyId, /^[\w-]{22}$/);
+  // The code of the other PDS still admits.
+  assert.ok((await signUp(elsewhere)).did);
+  for (const wrong of [
+    { codes: codes[1] },
+    { accounts: ["admin"] },
+    { codes: [codes[1]], hostId: "pds2" },
+  ])
+    assert.equal((await ask("key", disable, { body: wrong })).status, 400);
+  assert.deepEqual(await disabled(), [codes[0]]);
+  await run("password", disable, { body });
+  assert.deepEqual(await disabled(), [codes[0], elsewhere, unbound]);
+});
+
+test("an account whose invites are disabled gets no new code, and keeps those it has", async (t) => {
+  const { world, ask, run, signUp, codeFor, stored } =
+    await administeredWorld(t);
+  const { did } = await signUp(await codeFor("pds1"));
+  const other = await signUp(await codeFor("pds1"));
+  const own = await codeFor("pds1", { forAccounts: [did] });
+  const flagOf = () => world.db.get("entryway:invites-disabled", did);
+  const isShown = async () =>
+    (await run("key", "admin.getAccountInfo", { query: { did } }))
+      .invitesDisabled;
+  assert.equal(await isShown(), false);
+
+  const note = "Sold its codes";
+  assert.deepEqual(
+    await run("key", "admin.disableAccountInvites", {
+      body: { account: did, note },
+    }),
+    {},
+  );
+  const { at, keyId, ...flag } = await flagOf();
+  assert.ok(Date.parse(at));
+  assert.match(keyId, /^[\w-]{22}$/);
+  assert.deepEqual(flag, {
+    disabled: true,
+    note,
+    actorDid: null,
+    actorRole: "delegated-key",
+  });
+  assert.equal(await isShown(), true);
+
+  const before = await world.db.list(INVITES);
+  const refusal = {
+    status: 400,
+    body: {
+      error: "InvalidRequest",
+      message: "Invites are disabled for this account",
+    },
+  };
+  for (const who of ["key", "password"]) {
+    assert.deepEqual(
+      await ask(who, "server.createInviteCode", {
+        body: { useCount: 1, forAccount: did },
+      }),
+      refusal,
+    );
+    // The accounts before it in the list get none either.
+    assert.deepEqual(
+      await ask(who, "server.createInviteCodes", {
+        body: { codeCount: 1, useCount: 1, forAccounts: [other.did, did] },
+      }),
+      refusal,
+    );
+  }
+  assert.deepEqual(
+    await world.refused("org.hypercerts.entryway.admin.createInviteCodes", {
+      ...world.asAdmin(),
+      body: { useCount: 1, forAccounts: [did] },
+    }),
+    { status: 400, error: "InvalidRequest" },
+  );
+  assert.deepEqual(await world.db.list(INVITES), before);
+
+  assert.ok((await signUp(own)).did);
+  assert.equal((await stored(own)).uses.length, 1);
+
+  await run("key", "admin.enableAccountInvites", { body: { account: did } });
+  assert.equal(await flagOf(), null);
+  assert.equal(await isShown(), false);
+  await run("key", "server.createInviteCode", {
+    body: { useCount: 1, forAccount: did },
+  });
+  for (const body of [
+    {},
+    { account: "a.example.test" },
+    { account: did, note: 1 },
+  ])
+    assert.equal(
+      (await ask("key", "admin.disableAccountInvites", { body })).status,
+      400,
+    );
 });

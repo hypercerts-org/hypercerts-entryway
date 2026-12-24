@@ -6,7 +6,8 @@ export function mountAccountSettingsXrpc({
   protocolOperations,
   route,
   authenticatedRoute,
-  admin,
+  adminCaller,
+  accountInfo,
   config,
 }) {
   authenticatedRoute(
@@ -64,20 +65,51 @@ export function mountAccountSettingsXrpc({
     protocolOperations.checkAccountStatus(a),
   );
   route("post", "admin.updateAccountEmail", async (req) => {
-    const did = (await accounts.get(req.body.account))?.did;
-    if (!did) {
-      await admin(req);
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateAccountEmail",
+    );
+    const account = await accounts.get(caller.input.account);
+    caller.assertHost(account?.pdsId);
+    if (!account)
       throw new HttpError(404, "AccountNotFound", "Account not found");
-    }
-    return security.adminUpdateEmail(await admin(req, did), {
+    const { did } = account;
+    return security.adminUpdateEmail(caller.actorFor(did), {
       did,
-      email: req.body.email,
+      email: caller.input.email,
     });
   });
-  route("post", "admin.updateAccountPassword", async (req) =>
-    security.adminUpdatePassword(await admin(req, req.body.did), {
-      did: req.body.did,
-      password: req.body.password,
-    }),
-  );
+  route("post", "admin.updateAccountPassword", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.updateAccountPassword",
+    );
+    const { did, password } = caller.input;
+    return security.adminUpdatePassword(caller.actorFor(did), {
+      did,
+      password,
+    });
+  });
+  route("get", "admin.getAccountInfo", async (req) => {
+    const caller = await adminCaller(req, "com.atproto.admin.getAccountInfo");
+    return caller.whileCallingPds(() =>
+      accountInfo.readOne(caller.input.did, caller),
+    );
+  });
+  route("get", "admin.getAccountInfos", async (req) => {
+    const caller = await adminCaller(req, "com.atproto.admin.getAccountInfos");
+    // Not `req.query`, which makes an object of a long list.
+    const { searchParams } = new URL(req.originalUrl, config.issuer);
+    return {
+      infos: await caller.whileCallingPds(() =>
+        accountInfo.readMany(searchParams.getAll("dids"), caller),
+      ),
+    };
+  });
+  route("get", "admin.searchAccounts", async (req) => {
+    const caller = await adminCaller(req, "com.atproto.admin.searchAccounts");
+    return caller.whileCallingPds(() =>
+      accountInfo.search(caller.input, caller),
+    );
+  });
 }

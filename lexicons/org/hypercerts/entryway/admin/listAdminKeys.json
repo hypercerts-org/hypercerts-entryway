@@ -1,0 +1,44 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.listAdminKeys",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the admin keys of a PDS host, newest first, with the revoked and the expired ones. Never holds a secret. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
+      "parameters": {
+        "type": "params",
+        "required": ["hostId"],
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["keys"],
+          "properties": {
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+              }
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        }
+      ]
+    }
+  }
+}

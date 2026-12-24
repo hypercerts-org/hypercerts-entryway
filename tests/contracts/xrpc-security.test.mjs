@@ -6,7 +6,7 @@ import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -24,6 +24,14 @@ import {
 } from "../support/database-fixture.mjs";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
+import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import {
+  commandOf,
+  isGatewayMethod,
+} from "../../dist/src/http/admin-gateway-commands.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
+import { createProtocolWorld } from "../support/protocol-world.mjs";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 
 async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
@@ -114,7 +122,7 @@ async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const app = Object.fromEntries(
     ["get", "post", "all"].map((method) => [
       method,
-      (path, handler) => routes.set(`${method}:${path}`, handler),
+      (path, ...handlers) => routes.set(`${method}:${path}`, handlers.at(-1)),
     ]),
   );
   const adminCalls = [];
@@ -855,4 +863,148 @@ test("an OAuth token of a taken-down account is refused", async (t) => {
   f.alice.takedownRef = "case-1";
   await assert.rejects(f.deactivate(), { status: 401, error: "invalid_token" });
   assert.deepEqual(f.statusChanges, []);
+});
+
+// The only routes that take a delegated admin key, with the answer to a key when
+// the request holds nothing else: an account that is not named is not on the
+// key's PDS, and a list needs no parameter.
+const keyRoutes = new Map([
+  ["POST /xrpc/com.atproto.admin.updateSubjectStatus", 400],
+  ["GET /xrpc/com.atproto.admin.getSubjectStatus", 400],
+  ["GET /xrpc/com.atproto.admin.getAccountInfo", 400],
+  ["GET /xrpc/com.atproto.admin.getAccountInfos", 400],
+  ["GET /xrpc/com.atproto.admin.searchAccounts", 200],
+  ["POST /xrpc/com.atproto.admin.updateAccountEmail", 403],
+  ["POST /xrpc/com.atproto.admin.updateAccountPassword", 403],
+  ["POST /xrpc/com.atproto.admin.sendEmail", 403],
+  ["POST /xrpc/com.atproto.admin.deleteAccount", 400],
+  ["POST /xrpc/com.atproto.admin.updateAccountHandle", 400],
+  ["POST /xrpc/com.atproto.server.createInviteCode", 400],
+  ["POST /xrpc/com.atproto.server.createInviteCodes", 400],
+  ["GET /xrpc/com.atproto.admin.getInviteCodes", 200],
+  ["POST /xrpc/com.atproto.admin.disableInviteCodes", 200],
+  ["POST /xrpc/com.atproto.admin.disableAccountInvites", 400],
+  ["POST /xrpc/com.atproto.admin.enableAccountInvites", 400],
+  ["POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions", 400],
+  ["GET /xrpc/com.atproto.sync.getRepo", 400],
+  ["GET /xrpc/com.atproto.sync.getBlob", 400],
+  ["GET /xrpc/com.atproto.sync.getBlocks", 400],
+  ["GET /xrpc/com.atproto.sync.getLatestCommit", 400],
+  ["GET /xrpc/com.atproto.sync.getRecord", 400],
+  ["GET /xrpc/com.atproto.sync.listBlobs", 400],
+  ["GET /xrpc/com.atproto.sync.getCheckout", 400],
+  ["GET /xrpc/com.atproto.sync.getHead", 400],
+  ["GET /xrpc/com.atproto.space.getRepo", 400],
+  ["GET /xrpc/com.atproto.space.getBlob", 400],
+  ["GET /xrpc/com.atproto.space.getLatestCommit", 400],
+  ["GET /xrpc/com.atproto.space.getRecord", 400],
+  ["GET /xrpc/com.atproto.space.listBlobs", 400],
+  ["GET /xrpc/com.atproto.space.listRecords", 400],
+  ["GET /xrpc/com.atproto.space.listRepoOps", 400],
+]);
+
+test("a delegated admin key opens its own methods and no other mounted route", async (t) => {
+  const world = await createProtocolWorld({
+    adminUcanSigner: await UcanRootSigner.fromHex(
+      randomBytes(32).toString("hex"),
+    ),
+  });
+  t.after(() => world.close());
+  const as = (secret) =>
+    `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`;
+  const createKey = (overrides) =>
+    world.succeeds("org.hypercerts.entryway.admin.createAdminKey", {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "a tool",
+        preset: "full",
+        expiresAt: Date.now() + 60 * 60_000,
+        ...overrides,
+      },
+    });
+  const { secret } = await createKey();
+  const delegate = await newDelegate();
+  const holder = await openGrant(
+    delegate,
+    await createKey({ audienceDid: delegate.did }),
+  );
+  /** Signed for the empty request to the route, or for any other method. */
+  const signedFor = ([, path]) => {
+    const nsid = path.replace("/xrpc/", "");
+    return holder.authorize({
+      command: commandOf(
+        isGatewayMethod(nsid) ? nsid : "com.atproto.admin.searchAccounts",
+      ),
+      input: {},
+    });
+  };
+  const routes = world.app._router.stack.flatMap(({ route }) =>
+    route
+      ? [route.path]
+          .flat()
+          .flatMap((path) =>
+            Object.keys(route.methods).map((method) => [
+              method === "_all" ? "POST" : method.toUpperCase(),
+              String(path).replace(/:\w+/g, "pds1"),
+            ]),
+          )
+      : [],
+  );
+  const mounted = routes.map((route) => route.join(" "));
+  for (const route of keyRoutes.keys())
+    assert.ok(mounted.includes(route), route);
+
+  /** What the route says to a caller, without what differs by request. */
+  const visit = async ([method, path], authorization, address) => {
+    const { status, text, headers } = await world.request(path, {
+      method,
+      headers: {
+        ...(authorization ? { authorization } : {}),
+        // Another address, so that these visits have limits of their own.
+        ...(address ? { "x-forwarded-for": address } : {}),
+        ...(method === "POST" ? { "content-type": "application/json" } : {}),
+      },
+      body: method === "POST" ? "{}" : undefined,
+    });
+    const isJson = /json/.test(headers["content-type"] ?? "");
+    const { error, message } = isJson && text ? (JSON.parse(text) ?? {}) : {};
+    return { status, error, message, location: headers.location };
+  };
+  const passwordRoutes = [];
+  for (const [index, route] of routes.entries()) {
+    const name = mounted[index];
+    const unknown = await visit(route, as(newAdminKey().key));
+    const known = await visit(route, as(secret));
+    const password = await visit(route, as(world.config.adminPassword));
+    const signed = await visit(route, await signedFor(route), "192.0.2.1");
+    if (keyRoutes.has(name)) {
+      // The empty request is refused for what it lacks, and not for who asks.
+      assert.equal(unknown.status, 401, name);
+      assert.equal(known.status, keyRoutes.get(name), name);
+      assert.equal(signed.status, keyRoutes.get(name), name);
+      assert.ok(![401, 403].includes(password.status), name);
+      continue;
+    }
+    assert.deepEqual(known, unknown, name);
+    const notSigned = await visit(route, "Bearer Cnothing", "192.0.2.1");
+    assert.deepEqual(signed, notSigned, name);
+    if (unknown.status === 401 && password.status !== 401) {
+      passwordRoutes.push(name);
+      assert.equal(known.status, 401, name);
+    }
+  }
+  // The walk saw the password at work on every kind of route that takes it.
+  const takesPassword = mounted.filter(
+    (name) =>
+      / \/(_operations|_ready$|admin\/pds-registry)/.test(name) ||
+      (/ \/xrpc\/org\.hypercerts\.entryway\.admin\./.test(name) &&
+        !keyRoutes.has(name)),
+  );
+  assert.ok(takesPassword.length > 80, `${takesPassword.length} routes`);
+  assert.deepEqual(
+    [...keyRoutes.keys()].filter((name) => /hypercerts/.test(name)),
+    ["POST /xrpc/org.hypercerts.entryway.admin.revokeAccountSessions"],
+  );
+  assert.deepEqual(passwordRoutes.sort(), takesPassword.sort());
 });

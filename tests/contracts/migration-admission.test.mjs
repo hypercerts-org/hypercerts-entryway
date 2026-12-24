@@ -6,6 +6,7 @@ import * as plc from "@did-plc/lib";
 import { P256Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { createCustodyInventoryStorage } from "../../dist/src/database/drizzle/migration-custody.js";
+import { requestFailureEvent } from "../../dist/src/logging/request-event.js";
 import { createActiveDidTransferStore } from "../../dist/src/database/drizzle/active-did-transfer.js";
 import {
   completedDrainMove,
@@ -15,6 +16,7 @@ import {
   drainMove,
   effects,
   fixture,
+  sourceChecks,
   userMove,
 } from "../support/migration-fixture.mjs";
 
@@ -389,7 +391,7 @@ test("incoming DID claim blocks managed admission without remote writes or journ
     { error: "OperationConflict" },
   );
   assert.equal(await f.migration.status(f.actor), null);
-  assert.deepEqual(f.state.calls, []);
+  assert.deepEqual(f.state.calls, sourceChecks);
   assert.equal(await transfers.release(incoming), true);
 });
 
@@ -1027,8 +1029,12 @@ for (const refusal of refusals)
       f.migration.moveForDrain(drainMove(f, refusal.input)),
       { error: refusal.code, status: refusal.status ?? 409 },
     );
+    // Only a refusal inside the admission comes after the checks of the source.
+    assert.deepEqual(
+      f.state.calls.splice(calls),
+      refusal.claimed ? sourceChecks : [],
+    );
     assert.equal(await effects(f), before);
-    assert.equal(f.state.calls.length, calls, "no request reaches any PDS");
     if (!refusal.pending) {
       assert.deepEqual(await f.db.list("migration:operations"), []);
       assert.deepEqual(await f.db.list("migration:history"), []);
@@ -1172,11 +1178,111 @@ test("the owner's move still needs the owner and a valid proof for an account a 
   );
   assert.equal(await f.migration.status(f.actor), null);
   assert.deepEqual(await f.db.list("migration:history"), []);
-  assert.deepEqual(f.state.calls, []);
+  assert.deepEqual(f.state.calls, sourceChecks);
   assert.equal(
     (await f.migration.moveForDrain(drainMove(f))).status,
     "complete",
   );
+});
+
+test("an owner's move of blobs that cannot be copied is refused while the account is active", async (t) => {
+  const f = await fixture(t);
+  const { source, takenDownBlobs, failures } = f.state;
+  const [cid] = source.references;
+  const bytes = source.blobs.get(cid);
+  const references = source.references;
+  const account = await f.accounts.get(f.row.did);
+  const { sendOperation } = f.accounts.plcClient;
+  let publications = 0;
+  f.accounts.plcClient.sendOperation = (...args) => {
+    publications += 1;
+    return sendOperation(...args);
+  };
+  /** Refused at the request for the code and at the move, after `reads`. The
+   * PDS fails the read `failing` once for each. */
+  const refused = async (
+    [code, status, message],
+    { reads = sourceChecks, failing } = {},
+  ) => {
+    for (const attempt of [
+      () => f.migration.requestMigration(f.actor, { pdsId: "pds2" }),
+      () => f.migration.importAccount(f.actor, userMove(f)),
+    ]) {
+      f.state.calls.length = 0;
+      if (failing) failures.set(failing, true);
+      await assert.rejects(attempt(), (failure) => {
+        assert.deepEqual([failure.error, failure.status], [code, status]);
+        assert.match(failure.message, message);
+        assert.ok(failure.message.length <= 300);
+        // The route's answer keeps the code.
+        assert.equal(requestFailureEvent(status, failure).code, code);
+        return true;
+      });
+      assert.deepEqual(f.state.calls, reads);
+    }
+    assert.equal(publications, 0);
+    assert.equal(source.active, true);
+    assert.deepEqual(await f.accounts.get(f.row.did), account);
+    assert.deepEqual(await f.db.list("migration:operations"), []);
+    assert.deepEqual(await f.db.list("migration:history"), []);
+    assert.deepEqual(await f.db.read("active_did_transfers"), []);
+    assert.deepEqual(await f.db.read("pds_placement_reservations"), []);
+  };
+  takenDownBlobs.add(cid);
+  await refused([
+    "MigrationBlobsUnavailable",
+    409,
+    /1 taken down, 0 missing\. .*no code was used up\. Delete the posts.*ask whoever runs your PDS/,
+  ]);
+  takenDownBlobs.clear();
+  source.blobs.delete(cid);
+  await refused([
+    "MigrationBlobsUnavailable",
+    409,
+    /0 taken down, 1 missing\. .*Delete the posts/,
+  ]);
+  source.blobs.set(cid, bytes);
+  source.references = new Set(
+    Array.from({ length: 1001 }, (_, index) => `blob-${index}`),
+  );
+  await refused(
+    [
+      "MigrationLimitExceeded",
+      409,
+      /has 1001 blobs .*may copy 1000\. .*Delete posts.*ask whoever runs this service/,
+    ],
+    { reads: sourceChecks.slice(0, 1) },
+  );
+  source.references = references;
+  await refused(["UpstreamUnavailable", 503, /could not check/], {
+    failing: sourceChecks[2],
+  });
+
+  // The fixture's code works once, and it was not used up.
+  const moved = await f.migration.importAccount(f.actor, userMove(f));
+  assert.equal(moved.status, "complete");
+});
+
+test("a saved move of the owner is resumed without another look at its blobs", async (t) => {
+  const f = await fixture(t);
+  f.state.failures.set("pds2/com.atproto.server.createAccount", true);
+  await assert.rejects(f.migration.importAccount(f.actor, userMove(f)));
+  const saved = await f.migration.status(f.actor);
+  await f.recover();
+  let charged = 0;
+  f.security.chargeBlobCheck = () => {
+    charged += 1;
+  };
+  f.state.calls.length = 0;
+  await f.migration.requestMigration(f.actor, { pdsId: "pds2" });
+  const resumed = await f.migration.resumeForBrowser(f.actor, {
+    did: f.row.did,
+    pdsId: "pds2",
+    operationId: saved.id,
+  });
+  assert.equal(resumed.status, "complete");
+  assert.equal(charged, 0);
+  assert.ok(!f.state.calls.includes("pds1/com.atproto.admin.getSubjectStatus"));
 });
 
 test("a drain move refused at admission is refused again on replay and the spent id is never re-admitted; a new id completes", async (t) => {

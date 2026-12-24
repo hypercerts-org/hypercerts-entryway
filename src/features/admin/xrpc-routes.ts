@@ -1,14 +1,23 @@
 import express from "express";
-import type { Express, Request, Response, NextFunction } from "express";
+import type {
+  Express,
+  Request,
+  RequestHandler,
+  Response,
+  NextFunction,
+} from "express";
 import { rateLimit } from "express-rate-limit";
 import { HttpError } from "../../http/http-error.mjs";
 import { adminActionEvent } from "../../logging/admin-action-event.js";
 import { requestFailureEvent } from "../../logging/request-event.js";
+import type { AdminActor, AdminAuthority } from "../../accounts/admin-audit.js";
+import type { GatewayMethod } from "../../http/admin-gateway-commands.js";
 import { ADMIN_MESSAGE_BODY_LIMIT } from "../../mail/admin-message.mjs";
-import type { AdminScope } from "../../database/admin-store.port.js";
 import {
+  ADMIN_SESSION_COOKIE,
   OPEN_TO_OPERATORS,
   assertRole,
+  parseCookies,
   type AdminPrincipal,
   type AdminRouteOptions,
 } from "./auth.js";
@@ -17,12 +26,48 @@ import type { AdminCaller } from "./types.js";
 
 const NSID_PREFIX = "/xrpc/org.hypercerts.entryway.admin.";
 
+/** The delegated admin keys, as the stock methods take them. */
+export interface AdminKeyAccess {
+  /** Stops an address that sent many refused keys. */
+  limit: RequestHandler;
+  /** Null for a request without a key. Refuses one with a key that is not
+   * valid. */
+  authenticate(
+    req: Request,
+    method: GatewayMethod,
+  ): Promise<{
+    authority: AdminAuthority;
+    /** Refuses a key that does not allow the request. */
+    assertCovers(): void;
+  } | null>;
+}
+
+type Payload = Record<string, unknown>;
+
+interface ProcedureOptions extends AdminRouteOptions {
+  /** Another parser than the one for short bodies. */
+  parseBody?: RequestHandler;
+  /** Opens the procedure to delegated keys that cover `method`. Without it the
+   * procedure takes no key. */
+  forKeys?: {
+    method: GatewayMethod;
+    change: (body: Payload, authority: AdminAuthority) => Promise<unknown>;
+  };
+}
+
+/** A change that a caller asks for, before it is known to be allowed. */
+interface RequestedChange {
+  actor: AdminActor;
+  assertAllowed: () => void;
+  make: (body: Payload) => Promise<unknown>;
+}
+
 type AdminOperations = ReturnType<typeof createAdminOperations>;
 
 /** Runs a change and logs who made it and how it ended. */
 export async function logAdminAction<T>(
   res: Response,
-  actor: { did: string | null; role: AdminScope["role"] },
+  { did, role, keyId }: AdminActor,
   action: string,
   change: () => Promise<T>,
 ): Promise<T> {
@@ -32,8 +77,9 @@ export async function logAdminAction<T>(
       JSON.stringify(
         adminActionEvent({
           action,
-          actorDid: actor.did,
-          actorRole: actor.role,
+          actorDid: did,
+          actorRole: role,
+          ...(keyId === undefined ? {} : { keyId }),
           operationId: typeof operationId === "string" ? operationId : "",
           outcome,
         }),
@@ -105,8 +151,11 @@ export function mountAdminXrpcRoutes(options: {
   operations: AdminOperations;
   authenticateXrpc: (req: Request) => Promise<AdminPrincipal>;
   assertCsrf: (req: Request, principal: AdminPrincipal) => void;
+  /** Left out on a node that does not serve accounts. */
+  adminKeyAccess?: AdminKeyAccess;
 }): void {
-  const { app, operations, authenticateXrpc, assertCsrf } = options;
+  const { app, operations, authenticateXrpc, assertCsrf, adminKeyAccess } =
+    options;
 
   const jsonParser = (limit: string | number) => {
     const jsonBody = express.json({ limit });
@@ -167,46 +216,70 @@ export function mountAdminXrpcRoutes(options: {
     );
   };
 
+  /** The change as one by a delegated key, or null for a request without one.
+   * A console session in the browser counts before a key. */
+  const changeByKey = async (
+    req: Request,
+    { method, change }: NonNullable<ProcedureOptions["forKeys"]>,
+  ): Promise<RequestedChange | null> => {
+    if (parseCookies(req.headers.cookie).has(ADMIN_SESSION_COOKIE)) return null;
+    const key = await adminKeyAccess?.authenticate(req, method);
+    return key
+      ? {
+          actor: key.authority.actor,
+          assertAllowed: () => key.assertCovers(),
+          make: (body) => change(body, key.authority),
+        }
+      : null;
+  };
+
   const procedure = (
     method: string,
-    handler: (
-      body: Record<string, unknown>,
-      principal: AdminPrincipal,
-    ) => Promise<unknown>,
-    options: AdminRouteOptions = {},
-    parseBody = parseJsonBody,
+    handler: (body: Payload, principal: AdminPrincipal) => Promise<unknown>,
+    options: ProcedureOptions = {},
   ) => {
+    const { forKeys } = options;
+    const changeByAdministrator = async (
+      req: Request,
+    ): Promise<RequestedChange> => {
+      const principal = await authenticateXrpc(req);
+      return {
+        actor: principal,
+        assertAllowed() {
+          assertRole(options, principal, FLEET_ONLY);
+          assertCsrf(req, principal);
+        },
+        make: (body) => handler(body, principal),
+      };
+    };
     app.post(
       `${NSID_PREFIX}${method}`,
       adminXrpcRateLimit,
-      parseBody,
-      async (req, res, next) => {
+      ...(forKeys && adminKeyAccess ? [adminKeyAccess.limit] : []),
+      options.parseBody ?? parseJsonBody,
+      async (req: Request, res: Response, next: NextFunction) => {
         try {
-          const principal = await authenticateXrpc(req);
+          const { actor, assertAllowed, make } =
+            (forKeys && (await changeByKey(req, forKeys))) ??
+            (await changeByAdministrator(req));
           res.set("Cache-Control", "no-store");
-          const answer = await logAdminAction(
-            res,
-            principal,
-            method,
-            async () => {
-              assertRole(options, principal, FLEET_ONLY);
-              assertCsrf(req, principal);
-              if (
-                req.body !== undefined &&
-                (!req.body ||
-                  typeof req.body !== "object" ||
-                  Array.isArray(req.body))
-              )
-                throw new HttpError(
-                  400,
-                  "InvalidRequest",
-                  "Expected a JSON object body",
-                );
-              const raw = (req.body ?? {}) as Record<string, unknown>;
-              const { _csrf: _ignored, ...payload } = raw;
-              return handler(payload, principal);
-            },
-          );
+          const answer = await logAdminAction(res, actor, method, async () => {
+            assertAllowed();
+            if (
+              req.body !== undefined &&
+              (!req.body ||
+                typeof req.body !== "object" ||
+                Array.isArray(req.body))
+            )
+              throw new HttpError(
+                400,
+                "InvalidRequest",
+                "Expected a JSON object body",
+              );
+            const raw = (req.body ?? {}) as Payload;
+            const { _csrf: _ignored, ...payload } = raw;
+            return make(payload);
+          });
           res.json(answer ?? {});
         } catch (error) {
           const mapped = mapAdminHttpError(error);
@@ -223,8 +296,8 @@ export function mountAdminXrpcRoutes(options: {
   const accountAction = (
     method: string,
     action: (body: unknown, caller: AdminCaller) => Promise<unknown>,
-    parseBody = parseJsonBody,
-  ) => procedure(method, action, OPEN_TO_OPERATORS, parseBody);
+    options: Pick<ProcedureOptions, "forKeys" | "parseBody"> = {},
+  ) => procedure(method, action, { ...OPEN_TO_OPERATORS, ...options });
 
   // Authority & keyring
   query("getAuthorityPhase", () => operations.getAuthorityPhase());
@@ -317,13 +390,22 @@ export function mountAdminXrpcRoutes(options: {
   accountAction(
     "sendAccountEmail",
     (body, caller) => operations.sendAccountEmail(body, caller),
-    parseMailBody,
+    { parseBody: parseMailBody },
   );
   accountAction("setAccountStatus", async (body, caller) => {
     await operations.setAccountStatus(body, caller);
   });
-  accountAction("revokeAccountSessions", (body, caller) =>
-    operations.revokeAccountSessions(body, caller),
+  // The stock administrator methods have none for this, so a key calls it here.
+  accountAction(
+    "revokeAccountSessions",
+    (body, caller) => operations.revokeAccountSessions(body, caller),
+    {
+      forKeys: {
+        method: "org.hypercerts.entryway.admin.revokeAccountSessions",
+        change: (body, authority) =>
+          operations.revokeAccountSessionsWithKey(body, authority),
+      },
+    },
   );
   accountAction("deleteAccount", (body, caller) =>
     operations.deleteAccount(body, caller),
@@ -361,7 +443,9 @@ export function mountAdminXrpcRoutes(options: {
   procedure("addAdmin", (body, principal) =>
     operations.addAdmin(body, principal.did),
   );
-  procedure("removeAdmin", (body) => operations.removeAdmin(body));
+  procedure("removeAdmin", (body, principal) =>
+    operations.removeAdmin(body, principal.did),
+  );
   query("resolveHandle", (req) =>
     operations.resolveAtprotoHandle(req.query.handle),
   );
@@ -377,20 +461,38 @@ export function mountAdminXrpcRoutes(options: {
   procedure("updateOperatorGroup", (body) =>
     operations.updateOperatorGroup(body),
   );
-  procedure("deleteOperatorGroup", (body) =>
-    operations.deleteOperatorGroup(body),
+  procedure("deleteOperatorGroup", (body, principal) =>
+    operations.deleteOperatorGroup(body, principal.did),
   );
   procedure("addOperatorGroupMember", (body, principal) =>
     operations.addOperatorGroupMember(body, principal.did),
   );
-  procedure("removeOperatorGroupMember", (body) =>
-    operations.removeOperatorGroupMember(body),
+  procedure("removeOperatorGroupMember", (body, principal) =>
+    operations.removeOperatorGroupMember(body, principal.did),
   );
   procedure("grantOperatorGroupPds", (body, principal) =>
     operations.grantOperatorGroupPds(body, principal.did),
   );
-  procedure("revokeOperatorGroupPds", (body) =>
-    operations.revokeOperatorGroupPds(body),
+  procedure("revokeOperatorGroupPds", (body, principal) =>
+    operations.revokeOperatorGroupPds(body, principal.did),
+  );
+
+  // Delegated admin keys
+  query(
+    "getAdminKeyService",
+    async () => operations.getAdminKeyService(),
+    OPEN_TO_OPERATORS,
+  );
+  accountAction("createAdminKey", (body, caller) =>
+    operations.createAdminKey(body, caller),
+  );
+  query(
+    "listAdminKeys",
+    (req, principal) => operations.listAdminKeys(req.query.hostId, principal),
+    OPEN_TO_OPERATORS,
+  );
+  accountAction("revokeAdminKey", (body, caller) =>
+    operations.revokeAdminKey(body, caller),
   );
 
   // Trusted OAuth clients & runtime settings

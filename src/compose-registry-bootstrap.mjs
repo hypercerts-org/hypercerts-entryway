@@ -36,6 +36,7 @@ import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { mountAdminFeature } from "./features/admin/index.js";
 import { mountBrandAssets } from "./ui/brand-assets.js";
+import { createAdminKeyStore } from "./database/drizzle/admin-keys.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -81,6 +82,7 @@ export function createRegistryBootstrap({
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
   application = readApplicationIdentity({}),
+  adminUcanSigner,
 }) {
   registryTargets = snapshotPdsRegistryVerifier(registryTargets);
   let trust;
@@ -107,6 +109,7 @@ export function createRegistryBootstrap({
     verifier: registryTargets,
     trust,
     plcRecoveryKeyDid: config.plcRecoveryKeyDid,
+    adminUcanDid: adminUcanSigner?.did() ?? null,
     secretChecks: {
       dpop: secretCheckValue("dpop", config.dpopSecret),
       session: secretCheckValue("session", config.betterAuthSecret),
@@ -280,6 +283,8 @@ export function createRegistryBootstrap({
     config,
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
+    adminKeys: createAdminKeyStore(db),
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, registryKeyring),
     trust: () => pdsPublicTrust(config),

@@ -33,6 +33,7 @@ test("resolveHandle forwards a rejected reader through Express and serves the ne
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
   mountHandleChangeXrpc({
     app,
+    route() {},
     accounts: {
       storage: {
         async getByHandle() {
@@ -73,6 +74,7 @@ test("resolveHandle returns HandleNotFound for departed accounts", async (t) => 
   const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
   mountHandleChangeXrpc({
     app,
+    route() {},
     accounts: {
       storage: {
         async getByHandle(handle) {

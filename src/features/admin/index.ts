@@ -11,7 +11,7 @@ import {
   type AdminOperationsDependencies,
 } from "./operations.js";
 import { mountAdminPages } from "./pages.js";
-import { mountAdminXrpcRoutes } from "./xrpc-routes.js";
+import { mountAdminXrpcRoutes, type AdminKeyAccess } from "./xrpc-routes.js";
 
 export interface MountAdminFeatureOptions extends Omit<
   AdminOperationsDependencies,
@@ -27,11 +27,19 @@ export interface MountAdminFeatureOptions extends Omit<
   oauthAdapter?: AdminOAuthAdapter;
   handleResolver?: AdminHandleLookup;
   fetchImpl?: typeof fetch;
+  adminKeyAccess?: AdminKeyAccess;
 }
 
 export function mountAdminFeature(options: MountAdminFeatureOptions) {
-  const { app, config, adminStore, oauthAdapter, handleResolver, fetchImpl } =
-    options;
+  const {
+    app,
+    config,
+    adminStore,
+    oauthAdapter,
+    handleResolver,
+    fetchImpl,
+    adminKeyAccess,
+  } = options;
   const auth = createAdminAuth({
     config,
     adminStore,
@@ -48,6 +56,7 @@ export function mountAdminFeature(options: MountAdminFeatureOptions) {
     operations,
     authenticateXrpc: (req) => auth.authenticateXrpc(req),
     assertCsrf: (req, principal) => auth.assertXrpcCsrf(req, principal),
+    ...(adminKeyAccess ? { adminKeyAccess } : {}),
   });
   mountAdminPages({
     app,

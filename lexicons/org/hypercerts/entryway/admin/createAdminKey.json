@@ -1,0 +1,107 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.createAdminKey",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create a key for one PDS host, with which a script or an admin tool calls stock administrator methods and revokeAccountSessions at Entryway. Without audienceDid the key has a secret and is used as HTTP Basic admin:<key>. With audienceDid it has none: the holder of that did:key signs each request as a UCAN 1.0 Invocation, and can delegate less to others. The answer is the only place where the secret or the delegations are given. Provide either preset or capabilities. A key ends with the right of its creator to the host. A PDS operator can name only one of its own hosts, and gets Forbidden otherwise.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["hostId", "label", "expiresAt"],
+          "properties": {
+            "hostId": {
+              "type": "string",
+              "description": "The associated host whose accounts the key can act on. It must not be retired. Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "label": {
+              "type": "string",
+              "description": "What the key is for: 1 to 128 characters, without control characters.",
+              "minLength": 1
+            },
+            "preset": {
+              "type": "string",
+              "description": "A named set of capabilities. account-write does not include reading the status of an account. No key can set the email or the password of an account that has a role in the admin console, or delete it. read, and full with it, covers the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated. A preset also covers what later releases add to it.",
+              "knownValues": [
+                "full",
+                "read",
+                "account-write",
+                "moderation",
+                "invite"
+              ]
+            },
+            "capabilities": {
+              "type": "array",
+              "description": "Commands of which each covers itself and those below it, for example /atproto/admin/moderation, also those that a later release puts below it. The whole command of a method, for example /atproto/admin/account/write/send-email, covers that method only. Each must cover at least one method that takes a key.",
+              "minLength": 1,
+              "maxLength": 20,
+              "items": {
+                "type": "string"
+              }
+            },
+            "expiresAt": {
+              "type": "integer",
+              "description": "When the key stops, in Unix epoch milliseconds. At most 366 days ahead.",
+              "minimum": 0
+            },
+            "audienceDid": {
+              "type": "string",
+              "format": "did",
+              "description": "The did:key of an Ed25519, P-256 or secp256k1 key, without a fragment, to create a grant for instead of a secret."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+            },
+            "secret": {
+              "type": "string",
+              "description": "The whole key, to be used as the Basic password. Entryway stores only its digest and never gives it again."
+            },
+            "keys": {
+              "type": "array",
+              "description": "One key for each command, because a UCAN Delegation has one. Each is revoked on its own.",
+              "items": {
+                "type": "ref",
+                "ref": "org.hypercerts.entryway.admin.defs#adminKey"
+              }
+            },
+            "delegations": {
+              "type": "string",
+              "description": "The root Delegations as a UCAN Container in base64url. They are not secret, but Entryway does not store them. A request carries only the one that it needs."
+            }
+          },
+          "description": "key and secret without audienceDid; keys and delegations with it."
+        }
+      },
+      "errors": [
+        {
+          "name": "NotFound",
+          "description": "No such host."
+        },
+        {
+          "name": "OperationConflict",
+          "description": "The host is not associated or is retired, or it has 100 keys that are neither revoked nor expired."
+        },
+        {
+          "name": "ConfigurationRequired",
+          "description": "audienceDid was given, and Entryway has no UCAN signing key."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

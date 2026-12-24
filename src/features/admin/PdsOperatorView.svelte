@@ -1,12 +1,15 @@
 <script lang="ts">
+  import type { ComponentProps } from "svelte";
+  import AdminKeysPanel from "./AdminKeysPanel.svelte";
   import { healthLabel } from "./host-health.js";
   import type { AdminPdsHostStatus } from "./types.js";
 
   interface Props {
     host: AdminPdsHostStatus;
+    adminKeys: ComponentProps<typeof AdminKeysPanel>;
   }
 
-  let { host }: Props = $props();
+  let { host, adminKeys }: Props = $props();
 
   const { health, incident } = $derived(host);
   const label = $derived(healthLabel(host));
@@ -79,3 +82,5 @@
     </p>
   {/if}
 </section>
+
+<AdminKeysPanel {...adminKeys} />

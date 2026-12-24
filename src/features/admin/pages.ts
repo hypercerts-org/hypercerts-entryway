@@ -65,11 +65,19 @@ import {
 import {
   MAX_GROUP_DESCRIPTION,
   MAX_GROUP_NAME,
+  MAX_KEY_DAYS,
+  MAX_KEY_LABEL,
   accountConfirmation,
   mapAdminHttpError,
   type createAdminOperations,
 } from "./operations.js";
-import type { AdminCaller, AdminFlashMessage } from "./types.js";
+import { GATEWAY_METHODS } from "../../http/admin-gateway-commands.js";
+import type {
+  AdminCaller,
+  AdminFlashMessage,
+  AdminPdsHostStatus,
+  CreatedAdminKey,
+} from "./types.js";
 import { logAdminAction } from "./xrpc-routes.js";
 
 /** Admin screens are the operator's, so they keep the operator's name for the
@@ -648,77 +656,189 @@ export function mountAdminPages(options: {
   );
 
   // --- Per-PDS Detail & Actions ---
+  const DAY_MS = 24 * 60 * 60_000;
+  const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+  /** What the panel of admin keys shows. `created` was just made: its secret or
+   * its Delegations go into the answer to the request that made it, and nowhere
+   * else. */
+  const adminKeysPanel = async (
+    session: AdminSession,
+    {
+      hostId,
+      association,
+      lifecycle,
+    }: Pick<AdminPdsHostStatus, "hostId" | "association" | "lifecycle">,
+    created: CreatedAdminKey | null,
+  ) => {
+    const { keys } = await operations.listAdminKeys(hostId, callerOf(session));
+    const now = Date.now();
+    return {
+      csrf: session.csrf,
+      hostId,
+      role: session.scope.role,
+      keys,
+      now,
+      newKey: created && "secret" in created ? created.secret : null,
+      newDelegations:
+        created && "delegations" in created ? created.delegations : null,
+      methods: GATEWAY_METHODS,
+      canDelegate: operations.getAdminKeyService().did !== null,
+      canCreate: association === "associated" && lifecycle !== "retired",
+      maxLabel: MAX_KEY_LABEL,
+      firstDay: isoDay(now + DAY_MS),
+      lastDay: isoDay(now + MAX_KEY_DAYS * DAY_MS),
+    };
+  };
+
+  const renderPdsPage = async (
+    req: Request,
+    res: Response,
+    session: AdminSession,
+    created: CreatedAdminKey | null = null,
+  ) => {
+    const hostId = hostParam(req);
+    if (session.scope.role === "pds-operator") {
+      const { host } = await operations.getPdsHostStatus(hostId, session.scope);
+      return renderShell(req, res, session, {
+        title: `${hostId} · Admin`,
+        heading: hostId,
+        section: "fleet",
+        backHref: "/admin",
+        content: renderPdsOperatorView({
+          host,
+          adminKeys: await adminKeysPanel(session, host, created),
+        }).body,
+      });
+    }
+    const [detail, { hosts }, phaseInfo, { settings }] = await Promise.all([
+      operations.getPdsHost(hostId),
+      operations.listPdsHosts(),
+      currentPhase(),
+      operations.getRuntimeSettings(),
+    ]);
+    const { rotation: keyRotation } =
+      detail.host.onboardingMode === "existing-stock"
+        ? await operations.getPdsKeyRotation(hostId)
+        : { rotation: null };
+    const drainTargets = hosts.filter(
+      (candidate) =>
+        candidate.hostId !== hostId &&
+        candidate.association === "associated" &&
+        candidate.lifecycle === "enabled",
+    );
+    const content = renderPdsDetail({
+      csrf: session.csrf,
+      phase: phaseInfo.phase,
+      handleDomains: [
+        ...resolveHandleDomains(
+          settings.find((entry) => entry.key === HANDLE_DOMAINS_SETTING)?.value,
+          handleDomains,
+        ),
+      ],
+      trust: operations.getPublicTrust(),
+      host: detail.host,
+      staged: detail.staged,
+      active: detail.active,
+      candidate: detail.candidate,
+      unfinished: detail.unfinished,
+      outbound: detail.outbound,
+      health: detail.health,
+      incident: detail.incident,
+      attestation: detail.attestation,
+      policy: detail.policy,
+      policyAction: detail.policyAction,
+      drain: detail.drain,
+      retention: detail.retention,
+      drainTargets,
+      importStatus: detail.importStatus,
+      keyRotation,
+      adminKeys: await adminKeysPanel(session, detail.host, created),
+    }).body;
+    await renderShell(req, res, session, {
+      title: `${detail.host.hostId} · Admin`,
+      heading: detail.host.hostId,
+      section: "fleet",
+      backHref: "/admin",
+      content,
+    });
+  };
+
   app.get(
     "/admin/pds/:hostId",
     adminPageRateLimit,
-    requireAdminPage(async (req, res, session) => {
-      const hostId = hostParam(req);
-      if (session.scope.role === "pds-operator")
-        return renderShell(req, res, session, {
-          title: `${hostId} · Admin`,
-          heading: hostId,
-          section: "fleet",
-          backHref: "/admin",
-          content: renderPdsOperatorView(
-            await operations.getPdsHostStatus(hostId, session.scope),
-          ).body,
-        });
-      const [detail, { hosts }, phaseInfo, { settings }] = await Promise.all([
-        operations.getPdsHost(hostId),
-        operations.listPdsHosts(),
-        currentPhase(),
-        operations.getRuntimeSettings(),
-      ]);
-      const { rotation: keyRotation } =
-        detail.host.onboardingMode === "existing-stock"
-          ? await operations.getPdsKeyRotation(hostId)
-          : { rotation: null };
-      const drainTargets = hosts.filter(
-        (candidate) =>
-          candidate.hostId !== hostId &&
-          candidate.association === "associated" &&
-          candidate.lifecycle === "enabled",
-      );
-      const content = renderPdsDetail({
-        csrf: session.csrf,
-        phase: phaseInfo.phase,
-        handleDomains: [
-          ...resolveHandleDomains(
-            settings.find((entry) => entry.key === HANDLE_DOMAINS_SETTING)
-              ?.value,
-            handleDomains,
-          ),
-        ],
-        trust: operations.getPublicTrust(),
-        host: detail.host,
-        staged: detail.staged,
-        active: detail.active,
-        candidate: detail.candidate,
-        unfinished: detail.unfinished,
-        outbound: detail.outbound,
-        health: detail.health,
-        incident: detail.incident,
-        attestation: detail.attestation,
-        policy: detail.policy,
-        policyAction: detail.policyAction,
-        drain: detail.drain,
-        retention: detail.retention,
-        drainTargets,
-        importStatus: detail.importStatus,
-        keyRotation,
-      }).body;
-      await renderShell(req, res, session, {
-        title: `${detail.host.hostId} · Admin`,
-        heading: detail.host.hostId,
-        section: "fleet",
-        backHref: "/admin",
-        content,
-      });
-    }, OPEN_TO_OPERATORS),
+    requireAdminPage(
+      (req, res, session) => renderPdsPage(req, res, session),
+      OPEN_TO_OPERATORS,
+    ),
   );
 
   const hostRedirect = (req: Request) =>
     `/admin/pds/${encodeURIComponent(hostParam(req))}`;
+
+  // Answers with the page itself: a redirect would put the key into a URL.
+  app.post(
+    "/admin/pds/:hostId/keys/create",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      hostRedirect,
+      async (req, res, session, body) => {
+        const audienceDid = stringField(body, "audienceDid");
+        const preset = stringField(body, "preset");
+        const capabilities = [body.capabilities ?? []].flat();
+        const created = await operations.createAdminKey(
+          {
+            hostId: hostParam(req),
+            label: stringField(body, "label"),
+            ...(preset ? { preset } : {}),
+            ...(capabilities.length ? { capabilities } : {}),
+            expiresAt: Date.parse(
+              `${stringField(body, "expiresOn")}T00:00:00.000Z`,
+            ),
+            ...(audienceDid ? { audienceDid } : {}),
+          },
+          callerOf(session),
+        );
+        try {
+          await renderPdsPage(req, res, session, created);
+        } catch (error) {
+          // The key exists, so this must not read as a refusal of the request.
+          logRejection(res, error);
+          const [keys, content] =
+            "keys" in created
+              ? [created.keys, "delegation"]
+              : [[created.key], "secret"];
+          const ids = keys.map(({ id }) => `<code>${id}</code>`).join(" and ");
+          await renderShell(req, res, session, {
+            title: "Key created · Admin",
+            heading: "Key created",
+            section: "fleet",
+            content: `<p role="alert">The key ${ids} was created, but Entryway could not show it. Its ${content} cannot be shown again. Revoke this key on the page of the PDS, and create another one.</p><p><a href="${hostRedirect(req)}">Go to the page of the PDS</a></p>`,
+            flash: null,
+          });
+        }
+      },
+      OPEN_TO_OPERATORS,
+    ),
+  );
+
+  app.post(
+    "/admin/pds/:hostId/keys/revoke",
+    adminPageRateLimit,
+    formParser,
+    requireAdminPost(
+      hostRedirect,
+      async (_req, _res, session, body) => {
+        await operations.revokeAdminKey(
+          { keyId: stringField(body, "keyId") },
+          callerOf(session),
+        );
+        return "Key revoked. It stops at its next request.";
+      },
+      OPEN_TO_OPERATORS,
+    ),
+  );
 
   app.post(
     "/admin/pds/:hostId/stage",
@@ -1616,7 +1736,7 @@ export function mountAdminPages(options: {
       () => "/admin/admins",
       async (req, res, session, body) => {
         const did = stringField(body, "did");
-        await operations.removeAdmin({ did });
+        await operations.removeAdmin({ did }, session.did);
         if (did === session.did) {
           await auth.logout(req, res);
           res.redirect(303, "/admin/login");
@@ -1725,7 +1845,7 @@ export function mountAdminPages(options: {
     return "Group changed.";
   });
 
-  groupPost("delete", async (req, res, _session, body) => {
+  groupPost("delete", async (req, res, session, body) => {
     const groupId = groupParam(req);
     if (stringField(body, "target") !== groupId)
       throw new HttpError(
@@ -1733,7 +1853,7 @@ export function mountAdminPages(options: {
         "InvalidRequest",
         "Check the box that names the group to confirm.",
       );
-    await operations.deleteOperatorGroup({ groupId });
+    await operations.deleteOperatorGroup({ groupId }, session.did);
     redirectWithFlash(res, "/admin/operators", "notice", "Group deleted.");
   });
 
@@ -1775,11 +1895,11 @@ export function mountAdminPages(options: {
     return "Member added.";
   });
 
-  groupPost("members/remove", async (req, _res, _session, body) => {
-    await operations.removeOperatorGroupMember({
-      groupId: groupParam(req),
-      did: stringField(body, "did"),
-    });
+  groupPost("members/remove", async (req, _res, session, body) => {
+    await operations.removeOperatorGroupMember(
+      { groupId: groupParam(req), did: stringField(body, "did") },
+      session.did,
+    );
     return "Member removed.";
   });
 
@@ -1791,11 +1911,11 @@ export function mountAdminPages(options: {
     return "PDS granted to the group.";
   });
 
-  groupPost("grants/remove", async (req, _res, _session, body) => {
-    await operations.revokeOperatorGroupPds({
-      groupId: groupParam(req),
-      hostId: stringField(body, "hostId"),
-    });
+  groupPost("grants/remove", async (req, _res, session, body) => {
+    await operations.revokeOperatorGroupPds(
+      { groupId: groupParam(req), hostId: stringField(body, "hostId") },
+      session.did,
+    );
     return "PDS grant revoked.";
   });
 

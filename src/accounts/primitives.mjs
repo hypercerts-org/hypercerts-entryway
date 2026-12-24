@@ -22,6 +22,9 @@ import {
   registryPdsFetch,
 } from "../pds/registry-transport.mjs";
 
+/** The failures whose name and message a PDS chose. */
+const pdsRefusals = new WeakSet();
+
 export function createAccountPrimitives({
   db,
   config,
@@ -96,14 +99,19 @@ export function createAccountPrimitives({
     const authorization = `Basic ${basicCredentials}`;
     const call = async (method, input) => {
       await pdsFor(row);
-      return registryXrpc(
-        p.internalUrl,
-        method,
-        input,
-        authorization,
-        registryVerifier,
-        registryTransport,
-      );
+      try {
+        return await registryXrpc(
+          p.internalUrl,
+          method,
+          input,
+          authorization,
+          registryVerifier,
+          registryTransport,
+        );
+      } catch (error) {
+        if (error instanceof HttpError) pdsRefusals.add(error);
+        throw error;
+      }
     };
     return { p, call };
   };
@@ -302,6 +310,27 @@ export function createAccountPrimitives({
       "InvalidRequest",
       "Your data server cannot see the domain's record yet. Nothing was changed. Try again later.",
     );
+  /** What the caller is told when the PDS could not be asked about a domain, or
+   * refused it. Nothing that the PDS says is in it. */
+  const domainCheckFailure = (error) => {
+    if (pdsRefusals.has(error)) {
+      if (error.status === 400 || error.status === 409)
+        return new HttpError(
+          error.status,
+          error.status === 400 ? "InvalidRequest" : "AccountUnavailable",
+          "The data server refused this handle. Nothing was changed.",
+        );
+    } else if (
+      (error instanceof HttpError && error.status === 409) ||
+      error?.code === "PdsTargetNotAllowed"
+    )
+      return error;
+    return new HttpError(
+      503,
+      "UpstreamUnavailable",
+      "The data server did not answer",
+    );
+  };
   const assertPdsResolvesDomain = async (call, row, handle) => {
     let resolved;
     try {
@@ -310,17 +339,9 @@ export function createAccountPrimitives({
         undefined,
       );
     } catch (error) {
-      if (
-        (error instanceof HttpError && error.status === 409) ||
-        error?.code === "PdsTargetNotAllowed"
-      )
-        throw error;
-      if (error.status === 400) throw pdsCannotSeeDomain();
-      throw new HttpError(
-        503,
-        "UpstreamUnavailable",
-        "The data server did not answer",
-      );
+      if (pdsRefusals.has(error) && error.status === 400)
+        throw pdsCannotSeeDomain();
+      throw domainCheckFailure(error);
     }
     if (resolved?.did !== row.did) throw pdsCannotSeeDomain();
   };
@@ -348,21 +369,12 @@ export function createAccountPrimitives({
       });
       return true;
     } catch (error) {
-      if (
-        (error instanceof HttpError && error.status === 409) ||
-        error?.code === "PdsTargetNotAllowed"
-      )
-        throw error;
-      if (error.status !== 400)
-        throw new HttpError(
-          503,
-          "UpstreamUnavailable",
-          "The data server did not answer",
-        );
-      if (error.message === "Handle does not match DID doc") return false;
-      if (error.message === "External handle did not resolve to DID")
-        throw pdsCannotSeeDomain();
-      throw error;
+      if (pdsRefusals.has(error) && error.status === 400) {
+        if (error.message === "Handle does not match DID doc") return false;
+        if (error.message === "External handle did not resolve to DID")
+          throw pdsCannotSeeDomain();
+      }
+      throw domainCheckFailure(error);
     }
   };
   // A migrating account meets the rules of a handle change. A handle the DID

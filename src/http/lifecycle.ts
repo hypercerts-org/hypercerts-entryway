@@ -50,6 +50,11 @@ export function createLifecycle({
 }) {
   let initialized = false;
   let draining = false;
+  const drain = new AbortController();
+  const startDraining = () => {
+    draining = true;
+    drain.abort();
+  };
   // A stop has begun: report draining and end connections, but keep serving
   // until the ingress has withdrawn this process.
   let withdrawing = false;
@@ -139,12 +144,19 @@ export function createLifecycle({
         // An aborted connection is NOT proof its async authority work finished.
         // Without finish, drain reaches the explicit process deadline instead of
         // prematurely closing storage beneath a still-running request.
-        response.once("close", () => admitted.delete(response));
-        response.once("finish", () => {
+        let isCounted = true;
+        const release = () => {
+          if (!isCounted) return;
+          isCounted = false;
           admitted.delete(response);
           activeRequests--;
           changed();
-        });
+        };
+        response.once("close", () => admitted.delete(response));
+        response.once("finish", release);
+        // A response that is cut off never finishes. Its handler calls this when
+        // all of its work is over.
+        response.locals.release = release;
         next();
       })
       .catch(next);
@@ -160,9 +172,10 @@ export function createLifecycle({
     },
     /** Whether this process is stopping or withdrawing: long work should end between steps. */
     isLeaving: leaving,
-    beginDrain() {
-      draining = true;
-    },
+    beginDrain: startDraining,
+    /** Aborted when requests stop being admitted. Work that only serves its
+     * client, and can be cut off, ends then instead of at the deadline. */
+    drainSignal: drain.signal,
     /** Take this process out of service until it is restarted. */
     markUnusable() {
       unusable = true;
@@ -201,7 +214,7 @@ export function createLifecycle({
         }, configuration.shutdownTimeoutMs);
         const close = () => {
           if (expired) return;
-          draining = true;
+          startDraining();
           const closed = new Promise<void>((done, fail) => {
             server.close((error) => (error ? fail(error) : done()));
             server.closeIdleConnections();

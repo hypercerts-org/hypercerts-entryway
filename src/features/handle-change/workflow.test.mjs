@@ -655,3 +655,160 @@ for (const boundary of ["history", "journal", "checkpoint"]) {
     );
   });
 }
+
+const ADMINISTRATOR = { did: "did:plc:administrator", role: "fleet-admin" };
+/** An administrator's request that is refused at the `refusal`-th time it is
+ * authorized. Each time leaves a mark on the transaction it is asked in. */
+function administrator(f, refusal = Infinity) {
+  const asked = { times: 0 };
+  return {
+    asked,
+    admin: {
+      actor: ADMINISTRATOR,
+      authorize: async () => {
+        asked.times += 1;
+        await f.db.set("test:authorized", asked.times, true);
+        if (asked.times === refusal) throw new Error("not allowed any more");
+      },
+    },
+  };
+}
+const recordsOf = async (f) =>
+  (await f.db.list("security:events")).map(({ value: { at, ...event } }) => {
+    assert.ok(at instanceof Date);
+    return event;
+  });
+const signedEvents = async (f, did) =>
+  (await createCustodyInventoryStorage(f.db).getHistory(did)).filter(
+    ({ kind }) => kind === "signed",
+  );
+
+/** Refuses the change at each time it is authorized until it goes through, and
+ * checks that a refusal leaves nothing behind. Answers with the refusals. */
+async function refuseEachTime(f, row, requested) {
+  let publications = 0;
+  const send = f.accounts.plcClient.sendOperation;
+  f.accounts.plcClient.sendOperation = async (...args) => {
+    publications++;
+    await send(...args);
+  };
+  const released = trackSigning(f);
+  const before = (await signedEvents(f, row.did)).length;
+  for (let refusal = 1; ; refusal += 1) {
+    const { asked, admin } = administrator(f, refusal);
+    let refused = false;
+    await f.accounts
+      .updateHandle(row.did, requested, { admin })
+      .catch((error) => {
+        assert.match(error.message, /not allowed any more/);
+        refused = true;
+      });
+    if (!refused) {
+      assert.equal(asked.times, refusal - 1);
+      return { refusals: refusal - 1, publications, released };
+    }
+    assert.equal(released.length, 0);
+    assert.equal(publications, 0);
+    assert.equal((await signedEvents(f, row.did)).length, before);
+    assert.equal(await operation(f, row.did), null);
+    assert.equal(await f.accounts.storage.getHandleClaim(requested), null);
+    assert.equal((await f.accounts.get(row.did)).handle, alice.handle);
+    assert.deepEqual(await recordsOf(f), []);
+    // The last time is in the transaction that makes the change.
+    const isLast = (await f.db.get("test:authorized", refusal)) === null;
+    await f.db.delete("test:authorized", refusal);
+    assert.equal(isLast, refusal === 3);
+  }
+}
+const recordOf = (did, op) => ({
+  type: "admin-handle-change",
+  did,
+  actorDid: ADMINISTRATOR.did,
+  actorRole: ADMINISTRATOR.role,
+  operationId: op.authorityOperationId,
+  previousHandle: alice.handle,
+  handle: op.handle,
+});
+
+test("an administrator who loses the right before the signed change is saved leaves nothing signed, published, reserved or recorded", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  const { refusals, publications, released } = await refuseEachTime(
+    f,
+    row,
+    handle,
+  );
+  assert.equal(refusals, 3);
+  assert.equal(publications, 1);
+  assert.equal(released.length, 1);
+  assert.equal((await f.accounts.get(row.did)).handle, handle);
+  assert.equal(f.remote.get(row.did).handle, handle);
+  assert.deepEqual(await recordsOf(f), [
+    recordOf(row.did, await operation(f, row.did)),
+  ]);
+});
+
+test("a change that needs no signature is authorized where Entryway saves it", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  f.domains.records.set(ownDomain, row.did);
+  const key = await Secp256k1Keypair.import(f.config.plcRotationKeyHex);
+  await f.accounts.plcClient.sendOperation(
+    row.did,
+    await plc.updateHandleOp(f.plcHeads.get(row.did), key, ownDomain),
+  );
+  const { refusals, publications, released } = await refuseEachTime(
+    f,
+    row,
+    ownDomain,
+  );
+  assert.equal(refusals, 3);
+  assert.deepEqual([publications, released], [0, []]);
+  assert.equal((await f.accounts.get(row.did)).handle, ownDomain);
+  assert.deepEqual(await recordsOf(f), [
+    recordOf(row.did, await operation(f, row.did)),
+  ]);
+});
+
+test("an administrator's change that stops after it is saved says so, and the worker finishes it under one record", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  const { admin } = administrator(f);
+  const sign = f.accounts.plcSigner.signHandleUpdate.bind(f.accounts.plcSigner);
+  f.accounts.plcSigner.signHandleUpdate = async (...args) => {
+    await sign(...args);
+    throw Error("Fixture interruption after signed commit");
+  };
+  await assert.rejects(f.accounts.updateHandle(row.did, handle, { admin }), {
+    status: 409,
+    error: "OperationPending",
+    message: /^The change is saved but not finished/,
+  });
+  assert.equal((await operation(f, row.did)).phase, "plc-pending");
+  assert.equal((await f.accounts.reconcile())[0].status, "complete");
+  assert.equal((await f.accounts.get(row.did)).handle, handle);
+  // A repeat has nothing left to do.
+  await f.accounts.updateHandle(row.did, handle, { admin });
+  assert.deepEqual(await recordsOf(f), [
+    recordOf(row.did, await operation(f, row.did)),
+  ]);
+});
+
+test("a change that its user began and an administrator repeats is recorded once", async (t) => {
+  const f = await fixture(t);
+  const row = await f.accounts.create(alice);
+  const send = f.accounts.plcClient.sendOperation;
+  f.accounts.plcClient.sendOperation = async () => {
+    throw Error("Fixture lost publication response");
+  };
+  await assert.rejects(f.accounts.updateHandle(row.did, handle));
+  assert.deepEqual(await recordsOf(f), []);
+  f.accounts.plcClient.sendOperation = send;
+  await f.recover(row.did);
+  const { admin } = administrator(f);
+  await f.accounts.updateHandle(row.did, handle, { admin });
+  await f.accounts.updateHandle(row.did, handle, { admin });
+  assert.deepEqual(await recordsOf(f), [
+    recordOf(row.did, await operation(f, row.did)),
+  ]);
+});

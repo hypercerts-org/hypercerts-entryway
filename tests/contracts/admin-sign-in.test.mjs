@@ -109,7 +109,7 @@ async function fixture(t, { host = {}, urls = [FLEET_PDS] } = {}) {
     /** Takes the role of the DID away. */
     async dropRole() {
       await adminStore.addAdmin(OTHER_DID, null);
-      await adminStore.removeAdmin(DID);
+      await adminStore.removeAdmin(DID, null);
     },
     /** A store that runs `before` right before the transaction that stores the
      * session. */

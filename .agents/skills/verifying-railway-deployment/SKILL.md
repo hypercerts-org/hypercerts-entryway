@@ -11,7 +11,7 @@ You compare what the operator pasted with what the repository says it should be.
 
 - The operator runs every command and pastes the result. You read the repository and the pasted text only.
 - Run no `railway` command at all. In particular never run a command that changes Railway state: `railway up`, `railway redeploy`, `railway variable set`, `railway service delete`, `railway environment edit`, `railway add`, `railway domain`, `railway connect`. Never run `railway variable list` or anything else whose output holds secrets.
-- Never ask for, print or summarise `ADMIN_PASSWORD`, `DATABASE_URL`, any `*_SECRET`, `JWT_SIGNING_KEY_JWK`, `PLC_ROTATION_KEY_HEX`, registry keyring content, SMTP credentials, cookies, tokens or an `Authorization` header. If the operator pastes one, say so without repeating it and recommend rotating it.
+- Never ask for, print or summarise `ADMIN_PASSWORD`, `DATABASE_URL`, any `*_SECRET`, `JWT_SIGNING_KEY_JWK`, `PLC_ROTATION_KEY_HEX`, `ADMIN_UCAN_SIGNING_KEY`, registry keyring content, SMTP credentials, cookies, tokens or an `Authorization` header. If the operator pastes one, say so without repeating it and recommend rotating it.
 - Read repository files at the commit the operator named, without switching branches: `git show <commit>:<path>`. If the pasted commit is missing or not in the repository, every `Reference` is provisional; say so.
 - `instanceId`, host names, deployment IDs, request IDs, status codes, header names, fingerprint digests and secret check values are not secrets.
 - A verdict is about what was pasted. `not observed` is a valid verdict; never infer a pass.

@@ -1,13 +1,14 @@
 import { HttpError } from "../http/http-error.mjs";
-import type { createPdsPlacement } from "../database/drizzle/pds-placement.js";
 import { registryXrpc } from "./client.mjs";
 import {
   adminReadFailure,
   invalidAdminResponse,
   isRecord,
+  pinnedAdminTargetOf,
   rejectAdminCredentials,
-  resolvePinnedAdminTarget,
+  type PinnedAdminDependencies,
   type PinnedAdminTarget,
+  type PlacedPds,
 } from "./pinned-admin-read.js";
 import type { snapshotPdsRegistryVerifier } from "./registry-targets.mjs";
 import { registryPdsFetch } from "./registry-transport.mjs";
@@ -25,7 +26,7 @@ export interface TakedownTarget extends PinnedAdminTarget {
  * and a PDS behind a proxy may use 404 with it. A 404 without that code is some
  * other server's answer, such as a proxy while the PDS restarts, and says
  * nothing about the account. */
-function isAbsentSubject(error: unknown): boolean {
+export function isAbsentSubject(error: unknown): boolean {
   return (
     error instanceof HttpError &&
     (error.status === 400 || error.status === 404) &&
@@ -91,30 +92,12 @@ export async function writeTakedown(
   }
 }
 
-export interface TakedownPds {
-  id: string;
-  did: string;
-  url: string;
-  internalUrl: string;
-  revision: number;
-}
+export type TakedownPds = PlacedPds;
 
 /** Pins the target of an account's host, then reads or writes its takedown. */
-export function createTakedownClient(deps: {
-  placement: ReturnType<typeof createPdsPlacement>;
-  registryVerifier: ReturnType<typeof snapshotPdsRegistryVerifier>;
-  registryTransport?: typeof registryPdsFetch | undefined;
-}) {
+export function createTakedownClient(deps: PinnedAdminDependencies) {
   const target = async (pds: TakedownPds): Promise<TakedownTarget> => ({
-    ...(await resolvePinnedAdminTarget({
-      placement: deps.placement,
-      registryVerifier: deps.registryVerifier,
-      hostId: pds.id,
-      revision: pds.revision,
-      serviceDid: pds.did,
-      publicUrl: pds.url,
-      internalUrl: pds.internalUrl,
-    })),
+    ...(await pinnedAdminTargetOf(deps, pds)),
     registryVerifier: deps.registryVerifier,
     registryTransport: deps.registryTransport,
   });

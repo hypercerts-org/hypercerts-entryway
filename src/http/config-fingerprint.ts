@@ -37,6 +37,8 @@ export interface ConfigFingerprintInput {
   verifier: { fingerprint: VerifierFingerprint } | undefined;
   trust: SigningIdentifiers | undefined;
   plcRecoveryKeyDid: string;
+  /** The `did:key` that signs root Delegations; null without such a key. */
+  adminUcanDid: string | null;
   /** Already computed with secretCheckValue; the builder never sees a secret. */
   secretChecks: { dpop: string | null; session: string | null };
   /** The resolved list (trustedClientIds(config)); the builder only hashes it. */
@@ -56,7 +58,12 @@ export interface ConfigFingerprint {
     keyChecks: Record<string, string>;
   } | null;
   verifier: VerifierFingerprint | null;
-  signing: (SigningIdentifiers & { plcRecoveryKeyDid: string }) | null;
+  signing:
+    | (SigningIdentifiers & {
+        plcRecoveryKeyDid: string;
+        adminUcanDid: string | null;
+      })
+    | null;
   secrets: { dpop: string | null; session: string | null };
   clients: { trustedDigest: string };
   healthContacts: { digest: string };
@@ -163,6 +170,7 @@ export function createConfigFingerprint(
         jwtPublicKeyHex: input.trust.jwtPublicKeyHex,
         plcRotationKeyDid: input.trust.plcRotationKeyDid,
         plcRecoveryKeyDid: input.plcRecoveryKeyDid,
+        adminUcanDid: input.adminUcanDid,
       }
     : null;
   const secrets = {
@@ -217,6 +225,7 @@ export function createConfigFingerprint(
               signing.jwtPublicKeyHex,
               signing.plcRotationKeyDid,
               signing.plcRecoveryKeyDid,
+              signing.adminUcanDid,
             ]
           : null,
         [secrets.dpop, secrets.session],

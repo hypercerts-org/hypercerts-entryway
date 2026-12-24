@@ -38,9 +38,10 @@ export const tokenIn = (text) => text.match(/token is ([\w-]+\.\d{8})\./)[1];
  * registry transport, and the PLC directory through the directory client's
  * four reads and its one write; nothing else is stubbed but outbound mail
  * delivery. `conformance` (optional) is the lexicon check of the caller;
- * `configuration` overrides application settings.
+ * `configuration` overrides application settings, and `adminUcanSigner` lets
+ * administrators make keys for a `did:key`.
  */
-export async function createProtocolWorld({ conformance, configuration } = {}) {
+export async function createProtocolWorld(options = {}) {
   const closers = [];
   const closeAll = async () => {
     let firstError;
@@ -54,11 +55,7 @@ export async function createProtocolWorld({ conformance, configuration } = {}) {
     if (firstError !== undefined) throw firstError;
   };
   try {
-    return await assembleWorld(
-      { conformance, configuration },
-      closers,
-      closeAll,
-    );
+    return await assembleWorld(options, closers, closeAll);
   } catch (error) {
     await closeAll();
     throw error;
@@ -66,16 +63,17 @@ export async function createProtocolWorld({ conformance, configuration } = {}) {
 }
 
 async function assembleWorld(
-  { conformance, configuration },
+  { conformance, configuration, adminUcanSigner },
   closers,
   closeAll,
 ) {
   // Outbound mail: every message is kept so a test can read its code.
   const mails = [];
-  const { app, config, hosts, db, seeded, mail, listen } =
+  const { app, config, hosts, db, seeded, mail, lifecycle, listen, startNode } =
     await assembleApplication({
       cleanup: (close) => closers.push(close),
       configuration,
+      adminUcanSigner,
       transport: {
         async deliver(message) {
           mails.push(message);
@@ -107,10 +105,16 @@ async function assembleWorld(
           body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined,
         })
         .then(
-          ({ status = 200, body = {} }) => {
-            const response = Readable.from([Buffer.from(JSON.stringify(body))]);
+          ({ status = 200, body = {}, type = "application/json" }) => {
+            const content = Buffer.isBuffer(body)
+              ? body
+              : Buffer.from(JSON.stringify(body));
+            const response = Readable.from([content]);
             response.statusCode = status;
-            response.headers = { "content-type": "application/json" };
+            response.headers = {
+              "content-type": type,
+              "content-length": String(content.length),
+            };
             callback(response);
           },
           (error) => request.emit("error", error),
@@ -168,9 +172,19 @@ async function assembleWorld(
       await seeded.sampleHealth(id, observation, healthy ? 2 : 3);
   };
 
+  /** The hosts that take health samples: not one that is retired or has no
+   * active revision. */
+  const sampledHosts = async () =>
+    new Set(
+      (await db.read("pds_hosts"))
+        .filter((host) => host.lifecycle !== "retired" && host.active_revision)
+        .map(({ id }) => id),
+    );
+
   // No health worker runs here, and an observation counts for 45 seconds, which
   // the tests of one file can outlast. So a request first renews observations
-  // that are getting old. A host with a failed sample is left as the test made it.
+  // that are getting old, except those of a host that takes no samples. A host
+  // with a failed sample is left as the test made it.
   // Shared, because a host takes one sample at a time.
   let renewal;
   const renewHealth = (maxAge = 15_000) =>
@@ -179,8 +193,10 @@ async function assembleWorld(
     }));
   const renewOlderThan = async (maxAge) => {
     const now = await db.databaseTime();
+    const sampled = await sampledHosts();
     for (const row of await db.read("pds_host_health"))
       if (
+        sampled.has(row.host_id) &&
         row.state === "healthy" &&
         row.failures === 0 &&
         row.observed_at < now - maxAge
@@ -192,18 +208,28 @@ async function assembleWorld(
         );
   };
 
-  /** One HTTP request to the application, with a string body. */
-  const request = async (path, { method = "GET", headers = {}, body } = {}) => {
+  /** One HTTP request to the application, with a string body. `port` is that of
+   * another node. */
+  const request = async (
+    path,
+    {
+      method = "GET",
+      headers = {},
+      body,
+      port = server.address().port,
+      signal = AbortSignal.timeout(15_000),
+    } = {},
+  ) => {
     await renewHealth();
     return new Promise((resolve, reject) => {
       const outgoing = http.request(
         {
           host: "127.0.0.1",
-          port: server.address().port,
+          port,
           path,
           method,
           headers: { host: new URL(issuer).host, ...headers },
-          signal: AbortSignal.timeout(15_000),
+          signal,
         },
         (response) => {
           const chunks = [];
@@ -224,7 +250,7 @@ async function assembleWorld(
 
   const call = async (
     nsid,
-    { method, query, body, authorization, headers = {} } = {},
+    { method, query, body, authorization, port, headers = {} } = {},
   ) => {
     const search = query ? `?${new URLSearchParams(query)}` : "";
     const { text, ...response } = await request(`/xrpc/${nsid}${search}`, {
@@ -235,6 +261,7 @@ async function assembleWorld(
         ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      port,
     });
     return { ...response, body: text ? JSON.parse(text) : undefined };
   };
@@ -318,6 +345,14 @@ async function assembleWorld(
     config,
     hosts,
     db,
+    seeded,
+    lifecycle,
+    port: server.address().port,
+    /** Serves the application from another node, and answers with its port. */
+    addNode: async () => {
+      const node = await startNode();
+      return (await listen(node.app)).address().port;
+    },
     mail,
     mails,
     stock,
@@ -345,7 +380,8 @@ async function assembleWorld(
  * checked against the reference lexicon, so a relayed body or a request
  * Entryway builds cannot drift unnoticed; `violations` collects the findings.
  * It keeps the repository key of each account, so a test can sign what the
- * PDS would sign.
+ * PDS would sign. An account has the records and blobs that a test puts in
+ * `content`, by URI or by CID, and their takedowns.
  */
 function createStockPds(directory, domains) {
   // Domains whose record this PDS cannot see yet, though Entryway can.
@@ -361,6 +397,26 @@ function createStockPds(directory, domains) {
     } catch (error) {
       violations.push(`${what} ${nsid}: ${error.message}`);
     }
+  };
+  // Behind an Entryway a PDS holds no address, unless the account was imported:
+  // a test sets `email` and `emailConfirmedAt` for that.
+  const accountView = ({ did, handle, email, emailConfirmedAt, active }) => ({
+    did,
+    handle,
+    indexedAt: "2026-01-01T00:00:00.000Z",
+    email,
+    emailConfirmedAt,
+    deactivatedAt: active ? undefined : "2026-01-02T00:00:00.000Z",
+  });
+  const contentAt = (did, name) => accounts.get(did)?.content?.[name];
+  const ownerOf = (uri) => uri.split("/").find((part) => /^did:/.test(part));
+  const statusOf = ({ takedown }) => ({
+    applied: takedown?.applied === true,
+    ...(takedown?.applied ? { ref: takedown.ref ?? "set-by-the-pds" } : {}),
+  });
+  const subjectNotFound = {
+    status: 400,
+    body: { error: "NotFound", message: "Subject not found" },
   };
   async function reply({ host, method, query, headers, body }) {
     const account = (did) => accounts.get(did);
@@ -388,13 +444,35 @@ function createStockPds(directory, domains) {
           },
         };
       case "com.atproto.admin.updateSubjectStatus": {
-        const row = account(body.subject.did);
+        const { uri, did, cid } = body.subject;
+        // The reference PDS says nothing of content that it does not have.
+        if (cid) {
+          const found = uri
+            ? contentAt(ownerOf(uri), uri)
+            : contentAt(did, cid);
+          if (found) found.takedown = body.takedown;
+          return { body: { subject: body.subject, takedown: body.takedown } };
+        }
+        const row = account(did);
         if (body.deactivated) row.active = !body.deactivated.applied;
         if (body.takedown) row.takedown = body.takedown;
         return { body: { subject: body.subject } };
       }
       case "com.atproto.admin.getSubjectStatus": {
-        const row = account(query.get("did"));
+        const [did, uri, blob] = ["did", "uri", "blob"].map((name) =>
+          query.get(name),
+        );
+        if (uri || blob) {
+          const found = blob
+            ? contentAt(did, blob)
+            : contentAt(ownerOf(uri), uri);
+          if (!found) return subjectNotFound;
+          const subject = blob
+            ? { $type: "com.atproto.admin.defs#repoBlobRef", did, cid: blob }
+            : { $type: "com.atproto.repo.strongRef", uri, cid: found.cid };
+          return { body: { subject, takedown: statusOf(found) } };
+        }
+        const row = account(did);
         return {
           body: {
             subject: {
@@ -448,17 +526,17 @@ function createStockPds(directory, domains) {
             status: 400,
             body: { error: "NotFound", message: "Account not found" },
           };
+        return { body: accountView(row) };
+      }
+      case "com.atproto.admin.getAccountInfos":
         return {
           body: {
-            did: row.did,
-            handle: row.handle,
-            indexedAt: "2026-01-01T00:00:00.000Z",
-            ...(row.active
-              ? {}
-              : { deactivatedAt: "2026-01-02T00:00:00.000Z" }),
+            infos: query
+              .getAll("dids")
+              .flatMap((did) => account(did) ?? [])
+              .map(accountView),
           },
         };
-      }
       case "com.atproto.server.checkAccountStatus":
         return {
           body: {

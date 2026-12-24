@@ -199,6 +199,7 @@ function serviceEnvironment(t) {
   const names = [
     "SERVICE_CONFIG_PATH",
     "INVITE_CODE_REQUIRED",
+    "ADMIN_UCAN_SIGNING_KEY",
     "HISTORICAL_PLC_ROTATION_KEY_DIDS",
     "HISTORICAL_PLC_RECOVERY_KEY_DIDS",
     ...serviceKeys,
@@ -571,4 +572,70 @@ test("an unusable private-network client metadata URL fails configuration load",
   const url = "https://a.example/oauth-client-metadata.json";
   assert.equal(load(url).privateNetworkClientMetadataUrl, url);
   assert.equal(load("").privateNetworkClientMetadataUrl, undefined);
+});
+
+test("the UCAN signing key is optional, and one that cannot sign stops startup without its value", async (t) => {
+  const setEnvironment = serviceEnvironment(t);
+  const load = (key) => {
+    setEnvironment({ ...serviceVariables, ADMIN_UCAN_SIGNING_KEY: key });
+    return loadConfig();
+  };
+  const key = "1a".repeat(32);
+  assert.equal((await load(key)).adminUcanSigningKey, key);
+  for (const unset of [undefined, ""])
+    assert.ok(!("adminUcanSigningKey" in (await load(unset))));
+  for (const malformed of [
+    "1a".repeat(31),
+    "1a".repeat(33),
+    "zz".repeat(32),
+    ` ${key}`,
+    `${key}\n`,
+    "00".repeat(32),
+    // The order of the group.
+    "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+  ])
+    await assert.rejects(load(malformed), {
+      code: "InvalidServiceConfiguration",
+      message:
+        "ADMIN_UCAN_SIGNING_KEY must be a secp256k1 private key of 64 hexadecimal characters",
+    });
+  for (const value of [null, 1, [key], { key }])
+    assert.throws(
+      () =>
+        loadServiceConfiguration(serviceVariables, {
+          adminUcanSigningKey: value,
+        }),
+      { code: "InvalidServiceConfiguration" },
+    );
+});
+
+test("the UCAN signing key is no other signing key", async () => {
+  const keypair = await Secp256k1Keypair.create({ exportable: true });
+  const bytes = Buffer.from(await keypair.export());
+  const load = (variables) =>
+    loadServiceConfiguration(
+      {
+        ...serviceVariables,
+        ADMIN_UCAN_SIGNING_KEY: bytes.toString("hex").toUpperCase(),
+        ...variables,
+      },
+      {},
+    );
+  load({});
+  const jwk = JSON.parse(serviceVariables.JWT_SIGNING_KEY_JWK);
+  for (const variables of [
+    { PLC_ROTATION_KEY_DID: keypair.did() },
+    { PLC_RECOVERY_KEY_DID: keypair.did() },
+    {
+      JWT_SIGNING_KEY_JWK: JSON.stringify({
+        ...jwk,
+        d: bytes.toString("base64url"),
+      }),
+    },
+  ])
+    assert.throws(() => load(variables), {
+      code: "InvalidServiceConfiguration",
+      message:
+        "ADMIN_UCAN_SIGNING_KEY must differ from the JWT signing key and the PLC keys",
+    });
 });

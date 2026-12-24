@@ -1,4 +1,6 @@
+import { createECDH } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { formatDidKey, SECP256K1_JWT_ALG } from "@atproto/crypto";
 import { isValidDid } from "@atproto/syntax";
 import { publicRotationKey } from "./plc/policy.js";
 import { parseConfiguredHistoricalPlcKeys } from "./plc/departure-key-policy.js";
@@ -53,9 +55,16 @@ const serviceVariables = {
   BETTER_AUTH_SECRET: "betterAuthSecret",
   ADMIN_PASSWORD: "adminPassword",
   ADMIN_SEED_DID: "adminSeedDid",
+  ADMIN_UCAN_SIGNING_KEY: "adminUcanSigningKey",
 };
+// The password has its own check and error; the others are optional.
+const notRequired = new Set([
+  "ADMIN_PASSWORD",
+  "ADMIN_SEED_DID",
+  "ADMIN_UCAN_SIGNING_KEY",
+]);
 const requiredVariables = Object.keys(serviceVariables).filter(
-  (name) => name !== "ADMIN_PASSWORD" && name !== "ADMIN_SEED_DID",
+  (name) => !notRequired.has(name),
 );
 
 /**
@@ -101,7 +110,35 @@ export function loadServiceConfiguration(env, file) {
     throw invalidServiceConfiguration(
       `Missing or empty required variables: ${missing.join(", ")}`,
     );
+  if (config.adminUcanSigningKey === "") delete config.adminUcanSigningKey;
+  else if (config.adminUcanSigningKey !== undefined)
+    assertValidAdminUcanSigningKey(config);
   return config;
+}
+
+function assertValidAdminUcanSigningKey(config) {
+  const hex = config.adminUcanSigningKey;
+  const key = createECDH("secp256k1");
+  try {
+    if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error("Not a key");
+    key.setPrivateKey(hex, "hex");
+  } catch {
+    throw invalidServiceConfiguration(
+      "ADMIN_UCAN_SIGNING_KEY must be a secp256k1 private key of 64 hexadecimal characters",
+    );
+  }
+  // Its signatures must never pass for those of another authority.
+  const did = formatDidKey(SECP256K1_JWT_ALG, key.getPublicKey());
+  const { d } = config.jwtJwk;
+  if (
+    did === config.plcRotationKeyDid ||
+    did === config.plcRecoveryKeyDid ||
+    (typeof d === "string" &&
+      Buffer.from(d, "base64url").equals(Buffer.from(hex, "hex")))
+  )
+    throw invalidServiceConfiguration(
+      "ADMIN_UCAN_SIGNING_KEY must differ from the JWT signing key and the PLC keys",
+    );
 }
 
 function parseCommaSeparated(value) {

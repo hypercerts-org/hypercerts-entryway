@@ -14,13 +14,21 @@ import type {
   OperatorRecovery,
 } from "../../database/operation-ownership.port.js";
 import {
+  ACCOUNT_LIST_CHANGED,
+  accountCursor,
+  accountSearchTerm,
+  parseAccountLimit,
+  parseAccountPosition,
+  parseEmailSearch,
+  queryText,
+} from "../../accounts/account-query.js";
+import {
   HAS_CONSOLE_ACCESS,
   outOfScope,
   refuseConsoleAccount,
   type AdminAuthority,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
-import { normalizeEmail } from "../../accounts/rules.js";
 import {
   MAX_APP_PASSWORDS,
   normalizeImportedAppPassword,
@@ -67,6 +75,23 @@ import type {
 } from "../../pds/import-account-infos.js";
 import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
 import type { OperatorGroupStore } from "../../database/operator-groups.port.js";
+import {
+  adminKeyDigest,
+  newAdminKey,
+} from "../../database/admin-key-digest.js";
+import type {
+  AdminKey,
+  AdminKeyStore,
+} from "../../database/admin-keys.port.js";
+import {
+  GATEWAY_COMMANDS,
+  KEY_PRESETS,
+  isGrantable,
+  isKeyPreset,
+} from "../../http/admin-gateway-commands.js";
+import { writeContainer } from "../../http/ucan/container.js";
+import { isSupportedDidKey } from "../../http/ucan/envelope.js";
+import type { UcanRootSigner } from "../../http/ucan/root-signer.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -84,6 +109,8 @@ import type {
   AdminHealthSummary,
   AdminIncidentSummary,
   AdminInvites,
+  AdminKeyView,
+  CreatedAdminKey,
   AdminPdsHostStatus,
   VerifierPolicyAction,
 } from "./types.js";
@@ -107,6 +134,8 @@ const RELEASE_NOTE =
 
 const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/;
+// Of a key with a secret, or the CID of a root Delegation.
+const KEY_ID_PATTERN = /^(?:[A-Za-z0-9_-]{22}|bafyrei[a-z2-7]{52})$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_IMPORT_BATCH_SIZE = 50;
 
@@ -282,14 +311,7 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
     ],
     ["NotFound", [404, "NotFound", "Unknown PDS host"]],
-    [
-      "AccountCursorNotFound",
-      [
-        400,
-        "InvalidRequest",
-        "The list changed. Start again from its first page.",
-      ],
-    ],
+    ["AccountCursorNotFound", [400, "InvalidRequest", ACCOUNT_LIST_CHANGED]],
     [
       "OperatorGroupNotFound",
       [404, "OperatorGroupNotFound", "Operator group not found"],
@@ -334,6 +356,14 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
         "That PDS is not granted to the group",
       ],
     ],
+    ["PdsNotAdministered", [403, "Forbidden", outOfScope("pds").message]],
+    ["AdminKeyNotFound", [404, "NotFound", "Unknown admin key"]],
+    ...respondWith(409, "OperationConflict", {
+      AdminKeyHostUnfit:
+        "Admin keys need a PDS that is associated and not retired",
+      AdminKeyLimitReached:
+        "This PDS has 100 usable admin keys, the most it can have. Revoke one that is not needed, then create the key",
+    }),
     [
       "AuthorityPhaseImportPending",
       [
@@ -460,29 +490,12 @@ function assertHostId(value: unknown): string {
   return value;
 }
 
-const DEFAULT_ACCOUNT_PAGE = 50;
-const MAX_ACCOUNT_PAGE = 100;
-const MAX_SEARCH_LENGTH = 320;
 // Also keeps LIKE wildcards out of the prefix; see AccountSearch.
 const HANDLE_PREFIX_PATTERN = /^[a-z0-9][a-z0-9.-]{0,252}$/;
 // The start of a DID is nearly always a valid DID itself, so only a DID of
 // known length can be told from the start of a longer one.
 const WHOLE_PLC_DID_PATTERN = /^did:plc:[a-z2-7]{24}$/;
 const DID_PREFIX_PATTERN = /^did:[a-z]+:[A-Za-z0-9._:%-]{4,}$/;
-const EMAIL_PREFIX_PATTERN = /^[^@\s]+@[^@\s]*$/;
-const LOCAL_PART_PREFIX_PATTERN = /^[^@\s]+$/;
-
-/** One query parameter. A form submits an empty field for "not set". */
-function queryText(
-  query: Record<string, unknown>,
-  name: string,
-): string | undefined {
-  const value = query[name];
-  if (value === undefined || value === "") return undefined;
-  if (typeof value !== "string")
-    throw invalid("Provide each query parameter once");
-  return value;
-}
 
 // The refusal never repeats the term, which can be an email address.
 const searchRefusal = () =>
@@ -497,60 +510,19 @@ function parseDidSearch(term: string): AccountSearch {
   return { by: "did", did: term };
 }
 
-function parseEmailSearch(term: string): AccountSearch {
-  try {
-    return { by: "email", email: normalizeEmail(term) };
-  } catch {
-    if (!EMAIL_PREFIX_PATTERN.test(term)) throw searchRefusal();
-    return { by: "emailPrefix", prefix: term.toLowerCase() };
-  }
-}
-
 function parseAccountSearch(raw: string): AccountSearch {
-  const term = raw.trim();
-  // PostgreSQL text cannot hold NUL, and no term needs a control character.
-  if (
-    !term ||
-    raw.length > MAX_SEARCH_LENGTH ||
-    term.length > MAX_SEARCH_LENGTH ||
-    /\p{Cc}/u.test(term)
-  )
-    throw searchRefusal();
+  const term = accountSearchTerm(raw);
+  if (term === null) throw searchRefusal();
   if (term.startsWith("did:")) return parseDidSearch(term);
   // A single leading "@" is the written form of a handle.
-  if (term.lastIndexOf("@") > 0) return parseEmailSearch(term);
-  const prefix = normalizeHandleInput(term);
-  if (HANDLE_PREFIX_PATTERN.test(prefix))
-    return { by: "handleOrEmail", prefix };
-  if (LOCAL_PART_PREFIX_PATTERN.test(term))
-    return { by: "emailPrefix", prefix: term.toLowerCase() };
-  throw searchRefusal();
-}
-
-function parseAccountLimit(raw: string | undefined): number {
-  if (raw === undefined) return DEFAULT_ACCOUNT_PAGE;
-  const limit = /^[1-9]\d{0,2}$/.test(raw) ? Number(raw) : 0;
-  if (limit < 1 || limit > MAX_ACCOUNT_PAGE)
-    throw invalid("Provide a limit from 1 to 100");
-  return limit;
-}
-
-function parseAccountCursor(raw: string): number {
-  const before = /^[1-9]\d{0,15}$/.test(raw) ? Number(raw) : 0;
-  if (!isPositiveSafeInt(before))
-    throw invalid("Provide the cursor of an earlier page");
-  return before;
-}
-
-/** The position of the next page. An operator's cursor is the last account
- * shown, because the number would tell how many accounts the fleet has. */
-function parseAccountPosition(
-  raw: string,
-  { role }: AdminScope,
-): { before: number } | { beforeDid: string } {
-  if (role === "fleet-admin") return { before: parseAccountCursor(raw) };
-  if (!isValidDid(raw)) throw invalid("Provide the cursor of an earlier page");
-  return { beforeDid: raw };
+  if (term.lastIndexOf("@") <= 0) {
+    const prefix = normalizeHandleInput(term);
+    if (HANDLE_PREFIX_PATTERN.test(prefix))
+      return { by: "handleOrEmail", prefix };
+  }
+  const search = parseEmailSearch(term);
+  if (search === null) throw searchRefusal();
+  return search;
 }
 
 const administers = ({ allowedHostIds }: AdminScope, hostId: string): boolean =>
@@ -654,6 +626,80 @@ function parseGroupItem(body: unknown, key: "did" | "hostId") {
   if (!hasExactKeys(body, ["groupId", key]))
     throw invalid(`Provide groupId and ${key}, and nothing else`);
   return { groupId: requireGroupId(body.groupId), item: body[key] };
+}
+
+export const MAX_KEY_LABEL = 128;
+export const MAX_KEY_DAYS = 366;
+const MAX_KEY_COMMANDS = 20;
+const DAY_MS = 24 * 60 * 60_000;
+
+function parseKeyCapabilities({
+  preset,
+  capabilities,
+}: Record<string, unknown>): string[] {
+  if (typeof preset === "string" && capabilities === undefined) {
+    if (!isKeyPreset(preset))
+      throw invalid(
+        `Provide one of these presets: ${Object.keys(KEY_PRESETS).join(", ")}`,
+      );
+    return [...KEY_PRESETS[preset]];
+  }
+  if (
+    preset !== undefined ||
+    !Array.isArray(capabilities) ||
+    capabilities.length < 1 ||
+    capabilities.length > MAX_KEY_COMMANDS ||
+    !capabilities.every(
+      (command) => typeof command === "string" && isGrantable(command),
+    )
+  )
+    throw invalid(
+      "Provide either a preset, or capabilities as a list of 1 to 20 commands that cover a method",
+    );
+  return [...new Set(capabilities as string[])];
+}
+
+function parseKeyLabel(value: unknown): string {
+  const label = typeof value === "string" ? value.trim() : "";
+  if (!label || label.length > MAX_KEY_LABEL || /\p{Cc}/u.test(label))
+    throw invalid(
+      "Provide a label of 1 to 128 characters without control characters",
+    );
+  return label;
+}
+
+function parseDelegate(value: unknown): string {
+  if (typeof value !== "string" || !isSupportedDidKey(value))
+    throw invalid(
+      "Provide the delegate as the did:key of an Ed25519, P-256 or secp256k1 key",
+    );
+  return value;
+}
+
+function parseKeyExpiry(value: unknown): number {
+  const now = Date.now();
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) <= now ||
+    (value as number) > now + MAX_KEY_DAYS * DAY_MS
+  )
+    throw invalid(
+      "Provide when the key expires: in the future, and at most 366 days ahead",
+    );
+  return value as number;
+}
+
+/** A key as the caller may see it. Who the other administrators are, and their
+ * groups, is not a PDS operator's to know. */
+function adminKeyView(key: AdminKey, { did, role }: AdminCaller): AdminKeyView {
+  if (role === "fleet-admin") return key;
+  const isOwn = key.createdByDid === did;
+  return {
+    ...key,
+    groupId: isOwn ? key.groupId : null,
+    createdByDid: isOwn ? did : null,
+    revokedByDid: key.revokedByDid === did ? did : null,
+  };
 }
 
 /** Whether a code can be bound to the host. A disabled or draining host may
@@ -1116,6 +1162,9 @@ export interface AdminOperationsDependencies {
   ) => Promise<ExternalAttempt | null>;
   adminStore: AdminStore;
   operatorGroups: OperatorGroupStore;
+  adminKeys: AdminKeyStore;
+  /** Absent on a node without a UCAN signing key. */
+  adminUcanSigner?: UcanRootSigner | undefined;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
   keyRotation?: PdsKeyRotationStore;
@@ -1243,6 +1292,8 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     config,
     adminStore,
     operatorGroups,
+    adminKeys,
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
@@ -1353,6 +1404,47 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       async currentHostIds() {
         return [...(await operatorScope("pds")).allowedHostIds];
       },
+    };
+  }
+
+  async function createGrant(
+    input: {
+      hostId: string;
+      label: string;
+      expiresAt: number;
+      audienceDid: string;
+    },
+    commands: readonly string[],
+    caller: AdminCaller,
+  ): Promise<CreatedAdminKey> {
+    if (!adminUcanSigner)
+      throw new HttpError(
+        409,
+        "ConfigurationRequired",
+        "Entryway needs ADMIN_UCAN_SIGNING_KEY to create a key for a did:key",
+      );
+    const { audienceDid, hostId, expiresAt } = input;
+    // A Delegation has one command, so each command gets its own.
+    const created = await adminKeys.createGrant(
+      input,
+      (groupId) =>
+        Promise.all(
+          commands.map(async (command) => ({
+            command,
+            ...(await adminUcanSigner.signRootDelegation({
+              audienceDid,
+              command,
+              hostId,
+              groupId,
+              expiresAt,
+            })),
+          })),
+        ),
+      caller,
+    );
+    return {
+      keys: created.map(({ key }) => adminKeyView(key, caller)),
+      delegations: writeContainer(created.map(({ root }) => root.bytes)),
     };
   }
 
@@ -1974,14 +2066,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       const hostId = queryText(rawQuery, "hostId");
       if (hostId !== undefined) assertAdministers(scope, assertHostId(hostId));
       const hostIds = hostIdsOf(scope);
+      const hostScoped = hostIds !== undefined;
       const cursor = queryText(rawQuery, "cursor");
       const status = queryText(rawQuery, "status");
       const attention = queryText(rawQuery, "attention");
       const emailConfirmed = queryText(rawQuery, "emailConfirmed");
       const search = queryText(rawQuery, "q");
-      const { accounts, next } = await accountDirectory.list({
+      const page = await accountDirectory.list({
         limit: parseAccountLimit(queryText(rawQuery, "limit")),
-        ...(cursor === undefined ? {} : parseAccountPosition(cursor, scope)),
+        ...(cursor === undefined
+          ? {}
+          : parseAccountPosition(cursor, hostScoped)),
         ...(hostIds === undefined ? {} : { hostIds }),
         ...(hostId === undefined ? {} : { hostId }),
         ...(status === undefined
@@ -2014,10 +2109,11 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             }),
         ...(search === undefined ? {} : { search: parseAccountSearch(search) }),
       });
-      const last = accounts.at(-1);
-      if (next === null || !last) return { accounts };
-      const isFleetAdmin = scope.role === "fleet-admin";
-      return { accounts, cursor: isFleetAdmin ? String(next) : last.did };
+      const nextCursor = accountCursor(page, hostScoped);
+      return {
+        accounts: page.accounts,
+        ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
+      };
     },
 
     async getAccount(
@@ -2163,6 +2259,16 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       await assertAccountInScope(did, caller);
       const actions = requireAccountActions();
       await actions.revokeSessions(authorityOf(caller), did);
+      return {};
+    },
+
+    /** The authority of a key refuses an account elsewhere by itself. */
+    async revokeAccountSessionsWithKey(
+      body: unknown,
+      authority: AdminAuthority,
+    ) {
+      const did = requireDid(isObjectRecord(body) ? body.did : undefined);
+      await requireAccountActions().revokeSessions(authority, did);
       return {};
     },
 
@@ -2749,14 +2855,14 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return { admin, resolvedHandle };
     },
 
-    async removeAdmin(body: unknown) {
+    async removeAdmin(body: unknown, actorDid: string | null) {
       if (
         !hasExactKeys(body, ["did"]) ||
         typeof body.did !== "string" ||
         !isValidDid(body.did.trim())
       )
         throw invalid("Provide a valid DID");
-      return adminStore.removeAdmin(body.did.trim());
+      return adminStore.removeAdmin(body.did.trim(), actorDid);
     },
 
     async resolveAtprotoHandle(rawHandle: unknown) {
@@ -2796,10 +2902,10 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       };
     },
 
-    async deleteOperatorGroup(body: unknown) {
+    async deleteOperatorGroup(body: unknown, actorDid: string | null) {
       if (!hasExactKeys(body, ["groupId"]))
         throw invalid("Provide groupId, and nothing else");
-      await operatorGroups.remove(requireGroupId(body.groupId));
+      await operatorGroups.remove(requireGroupId(body.groupId), actorDid);
       return {};
     },
 
@@ -2813,9 +2919,9 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return member;
     },
 
-    async removeOperatorGroupMember(body: unknown) {
+    async removeOperatorGroupMember(body: unknown, actorDid: string | null) {
       const { groupId, item } = parseGroupItem(body, "did");
-      await operatorGroups.removeMember(groupId, requireDid(item));
+      await operatorGroups.removeMember(groupId, requireDid(item), actorDid);
       return {};
     },
 
@@ -2825,10 +2931,82 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
       return {};
     },
 
-    async revokeOperatorGroupPds(body: unknown) {
+    async revokeOperatorGroupPds(body: unknown, actorDid: string | null) {
       const { groupId, item } = parseGroupItem(body, "hostId");
-      await operatorGroups.revokeHost(groupId, assertHostId(item));
+      await operatorGroups.revokeHost(groupId, assertHostId(item), actorDid);
       return {};
+    },
+
+    /** What delegates of this Entryway need to know. */
+    getAdminKeyService() {
+      return {
+        did: adminUcanSigner?.did() ?? null,
+        commands: [...GATEWAY_COMMANDS],
+      };
+    },
+
+    /** The secret or the Delegations leave Entryway here only. */
+    async createAdminKey(
+      body: unknown,
+      caller: AdminCaller,
+    ): Promise<CreatedAdminKey> {
+      // An ignored key would hide that the request asked for less.
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(
+          body,
+          ["hostId", "label", "expiresAt"],
+          ["preset", "capabilities", "audienceDid"],
+        )
+      )
+        throw invalid(
+          "Provide hostId, label, expiresAt, either preset or capabilities, and optionally audienceDid, and nothing else",
+        );
+      const hostId = assertHostId(body.hostId);
+      assertAdministers(caller, hostId);
+      const input = {
+        hostId,
+        label: parseKeyLabel(body.label),
+        expiresAt: parseKeyExpiry(body.expiresAt),
+      };
+      const capabilities = parseKeyCapabilities(body);
+      const { audienceDid } = body;
+      if (audienceDid !== undefined)
+        return createGrant(
+          { ...input, audienceDid: parseDelegate(audienceDid) },
+          capabilities,
+          caller,
+        );
+      const created = newAdminKey();
+      const key = await adminKeys.create(
+        {
+          ...input,
+          capabilities,
+          id: created.id,
+          secretDigest: adminKeyDigest(created),
+        },
+        caller,
+      );
+      return { key: adminKeyView(key, caller), secret: created.key };
+    },
+
+    async listAdminKeys(rawHostId: unknown, caller: AdminCaller) {
+      const hostId = assertHostId(rawHostId);
+      assertAdministers(caller, hostId);
+      if (!(await registry.readHost(hostId))) throw new Error("NotFound");
+      const listed = await adminKeys.listForHost(hostId);
+      return { keys: listed.map((key) => adminKeyView(key, caller)) };
+    },
+
+    async revokeAdminKey(body: unknown, caller: AdminCaller) {
+      if (
+        !hasExactKeys(body, ["keyId"]) ||
+        typeof body.keyId !== "string" ||
+        !KEY_ID_PATTERN.test(body.keyId)
+      )
+        throw invalid("Provide a valid keyId, and nothing else");
+      const key = await adminKeys.revoke(body.keyId, caller);
+      return { key: adminKeyView(key, caller) };
     },
 
     async listTrustedClients() {

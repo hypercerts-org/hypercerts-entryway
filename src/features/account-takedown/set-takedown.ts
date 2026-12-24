@@ -3,6 +3,7 @@ import {
   type AdminAuditEvent,
   hostCheckOf,
   type AdminAuthority,
+  type AssertHost,
 } from "../../accounts/admin-audit.js";
 import { DomainError } from "../../accounts/errors.js";
 import { isTakenDown } from "../../accounts/takedown.js";
@@ -208,8 +209,12 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
       : { ...state, error: failure };
   }
 
-  async function status(id: string): Promise<TakedownStatus> {
+  async function status(
+    id: string,
+    assertHost?: AssertHost,
+  ): Promise<TakedownStatus> {
     const row = await deps.get(id);
+    assertHost?.(row?.pdsId);
     if (!row) throw notFound();
     return {
       ...stateOf(row),

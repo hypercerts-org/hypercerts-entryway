@@ -43,6 +43,7 @@ export async function createAccountSecurity(dependencies) {
     assertEmailAvailable: proofs.assertEmailAvailable,
     bindVerifiedIdentity: proofs.bindVerifiedIdentity,
     revokeAccount: proofs.revokeAccount,
+    authorizeAccount: proofs.authorizeAccount,
     isRecent: proofs.isRecent,
     beginReconfirm: proofs.beginReconfirm,
     resendReconfirm: proofs.resendReconfirm,

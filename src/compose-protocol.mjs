@@ -1,4 +1,5 @@
 import { createProtocolRouting } from "./http/protocol-authentication.mjs";
+import { mountAdminRepositoryReads } from "./http/admin-repository-reads.js";
 import { mountHttpXrpc } from "./http/xrpc-routes.mjs";
 import { mountHandleChangeXrpc } from "./features/handle-change/xrpc-routes.mjs";
 import { mountEmailLoginXrpc } from "./features/email-login/xrpc-routes.mjs";
@@ -32,5 +33,7 @@ export async function mountXrpc(services) {
   mountOauthAuthorizationXrpc({ ...services, ...routing });
   mountMailXrpc({ ...services, ...routing });
   mountAccountTakedownXrpc({ ...services, ...routing });
-  return { authenticate: routing.authenticate, admin: routing.admin };
+  mountAdminRepositoryReads({ ...services, ...routing });
+  const { authenticate, admin, adminKeyAccess } = routing;
+  return { authenticate, admin, adminKeyAccess };
 }

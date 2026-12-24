@@ -1,4 +1,5 @@
 import type { AdminAuthority } from "../../accounts/admin-audit.js";
+import type { AdminKey } from "../../database/admin-keys.port.js";
 import type { AccountDirectoryDetail } from "../../database/account-directory.port.js";
 import type { AdminScope } from "../../database/admin-store.port.js";
 import type { OperatorRecovery } from "../../database/operation-ownership.port.js";
@@ -29,6 +30,18 @@ export type {
   OperatorGroupDetail,
   OperatorGroupSummary,
 } from "../../database/operator-groups.port.js";
+
+/** A delegated admin key as administrators see it. For a PDS operator, the group
+ * and who made or revoked it are null unless that was the operator. */
+export type AdminKeyView = AdminKey;
+
+/** What was created, with the one thing that Entryway does not show again. */
+export type CreatedAdminKey =
+  /** `secret` is the whole key. */
+  | { key: AdminKeyView; secret: string }
+  /** One key for each command. `delegations` is a UCAN container with their
+   * root Delegations. */
+  | { keys: AdminKeyView[]; delegations: string };
 
 /** Who asks for a change, and for which hosts. The hosts were read when the
  * request was authenticated, so the change itself reads them again. */
@@ -195,6 +208,8 @@ export interface AdminInviteCode {
   /** Null for the shared administrator password, and for an older code. A PDS
    * operator is told only of codes of their own. */
   createdByDid: string | null;
+  /** The delegated admin key that created the code, if one did. */
+  createdByKeyId: string | null;
 }
 
 /** Checks the bounds of its input and refuses with `InvalidRequest`. */

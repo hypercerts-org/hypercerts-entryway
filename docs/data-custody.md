@@ -13,11 +13,12 @@ Accounts remain isolated even when they share an email address:
 - **Where email sharing is allowed.** Whole-PDS association import may preserve multiple accounts sharing a primary email. Individual incoming DID migration requires a unique destination email, which may differ from the source email (see [How incoming account migration works](incoming-migration.md)). Current storage support for shared claims does not by itself enforce individual-arrival uniqueness.
 - **No email-based access or merging.** Access to one account never grants access to another sharing its email, and an email match alone never grants access or binds a DID. Linking an account to a login always requires proof of control over that account.
 - **Unique targets for ordinary changes.** Ordinary signup cannot create a second DID for an email that already has an account. Email changes, account recovery, and administrator repairs cannot move an account to an email already claimed by another DID; moving one account to an unused email leaves sibling accounts unchanged.
-- **PDS operators.** A PDS operator never sees accounts, addresses or operations of another PDS in the admin console or its API, including accounts that share an email with one of theirs. Entryway does not say that such accounts were left out, and an operator who asks for an account by its DID, or tries to change it, gets the same refusal whether it is on another PDS or does not exist. Two answers depend on the whole fleet:
-  - `EmailNotAvailable` for a new address that is already in use. Every signed-in user gets the same answer.
-  - Password login with an email address, which works only while one account has that address. An operator who sets a password can therefore learn, by signing in with the DID and then with the address, that another account shares it. Changing the address away and back shows the same.
+- **PDS operators and delegated keys.** What follows holds for the holder of a [delegated admin key](pds-registry.md#delegated-admin-keys) as well, who can be a tool or a third party. A PDS operator never sees accounts, addresses or operations of another PDS in the admin console or its API, including accounts that share an email with one of theirs. Entryway does not say that such accounts were left out, and an operator who asks for an account by its DID, or tries to change it, gets the same refusal whether it is on another PDS or does not exist. Three answers depend on the whole fleet:
+  - `EmailNotAvailable` for a new address that is already in use. Every signed-in user gets the same answer, and so does a delegated key that can change addresses.
+  - `HandleNotAvailable` for a new handle that another account holds or has claimed, also an account that is being set up, taken down, departed or deleted. Every signed-in user gets the same answer, and so does a delegated key that can change handles.
+  - Password login with an email address, which works only while one account has that address. An operator, or the holder of a delegated key, who sets a password can therefore learn, by signing in with the DID and then with the address, that another account shares it. Changing the address away and back shows the same.
 
-  Neither names an account or a PDS, nor says how many there are, and setting a password or an address leaves an audit record. The list of [invite codes](pds-registry.md#invite-codes) is an exception for accounts that left: it keeps the DID of every account that used a code of the operator's PDS.
+  None of them names an account or a PDS, or says how many there are, and setting a password, an address or a handle leaves an audit record. The list of [invite codes](pds-registry.md#invite-codes) is an exception for accounts that left: it keeps the DID of every account that used a code of the operator's PDS.
 - **Non-enumeration behavior.** Flows that start from an email never treat it as a single-account key or disclose whether the email belongs to zero, one, or several DIDs:
   - Signup and registration retry refuse an email shared by multiple DIDs only after mailbox verification.
   - Password login and standard-client password reset treat a shared email like an unknown address: login returns the ordinary invalid-credentials error, and password reset answers without sending mail. Each DID can still sign in by handle or DID; password reset for shared emails remains unimplemented.
@@ -237,7 +238,9 @@ The following table defines custody ownership and remaining operational work for
 | User recovery key, when supplied | User or user-authorized custodian | Optional PLC rotation authority; may be added through an authorized PLC operation |
 | Repository signing private key | Hosting PDS | Distinct from PLC rotation; never copy into Entryway account or workflow state |
 | Registry keyring | Operator, on every node | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys |
-| Outbound PDS admin password | Operator, per host revision | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority |
+| Delegated admin key | Issued by Entryway to an administrator or an operator, for one PDS | Shown once and stored as a digest only; expires, and ends with the right of its creator. Distinct from the PDS admin password, which Entryway still never hands out. See [Delegated admin keys](pds-registry.md#delegated-admin-keys) |
+| UCAN root signing key | Operator, on every node; used only by the root signer | Signs only the root of an admin grant that is issued to a `did:key`. On its own a stolen key gives no access: a root counts only while its grant is stored. Distinct from the JWT, PLC and repository keys; optional and replaceable. See [Delegated grants](#delegated-grants) |
+| Outbound PDS admin password | Operator, per host revision | Stored encrypted under the registry keyring; distinct from repository signing and PLC rotation authority. Entryway uses it for account changes and moves, and on behalf of an administrator or a delegated key to [take down records and blobs](#takedown-of-a-record-or-a-blob) and to [read repositories](#repository-reads-by-an-administrator) |
 | Inbound callback verifier | Operator, per host revision | Stored as a digest only; distinct from repository signing and PLC rotation authority |
 | OAuth issuer key | Access / provider adapter | Lifecycle distinct from PLC and repository keys |
 | Public custody records | Identity | Public purpose, fingerprint, custodian, lifecycle, and change history |
@@ -255,6 +258,24 @@ They cannot set the email address or the password at Entryway, or open its accou
 **Accounts that were imported are the exception.** An import takes the address, whether it is confirmed, and with `--include-passwords` the password from the PDS. Whoever ran the PDS before can have chosen all three, so they may still be able to sign in as an account at Entryway, and nothing records it. If the account has a role in the admin console, they get that role. Give such a role to a DID whose account is not on the PDS before you import it, or have the person confirm the address and set a new password first.
 
 The DID of an imported account can still list the PLC rotation key of its PDS, because no import removes an existing key. Whoever holds that key can point the DID at another server.
+
+### Delegated grants
+
+An [admin key for a `did:key`](pds-registry.md#keys-for-a-didkey-ucan) (UCAN 1.0) has no secret. Entryway signs its root with the UCAN root signing key, the holder can delegate less to other keys without asking Entryway, and each request carries the whole chain and an Invocation that the caller signed. **The stored grant is the authority**, and the signatures only show who may use it. Entryway checks both on every request.
+
+| Threat | What stops it |
+| --- | --- |
+| The root signing key is stolen | A root that Entryway did not issue has no stored grant and is refused. The thief needs the key of a holder, or write access to the database, to do anything |
+| A holder's key is stolen or misused | Revoking the grant ends it and everything delegated from it at the next request. Entryway cannot revoke one further delegation alone, so holders should give those a short life |
+| A holder widens its authority | Each link can only narrow the command and must lie in its time. The policies of all links must hold for the request |
+| A grant is used on another PDS | The Invocation names the PDS, the root's policy fixes it, and it must be the PDS of the stored grant |
+| A policy holds for a field that has no effect | A request with a field that its method does not use is refused, so the policies see exactly what the method acts on |
+| A request is altered or repeated | The Invocation repeats the command and the whole input, lives for minutes, and is accepted once across all nodes |
+| Two readings of one token | Only the canonical encoding and canonical signatures are accepted. Fields, algorithms, policy operators and selectors that Entryway does not interpret refuse the request; none is ignored |
+| A small request that costs much | The size, before and after decompression, the depth, the number of tokens and the number of policy statements are limited |
+| A key is replaced | Every grant that the old key signed is refused. See [Replace the UCAN signing key](deployment.md#replace-the-ucan-signing-key) |
+
+The key is separated from the rest of the configuration when the process starts, and only the root signer holds it. It is never logged. Its public `did:key` is part of the configuration fingerprint.
 
 ### Departure and inventory limits
 
@@ -300,12 +321,12 @@ A user can delete the account at a later date instead of at once. The account is
 
 ## Account takedown
 
-Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials; `getSubjectStatus` reads it), with `org.hypercerts.entryway.admin.setAccountTakedown`, or on the account's page under **Accounts** in the admin console. Only accounts are covered: there are no reports, labels, appeals, suspensions or reasons shown to users, and records and blobs stay a matter for the PDS.
+Behind an entryway the PDS hands sign-in, refresh and account management to Entryway but keeps its own takedown flag, so Entryway keeps the state as well. An operator applies or reverses an account takedown with the stock `com.atproto.admin.updateSubjectStatus` (admin Basic credentials or a [delegated key](pds-registry.md#delegated-admin-keys) for the account's PDS; `getSubjectStatus` reads it), with `org.hypercerts.entryway.admin.setAccountTakedown`, or on the account's page under **Accounts** in the admin console. There are no reports, labels, appeals, suspensions or reasons shown to users. For single records and blobs, see [Takedown of a record or a blob](#takedown-of-a-record-or-a-blob).
 
 - **State.** `accounts.takedown_ref` is null or text, beside the status, so a reversal returns the account to active or deactivated. `takedown_sync_pending` says the PDS has not confirmed the current state. Only `setTakedown` and `confirmTakedown` in account storage write the two columns; `listPendingTakedowns` and the account readers only read them. They never enter the account payload, so a long operation that read a row before the takedown and saves it afterwards cannot erase it (`hosting_generation` works the same way).
-- **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. When a PDS operator takes the account down, the person's browser sign-in at Entryway stays, but it does not open the account: a taken-down DID is refused after the session is checked. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
-- **Who can reverse it.** Every fleet administrator, and every [PDS operator](pds-registry.md#roles) of the account's PDS. An operator can reverse a takedown that a fleet administrator applied, and the audit record names the operator. An operator can also take down the account of a fleet administrator on their PDS; see [Roles](pds-registry.md#roles). To keep an account closed against the operator of its PDS, revoke the grant to that PDS as well.
-- **During a move.** The takedown state goes with the account to the destination. While an unfinished move takes the account to a PDS that an operator does not hold, that operator can neither take the account down nor reverse a takedown: the answer is `409 MigrationPending`. Fleet administrators, and operators who hold both PDSes, can do both at any time.
+- **Order.** Entryway applies its own state first, in one transaction with revoking every session and token of the account; the PDS follows. When a PDS operator or a delegated key takes the account down, the person's browser sign-in at Entryway stays, but it does not open the account: a taken-down DID is refused after the session is checked. A reversal uses the same order. A takedown therefore holds while the PDS is down, and after a reversal a PDS that lags only refuses for longer.
+- **Who can reverse it.** Every fleet administrator, and every [PDS operator](pds-registry.md#roles) of the account's PDS. An operator can reverse a takedown that a fleet administrator applied, and the audit record names the operator. An operator, or a delegated key, can also take down the account of a fleet administrator on their PDS; see [Roles](pds-registry.md#roles). To keep an account closed against the operator of its PDS, revoke the grant to that PDS as well.
+- **During a move.** The takedown state goes with the account to the destination. While an unfinished move takes the account to a PDS that an operator does not hold, that operator, or a delegated key for the account's PDS, can neither take the account down nor reverse a takedown: the answer is `409 MigrationPending`. Fleet administrators, and operators who hold both PDSes, can do both at any time.
 - **Telling the PDS.** The call is an absolute write followed by a read that must match. It is not an external attempt, so a lost reply never leaves the account locked for operator recovery. A worker repeats it until the PDS confirms, skipping an account for five minutes on this node after a failure of the PDS. A takedown set during a move waits for it without that pause and reaches the PDS on the first pass after the move ends. The XRPC method answers `503 PdsTakedownPending` while the PDS has not confirmed; repeating the request is safe.
 - **Audit record.** `security:events`, type `admin-takedown` or `admin-takedown-reversed`, with the DID, the administrator's DID and role, the reference and the time. It is written in the transaction that changes the state, so a repeat that changes nothing leaves no record.
 - **Known limit: deletion.** A takedown does not stop a deletion that has started. A confirmed deletion, and a scheduled deletion that has started, finish despite the takedown, including one being retried after a PDS failure; only a scheduled deletion that has not started waits until the takedown is reversed.
@@ -336,9 +357,40 @@ What a taken-down account can do at Entryway:
 
 The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
 
+### Takedown of a record or a blob
+
+An administrator, or a delegated key with `moderation`, takes down or restores one record or one blob with the stock `com.atproto.admin.updateSubjectStatus`, and reads its status with `getSubjectStatus`. The console has no page for it.
+
+- **The PDS alone keeps the state.** Entryway checks who asks, then sends the request to the account's PDS with the PDS admin password that it stores. It stores no state of its own, only an audit record. A record or blob that was taken down on the PDS directly has the same status here.
+- **Order.** One transaction checks the key and the account's PDS and writes the audit record. Entryway asks the PDS after that. So a request whose answer is lost still has its record, and a key that was revoked before reaches no PDS. A key that is revoked later does not stop the one request that is under way.
+- **Confirmation.** The call is an absolute write followed by a read that must match. It is not an [external attempt](shared-operations.md#external-attempts-and-upstream-fencing-limits), and no worker repeats it. After `503 UpstreamUnavailable`, also when the PDS limits how often it is asked, or `502 AccountUnavailable` the change can be in force or not: repeat it, or read the status.
+- **A reference that was set on the PDS directly** is shown up to 256 characters, the most that Entryway accepts.
+- **No saved connection.** `409 AccountUnavailable` when Entryway cannot use its saved connection to the PDS.
+- **No `takedown` in the request.** `400 InvalidRequest`. The stock PDS answers `200` and changes nothing.
+- **What is not there.** `400 NotFound` when the PDS does not have the record or blob. The stock PDS answers `200` in that case.
+- **Audit record.** `security:events`, type `admin-content-takedown`, for a takedown and for a restore, which `applied` tells apart. It holds `subjectType` (`record` or `blob`), the `uri` of a record, the `cid`, the reference, and who asked. Every request that passes the check leaves one, also a repeat.
+- **A record, whatever its version.** The PDS takes a record down by its URI and does not compare the `cid`.
+- **Spaces.** Records in a Space cannot be taken down. The PDS refuses it, and so does Entryway.
+
+**A move does not carry these takedowns.** The import on the destination knows nothing of them:
+
+- **A record** that was taken down is public again on the destination. Take it down again after the move.
+- **A blob** that is taken down cannot be copied, because the source lists it but does not hand it out. So every new move, whether the owner, an administrator or a drain starts it, is refused with `409 MigrationBlobsUnavailable`, and nothing is changed. The owner is refused before the code is mailed, and again before it is used up, so the same code works once the blob is restored, until it expires. Restore the blob, move the account, and take the blob down again on the destination. While a move is unfinished, Entryway refuses the takedown of a blob of the account with `409 MigrationPending`; a restore stays allowed.
+- **What Entryway does not prevent.** Two faults show only while the move copies: a blob that was taken down on the PDS directly after the check, and a blob whose file is gone from the storage of the PDS, which still reports it as present. The move then stays at `source-frozen` with the error `InvalidRequest`, and the account stays deactivated. Restore the blob, or put its file back into the storage; Entryway then goes on by itself. A move that has come this far cannot be cancelled, so repair a storage that has lost files before you move its accounts.
+
+### Repository reads by an administrator
+
+A PDS shows its own administrator the content of every account, also of one that is taken down or deactivated, and also what is not public. Entryway passes these reads on, for the shared admin password and for a delegated key with `read`: eight methods of `com.atproto.sync` and seven of `com.atproto.space`, listed under [Read repositories](pds-registry.md#read-repositories).
+
+- **The caller never holds the PDS admin password.** Entryway replaces the caller's credential with the stored one and sends no other header of the caller.
+- **The answer is content that Entryway does not vouch for.** Whoever runs the PDS chooses its bytes and its media type. Entryway copies only a valid `Content-Type` and, for `HEAD`, the size, follows no redirect, and adds `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Content-Disposition: attachment` and `Cache-Control: private, no-store`. So a browser neither shows nor stores it as a page of Entryway's origin.
+- **Nothing is kept.** The answer is passed on as it arrives and is neither stored nor logged. A log line names who read, the method and the PDS, and not the account.
+
+**During a move**, both kinds of request go to the one PDS that Entryway's record of the account names. That is the source until the move is complete, and the destination from then on. Entryway never asks both. A takedown that reaches the source during the move, or in the moment in which it completes, changes only the copy that stays behind.
+
 ## Account deletion by an operator
 
-An operator deletes an account **at Entryway**, in one of three ways: the **Delete account** form on the account's page in the admin console, `org.hypercerts.entryway.admin.deleteAccount`, or the stock `com.atproto.admin.deleteAccount` with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`). All three run the same operation. **Never call the stock method on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
+An operator deletes an account **at Entryway**, in one of three ways: the **Delete account** form on the account's page in the admin console, `org.hypercerts.entryway.admin.deleteAccount`, or the stock `com.atproto.admin.deleteAccount` with Entryway's admin Basic credentials (`admin:<ADMIN_PASSWORD>`, or a [delegated key](pds-registry.md#delegated-admin-keys) for the account's PDS). All three run the same operation. **Never call the stock method on the PDS**, and do not use tools that do: the PDS does not tell Entryway, so the user can still sign in and the handle still resolves. If that has happened, call Entryway for the same DID.
 
 Deletion cannot be undone. A takedown can be undone.
 
@@ -359,14 +411,14 @@ The answers below are those of the two methods; the page shows the same refusals
 | The PDS failed or did not answer | 503 `PdsDeletionPending` |
 | The same call again before recovery | 409 `OperationRecoveryRequired` |
 | Missing or wrong credential, including a PDS admin password or a service token | 401 `AuthRequired` |
-| A PDS operator names an account that is not on one of their PDSes, or a DID that does not exist | 403 `Forbidden` |
-| A PDS operator names an account that has a [role in the admin console](pds-registry.md#roles), their own included | 403 `Forbidden` |
+| A PDS operator or a delegated key names an account that is not on one of their PDSes, or a DID that does not exist | 403 `Forbidden` |
+| A PDS operator or a delegated key names an account that has a [role in the admin console](pds-registry.md#roles), the operator's own included | 403 `Forbidden` |
 | `did` missing or malformed | 400 `InvalidRequest` |
 
 A refusal changes nothing. An account with an unresolved departure hold is refused because the copy at Entryway may be the only complete one; no tool clears a hold yet, so such an account can only be taken down, or deleted by its owner. If a DID may already have moved away, first run `org.hypercerts.entryway.admin.reconcile` with that `did`: a verified departure then answers 404 and the old copy is kept.
 
-- **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. Backup and pending email addresses are released. The same holds when users delete their own account.
-- **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. When a PDS operator deleted the account, the person's browser sign-in at Entryway is not ended. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
+- **What stays.** The PLC record and its keys, the reserved handle and primary email, and the DID, which cannot return here. The audit records of administrators' changes stay, and so does the entry that [invites are disabled](pds-registry.md#stock-methods-for-invite-codes) for the account, each with the note that was given; `enableAccountInvites` still removes the entry. Backup and pending email addresses are released. The same holds when users delete their own account.
+- **After `503 PdsDeletionPending`.** Every session is already ended, unless the call joined a deletion that had already started, such as a scheduled one. When a PDS operator or a delegated key deleted the account, the person's browser sign-in at Entryway is not ended. The user can sign in again until the deletion finishes. To close the account at once, take it down first.
 - **Recovery.** Deletion is the same operation as the user's own, so it uses the same recovery; see [Supported operator recovery](shared-operations.md#supported-operator-recovery). If the status answers `no-uncertain-attempt`, no request reached the PDS: repeat the call, or wait for the worker, which finishes any authorized deletion every 30 seconds.
 - **Audit record.** `security:events`, type `admin-delete`, with the DID, the administrator's DID and role, the operation ID and the time. The administrator's DID is `null` when the shared `ADMIN_PASSWORD` was used, because it names no person. A deletion that has already started, whether the owner confirmed it or its schedule fell due, is joined without an operator record, and a call that meets one the PDS has not confirmed changes nothing until recovery is approved.
 
@@ -438,7 +490,7 @@ Operators recovering a synthetic external import must note that the first-target
 
 ### Spaces limitation
 
-Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data.
+Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data. An administrator can [read](#repository-reads-by-an-administrator) what a PDS holds of a Space; Entryway stores and changes nothing of it.
 
 ### Retained source after public departure
 

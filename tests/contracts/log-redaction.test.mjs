@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { requestFailureEvent } from "../../dist/src/logging/request-event.js";
+import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import { createProtocolWorld } from "../support/protocol-world.mjs";
 
 test("unexpected transport failure logs only a stable code and status", () => {
   const marker = "synthetic-private-token-marker";
@@ -209,7 +211,7 @@ test("managed createAccount custody refusal uses the application sanitizer witho
   const app = Object.fromEntries(
     ["get", "post", "all"].map((method) => [
       method,
-      (path, handler) => routes.set(`${method}:${path}`, handler),
+      (path, ...handlers) => routes.set(`${method}:${path}`, handlers.at(-1)),
     ]),
   );
   const routing = await createProtocolRouting({
@@ -302,4 +304,180 @@ test("managed createAccount custody refusal uses the application sanitizer witho
     ],
   );
   assert.equal(JSON.stringify({ response, logs }).includes(marker), false);
+});
+
+test("a call with a delegated admin key logs no part of the credential, and a change names the key", async (t) => {
+  const world = await createProtocolWorld();
+  t.after(() => world.close());
+  const { did } = await world.signUp("logged");
+  const { key, secret } = await world.succeeds(
+    "org.hypercerts.entryway.admin.createAdminKey",
+    {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "a label that is not logged",
+        preset: "moderation",
+        expiresAt: Date.now() + 60 * 60_000,
+      },
+    },
+  );
+  const lines = [];
+  for (const level of ["log", "info", "warn", "error"])
+    t.mock.method(console, level, (...args) => lines.push(args.join(" ")));
+  const secretOf = (password) => password.split(".")[2];
+  /** Answers with the status and the lines of a call. */
+  const logged = async (password, nsid, options) => {
+    lines.length = 0;
+    const credentials = Buffer.from(`admin:${password}`).toString("base64");
+    const { status } = await world.call(nsid, {
+      ...options,
+      authorization: `Basic ${credentials}`,
+    });
+    const text = lines.join("\n");
+    for (const part of [password, secretOf(password), credentials])
+      assert.ok(!text.includes(part), nsid);
+    assert.doesNotMatch(text, /a label that|did:plc:/);
+    return { status, text, lines: lines.map((line) => JSON.parse(line)) };
+  };
+  const takedown = (named) => ({
+    body: {
+      subject: { $type: "com.atproto.admin.defs#repoRef", did: named },
+      takedown: { applied: true },
+    },
+  });
+  const UPDATE = "com.atproto.admin.updateSubjectStatus";
+
+  const wrong = [
+    newAdminKey().key,
+    secret.replace(/[^.]+$/, newAdminKey().secret),
+  ];
+  for (const password of wrong) {
+    const failed = await logged(password, UPDATE, takedown(did));
+    assert.equal(failed.status, 401);
+    assert.ok(!failed.text.includes(password.split(".")[1]));
+    assert.deepEqual(
+      failed.lines.map(({ event, code }) => [event, code]),
+      [["request.failed", "AuthRequired"]],
+    );
+  }
+
+  const actionOf = ({ lines: written }) => {
+    const [{ operationId, ...action }, ...more] = written.filter(
+      ({ event }) => event === "admin.action",
+    );
+    assert.ok(operationId);
+    assert.deepEqual(more, []);
+    return action;
+  };
+  const byKey = {
+    event: "admin.action",
+    actorDid: null,
+    actorRole: "delegated-key",
+    keyId: key.id,
+  };
+  assert.deepEqual(actionOf(await logged(secret, UPDATE, takedown(did))), {
+    ...byKey,
+    action: UPDATE,
+    outcome: "ok",
+  });
+  const DELETE = "com.atproto.admin.deleteAccount";
+  for (const [nsid, options] of [
+    [UPDATE, takedown("did:plc:nobodynobodynobodynobody")],
+    [DELETE, { body: { did } }],
+  ])
+    assert.deepEqual(actionOf(await logged(secret, nsid, options)), {
+      ...byKey,
+      action: nsid,
+      outcome: "Forbidden",
+    });
+  const byReader = { ...byKey, event: "admin.read", hostId: "pds1" };
+  const readOf = async (password, nsid, query) => {
+    const { text, lines: written } = await logged(password, nsid, { query });
+    for (const value of Object.values(query))
+      assert.ok(!text.includes(value), nsid);
+    return written
+      .filter(({ event }) => event !== "request.failed")
+      .map(({ operationId, ...line }) => {
+        assert.ok(operationId);
+        return line;
+      });
+  };
+  const STATUS = "com.atproto.admin.getSubjectStatus";
+  const SEARCH = "com.atproto.admin.searchAccounts";
+  const nobody = "did:plc:nobodynobodynobodynobody";
+  for (const [nsid, query, outcome] of [
+    [STATUS, { did }, "ok"],
+    [STATUS, { did: nobody }, "Forbidden"],
+    // Not in the capabilities of the key.
+    [SEARCH, { email: "someone@example.com" }, "Forbidden"],
+  ])
+    assert.deepEqual(await readOf(secret, nsid, query), [
+      { ...byReader, action: nsid, outcome },
+    ]);
+  assert.deepEqual(
+    await readOf(world.config.adminPassword, STATUS, { did }),
+    [],
+  );
+
+  // The one method of the console that takes a key logs in the same way.
+  const REVOKE = "revokeAccountSessions";
+  const revoke = (password, named = did) =>
+    logged(password, `org.hypercerts.entryway.admin.${REVOKE}`, {
+      body: { did: named },
+    });
+  assert.deepEqual(actionOf(await revoke(secret)), {
+    ...byKey,
+    action: REVOKE,
+    outcome: "Forbidden",
+  });
+  const full = await world.succeeds(
+    "org.hypercerts.entryway.admin.createAdminKey",
+    {
+      ...world.asAdmin(),
+      body: {
+        hostId: "pds1",
+        label: "a label that is not logged",
+        preset: "full",
+        expiresAt: Date.now() + 60 * 60_000,
+      },
+    },
+  );
+  const byFullKey = { ...byKey, keyId: full.key.id };
+  for (const [name, query] of [
+    ["getAccountInfo", { did }],
+    ["getAccountInfos", { dids: did }],
+    ["searchAccounts", { email: "logged@example" }],
+    ["getInviteCodes", { sort: "recent" }],
+  ]) {
+    const action = `com.atproto.admin.${name}`;
+    assert.deepEqual(await readOf(full.secret, action, query), [
+      { ...byReader, keyId: full.key.id, action, outcome: "ok" },
+    ]);
+  }
+  for (const [named, outcome] of [
+    [did, "ok"],
+    ["did:plc:nobodynobodynobodynobody", "Forbidden"],
+  ])
+    assert.deepEqual(actionOf(await revoke(full.secret, named)), {
+      ...byFullKey,
+      action: REVOKE,
+      outcome,
+    });
+
+  const note = "a note about the person";
+  for (const action of [
+    "com.atproto.admin.disableAccountInvites",
+    "com.atproto.admin.enableAccountInvites",
+  ]) {
+    const changed = await logged(full.secret, action, {
+      body: { account: did, note },
+    });
+    assert.ok(!changed.text.includes(note));
+    assert.deepEqual(actionOf(changed), {
+      ...byFullKey,
+      action,
+      outcome: "ok",
+    });
+  }
 });

@@ -23,6 +23,7 @@ export async function generateSecrets() {
   );
   const rotation = await Secp256k1Keypair.create({ exportable: true });
   const recovery = await Secp256k1Keypair.create({ exportable: true });
+  const adminUcan = await Secp256k1Keypair.create({ exportable: true });
   const keyId = `key-${new Date().getUTCFullYear()}`;
   return {
     variables: {
@@ -34,6 +35,7 @@ export async function generateSecrets() {
       OAUTH_DPOP_SECRET: randomBytes(32).toString("hex"),
       BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
       ADMIN_PASSWORD: randomBytes(32).toString("hex"),
+      ADMIN_UCAN_SIGNING_KEY: await privateHex(adminUcan),
       PDS_REGISTRY_KEYRING: JSON.stringify({
         activeKeyId: keyId,
         keys: { [keyId]: randomBytes(32).toString("base64") },

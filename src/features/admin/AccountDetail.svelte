@@ -547,8 +547,9 @@
       <li>
         A move copies at most 1,000 blobs, and 256 MiB of repository and blobs,
         unless this Entryway is configured otherwise. An account with too many
-        blobs is refused at once. Too many bytes are found only half-way: the
-        account then stays deactivated until the limit is raised.
+        blobs, or with a blob that is taken down or missing on its PDS, is
+        refused at once. Too many bytes are found only half-way: the account
+        then stays deactivated until the limit is raised.
       </li>
     </ul>
     <form method="post" action="/admin/accounts/move" class="admin-form">

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { MIMEType } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
@@ -894,5 +895,502 @@ integration(
       assert.equal(header(page, "access-control-allow-origin"), null, path);
       assert.equal(header(page, "access-control-expose-headers"), null, path);
     }
+  },
+);
+
+integration(
+  "a delegated admin key works for its PDS only, until it is revoked",
+  async () => {
+    const basic = (password) =>
+      `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`;
+    const call = async (origin, password, method, { body, ...query } = {}) => {
+      const url = new URL(endpoint(origin, method));
+      for (const [name, value] of Object.entries(query))
+        url.searchParams.set(name, value);
+      const response = await fetch(url, {
+        method: body ? "POST" : "GET",
+        headers: {
+          authorization: basic(password),
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body && JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const asAdministrator = async (method, body) => {
+      const answer = await call(
+        config.issuer,
+        config.adminPassword,
+        `org.hypercerts.entryway.admin.${method}`,
+        { body },
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    // Accounts of the browser tests, and not the one of the tests above.
+    const { accounts } = await asAdministrator("listAccounts?limit=100");
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [here, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    assert.ok(here && elsewhere, "Run browser tests first");
+
+    const { key, secret } = await asAdministrator("createAdminKey", {
+      hostId: here.hostId,
+      label: "Live contract",
+      preset: "moderation",
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    const setTakedown = ({ did }, applied) =>
+      call(config.issuer, secret, "com.atproto.admin.updateSubjectStatus", {
+        body: {
+          subject: { $type: "com.atproto.admin.defs#repoRef", did },
+          takedown: { applied },
+        },
+      });
+    const host = config.pds.find(({ id }) => id === here.hostId);
+    const statusAtPds = async () => {
+      const { status, body } = await call(
+        host.url,
+        host.adminPassword,
+        "com.atproto.admin.getSubjectStatus",
+        { did: here.did },
+      );
+      assert.equal(status, 200);
+      return body.takedown.applied;
+    };
+    try {
+      assert.equal(await statusAtPds(), false);
+      const taken = await setTakedown(here, true);
+      assert.equal(taken.status, 200, taken.body.message);
+      assert.equal(await statusAtPds(), true);
+
+      const refused = await setTakedown(elsewhere, true);
+      assert.deepEqual(
+        [refused.status, refused.body.error],
+        [403, "Forbidden"],
+      );
+      // The PDS itself knows no key.
+      const direct = await call(
+        host.url,
+        secret,
+        "com.atproto.admin.getSubjectStatus",
+        { did: here.did },
+      );
+      assert.equal(direct.status, 401);
+      assert.equal((await setTakedown(here, false)).status, 200);
+      assert.equal(await statusAtPds(), false);
+    } finally {
+      await asAdministrator("revokeAdminKey", { keyId: key.id });
+    }
+    const ended = await setTakedown(here, true);
+    assert.deepEqual([ended.status, ended.body.error], [401, "AuthRequired"]);
+    assert.equal(await statusAtPds(), false);
+
+    // The methods that Entryway answers from its own data and the PDS's.
+    const reader = await asAdministrator("createAdminKey", {
+      hostId: here.hostId,
+      label: "Live contract, accounts and invites",
+      capabilities: ["/atproto/admin/read", "/atproto/admin/invite"],
+      expiresAt: Date.now() + 10 * 60_000,
+    });
+    const ask = (name, options) =>
+      call(config.issuer, reader.secret, `com.atproto.${name}`, options);
+    let code;
+    try {
+      const atPds = await call(
+        host.url,
+        host.adminPassword,
+        "com.atproto.admin.getAccountInfo",
+        { did: here.did },
+      );
+      const info = await ask("admin.getAccountInfo", { did: here.did });
+      assert.equal(info.status, 200, info.body.message);
+      assert.equal(info.body.email, here.email);
+      assert.equal(info.body.handle, here.handle);
+      assert.ok(Date.parse(atPds.body.indexedAt));
+      assert.equal(info.body.indexedAt, atPds.body.indexedAt);
+      assert.equal(info.body.emailConfirmed, here.emailConfirmed);
+      const found = await ask("admin.searchAccounts", { email: here.email });
+      assert.deepEqual(
+        found.body.accounts.map(({ did }) => did),
+        [here.did],
+      );
+      const several = await ask("admin.getAccountInfos", { dids: here.did });
+      assert.deepEqual(
+        several.body.infos.map(({ did }) => did),
+        [here.did],
+      );
+
+      const created = await ask("server.createInviteCodes", {
+        body: { codeCount: 1, useCount: 1, forAccounts: [here.did] },
+      });
+      assert.equal(created.status, 200, created.body.message);
+      [code] = created.body.codes[0].codes;
+      const listed = await ask("admin.getInviteCodes", { limit: 500 });
+      assert.equal(
+        listed.body.codes.find((invite) => invite.code === code).hostId,
+        here.hostId,
+      );
+
+      const { did } = elsewhere;
+      for (const [name, options] of [
+        ["admin.getAccountInfo", { did }],
+        ["admin.disableAccountInvites", { body: { account: did } }],
+        [
+          "server.createInviteCodes",
+          { body: { codeCount: 1, useCount: 1, forAccounts: [did] } },
+        ],
+      ]) {
+        const { status, body } = await ask(name, options);
+        assert.deepEqual([status, body.error], [403, "Forbidden"], name);
+      }
+      const none = await ask("admin.getAccountInfos", { dids: did });
+      assert.deepEqual([none.status, none.body], [200, { infos: [] }]);
+    } finally {
+      if (code)
+        await ask("admin.disableInviteCodes", { body: { codes: [code] } });
+      await asAdministrator("revokeAdminKey", { keyId: reader.key.id });
+    }
+  },
+);
+
+integration(
+  "a delegate of an admin key for a did:key reads one PDS and nothing more, until the key is revoked",
+  async () => {
+    const { newDelegate, openGrant } =
+      await import("../support/ucan-client.mjs");
+    const send = async (nsid, authorization, { body, query = {} }) => {
+      const url = new URL(endpoint(config.issuer, nsid));
+      url.search = new URLSearchParams(query);
+      const response = await fetch(url, {
+        method: body ? "POST" : "GET",
+        headers: {
+          authorization,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body && JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const asAdministrator = async (method, request) => {
+      const credentials = Buffer.from(`admin:${config.adminPassword}`);
+      const answer = await send(
+        `org.hypercerts.entryway.admin.${method}`,
+        `Basic ${credentials.toString("base64")}`,
+        request,
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    const { accounts } = await asAdministrator("listAccounts", {
+      query: { limit: 100 },
+    });
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [here, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    assert.ok(here && elsewhere, "Run browser tests first");
+
+    const delegate = await newDelegate();
+    const created = await asAdministrator("createAdminKey", {
+      body: {
+        hostId: here.hostId,
+        label: "Live contract, UCAN",
+        preset: "full",
+        expiresAt: Date.now() + 10 * 60_000,
+        audienceDid: delegate.did,
+      },
+    });
+    const holder = await openGrant(delegate, created);
+    const reader = await holder.delegate(await newDelegate(), {
+      cmd: "/atproto/admin/read",
+    });
+    const read = async (did) => {
+      const query = { did };
+      const authorization = await reader.authorize({
+        command: "/atproto/admin/read/get-account-info",
+        input: query,
+      });
+      return () =>
+        send("com.atproto.admin.getAccountInfo", authorization, { query });
+    };
+    const [{ id: keyId }] = created.keys;
+    try {
+      const readHere = await read(here.did);
+      const info = await readHere();
+      assert.equal(info.status, 200, info.body.message);
+      assert.equal(info.body.email, here.email);
+      const repeated = await readHere();
+      assert.deepEqual(
+        [repeated.status, repeated.body.error],
+        [401, "AuthRequired"],
+      );
+      assert.equal((await (await read(elsewhere.did))()).status, 403);
+
+      const body = {
+        subject: { $type: "com.atproto.admin.defs#repoRef", did: here.did },
+        takedown: { applied: true },
+      };
+      const refused = await send(
+        "com.atproto.admin.updateSubjectStatus",
+        await reader.authorize({
+          command: "/atproto/admin/moderation/update-subject-status",
+          input: body,
+        }),
+        { body },
+      );
+      assert.deepEqual(
+        [refused.status, refused.body.error],
+        [403, "Forbidden"],
+      );
+    } finally {
+      await asAdministrator("revokeAdminKey", { body: { keyId } });
+    }
+    assert.equal((await (await read(here.did))()).status, 401);
+  },
+);
+
+integration(
+  "a delegated admin key takes down records and blobs and reads what a PDS shows its administrator",
+  async () => {
+    const { readCarWithRoot } = await import("@atproto/repo");
+    const asAdmin = (password) => ({
+      authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}`,
+    });
+    const post = async (origin, headers, nsid, body) => {
+      const response = await fetch(endpoint(origin, nsid), {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const get = (origin, headers, nsid, query) =>
+      fetch(`${endpoint(origin, nsid)}?${new URLSearchParams(query)}`, {
+        headers,
+        redirect: "manual",
+      });
+    const asAdministrator = async (method, body) => {
+      const answer = await post(
+        config.issuer,
+        asAdmin(config.adminPassword),
+        `org.hypercerts.entryway.admin.${method}`,
+        body,
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    const listed = await get(
+      config.issuer,
+      asAdmin(config.adminPassword),
+      "org.hypercerts.entryway.admin.listAccounts",
+      { limit: 100 },
+    );
+    const { accounts } = await listed.json();
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [{ did }, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    const [host] = config.pds;
+
+    // Public content of the account: a page as a blob, and a record with it.
+    const token = await access({ sub: did, aud: host.did });
+    const page = "<script>document.title = 'chosen by a user'</script>";
+    const upload = endpoint(host.url, "com.atproto.repo.uploadBlob");
+    const send = async () =>
+      fetch(upload, {
+        method: "POST",
+        headers: {
+          authorization: `DPoP ${token}`,
+          dpop: await proof(upload, token, "POST"),
+          "content-type": "text/html",
+        },
+        body: page,
+      });
+    let uploaded = await send();
+    nonces.set(host.url, uploaded.headers.get("dpop-nonce"));
+    if (uploaded.status === 401) uploaded = await send();
+    assert.equal(uploaded.status, 200, await uploaded.clone().text());
+    const { blob } = await uploaded.json();
+    const collection = "org.hypercerts.spike.note";
+    const written = await request(
+      endpoint(host.url, "com.atproto.repo.createRecord"),
+      token,
+      {
+        method: "POST",
+        body: {
+          repo: did,
+          collection,
+          validate: false,
+          record: { $type: collection, text: "Content", attachment: blob },
+        },
+      },
+    );
+    assert.equal(written.status, 200, await written.clone().text());
+    const { uri, cid } = await written.json();
+    const rkey = uri.split("/").at(-1);
+    const blobCid = blob.ref.$link;
+
+    const newKey = (preset) =>
+      asAdministrator("createAdminKey", {
+        hostId: host.id,
+        label: `Live contract, ${preset}`,
+        preset,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+    const moderator = await newKey("moderation");
+    const reader = await newKey("read");
+    const setTakedown = (subject, takedown) =>
+      post(
+        config.issuer,
+        asAdmin(moderator.secret),
+        "com.atproto.admin.updateSubjectStatus",
+        { subject, takedown },
+      );
+    const read = (nsid, query) =>
+      get(config.issuer, asAdmin(reader.secret), `com.atproto.${nsid}`, query);
+    try {
+      for (const [subject, status, isPublic] of [
+        [
+          { $type: "com.atproto.repo.strongRef", uri, cid },
+          { uri },
+          () =>
+            get(host.url, {}, "com.atproto.repo.getRecord", {
+              repo: did,
+              collection,
+              rkey,
+            }),
+        ],
+        [
+          { $type: "com.atproto.admin.defs#repoBlobRef", did, cid: blobCid },
+          { did, blob: blobCid },
+          () =>
+            get(host.url, {}, "com.atproto.sync.getBlob", {
+              did,
+              cid: blobCid,
+            }),
+        ],
+      ]) {
+        assert.equal((await isPublic()).status, 200);
+        for (const takedown of [
+          { applied: true, ref: "live-1" },
+          { applied: false },
+        ]) {
+          const answer = { subject, takedown };
+          assert.deepEqual(await setTakedown(subject, takedown), {
+            status: 200,
+            body: answer,
+          });
+          // What the PDS says to its own password, and Entryway to a key.
+          for (const response of [
+            await get(
+              host.url,
+              asAdmin(host.adminPassword),
+              "com.atproto.admin.getSubjectStatus",
+              status,
+            ),
+            await read("admin.getSubjectStatus", status),
+          ])
+            assert.deepEqual(await response.json(), answer);
+          assert.equal((await isPublic()).status, takedown.applied ? 400 : 200);
+        }
+      }
+      const absent = await setTakedown(
+        { $type: "com.atproto.repo.strongRef", uri: `${uri}x`, cid },
+        { applied: true },
+      );
+      assert.deepEqual([absent.status, absent.body.error], [400, "NotFound"]);
+
+      const direct = await get(host.url, {}, "com.atproto.sync.getBlob", {
+        did,
+        cid: blobCid,
+      });
+      const file = await read("sync.getBlob", { did, cid: blobCid });
+      assert.equal(file.status, 200);
+      assert.equal(await file.text(), page);
+      assert.deepEqual(
+        [
+          "content-type",
+          "x-content-type-options",
+          "content-security-policy",
+          "content-disposition",
+          "cache-control",
+        ].map((name) => file.headers.get(name)),
+        [
+          new MIMEType(direct.headers.get("content-type")).toString(),
+          "nosniff",
+          "default-src 'none'; sandbox",
+          "attachment",
+          "private, no-store",
+        ],
+      );
+      for (const [nsid, query] of [
+        ["sync.getRepo", { did: elsewhere.did }],
+        [
+          "space.listRecords",
+          { repo: elsewhere.did, space: `at:space/${did}/${collection}/main` },
+        ],
+      ]) {
+        const refused = await read(nsid, query);
+        assert.equal(refused.status, 403, nsid);
+        assert.equal((await refused.json()).error, "Forbidden", nsid);
+      }
+
+      const repository = { $type: "com.atproto.admin.defs#repoRef", did };
+      const taken = await setTakedown(repository, { applied: true });
+      assert.equal(taken.status, 200, taken.body.message);
+      try {
+        const refused = await get(host.url, {}, "com.atproto.sync.getRepo", {
+          did,
+        });
+        assert.equal((await refused.json()).error, "RepoTakendown");
+        const latest = await read("sync.getLatestCommit", { did });
+        assert.equal(latest.status, 200);
+        const car = await read("sync.getRepo", { did });
+        assert.equal(car.status, 200);
+        assert.equal(
+          car.headers.get("content-type"),
+          "application/vnd.ipld.car",
+        );
+        const { root } = await readCarWithRoot(
+          new Uint8Array(await car.arrayBuffer()),
+        );
+        assert.equal(root.toString(), (await latest.json()).cid);
+        const space = `at:space/${did}/${collection}/main`;
+        const records = await read("space.listRecords", { repo: did, space });
+        assert.deepEqual(
+          [records.status, await records.json()],
+          [200, { records: [] }],
+        );
+        const none = await read("space.getRepo", { repo: did, space });
+        assert.deepEqual(
+          [none.status, (await none.json()).error],
+          [400, "RepoNotFound"],
+        );
+      } finally {
+        const restored = await setTakedown(repository, { applied: false });
+        assert.equal(restored.status, 200, restored.body.message);
+      }
+    } finally {
+      for (const { key } of [moderator, reader])
+        await asAdministrator("revokeAdminKey", { keyId: key.id });
+    }
+    assert.equal((await read("sync.getRepo", { did })).status, 401);
   },
 );

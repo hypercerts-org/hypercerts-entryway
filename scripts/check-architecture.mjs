@@ -214,6 +214,12 @@ function departureImportViolation(
     return `${specifier}: account departure settlement may only be imported by ${departureComposition}`;
 }
 
+// Its name in the configuration, or the variable read from an environment. A
+// message may name the variable.
+const ucanSigningKey =
+  /\badminUcanSigningKey\b|(?:[.{,]\s*|\[\s*["'`])ADMIN_UCAN_SIGNING_KEY\b/;
+const ucanSigningKeyReaders = new Set(["config.mjs", "main.mjs"]);
+
 export function moduleViolations(source, filename, appRoot, options) {
   const root = canonicalPath(appRoot);
   const file = canonicalPath(filename);
@@ -413,6 +419,10 @@ export function moduleViolations(source, filename, appRoot, options) {
         );
     }
   }
+  if (ucanSigningKey.test(source) && !ucanSigningKeyReaders.has(owner))
+    violations.push(
+      "the UCAN signing key may only be read where the process starts",
+    );
   if (
     /\.sqlite\s*\.\s*(?:prepare|exec|transaction)\s*\(/.test(source) &&
     !owner.startsWith("database/")

@@ -3,6 +3,7 @@ import { createPdsDrainStore } from "./database/drizzle/pds-drain.js";
 import { createPdsRetention } from "./database/drizzle/pds-retention.js";
 import { HttpError } from "./http/http-error.mjs";
 import { mountChangePasswordRoute } from "./features/account-settings/change-password-route.js";
+import { createAccountInfo } from "./features/account-settings/account-info.js";
 import { mountOperationRecoveryRoutes } from "./features/account-settings/operation-recovery-routes.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
@@ -34,7 +35,11 @@ import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
 import { createKeyRotator } from "./features/pds-registry/rotate-keys.js";
 import { isTakenDown } from "./accounts/takedown.js";
 import { createAccountTakedown } from "./features/account-takedown/set-takedown.js";
+import { createContentTakedown } from "./features/account-takedown/content-takedown.js";
+import { createAccountInfoClient } from "./pds/account-info.js";
 import { createTakedownClient } from "./pds/account-takedown.js";
+import { createContentTakedownClient } from "./pds/content-takedown.js";
+import { createRepositoryReader } from "./pds/repository-reader.js";
 import { PlcError } from "./plc/errors.js";
 import { readSignedHead } from "./plc/observations.js";
 import { registryPlcEndpoint } from "./plc/policy.js";
@@ -54,6 +59,7 @@ import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
+import { createAdminKeyStore } from "./database/drizzle/admin-keys.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
@@ -74,6 +80,7 @@ export async function createApp({
   adminOAuthAdapter,
   adminHandleResolver,
   instanceLocator = readInstanceLocator({}),
+  adminUcanSigner,
 }) {
   if (
     !registryRuntime ||
@@ -189,21 +196,31 @@ export async function createApp({
     legacy,
     mail,
   });
+  const pdsAdmin = {
+    placement: accounts.placement,
+    registryVerifier: accounts.registryVerifier,
+  };
+  const recordEvent = (event) => db.set("security:events", randomUUID(), event);
   const accountTakedown = createAccountTakedown({
     db,
     storage: accounts.storage,
     get: (id) => accounts.get(id),
     pdsFor: (row) => accounts.pdsFor(row),
-    pds: createTakedownClient({
-      placement: accounts.placement,
-      registryVerifier: accounts.registryVerifier,
-    }),
+    pds: createTakedownClient(pdsAdmin),
     serialized: (did, perform, intent) =>
       accounts.serialized(did, perform, intent),
     assertNoMigration: (did) => accounts.assertNoMigration(did),
     unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
     revokeAccount: (did, options) => security.revokeAccount(did, options),
-    recordEvent: (event) => db.set("security:events", randomUUID(), event),
+    recordEvent,
+  });
+  const contentTakedown = createContentTakedown({
+    db,
+    get: (did) => accounts.get(did),
+    pdsFor: (row) => accounts.pdsFor(row),
+    pds: createContentTakedownClient(pdsAdmin),
+    recordEvent,
+    unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
   });
   const protocolOperations = await createProtocolOperations({
     plcMail: mail,
@@ -428,7 +445,10 @@ export async function createApp({
     rateLimit: protocolOperations.rateLimit,
     otpPolicy: () => readOtpPolicy(runtimeSettingsStore),
   });
-  const { admin } = await mountXrpc({
+  const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
+  const adminKeys = createAdminKeyStore(db);
+  const accountDirectory = createAccountDirectory(db);
+  const { admin, adminKeyAccess } = await mountXrpc({
     app,
     incoming,
     db,
@@ -441,9 +461,23 @@ export async function createApp({
     protocolOperations,
     migration,
     accountTakedown,
+    contentTakedown,
+    forwardRepositoryRead: createRepositoryReader({
+      ...pdsAdmin,
+      maxBytes: config.migrationMaxBytes ?? 256 * 1024 * 1024,
+      stopping: lifecycle?.drainSignal,
+    }),
+    accountInfo: createAccountInfo({
+      accounts,
+      accountDirectory,
+      readAccountInfos: createAccountInfoClient(pdsAdmin),
+      readInviteFacts: protocolOperations.readInviteFacts,
+    }),
+    adminKeys,
+    adminUcanSigner,
+    consoleRoleOf: (did) => adminStore.consoleRoleOf(did),
     reconcile,
   });
-  const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
   if (config.adminSeedDid)
     await adminStore.seedInitialAdmin(config.adminSeedDid);
   const retention = createPdsRetention(db);
@@ -458,6 +492,9 @@ export async function createApp({
     config,
     adminStore,
     operatorGroups: createOperatorGroupStore(db),
+    adminKeys,
+    adminKeyAccess,
+    adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),
@@ -485,7 +522,7 @@ export async function createApp({
       pdsLifecycle: registryRuntime.pdsLifecycle,
     }),
     invites: createAdminInvites({ db, protocolOperations }),
-    accountDirectory: createAccountDirectory(db),
+    accountDirectory,
     accountCredentials: async (did) => {
       const [devices, tokens, grants, sessions, apps] = await Promise.all([
         oauth.stores.listDeviceAccounts({ did }),

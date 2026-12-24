@@ -1,4 +1,7 @@
+import { isValidDid } from "@atproto/syntax";
 import { HttpError } from "../../http/http-error.mjs";
+import { hostCheckOf } from "../../accounts/admin-audit.js";
+import { queryText } from "../../accounts/account-query.js";
 import { emailAddress } from "../../accounts/input.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
 import { readHeldInviteCode, readInviteHost } from "./invites.mjs";
@@ -98,6 +101,120 @@ function pdsSelectionFor(savedRegistration, requestedPdsId) {
   return requestedPdsId === undefined ? "implicit" : "explicit";
 }
 
+const invalid = (message) => new HttpError(400, "InvalidRequest", message);
+
+/** Refuses a field that the method does not have. Ignored, it would let the
+ * request do more than was asked, as a `hostId` meant to limit it. */
+function assertOnlyFields(body, fields) {
+  if (!Object.keys(body).every((field) => fields.includes(field)))
+    throw invalid(`Provide only ${fields.join(", ")}`);
+}
+
+const isTextList = (value) =>
+  value === undefined ||
+  (Array.isArray(value) && value.every((item) => typeof item === "string"));
+
+/** The stock administrator methods for invite codes. The PDS refuses them
+ * behind an Entryway, which owns the codes. */
+function mountInviteAdministration({
+  db,
+  protocolOperations,
+  route,
+  adminCaller,
+}) {
+  route("post", "server.createInviteCode", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.server.createInviteCode",
+    );
+    // Any other field is ignored, as the stock method does.
+    if (caller.input?.hostId !== undefined)
+      throw invalid(
+        "This method binds no code to a hostId; use org.hypercerts.entryway.admin.createInviteCodes",
+      );
+    return await protocolOperations.createInviteCode(caller.input, {
+      ...caller.authority,
+      assertOwnerHost: caller.assertHost,
+      hostId: caller.hostId,
+    });
+  });
+  route("post", "server.createInviteCodes", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.server.createInviteCodes",
+    );
+    assertOnlyFields(caller.input, ["codeCount", "useCount", "forAccounts"]);
+    const { codeCount, useCount, forAccounts } = caller.input;
+    if (!isTextList(forAccounts))
+      throw invalid("Provide forAccounts as a list of DIDs");
+    return await protocolOperations.createInviteCodes({
+      codeCount,
+      useCount,
+      forAccounts,
+      hostId: caller.hostId,
+      ...caller.authority,
+      assertOwnerHost: caller.assertHost,
+    });
+  });
+  route("get", "admin.getInviteCodes", async (req) => {
+    const { hostIds, input } = await adminCaller(
+      req,
+      "com.atproto.admin.getInviteCodes",
+    );
+    const limit = queryText(input, "limit");
+    return await protocolOperations.getInviteCodes({
+      hostIds,
+      sort: queryText(input, "sort"),
+      cursor: queryText(input, "cursor"),
+      // Anything but plain digits is out of the bounds of the list.
+      limit:
+        limit === undefined || /^\d{1,3}$/.test(limit)
+          ? limit && Number(limit)
+          : 0,
+    });
+  });
+  route("post", "admin.disableInviteCodes", async (req) => {
+    const caller = await adminCaller(
+      req,
+      "com.atproto.admin.disableInviteCodes",
+    );
+    assertOnlyFields(caller.input, ["codes", "accounts"]);
+    const { codes, accounts } = caller.input;
+    if (!isTextList(codes) || !isTextList(accounts))
+      throw invalid("Provide codes and accounts as lists of text");
+    const { authority } = caller;
+    const currentHostIds = hostCheckOf(authority, "currentHostIds", "pds");
+    return await db.transact(async () =>
+      protocolOperations.disableInviteCodes({
+        codes,
+        accounts,
+        actor: authority.actor,
+        hostIds: await currentHostIds?.(),
+      }),
+    );
+  });
+  for (const [name, disabled] of [
+    ["disableAccountInvites", true],
+    ["enableAccountInvites", false],
+  ])
+    route("post", `admin.${name}`, async (req) => {
+      const caller = await adminCaller(req, `com.atproto.admin.${name}`);
+      const { account: did, note } = caller.input;
+      if (
+        typeof did !== "string" ||
+        !isValidDid(did) ||
+        (note !== undefined && typeof note !== "string")
+      )
+        throw invalid("Provide the DID of an account and optionally a note");
+      return await protocolOperations.setAccountInvitesDisabled({
+        did,
+        disabled,
+        note,
+        ...caller.authority,
+      });
+    });
+}
+
 export function mountAccountRegistrationXrpc({
   db,
   accounts,
@@ -109,7 +226,7 @@ export function mountAccountRegistrationXrpc({
   entrywayRoute,
   authenticatedRoute,
   migrationPrincipal,
-  admin,
+  adminCaller,
 }) {
   entrywayRoute("post", "signup.requestCode", async (req) => {
     await protocolOperations.rateLimit(`signup-ip:${req.ip}`, 30);
@@ -213,10 +330,7 @@ export function mountAccountRegistrationXrpc({
         includeUsed: req.query.includeUsed !== "false",
       }),
   );
-  route("post", "server.createInviteCode", async (req) => {
-    await admin(req, req.body.forAccount);
-    return await protocolOperations.createInviteCode(req.body);
-  });
+  mountInviteAdministration({ db, protocolOperations, route, adminCaller });
   authenticatedRoute("get", "temp.checkSignupQueue", (_req, a) => ({
     activated: a.status === "active",
     ...(a.status === "provisioning" ? { placeInQueue: 1 } : {}),

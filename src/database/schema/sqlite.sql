@@ -326,6 +326,24 @@ CREATE TABLE `custody_operations` (
 	CONSTRAINT `custody_operations_pk` PRIMARY KEY(`did`, `cid`)
 );
 --> statement-breakpoint
+CREATE TABLE `delegated_admin_keys` (
+	`id` text PRIMARY KEY,
+	`label` text NOT NULL,
+	`host_id` text NOT NULL,
+	`group_id` text,
+	`created_by_did` text,
+	`audience_did` text,
+	`capabilities` text NOT NULL,
+	`secret_hash` text,
+	`created_at` integer NOT NULL,
+	`expires_at` integer NOT NULL,
+	`last_used_at` integer,
+	`revoked_at` integer,
+	`revoked_by_did` text,
+	CONSTRAINT `fk_delegated_admin_keys_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`),
+	CONSTRAINT "delegated_admin_keys_kind" CHECK(("secret_hash" IS NULL) <> ("audience_did" IS NULL))
+);
+--> statement-breakpoint
 CREATE TABLE `email_claims` (
 	`email` text NOT NULL,
 	`did` text NOT NULL,
@@ -873,6 +891,7 @@ CREATE INDEX `arrivals_handle` ON `arrivals` (lower("handle"),`created_at`);--> 
 CREATE INDEX `authority_operation_lease` ON `authority_operations` (`state`,`lease_expires_at`);--> statement-breakpoint
 CREATE UNIQUE INDEX `backup_emails_ci` ON `backup_emails` (lower("email"));--> statement-breakpoint
 CREATE INDEX `custody_history_did` ON `custody_history` (`did`);--> statement-breakpoint
+CREATE INDEX `delegated_admin_keys_host` ON `delegated_admin_keys` (`host_id`);--> statement-breakpoint
 CREATE UNIQUE INDEX `email_claims_exclusive_ci` ON `email_claims` (lower("email")) WHERE "email_claims"."purpose" IN ('backup','pending');--> statement-breakpoint
 CREATE INDEX `external_operation_step` ON `external_operation_attempts` (`operation_id`,`step`,`created_at`);--> statement-breakpoint
 CREATE UNIQUE INDEX `handle_claims_ci` ON `handle_claims` (lower("handle"));--> statement-breakpoint

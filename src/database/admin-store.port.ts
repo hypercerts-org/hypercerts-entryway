@@ -42,8 +42,12 @@ export interface AdminStore {
   /** Ends every session of the DID, so the role needs a new sign-in. */
   addAdmin(did: string, addedByDid: string | null): Promise<AdminRecord>;
   /** Keeps the DID's sessions: the next read of one finds the role that is
-   * left, or ends it. */
-  removeAdmin(did: string): Promise<{ removed: boolean; remaining: number }>;
+   * left, or ends it. Revokes the admin keys that the DID made as an
+   * administrator. */
+  removeAdmin(
+    did: string,
+    actorDid: string | null,
+  ): Promise<{ removed: boolean; remaining: number }>;
   /** Whether Entryway holds the account of the DID, so that only Entryway may
    * sign it in. An arrival and an account that left do not count: only their DID
    * documents tell. */

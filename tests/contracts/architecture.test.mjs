@@ -761,3 +761,35 @@ test("account departure settlement may only be imported by compose-accounts whil
       );
   }
 });
+
+test("only the start of the process reads the UCAN signing key", (t) => {
+  const f = fixture(t);
+  const reads = [
+    "export const read = (config) => config.adminUcanSigningKey;",
+    "export const read = ({ adminUcanSigningKey }) => adminUcanSigningKey;",
+    'export const read = (config) => config["adminUcanSigningKey"];',
+    "export const read = () => process.env.ADMIN_UCAN_SIGNING_KEY;",
+    "export const read = () => process.env['ADMIN_UCAN_SIGNING_KEY'];",
+    "export const read = ({ PORT, ADMIN_UCAN_SIGNING_KEY }) => PORT;",
+  ];
+  const expected =
+    "the UCAN signing key may only be read where the process starts";
+  for (const source of reads) {
+    for (const file of [
+      "src/app.mjs",
+      "src/features/admin/operations.ts",
+      "src/http/ucan/chain.ts",
+      "src/features/admin/config.mjs",
+    ])
+      assert.deepEqual(f.check(file, source), [expected], `${file}: ${source}`);
+    for (const file of ["src/main.mjs", "src/config.mjs"])
+      assert.deepEqual(f.check(file, source), [], file);
+  }
+  assert.deepEqual(
+    f.check(
+      "src/features/admin/operations.ts",
+      'export const message = "Set ADMIN_UCAN_SIGNING_KEY first";',
+    ),
+    [],
+  );
+});

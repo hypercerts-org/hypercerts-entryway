@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { and, asc, eq, lte } from "drizzle-orm";
+import { and, asc, eq, isNull, lte } from "drizzle-orm";
 import { isValidDid } from "@atproto/syntax";
 import type { DatabaseExecutor } from "../executor.js";
 import type {
@@ -9,6 +9,7 @@ import type {
   AdminSession,
   AdminStore,
 } from "../admin-store.port.js";
+import { revokeAdminKeys } from "./admin-keys.js";
 import { readAdminScope, readConsoleRole } from "./admin-scope.js";
 import { holdsAccount, mustSignInHere } from "./admin-sign-in.js";
 
@@ -30,6 +31,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
   const seedTable = db.tables.admin_seed_state;
   const sessionsTable = db.tables.admin_sessions;
   const oauthTable = db.tables.admin_oauth_store;
+  const keysTable = db.tables.delegated_admin_keys;
 
   const toAdminRecord = (row: {
     did: string;
@@ -184,6 +186,7 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
 
     async removeAdmin(
       did: string,
+      actorDid: string | null,
     ): Promise<{ removed: boolean; remaining: number }> {
       const normalized = assertDid(did);
       return db.transact(async () => {
@@ -192,6 +195,14 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
           throw new Error("AdminNotFound");
         if (rows.length <= 1) throw new Error("LastAdminCannotBeRemoved");
         await db.remove("admins", eq(adminsTable.did, normalized));
+        await revokeAdminKeys(
+          db,
+          and(
+            isNull(keysTable.group_id),
+            eq(keysTable.created_by_did, normalized),
+          )!,
+          actorDid,
+        );
         return { removed: true, remaining: rows.length - 1 };
       });
     },

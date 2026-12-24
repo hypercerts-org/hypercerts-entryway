@@ -241,6 +241,131 @@ test("a pre-published domain the PDS cannot see yet is refused before local stat
   assert.equal(pdsHandle(account), domain);
 });
 
+test("a PDS that refuses the domain chooses neither the name nor the text of the answer", async () => {
+  const marker = "private text of the PDS";
+  const refused = {
+    message: "The data server refused this handle. Nothing was changed.",
+  };
+  const unseen = {
+    error: "InvalidRequest",
+    message:
+      "Your data server cannot see the domain's record yet. Nothing was changed. Try again later.",
+  };
+  const ask = async (account, domain) => {
+    const { status, body } = await world.call(
+      "com.atproto.identity.updateHandle",
+      change(account, domain),
+    );
+    return { status, body };
+  };
+  for (const [label, method, badRequest] of [
+    [
+      "refusedprobe",
+      "com.atproto.admin.updateAccountHandle",
+      { error: "InvalidRequest", ...refused },
+    ],
+    ["refusedlookup", "com.atproto.identity.resolveHandle", unseen],
+  ]) {
+    const { account, domain } = await withDomain(label);
+    if (label === "refusedlookup")
+      await publishByUser(account, domain, { delegated: true });
+    const before = operations(account);
+    for (const [status, body] of [
+      [400, badRequest],
+      [409, { error: "AccountUnavailable", ...refused }],
+    ])
+      // The second is a name that Entryway gives advice for.
+      for (const error of [marker, "OperationRecoveryRequired"]) {
+        world.stock.failNext(method, {
+          status,
+          body: { error, message: marker },
+        });
+        assert.deepEqual(await ask(account, domain), { status, body }, label);
+      }
+    // The one refusal of the reference PDS that has an advice of its own.
+    world.stock.hiddenDomains.add(domain);
+    assert.deepEqual(await ask(account, domain), { status: 400, body: unseen });
+    world.stock.hiddenDomains.delete(domain);
+    assert.equal(operations(account), before);
+    assert.equal(pdsHandle(account), account.handle);
+    await changeSucceeds(account, domain);
+  }
+});
+
+/** The proof of an own domain alone, for an account on a data server that is
+ * found with `currentPds` and asked through `registryTransport`. */
+function domainProof({ currentPds, registryTransport }) {
+  const pds = {
+    url: "https://pds.example.test",
+    internalUrl: "https://pds.example.test",
+    revision: 1,
+  };
+  const { proveOwnDomain } = createAccountPrimitives({
+    config: {},
+    db: {
+      transact: (operation) => operation(),
+      get: async () => null,
+      set: async () => {},
+    },
+    ownership: { assertActive: async () => {} },
+    placement: {
+      resolveAuthenticatedCurrent: async () => currentPds(pds),
+      resolveMigration: async () => ({ ...pds, adminPassword: "secret" }),
+    },
+    registryTransport,
+  });
+  const row = {
+    did: arriver,
+    pdsId: "pds1",
+    pdsRevision: 1,
+    pdsUrl: pds.url,
+  };
+  return (domain, options) => proveOwnDomain(row, domain, options);
+}
+
+test("Entryway's own refusal of a data server that changed meanwhile is told as it is", async () => {
+  const domain = own("replaced");
+  world.domains.records.set(domain, arriver);
+  for (const probePds of [true, false]) {
+    let reads = 0;
+    const prove = domainProof({
+      // It is replaced after the credentials were read.
+      currentPds: (pds) => ((reads += 1) === 1 ? pds : null),
+      registryTransport: async () => assert.fail("the PDS is not asked"),
+    });
+    await assert.rejects(prove(domain, { probePds }), {
+      status: 409,
+      error: "AccountUnavailable",
+      message: "The saved data server is unavailable",
+    });
+    assert.equal(reads, 2);
+  }
+});
+
+test("a data server that cannot be reached is told as one that did not answer", async () => {
+  const domain = own("unreachable");
+  world.domains.records.set(domain, arriver);
+  for (const [probePds, method] of [
+    [true, "com.atproto.admin.updateAccountHandle"],
+    [false, "com.atproto.identity.resolveHandle"],
+  ]) {
+    const asked = [];
+    const prove = domainProof({
+      currentPds: (pds) => pds,
+      registryTransport: async (url) => {
+        asked.push(new URL(url).pathname);
+        throw new Error("connect ECONNREFUSED 10.0.0.1:443");
+      },
+    });
+    await assert.rejects(prove(domain, { probePds }), {
+      status: 503,
+      error: "UpstreamUnavailable",
+      message: "The data server did not answer",
+    });
+    assert.deepEqual(asked, [`/xrpc/${method}`]);
+  }
+});
+
 test("a domain Entryway cannot sign for is refused before the PDS is asked", async () => {
   const { account, domain } = await withDomain("undelegated");
   await publishByUser(account, domain, { delegated: false });

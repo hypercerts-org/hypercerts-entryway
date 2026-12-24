@@ -1,12 +1,15 @@
 import { HttpError } from "../http/http-error.mjs";
 
 /** Who changed an account as an operator, and the record that says so. */
-export type AdminRole = "fleet-admin" | "pds-operator";
+export type AdminRole = "fleet-admin" | "pds-operator" | "delegated-key";
 
 export interface AdminActor {
-  /** Null for the shared administrator password, which names no person. */
+  /** Null for the shared administrator password, which names no person. For a
+   * delegated key, who created it. */
   readonly did: string | null;
   readonly role: AdminRole;
+  /** The public id of a delegated key. */
+  readonly keyId?: string;
 }
 
 export const fleetAdmin = (did: string | null): AdminActor => ({
@@ -20,17 +23,22 @@ export const SHARED_PASSWORD_ACTOR: AdminActor = fleetAdmin(null);
  * record, and whether it is protected: a caller who administers only some hosts
  * may not make it to an account that has a role in the admin console. Whoever
  * sets the password or the address can sign in as the account, and so gets its
- * role. A deletion takes the role's access to the console away. */
+ * role. A deletion takes the role's access to the console away. A new handle does
+ * neither: a role belongs to the DID, and a sign-in ends at the DID. */
 const PROTECTED = {
   "admin-takedown": false,
   "admin-takedown-reversed": false,
+  "admin-content-takedown": false,
   "admin-delete": true,
   "admin-email-change": true,
+  "admin-handle-change": false,
   "admin-password-set": true,
   "admin-mail": false,
   "admin-deactivate": false,
   "admin-reactivate": false,
   "admin-sessions-revoked": false,
+  "admin-invites-disabled": false,
+  "admin-invites-enabled": false,
   "admin-move": false,
   "admin-move-cancelled": false,
   "admin-recovery-authorized": false,
@@ -70,7 +78,8 @@ const OUT_OF_SCOPE = {
   attempt: "This request was not sent to a PDS you administer",
 };
 
-/** The refusal of a PDS operator. It never says whether what was named exists. */
+/** The refusal of a PDS operator or a delegated key. It never says whether
+ * what was named exists. */
 export const outOfScope = (subject: keyof typeof OUT_OF_SCOPE): HttpError =>
   new HttpError(403, "Forbidden", OUT_OF_SCOPE[subject]);
 
@@ -120,6 +129,10 @@ interface HostScopedAuthority {
 /** On whose behalf a change is made. */
 export type AdminAuthority = FleetWideAuthority | HostScopedAuthority;
 
+/** Throws for the host of an account that the caller may not read. Undefined
+ * stands for an account that does not exist. */
+export type AssertHost = (hostId: string | undefined) => void;
+
 type HostChecks = Pick<
   HostScopedAuthority,
   "authorizeChange" | "authorizeHosts" | "currentHostIds"
@@ -156,6 +169,7 @@ export interface AdminAuditEvent {
   did: string;
   actorDid: string | null;
   actorRole: AdminRole;
+  keyId?: string;
   at: Date;
 }
 
@@ -173,6 +187,7 @@ export function adminAuditEvent<D extends object = object>(
     did,
     actorDid: actor.did,
     actorRole: actor.role,
+    ...(actor.keyId === undefined ? {} : { keyId: actor.keyId }),
     at: new Date(),
   };
 }

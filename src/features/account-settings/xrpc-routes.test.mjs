@@ -27,7 +27,7 @@ function mounted({ currentRetainedKey = "did:key:former" } = {}) {
     authenticatedRoute(_verb, name, fn) {
       handlers.set(name, fn);
     },
-    admin() {},
+    adminCaller() {},
   });
   return {
     deactivate: handlers.get("server.deactivateAccount"),
