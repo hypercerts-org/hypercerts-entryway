@@ -60,8 +60,8 @@ Which server may sign an administrator in depends on where the account is:
 | --- | --- |
 | On a PDS of this Entryway | Entryway only, and only while the account is active |
 | Deleted here | Nobody. Give the role to another DID |
-| Arriving here, or gone from here | Its own PDS, as long as its DID document names a PDS that is not one of this Entryway |
-| Unknown to Entryway | Its own PDS, unless its DID document names a PDS of this Entryway |
+| Arriving here, or gone from here | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until an arrival is finished |
+| Unknown to Entryway | Its own PDS. While its DID document names a PDS of this Entryway: nobody, until the account is imported |
 
 A PDS counts as one of this Entryway from its association to its retirement.
 
@@ -73,9 +73,11 @@ When another server is named for an account that only Entryway may sign in, the 
 
 If none of them applies, ask whoever runs the PDS why it names another server.
 
+The code `AdminSignInReplaced` means that two sign-ins to the same account ran at the same time. Try again. If it was not you both times, ask whoever runs the account's PDS.
+
 Before the authority is activated, Entryway signs nobody in. An account on a PDS that already has the `PDS_ENTRYWAY_*` settings therefore cannot sign in to the console until then. Use an account elsewhere, or a script with `ADMIN_PASSWORD`.
 
-A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of an administrator at once, remove the administrator. Adding the DID again does not bring them back.
+A console session lasts at most 12 hours and does not depend on where the account goes meanwhile. To end the sessions of an administrator at once, remove the administrator. Adding the DID again does not bring them back. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, use `addAdmin` with `ADMIN_PASSWORD`.
 
 ## Stage a PDS configuration
 

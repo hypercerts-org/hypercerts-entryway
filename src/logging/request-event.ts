@@ -17,6 +17,7 @@ const safeCodes = new Set([
   "AdminAlreadyExists",
   "AdminNotFound",
   "AdminSignInElsewhere",
+  "AdminSignInReplaced",
   "AppPasswordAlreadyExists",
   "AppPasswordLimit",
   "ArrivalDestinationChanged",
