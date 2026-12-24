@@ -1061,6 +1061,107 @@ integration(
 );
 
 integration(
+  "a delegate of an admin key for a did:key reads one PDS and nothing more, until the key is revoked",
+  async () => {
+    const { newDelegate, openGrant } =
+      await import("../support/ucan-client.mjs");
+    const send = async (nsid, authorization, { body, query = {} }) => {
+      const url = new URL(endpoint(config.issuer, nsid));
+      url.search = new URLSearchParams(query);
+      const response = await fetch(url, {
+        method: body ? "POST" : "GET",
+        headers: {
+          authorization,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body && JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const asAdministrator = async (method, request) => {
+      const credentials = Buffer.from(`admin:${config.adminPassword}`);
+      const answer = await send(
+        `org.hypercerts.entryway.admin.${method}`,
+        `Basic ${credentials.toString("base64")}`,
+        request,
+      );
+      assert.equal(answer.status, 200, answer.body.message);
+      return answer.body;
+    };
+    const { accounts } = await asAdministrator("listAccounts", {
+      query: { limit: 100 },
+    });
+    const activeOn = (hostId) =>
+      accounts.find(
+        ({ did, ...found }) =>
+          did !== account.did &&
+          found.hostId === hostId &&
+          found.status === "active" &&
+          found.attention.length === 0,
+      );
+    const [here, elsewhere] = config.pds.map(({ id }) => activeOn(id));
+    assert.ok(here && elsewhere, "Run browser tests first");
+
+    const delegate = await newDelegate();
+    const created = await asAdministrator("createAdminKey", {
+      body: {
+        hostId: here.hostId,
+        label: "Live contract, UCAN",
+        preset: "full",
+        expiresAt: Date.now() + 10 * 60_000,
+        audienceDid: delegate.did,
+      },
+    });
+    const holder = await openGrant(delegate, created);
+    const reader = await holder.delegate(await newDelegate(), {
+      cmd: "/atproto/admin/read",
+    });
+    const read = async (did) => {
+      const query = { did };
+      const authorization = await reader.authorize({
+        command: "/atproto/admin/read/get-account-info",
+        input: query,
+      });
+      return () =>
+        send("com.atproto.admin.getAccountInfo", authorization, { query });
+    };
+    const [{ id: keyId }] = created.keys;
+    try {
+      const readHere = await read(here.did);
+      const info = await readHere();
+      assert.equal(info.status, 200, info.body.message);
+      assert.equal(info.body.email, here.email);
+      const repeated = await readHere();
+      assert.deepEqual(
+        [repeated.status, repeated.body.error],
+        [401, "AuthRequired"],
+      );
+      assert.equal((await (await read(elsewhere.did))()).status, 403);
+
+      const body = {
+        subject: { $type: "com.atproto.admin.defs#repoRef", did: here.did },
+        takedown: { applied: true },
+      };
+      const refused = await send(
+        "com.atproto.admin.updateSubjectStatus",
+        await reader.authorize({
+          command: "/atproto/admin/moderation/update-subject-status",
+          input: body,
+        }),
+        { body },
+      );
+      assert.deepEqual(
+        [refused.status, refused.body.error],
+        [403, "Forbidden"],
+      );
+    } finally {
+      await asAdministrator("revokeAdminKey", { body: { keyId } });
+    }
+    assert.equal((await (await read(here.did))()).status, 401);
+  },
+);
+
+integration(
   "a delegated admin key takes down records and blobs and reads what a PDS shows its administrator",
   async () => {
     const { readCarWithRoot } = await import("@atproto/repo");

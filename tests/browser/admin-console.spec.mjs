@@ -9,6 +9,7 @@ import {
 } from "../support/helpers/registry-gates.mjs";
 import { createAccountOnHost } from "../support/helpers/xrpc-account.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 import {
   adminApi,
   createSandboxAccount,
@@ -571,6 +572,117 @@ test("an operator creates an admin key on the PDS page, sees it once and revokes
     await expect(row).not.toContainText("Never");
     await expect(created).toHaveCount(0);
     expect(await theirs.content()).not.toContain(secret);
+
+    await row.getByRole("button", { name: "Revoke" }).click();
+    await expect(row).toContainText("revoked");
+    expect(await readStatus()).toBe(401);
+  } finally {
+    await theirs.context().close();
+  }
+});
+
+test("an operator creates an admin key for one method that they tick", async ({
+  browser,
+}) => {
+  const [granted] = config.pds;
+  const { theirs } = await openOperatorConsole(
+    browser,
+    `Choosers ${run}`,
+    granted.id,
+  );
+  try {
+    await theirs.goto(consoleUrl(`/admin/pds/${granted.id}`));
+    const form = theirs.getByTestId("admin-key-create");
+    await form.getByLabel("Label").fill(`Chosen ${run}`);
+    await form.getByLabel("What the key can do").selectOption("");
+    await form.getByText("Choose single methods").click();
+    await form.getByLabel("com.atproto.admin.getSubjectStatus").check();
+    const expires = form.getByLabel("Expires on this day, at 00:00 UTC");
+    await expires.fill(await expires.getAttribute("min"));
+    await form.getByRole("button", { name: "Create key" }).click();
+
+    const key = await theirs.getByLabel("The new key").inputValue();
+    const [, id] = key.split(".");
+    const row = theirs.getByTestId(`admin-key-${id}`);
+    await expect(row).toContainText("/atproto/admin/read/get-subject-status");
+    const statusOf = async (method) => {
+      const url = new URL(`/xrpc/com.atproto.admin.${method}`, config.issuer);
+      url.searchParams.set("did", accounts.one.did);
+      const credentials = Buffer.from(`admin:${key}`).toString("base64");
+      const headers = { authorization: `Basic ${credentials}` };
+      return (await fetch(url, { headers })).status;
+    };
+    expect(await statusOf("getSubjectStatus")).toBe(200);
+    expect(await statusOf("getAccountInfo")).toBe(403);
+    await row.getByRole("button", { name: "Revoke" }).click();
+    await expect(row).toContainText("revoked");
+  } finally {
+    await theirs.context().close();
+  }
+});
+
+test("an operator creates an admin key for a did:key, sees its delegation once and revokes it", async ({
+  browser,
+}) => {
+  const [granted] = config.pds;
+  const { theirs } = await openOperatorConsole(
+    browser,
+    `Delegators ${run}`,
+    granted.id,
+  );
+  const page = consoleUrl(`/admin/pds/${granted.id}`);
+  const panel = theirs.getByTestId("admin-keys");
+  const delegate = await newDelegate();
+  const label = `Signer ${run}`;
+  const create = async (audienceDid) => {
+    const form = theirs.getByTestId("admin-key-create");
+    await form.getByLabel("Label").fill(label);
+    await form.getByLabel("What the key can do").selectOption("read");
+    const expires = form.getByLabel("Expires on this day, at 00:00 UTC");
+    await expires.fill(await expires.getAttribute("min"));
+    await form.getByLabel("Delegate key (did:key), optional").fill(audienceDid);
+    await form.getByRole("button", { name: "Create key" }).click();
+  };
+  try {
+    await theirs.goto(page);
+    await create("did:key:zNotAKey");
+    await expect(
+      theirs.getByText("Provide the delegate as the did:key of"),
+    ).toBeVisible();
+    await expect(panel.getByText(label)).toHaveCount(0);
+
+    await create(delegate.did);
+    const created = theirs.getByLabel("The new delegations");
+    await expect(created).toHaveValue(/^C[\w-]+$/);
+    await expect(created).not.toBeEditable();
+    const delegations = await created.inputValue();
+    expect(theirs.url()).not.toContain(delegations.slice(0, 40));
+
+    const holder = await openGrant(delegate, {
+      keys: [{ hostId: granted.id }],
+      delegations,
+    });
+    const readStatus = async () => {
+      const input = { did: accounts.one.did };
+      const url = new URL(
+        "/xrpc/com.atproto.admin.getSubjectStatus",
+        config.issuer,
+      );
+      url.searchParams.set("did", input.did);
+      const authorization = await holder.authorize({
+        command: "/atproto/admin/read/get-subject-status",
+        input,
+      });
+      return (await fetch(url, { headers: { authorization } })).status;
+    };
+    expect(await readStatus()).toBe(200);
+
+    await theirs.goto(page);
+    const row = panel.getByRole("row").filter({ hasText: label });
+    await expect(row).toContainText(delegate.did);
+    await expect(row).not.toContainText("Never");
+    await expect(created).toHaveCount(0);
+    expect(await theirs.content()).not.toContain(delegations);
 
     await row.getByRole("button", { name: "Revoke" }).click();
     await expect(row).toContainText("revoked");

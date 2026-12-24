@@ -279,6 +279,16 @@ until response=$(through_ingress /_readyz 2>/dev/null) && grep -q '^HTTP/[^ ]* 2
   sleep 1
 done
 
+step "14b the longest UCAN container reaches Entryway through the ingress"
+container_length=$(docker exec "$entryway" node --input-type=module --eval \
+  'console.log((await import("/app/dist/src/http/ucan/container.js")).MAX_CONTAINER_LENGTH)')
+[[ "$container_length" =~ ^[0-9]+$ ]] || { echo "entryway-smoke: the image has no container limit" >&2; exit 1; }
+# Beside the headers that a browser or a tool adds. Entryway reads no credential
+# here, so the answer says only whether the request arrived.
+longest=$(through_ingress --header "Authorization: Bearer $(printf "%${container_length}s" | tr ' ' A)" \
+  --header "Cookie: session=$(printf '%2000s' | tr ' ' s)" --header 'Accept-Language: en-GB,en;q=0.9' /_readyz)
+grep -q '^HTTP/[^ ]* 200' <<< "$longest" || { echo "entryway-smoke: the longest container did not arrive: $(head -n 1 <<< "$longest")" >&2; exit 1; }
+
 step "15 the ingress balances over two upstreams"
 docker run --detach --name "$whoami_b" --network "$network" "$whoami_image" >/dev/null
 # Start an ingress over both whoami upstreams with round-robin balancing and

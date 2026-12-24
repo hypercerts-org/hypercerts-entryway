@@ -136,6 +136,7 @@ if (persisted) {
     dpopSecret: randomBytes(32).toString("hex"),
     betterAuthSecret: randomBytes(32).toString("hex"),
     adminPassword: randomBytes(32).toString("hex"),
+    adminUcanSigningKey: randomBytes(32).toString("hex"),
   };
   await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
