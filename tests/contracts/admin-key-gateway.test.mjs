@@ -441,61 +441,59 @@ const releaseAddress = async (did) => {
     });
 };
 
-test("a key does each thing to an account of its PDS, and the record names the key", async (t) => {
-  const operator = await newOperator();
-  for (const [creator, key] of [
-    [null, await newKey()],
-    [operator.did, await newKeyOf(operator.did)],
-    [null, await newGrant()],
-    [operator.did, await newGrantOf(operator.did)],
-  ])
+for (const [title, isOperators, create] of [
+  ["a key of the password", false, () => newKey()],
+  ["a key of an operator", true, newKeyOf],
+  ["a grant of the password", false, () => newGrant()],
+  ["a grant of an operator", true, newGrantOf],
+])
+  test(`${title} does each thing to an account of its PDS, and the record names the key`, async (t) => {
+    const creator = isOperators ? (await newOperator()).did : null;
+    const key = await create(creator);
     for (const [name, request] of Object.entries(requests))
-      await t.test(
-        `${name}, ${key.label} of ${creator ?? "the password"}`,
-        async () => {
-          const { about, isDone, record } = request;
-          const account = await accountFor(request);
-          const recorded = async () =>
-            (await auditOf(account.did)).map(
-              ({ type, actorDid, actorRole, keyId }) => ({
-                type,
-                actorDid,
-                actorRole,
-                keyId,
-              }),
-            );
-          const prepared = await recorded();
-          const answer = await ask(key.secret, about(account.did));
-          assert.equal(answer.status, 200, JSON.stringify(answer.body));
-          if (isDone) assert.ok(await isDone(account));
-          const by = {
-            actorDid: creator,
-            actorRole: "delegated-key",
-            keyId: key.id,
-          };
-          assert.deepEqual(await recorded(), [
-            ...prepared,
-            ...(record ? [{ type: record, ...by }] : []),
-          ]);
-          if (name === "invite code") {
-            const [code] = await codesOf(account.did);
-            assert.deepEqual(
-              [code.createdByDid, code.createdByRole, code.createdByKeyId],
-              [creator, by.actorRole, key.id],
-            );
-            const { codes } = await world.succeeds(`${ADMIN}listInviteCodes`, {
-              ...world.asAdmin(),
-              query: { hostId: HERE },
-            });
-            const listed = codes.find(
-              ({ forAccount }) => forAccount === account.did,
-            );
-            assert.equal(listed.createdByKeyId, key.id);
-          }
-          if (name === "email change") await releaseAddress(account.did);
-        },
-      );
-});
+      await t.test(name, async () => {
+        const { about, isDone, record } = request;
+        const account = await accountFor(request);
+        const recorded = async () =>
+          (await auditOf(account.did)).map(
+            ({ type, actorDid, actorRole, keyId }) => ({
+              type,
+              actorDid,
+              actorRole,
+              keyId,
+            }),
+          );
+        const prepared = await recorded();
+        const answer = await ask(key.secret, about(account.did));
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        if (isDone) assert.ok(await isDone(account));
+        const by = {
+          actorDid: creator,
+          actorRole: "delegated-key",
+          keyId: key.id,
+        };
+        assert.deepEqual(await recorded(), [
+          ...prepared,
+          ...(record ? [{ type: record, ...by }] : []),
+        ]);
+        if (name === "invite code") {
+          const [code] = await codesOf(account.did);
+          assert.deepEqual(
+            [code.createdByDid, code.createdByRole, code.createdByKeyId],
+            [creator, by.actorRole, key.id],
+          );
+          const { codes } = await world.succeeds(`${ADMIN}listInviteCodes`, {
+            ...world.asAdmin(),
+            query: { hostId: HERE },
+          });
+          const listed = codes.find(
+            ({ forAccount }) => forAccount === account.did,
+          );
+          assert.equal(listed.createdByKeyId, key.id);
+        }
+        if (name === "email change") await releaseAddress(account.did);
+      });
+  });
 
 test("an account elsewhere and an unknown one get one refusal from a key, and nothing changes", async (t) => {
   const [key, grant] = [await newKey(), await newGrant()];
