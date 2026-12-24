@@ -31,6 +31,12 @@ declare module "#entryway-ssr/admin" {
   export function renderAdminsPage(
     props: Record<string, unknown>,
   ): RenderedHtml;
+  export function renderOperatorGroupsPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
+  export function renderOperatorGroupDetail(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
   export function renderClientsSettingsPage(
     props: Record<string, unknown>,
   ): RenderedHtml;

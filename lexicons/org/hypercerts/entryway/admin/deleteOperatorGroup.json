@@ -1,0 +1,36 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.deleteOperatorGroup",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Delete an operator group with its member list and host grants.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupId"],
+          "properties": {
+            "groupId": {
+              "type": "string",
+              "description": "The group's id, a lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": { "type": "object", "properties": {} }
+      },
+      "errors": [
+        { "name": "OperatorGroupNotFound", "description": "No such group." },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

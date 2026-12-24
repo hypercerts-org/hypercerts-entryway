@@ -2309,6 +2309,155 @@
           }
         }
       }
+    },
+    "operatorGroup": {
+      "type": "object",
+      "description": "A named set of operators and the hosts granted to it.",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "createdByDid",
+        "createdAt",
+        "updatedAt",
+        "members",
+        "hosts"
+      ],
+      "nullable": ["description", "createdByDid"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "A lowercase UUID."
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the group. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "When the name or the description was last set, in Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operatorGroupMember"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#operatorGroupGrant"
+          }
+        }
+      }
+    },
+    "operatorGroupSummary": {
+      "type": "object",
+      "description": "An operator group as the list shows it.",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "createdByDid",
+        "createdAt",
+        "updatedAt",
+        "members",
+        "hosts"
+      ],
+      "nullable": ["description", "createdByDid"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "A lowercase UUID."
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the group. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "When the name or the description was last set, in Unix epoch milliseconds.",
+          "minimum": 0
+        },
+        "members": {
+          "type": "integer",
+          "description": "Number of members.",
+          "minimum": 0
+        },
+        "hosts": {
+          "type": "integer",
+          "description": "Number of granted hosts.",
+          "minimum": 0
+        }
+      }
+    },
+    "operatorGroupMember": {
+      "type": "object",
+      "required": ["did", "addedByDid", "createdAt"],
+      "nullable": ["addedByDid"],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "addedByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who added the member. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
+    },
+    "operatorGroupGrant": {
+      "type": "object",
+      "required": ["hostId", "grantedByDid", "createdAt"],
+      "nullable": ["grantedByDid"],
+      "properties": {
+        "hostId": {
+          "type": "string"
+        },
+        "grantedByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who granted the host. Null for the shared administrator password."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds.",
+          "minimum": 0
+        }
+      }
     }
   }
 }

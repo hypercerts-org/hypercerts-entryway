@@ -1,0 +1,50 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.createOperatorGroup",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Create an operator group without members or hosts. A group grants no access in this release.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "1 to 64 characters without control characters. White space at either end is removed. Two groups cannot have names that differ only in the case of the letters A to Z, or of other letters where the database ignores their case."
+            },
+            "description": {
+              "type": "string",
+              "description": "At most 512 characters. Line breaks are the only control characters accepted. Without it, the group has none."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["group"],
+          "properties": {
+            "group": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#operatorGroup"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "OperatorGroupNameTaken",
+          "description": "Another group has the name."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

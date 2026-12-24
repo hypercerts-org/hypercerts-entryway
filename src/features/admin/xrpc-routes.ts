@@ -280,6 +280,33 @@ export function mountAdminXrpcRoutes(options: {
     operations.resolveAtprotoHandle(req.query.handle),
   );
 
+  // Operator groups
+  query("listOperatorGroups", () => operations.listOperatorGroups());
+  query("getOperatorGroup", (req) =>
+    operations.getOperatorGroup(req.query.groupId),
+  );
+  procedure("createOperatorGroup", (body, principal) =>
+    operations.createOperatorGroup(body, principal.did),
+  );
+  procedure("updateOperatorGroup", (body) =>
+    operations.updateOperatorGroup(body),
+  );
+  procedure("deleteOperatorGroup", (body) =>
+    operations.deleteOperatorGroup(body),
+  );
+  procedure("addOperatorGroupMember", (body, principal) =>
+    operations.addOperatorGroupMember(body, principal.did),
+  );
+  procedure("removeOperatorGroupMember", (body) =>
+    operations.removeOperatorGroupMember(body),
+  );
+  procedure("grantOperatorGroupPds", (body, principal) =>
+    operations.grantOperatorGroupPds(body, principal.did),
+  );
+  procedure("revokeOperatorGroupPds", (body) =>
+    operations.revokeOperatorGroupPds(body),
+  );
+
   // Trusted OAuth clients & runtime settings
   query("listTrustedClients", () => operations.listTrustedClients());
   procedure("addTrustedClient", (body, principal) =>

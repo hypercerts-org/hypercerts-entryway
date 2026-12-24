@@ -10,6 +10,7 @@ import { sql } from "drizzle-orm";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 
 // These contracts exercise fresh initialization and upgrade, so no database
@@ -678,25 +679,66 @@ async function queryRaw(config, statement) {
   }
 }
 
-// A database as a previous release left it: only the baseline migration is
-// applied and recorded, under an identity this release does not recognize.
-async function seedPreviousRelease(config) {
+// A database as a previous release left it: only its migrations, by default
+// the baseline alone, are applied and recorded, under an identity this release
+// does not recognize.
+async function seedPreviousRelease(config, migrationCount = 1) {
   const { backend } = config;
   const folder = `src/database/migrations/${backend}`;
-  const [baseline] = readMigrationFiles({ migrationsFolder: folder });
+  const applied = readMigrationFiles({ migrationsFolder: folder }).slice(
+    0,
+    migrationCount,
+  );
   await runRawStatements(config, [
     "CREATE TABLE schema_identity (version INTEGER PRIMARY KEY, identity TEXT NOT NULL)",
-    ...splitStatements(
-      readFileSync(`${folder}/${baseline.name}/migration.sql`, "utf8"),
+    ...applied.flatMap(({ name }) =>
+      splitStatements(readFileSync(`${folder}/${name}/migration.sql`, "utf8")),
     ),
     backend === "sqlite"
       ? "CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT)"
       : "CREATE TABLE __drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint, name text, applied_at timestamp with time zone DEFAULT now())",
-    `INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('${baseline.hash}', ${baseline.folderMillis}, '${baseline.name}')`,
+    ...applied.map(
+      ({ hash, folderMillis, name }) =>
+        `INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('${hash}', ${folderMillis}, '${name}')`,
+    ),
     "INSERT INTO authority_phase(id, phase, generation) VALUES (1, 'bootstrap', 1)",
     `INSERT INTO schema_identity(version, identity) VALUES (1, '${previousReleaseIdentity}')`,
   ]);
 }
+
+test("the operator group tables are added to a populated database of the release before them", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "entryway-operator-groups-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = await freshDatabaseConfiguration(join(dir, "c.sqlite"));
+  const names = readMigrationFiles({
+    migrationsFolder: `src/database/migrations/${config.backend}`,
+  }).map(({ name }) => name);
+  const added = names.findIndex((name) => name.endsWith("_operator_groups"));
+  assert.ok(added > 0);
+  await seedPreviousRelease(config, added);
+  const admin = "did:plc:previousadmin12345678901";
+  await runRawStatements(config, [
+    `INSERT INTO admins(did, added_by_did, created_at) VALUES ('${admin}', NULL, 1796810029000)`,
+    "INSERT INTO pds_hosts(id, revision, configured_order, association, lifecycle, lifecycle_version, active_revision, staged_revision) VALUES ('pds-previous', 1, 10, 'associated', 'enabled', 1, 1, 1)",
+  ]);
+  const stored = () =>
+    Promise.all([
+      queryRaw(config, "SELECT * FROM admins"),
+      queryRaw(config, "SELECT * FROM pds_hosts"),
+    ]);
+  const before = await stored();
+
+  const db = await openDatabase(config);
+  t.after(() => db.close());
+  assert.deepEqual(await stored(), before);
+  const groups = createOperatorGroupStore(db);
+  const { id } = await groups.create({ name: "ops", description: null }, admin);
+  await groups.addMember(id, admin, null);
+  await groups.grantHost(id, "pds-previous", admin);
+  assert.deepEqual(await groups.resolveOperatorHostIds(admin), [
+    "pds-previous",
+  ]);
+});
 
 // Fails the identity update exactly like a stop between the migrator's commit
 // and the update would.

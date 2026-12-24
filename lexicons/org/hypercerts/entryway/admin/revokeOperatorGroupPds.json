@@ -1,0 +1,46 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.revokeOperatorGroupPds",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Take a PDS host from an operator group.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupId", "hostId"],
+          "properties": {
+            "groupId": {
+              "type": "string",
+              "description": "The group's id, a lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "hostId": {
+              "type": "string",
+              "description": "Matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": { "type": "object", "properties": {} }
+      },
+      "errors": [
+        { "name": "OperatorGroupNotFound", "description": "No such group." },
+        {
+          "name": "OperatorGroupGrantNotFound",
+          "description": "The host is not granted to the group."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

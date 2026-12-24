@@ -53,6 +53,7 @@ import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "./database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "./database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "./database/drizzle/resend-webhook-settings.js";
 import { readOtpPolicy } from "./accounts/otp-policy.js";
@@ -445,6 +446,7 @@ export async function createApp({
     app,
     config,
     adminStore,
+    operatorGroups: createOperatorGroupStore(db),
     runtimeSettingsStore,
     resendWebhook,
     trust: () => pdsPublicTrust(config),

@@ -1,0 +1,57 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.updateOperatorGroup",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Replace the name and the description of an operator group.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupId", "name"],
+          "properties": {
+            "groupId": {
+              "type": "string",
+              "description": "The group's id, a lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "name": {
+              "type": "string",
+              "description": "1 to 64 characters without control characters. White space at either end is removed. Two groups cannot have names that differ only in the case of the letters A to Z, or of other letters where the database ignores their case."
+            },
+            "description": {
+              "type": "string",
+              "description": "At most 512 characters. Line breaks are the only control characters accepted. Without it, the stored description is removed."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["group"],
+          "properties": {
+            "group": {
+              "type": "ref",
+              "ref": "org.hypercerts.entryway.admin.defs#operatorGroup"
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "OperatorGroupNotFound", "description": "No such group." },
+        {
+          "name": "OperatorGroupNameTaken",
+          "description": "Another group has the name."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

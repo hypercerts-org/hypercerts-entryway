@@ -1,0 +1,64 @@
+{
+  "lexicon": 1,
+  "id": "org.hypercerts.entryway.admin.addOperatorGroupMember",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Add a member to an operator group by DID or by AT Protocol handle. Exactly one of did and handle.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["groupId"],
+          "properties": {
+            "groupId": {
+              "type": "string",
+              "description": "The group's id, a lowercase UUID.",
+              "minLength": 36,
+              "maxLength": 36
+            },
+            "did": { "type": "string", "format": "did" },
+            "handle": {
+              "type": "string",
+              "description": "Resolved to a DID before the member is added."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "resolvedHandle"],
+          "nullable": ["resolvedHandle"],
+          "properties": {
+            "did": { "type": "string", "format": "did" },
+            "resolvedHandle": {
+              "type": "string",
+              "description": "The handle that was resolved, or null when a DID was given."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "OperatorGroupNotFound", "description": "No such group." },
+        {
+          "name": "OperatorGroupMemberExists",
+          "description": "The DID is already a member."
+        },
+        {
+          "name": "InvalidHandle",
+          "description": "The handle is not a valid AT Protocol handle."
+        },
+        {
+          "name": "HandleNotFound",
+          "description": "No account was found for the handle."
+        },
+        {
+          "name": "InvalidCsrf",
+          "description": "A browser-session request lacks a valid x-admin-csrf header or _csrf body property. Requests authenticated with the administrator password are not subject to it."
+        }
+      ]
+    }
+  }
+}

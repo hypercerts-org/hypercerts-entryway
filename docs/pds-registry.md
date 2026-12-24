@@ -49,7 +49,10 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
 | Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
+| Operator groups | `/admin/operators`, `/admin/operators/<groupId>` | `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds`, `revokeOperatorGroupPds` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
+
+An operator group binds the DIDs of its members to the PDSes granted to it. In this release a group grants no access: its members cannot sign in to `/admin`, and no method checks membership. A DID can be in several groups, and a PDS can be granted to several. Deleting a group deletes its member list and its grants, and nothing else. A grant to a PDS that is later retired stays until you revoke it.
 
 ## Stage a PDS configuration
 

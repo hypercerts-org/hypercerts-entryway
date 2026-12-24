@@ -58,6 +58,7 @@ import type {
   ReadImportAccountInfosResult,
 } from "../../pds/import-account-infos.js";
 import type { HandleDomainUsage } from "../../database/handle-domain-usage.port.js";
+import type { OperatorGroupStore } from "../../database/operator-groups.port.js";
 import { isHandleMode } from "../../accounts/handle-mode.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { createRegistryErrorMapper } from "../../http/registry-errors.js";
@@ -265,6 +266,51 @@ const baseMapAdminHttpError = createRegistryErrorMapper({
     [
       "TrustedClientNotFound",
       [404, "TrustedClientNotFound", "Whitelisted client_id not found"],
+    ],
+    ["NotFound", [404, "NotFound", "Unknown PDS host"]],
+    [
+      "OperatorGroupNotFound",
+      [404, "OperatorGroupNotFound", "Operator group not found"],
+    ],
+    [
+      "OperatorGroupNameTaken",
+      [
+        409,
+        "OperatorGroupNameTaken",
+        "Another operator group already has that name",
+      ],
+    ],
+    [
+      "OperatorGroupMemberExists",
+      [
+        409,
+        "OperatorGroupMemberExists",
+        "That DID is already a member of the group",
+      ],
+    ],
+    [
+      "OperatorGroupMemberNotFound",
+      [
+        404,
+        "OperatorGroupMemberNotFound",
+        "That DID is not a member of the group",
+      ],
+    ],
+    [
+      "OperatorGroupGrantExists",
+      [
+        409,
+        "OperatorGroupGrantExists",
+        "That PDS is already granted to the group",
+      ],
+    ],
+    [
+      "OperatorGroupGrantNotFound",
+      [
+        404,
+        "OperatorGroupGrantNotFound",
+        "That PDS is not granted to the group",
+      ],
     ],
     [
       "AuthorityPhaseImportPending",
@@ -502,6 +548,43 @@ function assertInviteOwners(accounts: readonly unknown[]): void {
     )
   )
     throw invalid("Name each account by its DID");
+}
+
+export const MAX_GROUP_NAME = 64;
+export const MAX_GROUP_DESCRIPTION = 512;
+
+function requireGroupId(value: unknown): string {
+  if (!isUuid(value))
+    throw invalid("Provide a valid groupId, a lowercase UUID");
+  return value;
+}
+
+/** The text an administrator gives a group. */
+function parseGroupText({ name, description }: Record<string, unknown>): {
+  name: string;
+  description: string | null;
+} {
+  const label = typeof name === "string" ? name.trim() : "";
+  if (!label || label.length > MAX_GROUP_NAME || /\p{Cc}/u.test(label))
+    throw invalid(
+      "Provide a group name of 1 to 64 characters without control characters",
+    );
+  if (description !== undefined && typeof description !== "string")
+    throw invalid("Provide the group description as text");
+  // A form submits each line break as CRLF.
+  const text = (description ?? "").replaceAll("\r\n", "\n").trim();
+  if (text.length > MAX_GROUP_DESCRIPTION || /[^\P{Cc}\n]/u.test(text))
+    throw invalid(
+      "Provide a group description of at most 512 characters without control characters",
+    );
+  return { name: label, description: text || null };
+}
+
+/** Exactly the group and one of its members, or one of its hosts. */
+function parseGroupItem(body: unknown, key: "did" | "hostId") {
+  if (!hasExactKeys(body, ["groupId", key]))
+    throw invalid(`Provide groupId and ${key}, and nothing else`);
+  return { groupId: requireGroupId(body.groupId), item: body[key] };
 }
 
 /** Whether a code can be bound to the host. A disabled or draining host may
@@ -962,6 +1045,7 @@ export interface AdminOperationsDependencies {
     resource: string,
   ) => Promise<ExternalAttempt | null>;
   adminStore: AdminStore;
+  operatorGroups: OperatorGroupStore;
   runtimeSettingsStore?: RuntimeSettingsStore;
   resendWebhook?: ResendWebhookSettingsStore;
   keyRotation?: PdsKeyRotationStore;
@@ -1088,6 +1172,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   const {
     config,
     adminStore,
+    operatorGroups,
     runtimeSettingsStore,
     resendWebhook,
     keyRotation,
@@ -1143,6 +1228,22 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         "Invite codes are unavailable until the authority is activated",
       );
     return invites;
+  }
+
+  /** The DID that a request names, directly or by its handle. */
+  async function resolveNamedDid(
+    named: Record<string, unknown>,
+  ): Promise<{ did: string; resolvedHandle: string | null }> {
+    const keys = Object.keys(named);
+    if (keys.length !== 1 || (keys[0] !== "did" && keys[0] !== "handle"))
+      throw invalid("Provide exactly one of did or handle");
+    if (keys[0] === "did") {
+      if (typeof named.did !== "string" || !isValidDid(named.did.trim()))
+        throw invalid("Provide a valid DID");
+      return { did: named.did.trim(), resolvedHandle: null };
+    }
+    const { did, handle } = await resolveHandle(named.handle);
+    return { did, resolvedHandle: handle };
   }
 
   async function requireAccount(did: string) {
@@ -2317,23 +2418,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
     async addAdmin(body: unknown, actorDid: string | null) {
       if (!isObjectRecord(body))
         throw invalid("Provide a DID or AT Protocol handle");
-      const keys = Object.keys(body);
-      if (
-        keys.length !== 1 ||
-        (!Object.hasOwn(body, "did") && !Object.hasOwn(body, "handle"))
-      )
-        throw invalid("Provide exactly one of did or handle");
-      let did: string;
-      let resolvedHandle: string | null = null;
-      if (Object.hasOwn(body, "did")) {
-        if (typeof body.did !== "string" || !isValidDid(body.did.trim()))
-          throw invalid("Provide a valid DID");
-        did = body.did.trim();
-      } else {
-        const resolved = await resolveHandle(body.handle);
-        did = resolved.did;
-        resolvedHandle = resolved.handle;
-      }
+      const { did, resolvedHandle } = await resolveNamedDid(body);
       const admin = await adminStore.addAdmin(did, actorDid);
       return { admin, resolvedHandle };
     },
@@ -2350,6 +2435,74 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
 
     async resolveAtprotoHandle(rawHandle: unknown) {
       return resolveHandle(rawHandle);
+    },
+
+    async listOperatorGroups() {
+      return { groups: await operatorGroups.list() };
+    },
+
+    async getOperatorGroup(rawGroupId: unknown) {
+      const group = await operatorGroups.read(requireGroupId(rawGroupId));
+      if (!group) throw new Error("OperatorGroupNotFound");
+      return { group };
+    },
+
+    async createOperatorGroup(body: unknown, actorDid: string | null) {
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(body, ["name"], ["description"])
+      )
+        throw invalid("Provide name and optionally description");
+      return {
+        group: await operatorGroups.create(parseGroupText(body), actorDid),
+      };
+    },
+
+    async updateOperatorGroup(body: unknown) {
+      if (
+        !isObjectRecord(body) ||
+        !hasOnlyAllowedKeys(body, ["groupId", "name"], ["description"])
+      )
+        throw invalid("Provide groupId, name and optionally description");
+      const groupId = requireGroupId(body.groupId);
+      return {
+        group: await operatorGroups.update(groupId, parseGroupText(body)),
+      };
+    },
+
+    async deleteOperatorGroup(body: unknown) {
+      if (!hasExactKeys(body, ["groupId"]))
+        throw invalid("Provide groupId, and nothing else");
+      await operatorGroups.remove(requireGroupId(body.groupId));
+      return {};
+    },
+
+    async addOperatorGroupMember(body: unknown, actorDid: string | null) {
+      if (!isObjectRecord(body))
+        throw invalid("Provide groupId and a DID or AT Protocol handle");
+      const { groupId: rawGroupId, ...named } = body;
+      const groupId = requireGroupId(rawGroupId);
+      const member = await resolveNamedDid(named);
+      await operatorGroups.addMember(groupId, member.did, actorDid);
+      return member;
+    },
+
+    async removeOperatorGroupMember(body: unknown) {
+      const { groupId, item } = parseGroupItem(body, "did");
+      await operatorGroups.removeMember(groupId, requireDid(item));
+      return {};
+    },
+
+    async grantOperatorGroupPds(body: unknown, actorDid: string | null) {
+      const { groupId, item } = parseGroupItem(body, "hostId");
+      await operatorGroups.grantHost(groupId, assertHostId(item), actorDid);
+      return {};
+    },
+
+    async revokeOperatorGroupPds(body: unknown) {
+      const { groupId, item } = parseGroupItem(body, "hostId");
+      await operatorGroups.revokeHost(groupId, assertHostId(item));
+      return {};
     },
 
     async listTrustedClients() {

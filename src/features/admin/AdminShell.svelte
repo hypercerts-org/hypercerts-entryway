@@ -9,11 +9,18 @@
     Menu,
     ArrowLeft,
     Ticket,
+    UserCog,
   } from "@lucide/svelte";
   import type { AdminFlashMessage } from "./types.js";
 
   type Section =
-    "fleet" | "accounts" | "invites" | "authority" | "clients" | "admins";
+    | "fleet"
+    | "accounts"
+    | "invites"
+    | "authority"
+    | "clients"
+    | "admins"
+    | "operators";
 
   interface Props {
     section: Section;
@@ -77,6 +84,12 @@
       href: "/admin/admins",
       label: "Administrators",
       icon: Shield,
+    },
+    {
+      section: "operators",
+      href: "/admin/operators",
+      label: "Operator Groups",
+      icon: UserCog,
     },
   ];
 </script>

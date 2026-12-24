@@ -19,6 +19,7 @@ import { openTestDatabase } from "../support/database-fixture.mjs";
 import { loadServiceConfiguration } from "../../dist/src/config.mjs";
 import { parsePdsRegistryKeyring } from "../../dist/src/database/pds-registry-crypto.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
+import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createRuntimeSettingsStore } from "../../dist/src/database/drizzle/runtime-settings-store.js";
 import { createResendWebhookSettings } from "../../dist/src/database/drizzle/resend-webhook-settings.js";
 import { createAccountDirectory } from "../../dist/src/database/drizzle/account-directory.js";
@@ -251,6 +252,7 @@ async function createAdminHarness(
     config,
     ...(invites ? { invites } : {}),
     adminStore,
+    operatorGroups: createOperatorGroupStore(db),
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, keyring),
     keyRotation: createPdsKeyRotationStore(db, keyring),
@@ -2501,6 +2503,34 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
   });
   assert.deepEqual(await db.list("entryway:invites"), []);
 
+  // Creates a group on the page and reads the names through XRPC.
+  const groupsOf = async (server, { jar, csrf }, name) => {
+    const created = await requestHost(server, {
+      method: "POST",
+      path: "/admin/operators/create",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookieHeader(jar),
+      },
+      body: new URLSearchParams({ csrf, name }).toString(),
+    });
+    assert.match(created.headers.location, /notice=Group%20created\.$/);
+    const shown = await requestHost(server, {
+      path: created.headers.location,
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(shown.status, 200);
+    const listed = await xrpcCall(server, "GET", "listOperatorGroups", {
+      auth: basic,
+    });
+    assert.equal(listed.status, 200);
+    return listed.json().groups.map((group) => group.name);
+  };
+  assert.deepEqual(
+    await groupsOf(bootstrapServer, bootstrapSession, "Bootstrap"),
+    ["Bootstrap"],
+  );
+
   const emptyStaged = await xrpcCall(bootstrapServer, "POST", "stagePdsHost", {
     auth: basic,
     body: {
@@ -3261,6 +3291,10 @@ test("existing-stock PDS import XRPC endpoints and PdsDetail SSR work in both bo
     offered: true,
     status: 200,
   });
+  assert.deepEqual(await groupsOf(servingServer, servingSession, "Serving"), [
+    "Bootstrap",
+    "Serving",
+  ]);
 
   await assertBrandAssetsServed(servingServer);
   assert.deepEqual(await readImported(servingServer), {
@@ -5325,18 +5359,8 @@ const listedCodes = (html) =>
     ([, code]) => code,
   );
 
-/** A console that serves invite codes, with an account on pds-a. pds-b is
- * staged only, so no code can be bound to it. */
-async function inviteHarness(t, options) {
-  const h = await createPolicyHarness(t, { servesInvites: true, ...options });
-  await h.stage("pds-a");
-  await h.associate("pds-a");
-  await h.stage("pds-b");
-  await activate(h);
-  const did = await insertAccountWithClaim(h.db, {
-    seed: 1,
-    handle: "carol.certified.test",
-  });
+/** Calls XRPC methods with the credentials each call names. */
+async function xrpcCallers(h) {
   const csrf = extractHiddenInput(await h.page("/admin/clients"), "csrf");
   const call = async (name, body, headers) => {
     const response = await fetch(
@@ -5354,13 +5378,26 @@ async function inviteHarness(t, options) {
     "base64",
   );
   return {
-    ...h,
-    did,
     csrf,
     call,
     asPassword: { authorization: `Basic ${basic}` },
     asSession: { cookie: cookieHeader(h.jar), "x-admin-csrf": csrf },
   };
+}
+
+/** A console that serves invite codes, with an account on pds-a. pds-b is
+ * staged only, so no code can be bound to it. */
+async function inviteHarness(t, options) {
+  const h = await createPolicyHarness(t, { servesInvites: true, ...options });
+  await h.stage("pds-a");
+  await h.associate("pds-a");
+  await h.stage("pds-b");
+  await activate(h);
+  const did = await insertAccountWithClaim(h.db, {
+    seed: 1,
+    handle: "carol.certified.test",
+  });
+  return { ...h, did, ...(await xrpcCallers(h)) };
 }
 
 test("the invites page creates, filters, pages and disables codes, and puts none in a URL", async (t) => {
@@ -5616,4 +5653,405 @@ test("a node that does not serve accounts has no invite codes to offer", async (
     { headers: { authorization: `Basic ${basic}` } },
   );
   assert.equal(listed.status, 503);
+});
+
+const groupsUrl = "/admin/operators";
+
+/** A console with two staged hosts and no group. */
+async function groupHarness(t) {
+  const h = await createPolicyHarness(t);
+  await h.stage("pds-a");
+  await h.stage("pds-b");
+  return { ...h, ...(await xrpcCallers(h)) };
+}
+
+test("the operator group methods name their caller, need a credential and refuse malformed input", async (t) => {
+  const h = await groupHarness(t);
+  const groups = [];
+  for (const [credentials, actorDid] of [
+    [h.asPassword, null],
+    [h.asSession, SEED_DID],
+  ]) {
+    const succeed = async (name, body) => {
+      const answer = await h.call(name, body, credentials);
+      assert.equal(answer.status, 200, `${name}: ${answer.body.message}`);
+      return answer.body;
+    };
+    const { group } = await succeed("createOperatorGroup", {
+      name: `  Ops ${groups.length} `,
+      description: "One\r\ntwo",
+    });
+    groups.push(group.id);
+    assert.deepEqual(
+      [group.name, group.description, group.createdByDid],
+      [`Ops ${groups.length - 1}`, "One\ntwo", actorDid],
+    );
+    const groupId = group.id;
+    assert.deepEqual(
+      await succeed("addOperatorGroupMember", {
+        groupId,
+        handle: "bob.example.test",
+      }),
+      { did: SECOND_DID, resolvedHandle: "bob.example.test" },
+    );
+    assert.deepEqual(
+      await succeed("addOperatorGroupMember", { groupId, did: OUTSIDER_DID }),
+      { did: OUTSIDER_DID, resolvedHandle: null },
+    );
+    assert.deepEqual(
+      await succeed("grantOperatorGroupPds", { groupId, hostId: "pds-a" }),
+      {},
+    );
+    const read = await succeed(`getOperatorGroup?groupId=${groupId}`);
+    assert.deepEqual(
+      new Map(read.group.members.map((member) => [member.did, member])),
+      new Map(
+        [SECOND_DID, OUTSIDER_DID].map((did) => [
+          did,
+          {
+            did,
+            addedByDid: actorDid,
+            createdAt: read.group.members.find((member) => member.did === did)
+              .createdAt,
+          },
+        ]),
+      ),
+    );
+    assert.deepEqual(
+      read.group.hosts.map(({ hostId, grantedByDid }) => [
+        hostId,
+        grantedByDid,
+      ]),
+      [["pds-a", actorDid]],
+    );
+    const listed = (await succeed("listOperatorGroups")).groups.find(
+      ({ id }) => id === groupId,
+    );
+    assert.deepEqual([listed.members, listed.hosts], [2, 1]);
+
+    assert.deepEqual(
+      await succeed("removeOperatorGroupMember", {
+        groupId,
+        did: OUTSIDER_DID,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      await succeed("revokeOperatorGroupPds", { groupId, hostId: "pds-a" }),
+      {},
+    );
+    // Without a description, the update removes the stored one.
+    const updated = await succeed("updateOperatorGroup", {
+      groupId,
+      name: `Night ${groups.length}`,
+    });
+    assert.deepEqual(
+      [updated.group.description, updated.group.members.length],
+      [null, 1],
+    );
+    assert.deepEqual(updated.group.hosts, []);
+  }
+
+  const [groupId, otherId] = groups;
+  const before = await h.db.read("operator_groups");
+  const { cookie } = h.asSession;
+  const requests = [
+    ["createOperatorGroup", { name: "New" }],
+    ["updateOperatorGroup", { groupId, name: "New" }],
+    ["deleteOperatorGroup", { groupId }],
+    ["addOperatorGroupMember", { groupId, did: OUTSIDER_DID }],
+    ["removeOperatorGroupMember", { groupId, did: SECOND_DID }],
+    ["grantOperatorGroupPds", { groupId, hostId: "pds-a" }],
+    ["revokeOperatorGroupPds", { groupId, hostId: "pds-a" }],
+  ];
+  for (const [name, body] of requests) {
+    const withoutToken = await h.call(name, body, { cookie });
+    assert.deepEqual(
+      [withoutToken.status, withoutToken.body.error],
+      [403, "InvalidCsrf"],
+      name,
+    );
+    assert.equal((await h.call(name, body, {})).status, 401, name);
+    // An ignored key would hide that the request asked for something else.
+    const unknownKey = await h.call(
+      name,
+      { ...body, scope: "all" },
+      h.asPassword,
+    );
+    assert.equal(unknownKey.status, 400, name);
+  }
+  for (const name of [
+    "listOperatorGroups",
+    `getOperatorGroup?groupId=${groupId}`,
+  ])
+    assert.equal((await h.call(name, undefined, {})).status, 401, name);
+
+  const unknown = "00000000-0000-4000-8000-000000000000";
+  for (const [name, body, status, error] of [
+    ["createOperatorGroup", {}, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: " " }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: "x".repeat(65) }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: "a\nb" }, 400, "InvalidRequest"],
+    ["createOperatorGroup", { name: ["ops"] }, 400, "InvalidRequest"],
+    [
+      "createOperatorGroup",
+      { name: "New", description: "a\u0000b" },
+      400,
+      "InvalidRequest",
+    ],
+    [
+      "createOperatorGroup",
+      { name: "New", description: "x".repeat(513) },
+      400,
+      "InvalidRequest",
+    ],
+    ["createOperatorGroup", { name: "NIGHT 1" }, 409, "OperatorGroupNameTaken"],
+    [
+      "updateOperatorGroup",
+      { groupId: otherId, name: "night 1" },
+      409,
+      "OperatorGroupNameTaken",
+    ],
+    ["updateOperatorGroup", { name: "New" }, 400, "InvalidRequest"],
+    ["deleteOperatorGroup", { groupId: "../x" }, 400, "InvalidRequest"],
+    ["deleteOperatorGroup", { groupId: unknown }, 404, "OperatorGroupNotFound"],
+    ["addOperatorGroupMember", { groupId }, 400, "InvalidRequest"],
+    ["addOperatorGroupMember", { groupId, did: "bob" }, 400, "InvalidRequest"],
+    [
+      "addOperatorGroupMember",
+      { groupId, did: OUTSIDER_DID, handle: "bob.example.test" },
+      400,
+      "InvalidRequest",
+    ],
+    [
+      "addOperatorGroupMember",
+      { groupId, handle: "nobody.example.test" },
+      404,
+      "HandleNotFound",
+    ],
+    [
+      "addOperatorGroupMember",
+      { groupId, did: SECOND_DID },
+      409,
+      "OperatorGroupMemberExists",
+    ],
+    [
+      "removeOperatorGroupMember",
+      { groupId, did: OUTSIDER_DID },
+      404,
+      "OperatorGroupMemberNotFound",
+    ],
+    [
+      "grantOperatorGroupPds",
+      { groupId, hostId: "../pds-a" },
+      400,
+      "InvalidRequest",
+    ],
+    ["grantOperatorGroupPds", { groupId, hostId: "pds-z" }, 404, "NotFound"],
+    [
+      "revokeOperatorGroupPds",
+      { groupId, hostId: "pds-a" },
+      404,
+      "OperatorGroupGrantNotFound",
+    ],
+  ]) {
+    const refused = await h.call(name, body, h.asPassword);
+    assert.deepEqual(
+      [refused.status, refused.body.error],
+      [status, error],
+      `${name} ${JSON.stringify(body)}`,
+    );
+  }
+  assert.deepEqual(await h.db.read("operator_groups"), before);
+
+  await h.xrpc("grantOperatorGroupPds", { groupId, hostId: "pds-a" });
+  const twice = await h.call(
+    "grantOperatorGroupPds",
+    { groupId, hostId: "pds-a" },
+    h.asPassword,
+  );
+  assert.deepEqual(
+    [twice.status, twice.body.error],
+    [409, "OperatorGroupGrantExists"],
+  );
+  assert.deepEqual(await h.xrpc("deleteOperatorGroup", { groupId }), {});
+  const gone = await h.call(
+    `getOperatorGroup?groupId=${groupId}`,
+    undefined,
+    h.asPassword,
+  );
+  assert.deepEqual(
+    [gone.status, gone.body.error],
+    [404, "OperatorGroupNotFound"],
+  );
+});
+
+test("the operator group pages create, change and delete a group, and put no name in a URL", async (t) => {
+  const h = await groupHarness(t);
+  const { csrf } = h;
+  assert.match(await h.page(groupsUrl), /data-testid="operator-groups-empty"/);
+  const created = await h.post(`${groupsUrl}/create`, {
+    csrf,
+    name: "<b>Night</b> shift",
+    description: "One\r\ntwo",
+  });
+  assert.equal(created.searchParams.get("notice"), "Group created.");
+  const groupUrl = created.pathname;
+  const groupId = groupUrl.slice(`${groupsUrl}/`.length);
+  const stored = async () =>
+    (await h.xrpc(`getOperatorGroup?groupId=${groupId}`)).group;
+  assert.equal((await stored()).createdByDid, SEED_DID);
+  const page = await h.page(groupUrl);
+  assert.match(page, /Members cannot sign in yet\./);
+  assert.doesNotMatch(page, /<b>Night/);
+  assert.match(page, /&lt;b>Night|&lt;b&gt;Night/);
+
+  const post = async (action, fields) => {
+    const location = await h.post(`${groupUrl}/${action}`, {
+      csrf,
+      ...fields,
+    });
+    assert.doesNotMatch(decodeURIComponent(location.href), /shift/);
+    return (
+      location.searchParams.get("notice") ??
+      `refused: ${location.searchParams.get("error")}`
+    );
+  };
+  assert.equal(
+    await post("update", { name: "Day shift", description: "" }),
+    "Group changed.",
+  );
+  assert.deepEqual(
+    (({ name, description }) => [name, description])(await stored()),
+    ["Day shift", null],
+  );
+
+  // A handle is looked up and a DID is not. Neither is added before it is
+  // confirmed.
+  const preview = async (identifier) => {
+    const response = await fetch(`${h.origin}${groupUrl}/members/resolve`, {
+      method: "POST",
+      headers: { cookie: cookieHeader(h.jar) },
+      body: new URLSearchParams({ csrf, identifier }),
+      redirect: "manual",
+    });
+    if (response.status !== 200)
+      return new URL(
+        response.headers.get("location"),
+        h.origin,
+      ).searchParams.get("error");
+    return formFields(await response.text(), `${groupUrl}/members/add`, ["did"])
+      .did;
+  };
+  assert.equal(await preview("@bob.example.test"), SECOND_DID);
+  assert.equal(await preview("did:plc:unresolvable"), "did:plc:unresolvable");
+  assert.equal(await preview("did:nonsense"), "Provide a valid DID");
+  assert.equal(
+    await preview("nobody.example.test"),
+    "No AT Protocol account was found for that handle",
+  );
+  assert.deepEqual((await stored()).members, []);
+  assert.equal(await post("members/add", { did: SECOND_DID }), "Member added.");
+  assert.equal(
+    await post("members/add", { did: OUTSIDER_DID }),
+    "Member added.",
+  );
+  assert.equal(
+    await post("members/remove", { did: OUTSIDER_DID }),
+    "Member removed.",
+  );
+  assert.equal(
+    await post("grants/add", { hostId: "pds-a" }),
+    "PDS granted to the group.",
+  );
+  const grantForm = (html) => sectionByTestId(html, "operator-grant-add") ?? "";
+  const granted = grantForm(await h.page(groupUrl));
+  assert.doesNotMatch(granted, /value="pds-a"/);
+  assert.match(granted, /value="pds-b"/);
+  assert.equal(
+    await post("grants/add", { hostId: "pds-b" }),
+    "PDS granted to the group.",
+  );
+  assert.equal(grantForm(await h.page(groupUrl)), "");
+  assert.equal(
+    await post("grants/remove", { hostId: "pds-b" }),
+    "PDS grant revoked.",
+  );
+
+  const logged = [];
+  t.mock.method(console, "error", (...line) => logged.push(line.join(" ")));
+  const before = await stored();
+  assert.deepEqual(
+    [
+      before.members.map(({ did }) => did),
+      before.hosts.map(({ hostId }) => hostId),
+    ],
+    [[SECOND_DID], ["pds-a"]],
+  );
+  for (const [action, fields, refusal] of [
+    [
+      "update",
+      { name: "a\tshift", description: "" },
+      "Provide a group name of 1 to 64 characters without control characters",
+    ],
+    [
+      "update",
+      { name: "Night", description: "x".repeat(513) },
+      "Provide a group description of at most 512 characters without control characters",
+    ],
+    ["members/add", { did: "shift" }, "Provide a valid DID"],
+    [
+      "members/add",
+      { did: SECOND_DID },
+      "That DID is already a member of the group",
+    ],
+    ["grants/add", { hostId: "../shift" }, "Provide a valid hostId"],
+    ["grants/add", { hostId: "pds-z" }, "Unknown PDS host"],
+    ["delete", {}, "Check the box that names the group to confirm."],
+  ])
+    assert.equal(await post(action, fields), `refused: ${refusal}`, action);
+  assert.equal(logged.length, 7);
+  for (const [action, fields] of [
+    ["update", { name: "Changed" }],
+    ["members/add", { did: OUTSIDER_DID }],
+    ["members/remove", { did: SECOND_DID }],
+    ["grants/add", { hostId: "pds-b" }],
+    ["grants/remove", { hostId: "pds-a" }],
+    ["delete", { target: groupId }],
+  ])
+    assert.match(
+      await post(action, { ...fields, csrf: "wrong" }),
+      /^refused: /,
+      action,
+    );
+  assert.ok(
+    (
+      await h.post(`${groupsUrl}/create`, { csrf: "", name: "Forged" })
+    ).searchParams.get("error"),
+  );
+  const forged = await fetch(`${h.origin}${groupUrl}/members/resolve`, {
+    method: "POST",
+    headers: { cookie: cookieHeader(h.jar) },
+    body: new URLSearchParams({ identifier: SECOND_DID }),
+  });
+  assert.equal(forged.status, 403);
+  assert.deepEqual(await stored(), before);
+  assert.equal((await h.xrpc("listOperatorGroups")).groups.length, 1);
+  assert.doesNotMatch(logged.join("\n"), /shift|did:plc/);
+
+  for (const [path, status] of [
+    [`${groupsUrl}/not-a-group`, 400],
+    [`${groupsUrl}/00000000-0000-4000-8000-000000000000`, 404],
+  ])
+    assert.equal((await readPage(h, path)).status, status, path);
+  for (const path of [groupsUrl, groupUrl]) {
+    const visitor = await fetch(`${h.origin}${path}`, { redirect: "manual" });
+    assert.equal(visitor.status, 303);
+    assert.equal(visitor.headers.get("location"), "/admin/login");
+  }
+
+  const deleted = await h.post(`${groupUrl}/delete`, { csrf, target: groupId });
+  assert.equal(deleted.pathname, groupsUrl);
+  assert.equal(deleted.searchParams.get("notice"), "Group deleted.");
+  assert.match(await h.page(groupsUrl), /data-testid="operator-groups-empty"/);
 });
