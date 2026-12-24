@@ -13,7 +13,7 @@
           "properties": {
             "keyId": {
               "type": "string",
-              "description": "The id of the key, not the key itself: 22 characters, or a CID for a key that was made for a did:key.",
+              "description": "The id of the key, not the key itself: 22 characters, or a CID in base32 (bafyrei...) for a key that was made for a did:key.",
               "minLength": 22,
               "maxLength": 59
             }

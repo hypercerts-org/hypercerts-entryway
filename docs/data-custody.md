@@ -269,6 +269,7 @@ An [admin key for a `did:key`](pds-registry.md#keys-for-a-didkey-ucan) (UCAN 1.0
 | A holder's key is stolen or misused | Revoking the grant ends it and everything delegated from it at the next request. Entryway cannot revoke one further delegation alone, so holders should give those a short life |
 | A holder widens its authority | Each link can only narrow the command and must lie in its time. The policies of all links must hold for the request |
 | A grant is used on another PDS | The Invocation names the PDS, the root's policy fixes it, and it must be the PDS of the stored grant |
+| A policy holds for a field that has no effect | A request with a field that its method does not use is refused, so the policies see exactly what the method acts on |
 | A request is altered or repeated | The Invocation repeats the command and the whole input, lives for minutes, and is accepted once across all nodes |
 | Two readings of one token | Only the canonical encoding and canonical signatures are accepted. Fields, algorithms, policy operators and selectors that Entryway does not interpret refuse the request; none is ignored |
 | A small request that costs much | The size, before and after decompression, the depth, the number of tokens and the number of policy statements are limited |

@@ -6,7 +6,7 @@ import { createApprovedOAuthToken } from "../support/approved-oauth-token.mjs";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -25,7 +25,13 @@ import {
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createOAuthStores } from "../../dist/src/database/drizzle/oauth-stores.mjs";
 import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
+import {
+  commandOf,
+  isGatewayMethod,
+} from "../../dist/src/http/admin-gateway-commands.js";
+import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 import { createProtocolWorld } from "../support/protocol-world.mjs";
+import { newDelegate, openGrant } from "../support/ucan-client.mjs";
 
 async function fixture(t, { oauth = {}, protocolOperations = {} } = {}) {
   const databaseConfiguration = await testDatabaseConfiguration();
@@ -898,23 +904,41 @@ const keyRoutes = new Map([
 ]);
 
 test("a delegated admin key opens its own methods and no other mounted route", async (t) => {
-  const world = await createProtocolWorld();
-  t.after(() => world.close());
-  const as = (secret) => ({
-    authorization: `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`,
+  const world = await createProtocolWorld({
+    adminUcanSigner: await UcanRootSigner.fromHex(
+      randomBytes(32).toString("hex"),
+    ),
   });
-  const { secret } = await world.succeeds(
-    "org.hypercerts.entryway.admin.createAdminKey",
-    {
+  t.after(() => world.close());
+  const as = (secret) =>
+    `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`;
+  const createKey = (overrides) =>
+    world.succeeds("org.hypercerts.entryway.admin.createAdminKey", {
       ...world.asAdmin(),
       body: {
         hostId: "pds1",
         label: "a tool",
         preset: "full",
         expiresAt: Date.now() + 60 * 60_000,
+        ...overrides,
       },
-    },
+    });
+  const { secret } = await createKey();
+  const delegate = await newDelegate();
+  const holder = await openGrant(
+    delegate,
+    await createKey({ audienceDid: delegate.did }),
   );
+  /** Signed for the empty request to the route, or for any other method. */
+  const signedFor = ([, path]) => {
+    const nsid = path.replace("/xrpc/", "");
+    return holder.authorize({
+      command: commandOf(
+        isGatewayMethod(nsid) ? nsid : "com.atproto.admin.searchAccounts",
+      ),
+      input: {},
+    });
+  };
   const routes = world.app._router.stack.flatMap(({ route }) =>
     route
       ? [route.path]
@@ -932,11 +956,13 @@ test("a delegated admin key opens its own methods and no other mounted route", a
     assert.ok(mounted.includes(route), route);
 
   /** What the route says to a caller, without what differs by request. */
-  const visit = async ([method, path], authorization) => {
+  const visit = async ([method, path], authorization, address) => {
     const { status, text, headers } = await world.request(path, {
       method,
       headers: {
-        ...(authorization ? as(authorization) : {}),
+        ...(authorization ? { authorization } : {}),
+        // Another address, so that these visits have limits of their own.
+        ...(address ? { "x-forwarded-for": address } : {}),
         ...(method === "POST" ? { "content-type": "application/json" } : {}),
       },
       body: method === "POST" ? "{}" : undefined,
@@ -948,17 +974,21 @@ test("a delegated admin key opens its own methods and no other mounted route", a
   const passwordRoutes = [];
   for (const [index, route] of routes.entries()) {
     const name = mounted[index];
-    const unknown = await visit(route, newAdminKey().key);
-    const known = await visit(route, secret);
-    const password = await visit(route, world.config.adminPassword);
+    const unknown = await visit(route, as(newAdminKey().key));
+    const known = await visit(route, as(secret));
+    const password = await visit(route, as(world.config.adminPassword));
+    const signed = await visit(route, await signedFor(route), "192.0.2.1");
     if (keyRoutes.has(name)) {
       // The empty request is refused for what it lacks, and not for who asks.
       assert.equal(unknown.status, 401, name);
       assert.equal(known.status, keyRoutes.get(name), name);
+      assert.equal(signed.status, keyRoutes.get(name), name);
       assert.ok(![401, 403].includes(password.status), name);
       continue;
     }
     assert.deepEqual(known, unknown, name);
+    const notSigned = await visit(route, "Bearer Cnothing", "192.0.2.1");
+    assert.deepEqual(signed, notSigned, name);
     if (unknown.status === 401 && password.status !== 401) {
       passwordRoutes.push(name);
       assert.equal(known.status, 401, name);

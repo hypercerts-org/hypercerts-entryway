@@ -192,7 +192,7 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | --- | --- |
 | `401 AuthRequired` | The key is wrong, unknown, expired or revoked. The answer does not say which |
 | `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. Or the account has a role in the console and the key may not make this change to it, which the message says. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
-| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
+| `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key. Each process counts for itself, and only the refused requests; one with a UCAN grant for another signing key of Entryway, sent without gzip, is not counted. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
 
 **Limits.** They count all keys of one PDS together, whoever made them, and each process counts for itself. One request too many gets `429 RateLimitExceeded` with `Retry-After`, and nothing is changed:
 
@@ -263,7 +263,7 @@ The [log line of each read](deployment.md#observe) names who read. What the answ
 A tool that can sign needs no secret. Name its public key as the **Delegate key** in the form, or in `audienceDid` of `createAdminKey`, and Entryway signs a grant to it: a [UCAN 1.0](https://github.com/ucan-wg/spec) root Delegation. The holder signs each request, and can give other keys less than it has without asking Entryway. This needs [`ADMIN_UCAN_SIGNING_KEY`](deployment.md#service-settings); without it `createAdminKey` answers `409 ConfigurationRequired`, and the form has no such field.
 
 - **What you get.** `createAdminKey` answers with `keys` and `delegations`. A Delegation has one command, so a preset or a list with several commands makes several keys, each with its own Delegation and each revoked on its own. Each counts towards the 100 keys of the PDS. `delegations` is shown once and is not stored. It is no secret, but it names the PDS and the operator group.
-- **What it can do.** The same as a key with a secret and the same commands, under the same rules, with the same answers, limits and records. `keyId` in records and log lines is the CID of the root Delegation, also for a request of somebody whom the holder delegated to.
+- **What it can do.** The same as a key with a secret and the same commands, under the same rules, with the same answers, limits and records. `keyId` in records and log lines is the CID of the root Delegation in base32 (`bafyrei…`), also for a request of somebody whom the holder delegated to.
 - **What the holder needs to know.** `getAdminKeyService` answers with `did`, the subject (`sub`) of every token, and `commands`, the command of each method.
 
 **Send a request.** Put `Authorization: Bearer <container>` on it, with a [UCAN Container](https://github.com/ucan-wg/container) (`ctn-v1`) of one Invocation and exactly the Delegations that it names. After `Bearer` comes `C` and base64url without padding, or `B` and base64 with padding, or `P` or `O` for the same with gzip. The Invocation (`ucan/inv@1.0.0`) has:
@@ -279,32 +279,54 @@ A tool that can sign needs no secret. Name its public key as the **Delegate key*
 | `exp` | At most 300 seconds ahead. `iat` is optional |
 
 - **`input`** repeats the request. For a `POST` it is the JSON body, and `{}` without one; the URL has no query then. For a `GET` it is a map of the query parameters as text. `dids` and `cids` can be repeated and are a list then; any other parameter is there once, and none is empty.
-- **Once.** Entryway accepts an Invocation once, on all nodes together. It is used up when the request fails as well, so sign a new one for each try.
-- **Keys and signatures.** `did:key` with Ed25519, P-256 or secp256k1. All tokens are canonical DAG-CBOR, and ECDSA signatures have a low S.
+- **Only what the method uses.** With a grant, the input holds no field that the method does not act on, at any level: otherwise a policy could hold for a field that changes nothing. So a request is refused with a field that is not in the lexicon, with `comment` in `sendEmail`, with `ref` in `takedown` unless `applied` is `true`, with `ref` in `deactivated`, with `recordUri` in the subject of a blob, and with `uri` next to `did` or `blob` in `getSubjectStatus`. A key with a secret can send them, and as in the stock PDS they have no effect.
+- **Once.** Entryway accepts an Invocation once, on all nodes together. It is used up also when the change that it asks for is refused or fails, so sign a new one for each try.
 
-**Delegate less.** The holder signs a Delegation (`ucan/dlg@1.0.0`) from its key to another one, with the same `sub`, and passes it on with the root. `cmd` is that of the link before it or one below it. `exp` is required, and `nbf` is optional. `pol` is a list of statements about `args`, and those of all links must hold. This one limits a key to one account:
+**Exact format.** Entryway takes Delegation 1.0.0, Invocation 1.0.0, Container 0.1.0 and Varsig 1, in one spelling of each:
+
+- **Token.** The list `[signature, {"h": header, "<tag>": payload}]` in canonical DAG-CBOR. The tag is `ucan/dlg@1.0.0` or `ucan/inv@1.0.0`, and the signature is over the encoded map.
+- **Signature.** 64 bytes, by a `did:key` of one of three types. For P-256 and secp256k1 it is `r` and `s`, with a low `s`. `header` is the Varsig header of the type:
+
+  | Key | Header in hexadecimal |
+  | --- | --- |
+  | Ed25519 | `3401ed01ed011371` |
+  | secp256k1 | `3401ec01e7011271` |
+  | P-256 | `3401ec0180241271` |
+
+- **Container.** The map `{"ctn-v1": [token, …]}` in canonical DAG-CBOR and nothing else. The tokens are byte strings in ascending order, and none is there twice.
+- **Text of the container.** Base64 in the exact spelling that an encoder writes. After gzip is undone, at most 64 KiB.
+- **Root Delegation.** `iss` and `sub` are Entryway's DID, `aud` is the delegate key, `cmd` is one command, and `pol` fixes `.uri` to the PDS. `exp` is the expiry of the key in whole seconds. For a key of an operator, `meta.group` is the id of the operator group.
+- **Clocks.** Entryway allows 60 seconds between its clock and that of the signer. An Invocation gets none after its `exp`.
+
+**Delegate less.** The holder signs a Delegation (`ucan/dlg@1.0.0`) from its key to another one, with the same `sub`, and passes it on with the root. `cmd` is that of the link before it or one below it. `exp` is required, and `nbf` is optional. `pol` is a list of statements about `args`, and those of all links must hold. A statement about `.input` is about the fields of one method, and each method names them itself: the account is `did` in `getAccountInfo`, `dids` in `getAccountInfos`, `account` in `updateAccountEmail` and `repo` in `com.atproto.space.*`. So give such a Delegation the command of that one method, and make one for each. This is `cmd` and `pol` for the details of one account:
 
 ```json
-[["==", ".input.did", "did:plc:..."]]
+{
+  "cmd": "/atproto/admin/read/get-account-info",
+  "pol": [["==", ".input.did", "did:plc:..."]]
+}
 ```
 
-Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another form, such as a handle in `updateAccountEmail`, or several in a list.
+Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. A name in a selector has only letters, digits and `_`, and does not start with a digit, so `.input.subject.$type` is refused. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another form, such as a handle in `updateAccountEmail`, or several in a list.
 
 **Entryway refuses what it does not interpret**, where the specification allows more:
 
-- Any other operator, selector, field, algorithm or DID method; `meta` and `cause` in an Invocation; the command `/`; `null` for `sub` or `exp`; a `\` in a pattern that is not before `*`; Delegations in the container that the Invocation does not name.
+- Any other operator, selector, field, algorithm or DID method; `meta`, `cause` and `aud` in an Invocation; the command `/`; `null` for `sub` or `exp`; a `\` in a pattern that is not before `*`; Delegations in the container that the Invocation does not name.
+- A container that is not canonical, is not sorted or holds a token twice; base64 in another spelling.
+- A signed UCAN Revocation. Only Entryway's own [revocation](#end-a-key) ends a grant.
+- A field in the input that the method does not use.
 - A statement about a value that is not in the request, also under `not` and `!=`. The specification takes a missing value for `null` there.
 - More than 5 Delegations, 64 statements in all of them, or 12 KiB for the whole container as it is sent. Node.js takes 16 KiB for all headers together and answers `431` above that. `args` repeats the body, so a long mail or a long list of codes does not fit: use a key with a secret for those.
-- A body with a value that DAG-CBOR cannot repeat: a fraction, a whole number beyond 2^53 − 1, `-0`, a text with an unpaired surrogate or with a byte order mark at its start, and an object with the name `__proto__`, or with both `/` and `bytes`.
+- A body with a value that DAG-CBOR cannot repeat: a fraction, a whole number beyond 2^53 − 1, `-0`, a text with an unpaired surrogate or with a byte order mark at its start, and an object with the name `__proto__`, or with `/` and `bytes` that have the same value.
 
 | Answer | Meaning |
 | --- | --- |
 | `401 AuthRequired` | A token is not valid, expired, used before or not for this request, or the grant is revoked, expired or not known. The answer does not say which; the [log](deployment.md#observe) does |
-| `403 Forbidden` | The grant is good, but a link does not allow the method or the request. Or as for a key with a secret |
+| `403 Forbidden` | The grant is good, but a link does not allow the method or the request, or the input has a field that the method does not use. Or as for a key with a secret |
 
 #### End a key
 
-Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. For a key that was made for a `did:key`, that ends everything that was delegated from it as well. Entryway cannot end a single further delegation, so holders should give those a short life. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
+Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. For a key that was made for a `did:key`, the `id` is the CID of its root Delegation in base32 (`bafyrei…`), and revoking it ends everything that was delegated from it as well. Entryway cannot end a single further delegation, so holders should give those a short life. A fleet administrator can revoke every key, an operator every key of their PDSes, also one that somebody else made. The key is refused at its next request, and a revoked key cannot be used again. A key also ends, for good, with the right it was made under:
 
 | Change | Keys that end |
 | --- | --- |

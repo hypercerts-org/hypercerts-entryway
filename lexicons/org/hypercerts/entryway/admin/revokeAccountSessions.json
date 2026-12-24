@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "End every session of an account: OAuth sessions and grants, remembered devices, password sessions, and the browser sign-in at Entryway, which every account of the same sign-in identity shares. The main password and the app passwords stay. An audit record names the caller. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the browser sign-in at Entryway; a browser then has to sign in to this account again. The same holds for a delegated admin key with the capability /atproto/admin/account/write/revoke-account-sessions, sent as HTTP Basic admin:<key>. This is the only method of this namespace that takes a key.",
+      "description": "End every session of an account: OAuth sessions and grants, remembered devices, password sessions, and the browser sign-in at Entryway, which every account of the same sign-in identity shares. The main password and the app passwords stay. An audit record names the caller. A PDS operator gets Forbidden for every account that is not on one of its hosts, whether it exists or not, and the call keeps the browser sign-in at Entryway; a browser then has to sign in to this account again. The same holds for a delegated admin key with the capability /atproto/admin/account/write/revoke-account-sessions, sent as HTTP Basic admin:<key>, or as a UCAN container for a key that was made for a did:key. This is the only method of this namespace that takes a key.",
       "input": {
         "encoding": "application/json",
         "schema": {
