@@ -3,8 +3,11 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
-  lstatSync,
+  closeSync,
+  constants,
+  fstatSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -320,6 +323,62 @@ test("authority-backup verify validates DB, trust, and AES-GCM decryption on bot
   assert.equal(serialized.includes(fx.keyBytes), false);
   assert.equal(serialized.includes("outbound-"), false);
 
+  // Tampered saved manifest fingerprint does not crash admin fleet listing.
+  await fx.db.update(
+    "pds_host_manifests",
+    { fingerprint: "tampered-fingerprint" },
+    undefined,
+  );
+  const adminOps = createAdminOperations({
+    config: {
+      issuer: initialTrust.issuer,
+      serviceDid: initialTrust.serviceDid,
+      jwtPublicHex: initialTrust.jwtPublicKeyHex,
+      plcRotationKeyDid: initialTrust.plcRotationKeyDid,
+      adminPassword: "admin-password",
+    },
+    trust: () => initialTrust,
+    registry: fx.registry,
+    checks: fx.checks,
+    enrollment: fx.enrollment,
+    health: fx.health,
+  });
+  const hostsWithTamperedManifest = await adminOps.listPdsHosts();
+  assert.equal(hostsWithTamperedManifest.hosts.length, 1);
+  assert.equal(hostsWithTamperedManifest.hosts[0].policyAction, null);
+  // Restore valid manifest before continuing verification checks.
+  const validManifest = await fx.registry.readHostRevision("pds1", 1);
+  assert.ok(validManifest);
+  const { pdsRegistryManifest } =
+    await import("../../dist/src/database/pds-registry-manifest.js");
+  const expectedManifest = pdsRegistryManifest(validManifest, initialTrust);
+  await fx.db.update(
+    "pds_host_manifests",
+    { fingerprint: expectedManifest.fingerprint },
+    undefined,
+  );
+
+  // Malformed resend_webhook_settings row (empty nonce) fails keyring verification.
+  await fx.db.insert("resend_webhook_settings", {
+    id: "default",
+    enabled: false,
+    key_id: "k1",
+    nonce: "",
+    ciphertext: "abcd",
+    tag: "ef01",
+    updated_at: new Date().toISOString(),
+    updated_by_did: "did:plc:operator",
+  });
+  await assert.rejects(
+    () =>
+      verifyAuthorityDatabase({
+        ...baseOptions,
+        keyringFile: fx.keyringFile,
+      }),
+    /InvalidPdsRegistryCredential/,
+  );
+  await fx.db.remove("resend_webhook_settings");
+
   // Wrong issuer fails closed.
   await assert.rejects(
     () =>
@@ -404,7 +463,17 @@ test("SQLite online backup succeeds and startup fails closed on corrupt or FK-br
   assert.equal(result.integrity, "ok");
   assert.equal(result.foreignKeys, "ok");
   assert.match(result.sha256, /^[0-9a-f]{64}$/);
-  assert.equal(lstatSync(backupPath).mode & 0o777, 0o600);
+  let backupBytes;
+  const backupFd = openSync(
+    backupPath,
+    constants.O_RDONLY | constants.O_NOFOLLOW,
+  );
+  try {
+    assert.equal(fstatSync(backupFd).mode & 0o777, 0o600);
+    backupBytes = readFileSync(backupFd);
+  } finally {
+    closeSync(backupFd);
+  }
   // Refuses silent overwrite without force, including dangling symlinks.
   await assert.rejects(
     () =>
@@ -414,6 +483,38 @@ test("SQLite online backup succeeds and startup fails closed on corrupt or FK-br
       }),
     /BackupDestinationExists/,
   );
+  // Refuses overwriting the live source database, directory-symlink aliases, or WAL/SHM companions even with force.
+  await assert.rejects(
+    () =>
+      backupSqliteAuthority({
+        sourcePath: fx.sqlitePath,
+        outputPath: fx.sqlitePath,
+        force: true,
+      }),
+    /InvalidBackupDestination/,
+  );
+  const dirAlias = join(fx.directory, "dir-alias");
+  symlinkSync(fx.directory, dirAlias);
+  await assert.rejects(
+    () =>
+      backupSqliteAuthority({
+        sourcePath: fx.sqlitePath,
+        outputPath: join(dirAlias, "authority.sqlite"),
+        force: true,
+      }),
+    /InvalidBackupDestination/,
+  );
+  for (const suffix of ["-wal", "-shm"]) {
+    await assert.rejects(
+      () =>
+        backupSqliteAuthority({
+          sourcePath: fx.sqlitePath,
+          outputPath: `${fx.sqlitePath}${suffix}`,
+          force: true,
+        }),
+      /InvalidBackupDestination/,
+    );
+  }
   const danglingSymlink = join(fx.directory, "dangling.sqlite");
   symlinkSync(join(fx.directory, "nonexistent-target.sqlite"), danglingSymlink);
   await assert.rejects(
@@ -483,10 +584,53 @@ test("SQLite online backup succeeds and startup fails closed on corrupt or FK-br
     /DatabaseIntegrityConflict/,
   );
 
+  // Tampered or missing __drizzle_migrations journal fails closed under default schema policy.
+  const tamperedJournalPath = join(fx.directory, "tampered-journal.sqlite");
+  await backupSqliteAuthority({
+    sourcePath: fx.sqlitePath,
+    outputPath: tamperedJournalPath,
+  });
+  const journalDb = new Database(tamperedJournalPath);
+  journalDb
+    .prepare("UPDATE __drizzle_migrations SET hash = 'tampered' WHERE id = 1")
+    .run();
+  journalDb.close();
+  await assert.rejects(
+    () =>
+      verifyAuthorityDatabase({
+        backend: "sqlite",
+        sqlitePath: tamperedJournalPath,
+      }),
+    /SchemaConflict/,
+  );
+  const driftedJournalOk = await verifyAuthorityDatabase({
+    backend: "sqlite",
+    sqlitePath: tamperedJournalPath,
+    allowSchemaDrift: true,
+  });
+  assert.equal(driftedJournalOk.schemaMatchesRelease, false);
+
+  const missingJournalPath = join(fx.directory, "missing-journal.sqlite");
+  await backupSqliteAuthority({
+    sourcePath: fx.sqlitePath,
+    outputPath: missingJournalPath,
+  });
+  const dropJournalDb = new Database(missingJournalPath);
+  dropJournalDb.exec("DROP TABLE __drizzle_migrations");
+  dropJournalDb.close();
+  await assert.rejects(
+    () =>
+      verifyAuthorityDatabase({
+        backend: "sqlite",
+        sqlitePath: missingJournalPath,
+      }),
+    /SchemaConflict/,
+  );
+
   // Opening a SQLite file with an intact header but corrupted B-tree page
   // reaches PRAGMA quick_check(1) and fails closed with DatabaseIntegrityConflict.
   const corruptPagePath = join(fx.directory, "corrupt-page.sqlite");
-  const bytes = Buffer.from(readFileSync(backupPath));
+  const bytes = Buffer.from(backupBytes);
   assert.ok(bytes.length >= 8192);
   bytes.fill(0xff, 4096, 8192);
   writeFileSync(corruptPagePath, bytes);

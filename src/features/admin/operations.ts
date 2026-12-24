@@ -1655,7 +1655,17 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
   async function activeManifestMatchesTrust(host: PdsHost): Promise<boolean> {
     if (host.association !== "associated" || host.activeRevision === null)
       return true;
-    const saved = await registry.readManifest(host.hostId, host.activeRevision);
+    let saved: unknown;
+    try {
+      saved = await registry.readManifest(host.hostId, host.activeRevision);
+    } catch (error: unknown) {
+      if (
+        error instanceof Error &&
+        error.message === "InvalidPdsRegistryManifest"
+      )
+        return false;
+      throw error;
+    }
     if (!isObjectRecord(saved) || !isObjectRecord(saved.manifest)) return false;
     const savedTrust = saved.manifest.trust;
     if (!isObjectRecord(savedTrust)) return false;

@@ -117,8 +117,7 @@ export async function verifyAuthorityIdentity(
   for (const row of manifests) {
     const trust = parseManifestTrust(row.manifest);
     if (
-      !trust ||
-      trust.issuer !== expected.issuer ||
+      trust?.issuer !== expected.issuer ||
       trust.serviceDid !== expected.serviceDid
     )
       throw new Error("AuthorityIdentityConflict");
@@ -152,8 +151,7 @@ export async function pdsRegistryTrustStatus(
     const raw = byKey.get(`${host.id}:${host.active_revision}`);
     const trust = raw === undefined ? null : parseManifestTrust(raw);
     if (
-      !trust ||
-      trust.issuer !== expected.issuer ||
+      trust?.issuer !== expected.issuer ||
       trust.serviceDid !== expected.serviceDid ||
       trust.jwtPublicKeyHex !== expected.jwtPublicKeyHex ||
       trust.plcRotationKeyDid !== expected.plcRotationKeyDid

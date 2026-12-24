@@ -12,12 +12,14 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { readMigrationFiles } from "drizzle-orm/migrator";
 import { Client } from "pg";
 import { parseManifestTrust } from "../dist/src/database/pds-registry-bootstrap.js";
 import {
@@ -27,10 +29,15 @@ import {
 import { readProtectedJson } from "../dist/src/protected-json.js";
 
 const MAX_KEYRING_BYTES = 16_384;
-const SCHEMA_DIR = resolve(
+const DATABASE_DIST_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  "../dist/src/database/schema",
+  "../dist/src/database",
 );
+const SCHEMA_DIR = join(DATABASE_DIST_DIR, "schema");
+const MIGRATIONS_DIR = join(DATABASE_DIST_DIR, "migrations");
+
+const compareStrings = (left, right) =>
+  left < right ? -1 : Number(left > right);
 
 function expectedSchemaIdentity(backend) {
   const sqlText = readFileSync(join(SCHEMA_DIR, `${backend}.sql`), "utf8");
@@ -55,7 +62,9 @@ function sha256File(path) {
 function assertRegularSource(path) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    if (!fstatSync(fd).isFile()) throw new Error("InvalidBackupSource");
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("InvalidBackupSource");
+    return stat;
   } finally {
     closeSync(fd);
   }
@@ -87,6 +96,63 @@ function ensurePrivateRegularFile(path) {
   }
 }
 
+function sameFileIdentity(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function tryLstat(path) {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function assertSafeBackupDestination(
+  sourcePath,
+  sourceStat,
+  outputPath,
+  force,
+) {
+  const sourceReal = realpathSync(sourcePath);
+  const outputParentReal = realpathSync(dirname(outputPath));
+  const canonicalOutput = join(outputParentReal, basename(outputPath));
+  const forbiddenPaths = new Set([
+    sourceReal,
+    `${sourceReal}-wal`,
+    `${sourceReal}-shm`,
+  ]);
+  if (forbiddenPaths.has(canonicalOutput))
+    throw new Error("InvalidBackupDestination");
+
+  const existing = tryLstat(outputPath);
+  if (!existing) return;
+  if (force && (existing.isSymbolicLink() || !existing.isFile()))
+    throw new Error("InvalidBackupDestination");
+  if (sameFileIdentity(existing, sourceStat))
+    throw new Error("InvalidBackupDestination");
+  for (const suffix of ["-wal", "-shm"]) {
+    const companion = tryLstat(`${sourceReal}${suffix}`);
+    if (companion && sameFileIdentity(existing, companion))
+      throw new Error("InvalidBackupDestination");
+  }
+}
+
+function commitBackupFile(tempPath, outputPath, force) {
+  if (force) {
+    renameSync(tempPath, outputPath);
+    return;
+  }
+  try {
+    linkSync(tempPath, outputPath);
+  } catch (error) {
+    if (error?.code === "EEXIST") throw new Error("BackupDestinationExists");
+    throw error;
+  }
+  unlinkSync(tempPath);
+}
+
 function summarizeArrival(row, signedKindsByOp) {
   let approvedRotationKeyCount = 0;
   let migrationMode = row.staged_incoming_migration ? "staged" : "stock";
@@ -115,7 +181,7 @@ function summarizeArrival(row, signedKindsByOp) {
     approvedRotationKeyCount,
     signedOperationKinds: [
       ...(signedKindsByOp.get(row.operation_id) ?? []),
-    ].sort(),
+    ].sort(compareStrings),
   };
 }
 
@@ -123,17 +189,34 @@ function countQuery(reader, sqlText) {
   return reader(sqlText).then((rows) => Number(rows[0]?.count ?? 0));
 }
 
-async function inspectDatabase({
-  backend,
-  query,
-  keyringFile,
-  issuer,
-  serviceDid,
-  jwtPublicKeyHex,
-  plcRotationKeyDid,
-  allowSchemaDrift = false,
-  allowTrustMismatch = false,
-}) {
+async function readAppliedMigrations(backend, query) {
+  const tableCheckSql =
+    backend === "sqlite"
+      ? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'"
+      : "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = '__drizzle_migrations'";
+  const exists = await query(tableCheckSql);
+  if (exists.length === 0) return null;
+  return query("SELECT hash, name FROM __drizzle_migrations ORDER BY id");
+}
+
+function migrationsMatchRelease(applied, expected) {
+  if (!applied || applied.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    const found = applied[i];
+    const target = expected[i];
+    if (
+      !found ||
+      found.hash !== target.hash ||
+      (found.name !== null &&
+        found.name !== undefined &&
+        found.name !== target.name)
+    )
+      return false;
+  }
+  return true;
+}
+
+async function verifySchemaAndJournal(backend, query, allowSchemaDrift) {
   const schemaRows = await query(
     "SELECT version, identity FROM schema_identity ORDER BY version",
   );
@@ -141,10 +224,22 @@ async function inspectDatabase({
     throw new Error("SchemaConflict");
   const schemaIdentity = String(schemaRows[0].identity);
   const releaseSchemaIdentity = expectedSchemaIdentity(backend);
-  const schemaMatchesRelease = schemaIdentity === releaseSchemaIdentity;
+  const localMigrations = readMigrationFiles({
+    migrationsFolder: join(MIGRATIONS_DIR, backend),
+  });
+  const appliedMigrations = await readAppliedMigrations(backend, query);
+  const journalMatchesRelease = migrationsMatchRelease(
+    appliedMigrations,
+    localMigrations,
+  );
+  const schemaMatchesRelease =
+    schemaIdentity === releaseSchemaIdentity && journalMatchesRelease;
   if (!schemaMatchesRelease && !allowSchemaDrift)
     throw new Error("SchemaConflict");
+  return { schemaIdentity, releaseSchemaIdentity, schemaMatchesRelease };
+}
 
+async function verifyAuthorityPhase(query) {
   const phaseRows = await query(
     "SELECT id, phase, generation FROM authority_phase ORDER BY id",
   );
@@ -159,7 +254,32 @@ async function inspectDatabase({
     (authorityPhase.phase === "registry-serving" &&
       authorityPhase.generation === 2);
   if (!validPhase) throw new Error("SchemaConflict");
+  return authorityPhase;
+}
 
+function manifestMatchesExpectedTrust(trust, expected) {
+  if (!trust) return false;
+  if (expected.issuer !== undefined && trust.issuer !== expected.issuer)
+    return false;
+  if (
+    expected.serviceDid !== undefined &&
+    trust.serviceDid !== expected.serviceDid
+  )
+    return false;
+  if (
+    expected.jwtPublicKeyHex !== undefined &&
+    trust.jwtPublicKeyHex !== expected.jwtPublicKeyHex
+  )
+    return false;
+  if (
+    expected.plcRotationKeyDid !== undefined &&
+    trust.plcRotationKeyDid !== expected.plcRotationKeyDid
+  )
+    return false;
+  return true;
+}
+
+async function verifyHostManifestsAndTrust(query, expected) {
   const hosts = await query(
     "SELECT id, association, lifecycle, active_revision, staged_revision FROM pds_hosts ORDER BY id",
   );
@@ -177,19 +297,20 @@ async function inspectDatabase({
     const trust = parseManifestTrust(row.manifest);
     if (!trust) throw new Error("InvalidPdsRegistryManifest");
     if (
-      (issuer !== undefined && trust.issuer !== issuer) ||
-      (serviceDid !== undefined && trust.serviceDid !== serviceDid)
+      (expected.issuer !== undefined && trust.issuer !== expected.issuer) ||
+      (expected.serviceDid !== undefined &&
+        trust.serviceDid !== expected.serviceDid)
     )
       throw new Error("AuthorityIdentityConflict");
   }
 
+  const hasTrustChecks =
+    expected.issuer !== undefined ||
+    expected.serviceDid !== undefined ||
+    expected.jwtPublicKeyHex !== undefined ||
+    expected.plcRotationKeyDid !== undefined;
   const trustMismatchedHostIds = [];
-  if (
-    issuer !== undefined ||
-    serviceDid !== undefined ||
-    jwtPublicKeyHex !== undefined ||
-    plcRotationKeyDid !== undefined
-  ) {
+  if (hasTrustChecks) {
     for (const host of hosts) {
       if (
         host.association !== "associated" ||
@@ -201,64 +322,102 @@ async function inspectDatabase({
         `${host.id}:${Number(host.active_revision)}`,
       );
       const trust = raw === undefined ? null : parseManifestTrust(raw);
-      if (
-        !trust ||
-        (issuer !== undefined && trust.issuer !== issuer) ||
-        (serviceDid !== undefined && trust.serviceDid !== serviceDid) ||
-        (jwtPublicKeyHex !== undefined &&
-          trust.jwtPublicKeyHex !== jwtPublicKeyHex) ||
-        (plcRotationKeyDid !== undefined &&
-          trust.plcRotationKeyDid !== plcRotationKeyDid)
-      )
+      if (!manifestMatchesExpectedTrust(trust, expected))
         trustMismatchedHostIds.push(host.id);
     }
-    trustMismatchedHostIds.sort((left, right) =>
-      left < right ? -1 : Number(left > right),
-    );
-    if (trustMismatchedHostIds.length > 0 && !allowTrustMismatch)
+    trustMismatchedHostIds.sort(compareStrings);
+    if (trustMismatchedHostIds.length > 0 && !expected.allowTrustMismatch)
       throw new Error("AuthorityTrustMismatch");
   }
 
-  let keyringVerified = false;
-  let decryptedRowCount = 0;
-  let referencedKeyIds = [];
-  if (keyringFile) {
-    let keyring;
-    try {
-      keyring = parsePdsRegistryKeyring(
-        await readProtectedJson(keyringFile, MAX_KEYRING_BYTES),
-      );
-    } catch {
-      throw new Error("InvalidPdsRegistryKeyring");
-    }
-    const credRows = await query(
+  return { hosts, trustMismatchedHostIds };
+}
+
+async function loadKeyringFromFile(keyringFile) {
+  try {
+    return parsePdsRegistryKeyring(
+      await readProtectedJson(keyringFile, MAX_KEYRING_BYTES),
+    );
+  } catch {
+    throw new Error("InvalidPdsRegistryKeyring");
+  }
+}
+
+function collectReferencedKeyIds(credRows, reqRows, webhookRows, rotationRows) {
+  const refSet = new Set();
+  for (const row of credRows) refSet.add(row.key_id);
+  for (const row of reqRows) refSet.add(row.key_id);
+  for (const row of webhookRows) {
+    if (!row.key_id) throw new Error("InvalidPdsRegistryCredential");
+    refSet.add(row.key_id);
+  }
+  for (const row of rotationRows) if (row.key_id) refSet.add(row.key_id);
+  return [...refSet].sort(compareStrings);
+}
+
+async function verifyKeyringCredentials(query, keyringFile) {
+  if (!keyringFile) {
+    return {
+      keyringVerified: false,
+      decryptedRowCount: 0,
+      referencedKeyIds: [],
+    };
+  }
+  const keyring = await loadKeyringFromFile(keyringFile);
+  const [credRows, reqRows, webhookRows, rotationRows] = await Promise.all([
+    query(
       "SELECT host_id, revision, key_id, nonce, ciphertext, tag FROM pds_host_credentials",
-    );
-    const reqRows = await query(
-      "SELECT key_id FROM pds_host_credential_requests",
-    );
-    const webhookRows = await query(
+    ),
+    query("SELECT key_id FROM pds_host_credential_requests"),
+    query(
       "SELECT id, key_id, nonce, ciphertext, tag FROM resend_webhook_settings",
-    );
-    const rotationRows = await query(
+    ),
+    query(
       "SELECT host_id, key_version, key_id, nonce, ciphertext, tag FROM pds_host_key_rotations",
+    ),
+  ]);
+  const referencedKeyIds = collectReferencedKeyIds(
+    credRows,
+    reqRows,
+    webhookRows,
+    rotationRows,
+  );
+  if (referencedKeyIds.some((id) => !keyring.keys.has(id)))
+    throw new Error("PdsRegistryKeyUnavailable");
+
+  let decryptedRowCount = 0;
+  for (const row of credRows) {
+    decryptPdsCredential(
+      keyring,
+      row.host_id,
+      "outbound-admin",
+      Number(row.revision),
+      {
+        keyId: row.key_id,
+        nonce: row.nonce,
+        ciphertext: row.ciphertext,
+        tag: row.tag,
+      },
     );
-    const refSet = new Set();
-    for (const row of credRows) refSet.add(row.key_id);
-    for (const row of reqRows) refSet.add(row.key_id);
-    for (const row of webhookRows) if (row.key_id) refSet.add(row.key_id);
-    for (const row of rotationRows) if (row.key_id) refSet.add(row.key_id);
-    referencedKeyIds = [...refSet].sort((left, right) =>
-      left < right ? -1 : Number(left > right),
-    );
-    if (referencedKeyIds.some((id) => !keyring.keys.has(id)))
-      throw new Error("PdsRegistryKeyUnavailable");
-    for (const row of credRows) {
+    decryptedRowCount += 1;
+  }
+  // Runtime decrypts resend_webhook_settings unconditionally; verify every row.
+  for (const row of webhookRows) {
+    decryptPdsCredential(keyring, "resend-webhook", "signing-secret", 1, {
+      keyId: row.key_id,
+      nonce: row.nonce,
+      ciphertext: row.ciphertext,
+      tag: row.tag,
+    });
+    decryptedRowCount += 1;
+  }
+  for (const row of rotationRows) {
+    if (row.key_id && row.nonce && row.ciphertext && row.tag) {
       decryptPdsCredential(
         keyring,
         row.host_id,
-        "outbound-admin",
-        Number(row.revision),
+        "plc-rotation",
+        Number(row.key_version),
         {
           keyId: row.key_id,
           nonce: row.nonce,
@@ -268,80 +427,59 @@ async function inspectDatabase({
       );
       decryptedRowCount += 1;
     }
-    for (const row of webhookRows) {
-      if (row.key_id && row.nonce && row.ciphertext && row.tag) {
-        decryptPdsCredential(keyring, "resend-webhook", "signing-secret", 1, {
-          keyId: row.key_id,
-          nonce: row.nonce,
-          ciphertext: row.ciphertext,
-          tag: row.tag,
-        });
-        decryptedRowCount += 1;
-      }
-    }
-    for (const row of rotationRows) {
-      if (row.key_id && row.nonce && row.ciphertext && row.tag) {
-        decryptPdsCredential(
-          keyring,
-          row.host_id,
-          "plc-rotation",
-          Number(row.key_version),
-          {
-            keyId: row.key_id,
-            nonce: row.nonce,
-            ciphertext: row.ciphertext,
-            tag: row.tag,
-          },
-        );
-        decryptedRowCount += 1;
-      }
-    }
-    keyringVerified = true;
   }
+  return { keyringVerified: true, decryptedRowCount, referencedKeyIds };
+}
 
+async function collectAuthorityCounts(backend, query, pdsHostCount) {
   const pendingFlag = backend === "postgresql" ? "TRUE" : "1";
-  const accounts = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM accounts",
-  );
-  const accountBindings = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM account_bindings",
-  );
-  const activeOperations = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM authority_operations WHERE state NOT IN ('completed', 'failed', 'aborted')",
-  );
-  const pendingOperations = await countQuery(
-    query,
-    `SELECT COUNT(*) AS count FROM authority_operations WHERE pending = ${pendingFlag}`,
-  );
-  const externalAttempts = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM external_operation_attempts",
-  );
-  const custodyOperations = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM custody_operations",
-  );
-  const oauthTokens = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'oauth:tokens'",
-  );
-  const oauthGrants = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'oauth:grants'",
-  );
-  const managedMigrationSnapshots = await countQuery(
-    query,
-    "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'migration:snapshots'",
-  );
-  const activeArrivalRows = await query(
-    "SELECT operation_id, did, pds_id, pds_revision, staged_incoming_migration, approved_rotation_keys, recovery_key FROM arrivals WHERE active = 1 ORDER BY operation_id",
-  );
-  const signedArrivalOpRows = await query(
-    "SELECT operation_id, kind FROM arrival_signed_operations ORDER BY operation_id, kind",
-  );
+  const [
+    accounts,
+    accountBindings,
+    activeOperations,
+    pendingOperations,
+    externalAttempts,
+    custodyOperations,
+    oauthTokens,
+    oauthGrants,
+    managedMigrationSnapshots,
+    activeArrivalRows,
+    signedArrivalOpRows,
+  ] = await Promise.all([
+    countQuery(query, "SELECT COUNT(*) AS count FROM accounts"),
+    countQuery(query, "SELECT COUNT(*) AS count FROM account_bindings"),
+    countQuery(
+      query,
+      "SELECT COUNT(*) AS count FROM authority_operations WHERE state NOT IN ('completed', 'failed', 'aborted')",
+    ),
+    countQuery(
+      query,
+      `SELECT COUNT(*) AS count FROM authority_operations WHERE pending = ${pendingFlag}`,
+    ),
+    countQuery(
+      query,
+      "SELECT COUNT(*) AS count FROM external_operation_attempts",
+    ),
+    countQuery(query, "SELECT COUNT(*) AS count FROM custody_operations"),
+    countQuery(
+      query,
+      "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'oauth:tokens'",
+    ),
+    countQuery(
+      query,
+      "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'oauth:grants'",
+    ),
+    countQuery(
+      query,
+      "SELECT COUNT(*) AS count FROM key_value_state WHERE namespace = 'migration:snapshots'",
+    ),
+    query(
+      "SELECT operation_id, did, pds_id, pds_revision, staged_incoming_migration, approved_rotation_keys, recovery_key FROM arrivals WHERE active = 1 ORDER BY operation_id",
+    ),
+    query(
+      "SELECT operation_id, kind FROM arrival_signed_operations ORDER BY operation_id, kind",
+    ),
+  ]);
 
   const signedKindsByOp = new Map();
   for (const row of signedArrivalOpRows) {
@@ -358,20 +496,10 @@ async function inspectDatabase({
   const arrivalsStockActive = activeArrivals.length - arrivalsStagedActive;
 
   return {
-    ok: true,
-    backend,
-    schemaIdentity,
-    releaseSchemaIdentity,
-    schemaMatchesRelease,
-    authorityPhase,
-    keyringVerified,
-    decryptedRowCount,
-    referencedKeyIds,
-    trustMismatchedHostIds,
     counts: {
       accounts,
       accountBindings,
-      pdsHosts: hosts.length,
+      pdsHosts: pdsHostCount,
       activeOperations,
       pendingOperations,
       externalAttempts,
@@ -383,6 +511,48 @@ async function inspectDatabase({
       oauthGrants,
       managedMigrationSnapshots,
     },
+    activeArrivals,
+  };
+}
+
+async function inspectDatabase({
+  backend,
+  query,
+  keyringFile,
+  issuer,
+  serviceDid,
+  jwtPublicKeyHex,
+  plcRotationKeyDid,
+  allowSchemaDrift = false,
+  allowTrustMismatch = false,
+}) {
+  const schema = await verifySchemaAndJournal(backend, query, allowSchemaDrift);
+  const authorityPhase = await verifyAuthorityPhase(query);
+  const { hosts, trustMismatchedHostIds } = await verifyHostManifestsAndTrust(
+    query,
+    {
+      issuer,
+      serviceDid,
+      jwtPublicKeyHex,
+      plcRotationKeyDid,
+      allowTrustMismatch,
+    },
+  );
+  const keyringResult = await verifyKeyringCredentials(query, keyringFile);
+  const { counts, activeArrivals } = await collectAuthorityCounts(
+    backend,
+    query,
+    hosts.length,
+  );
+
+  return {
+    ok: true,
+    backend,
+    ...schema,
+    authorityPhase,
+    ...keyringResult,
+    trustMismatchedHostIds,
+    counts,
     activeArrivals,
   };
 }
@@ -439,16 +609,8 @@ export async function verifyAuthorityDatabase(options) {
 export async function backupSqliteAuthority(options) {
   const { sourcePath, outputPath, force = false } = options;
   if (!sourcePath || !outputPath) throw new Error("InvalidBackupArguments");
-  assertRegularSource(sourcePath);
-  if (force) {
-    try {
-      const existing = lstatSync(outputPath);
-      if (existing.isSymbolicLink() || !existing.isFile())
-        throw new Error("InvalidBackupDestination");
-    } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
-    }
-  }
+  const sourceStat = assertRegularSource(sourcePath);
+  assertSafeBackupDestination(sourcePath, sourceStat, outputPath, force);
   const tempPath = join(
     dirname(outputPath),
     `.authority-backup-${process.pid}-${randomBytes(6).toString("hex")}.tmp`,
@@ -467,18 +629,7 @@ export async function backupSqliteAuthority(options) {
       backend: "sqlite",
       sqlitePath: tempPath,
     });
-    if (force) {
-      renameSync(tempPath, outputPath);
-    } else {
-      try {
-        linkSync(tempPath, outputPath);
-      } catch (error) {
-        if (error?.code === "EEXIST")
-          throw new Error("BackupDestinationExists");
-        throw error;
-      }
-      unlinkSync(tempPath);
-    }
+    commitBackupFile(tempPath, outputPath, force);
     return { ...verified, outputPath };
   } catch (error) {
     try {

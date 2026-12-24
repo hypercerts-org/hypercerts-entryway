@@ -8,6 +8,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { CustodyPlcClient } from "../../dist/src/plc/observations.js";
 import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import {
   loadRotationSigner,
@@ -21,7 +22,7 @@ async function makeKey() {
   const kp = await Secp256k1Keypair.create({ exportable: true });
   const hex = Buffer.from(await kp.export()).toString("hex");
   const signer = await Secp256k1MigrationPlcSigner.fromHex(hex);
-  return { did: kp.did(), hex, signer };
+  return { did: kp.did(), hex, signer, kp };
 }
 
 async function startMockPlc(t) {
@@ -396,4 +397,62 @@ test("rotateDidPlcKey exercises planned hot rotation, offline-signed compromise 
     ok: false,
     error: "UnexpectedArgument",
   });
+});
+
+test("rotateDidPlcKey fails closed with PlcConcurrentModification if another writer lands the replacement key alongside other changes", async (t) => {
+  const plc = await startMockPlc(t);
+  const [user, offline, hot, hot2, repo] = await Promise.all([
+    makeKey(),
+    makeKey(),
+    makeKey(),
+    makeKey(),
+    makeKey(),
+  ]);
+  const { did, op: genesis } = await hot.signer.signGenesis({
+    handle: "carol.entryway.example",
+    pds: "https://pds1.example",
+    signingKey: repo.did,
+    rotationKeys: [user.did, offline.did, hot.did],
+  });
+  // Simulate another authorized writer concurrently installing hot2 while also
+  // changing the handle so the directory head has a different CID than ours.
+  const genesisCid = await plc.seedGenesis(did, genesis);
+  const concurrentOp = await user.signer.signPublicUpdate(
+    genesis,
+    {
+      rotationKeys: [user.did, offline.did, hot2.did],
+      alsoKnownAs: ["at://concurrent-change.example"],
+    },
+    async () => {},
+  );
+  class ConcurrentPlcClient extends CustodyPlcClient {
+    async sendOperation() {
+      // Instead of accepting our op, publish the concurrent writer's divergent op and fail our POST.
+      const res = await fetch(`${plc.url}/${encodeURIComponent(did)}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "if-match": `"${genesisCid}"`,
+        },
+        body: JSON.stringify(concurrentOp),
+      });
+      assert.equal(res.ok, true);
+      throw new Error("PlcSubmissionFailed");
+    }
+  }
+  const concurrentClient = new ConcurrentPlcClient(plc.url);
+
+  await assert.rejects(
+    () =>
+      rotateDidPlcKey({
+        plcUrl: plc.url,
+        did,
+        signer: hot.signer,
+        oldKey: hot.did,
+        newKey: hot2.did,
+        role: "hot",
+        client: concurrentClient,
+      }),
+    /PlcConcurrentModification/,
+  );
 });

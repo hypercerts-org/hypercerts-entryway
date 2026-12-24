@@ -158,6 +158,7 @@ export async function rotateDidPlcKey({
     plan.nextRotationKeys,
     async () => {},
   );
+  const submittedCid = String(await cidForCbor(signed));
   let sendError;
   try {
     await client.sendOperation(did, signed);
@@ -165,7 +166,8 @@ export async function rotateDidPlcKey({
     sendError = error;
   }
   // Always observe the directory head after submission: a lost response does
-  // not mean the operation failed, and a rejected op must not claim success.
+  // not mean our operation failed, and a different concurrent head must not
+  // be reported as our in-place rotation.
   const observed = await readSignedHead(client, did);
   const observedCid = String(await cidForCbor(observed));
   const afterPlan = planPlcKeyRotation({
@@ -174,6 +176,11 @@ export async function rotateDidPlcKey({
     newKey,
     role,
   });
+  if (observedCid !== submittedCid) {
+    if (afterPlan.status === "already-current")
+      throw new Error("PlcConcurrentModification");
+    throw sendError ?? new Error("PlcRotationNotObserved");
+  }
   if (afterPlan.status !== "already-current") {
     throw sendError ?? new Error("PlcRotationNotObserved");
   }
@@ -199,6 +206,14 @@ function readDidsFile(path) {
   }
 }
 
+function appendDidsFromFile(dids, filePath) {
+  const content = readDidsFile(filePath);
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith("#")) dids.push(trimmed);
+  }
+}
+
 function parseCliArgs(argv) {
   const dids = [];
   const flags = { dryRun: false };
@@ -217,13 +232,7 @@ function parseCliArgs(argv) {
     else flags[key] = next;
     i += 1;
   }
-  if (flags["dids-file"]) {
-    const content = readDidsFile(flags["dids-file"]);
-    for (const line of content.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith("#")) dids.push(trimmed);
-    }
-  }
+  if (flags["dids-file"]) appendDidsFromFile(dids, flags["dids-file"]);
   return { dids: [...new Set(dids)], flags };
 }
 
