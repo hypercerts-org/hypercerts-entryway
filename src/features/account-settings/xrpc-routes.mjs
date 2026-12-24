@@ -69,14 +69,14 @@ export function mountAccountSettingsXrpc({
       req,
       "com.atproto.admin.updateAccountEmail",
     );
-    const account = await accounts.get(req.body.account);
+    const account = await accounts.get(caller.input.account);
     caller.assertHost(account?.pdsId);
     if (!account)
       throw new HttpError(404, "AccountNotFound", "Account not found");
     const { did } = account;
     return security.adminUpdateEmail(caller.actorFor(did), {
       did,
-      email: req.body.email,
+      email: caller.input.email,
     });
   });
   route("post", "admin.updateAccountPassword", async (req) => {
@@ -84,7 +84,7 @@ export function mountAccountSettingsXrpc({
       req,
       "com.atproto.admin.updateAccountPassword",
     );
-    const { did, password } = req.body;
+    const { did, password } = caller.input;
     return security.adminUpdatePassword(caller.actorFor(did), {
       did,
       password,
@@ -93,7 +93,7 @@ export function mountAccountSettingsXrpc({
   route("get", "admin.getAccountInfo", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.getAccountInfo");
     return caller.whileCallingPds(() =>
-      accountInfo.readOne(req.query.did, caller),
+      accountInfo.readOne(caller.input.did, caller),
     );
   });
   route("get", "admin.getAccountInfos", async (req) => {
@@ -108,6 +108,8 @@ export function mountAccountSettingsXrpc({
   });
   route("get", "admin.searchAccounts", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.searchAccounts");
-    return caller.whileCallingPds(() => accountInfo.search(req.query, caller));
+    return caller.whileCallingPds(() =>
+      accountInfo.search(caller.input, caller),
+    );
   });
 }

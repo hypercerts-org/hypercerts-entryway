@@ -127,7 +127,7 @@ function mountInviteAdministration({
       req,
       "com.atproto.server.createInviteCode",
     );
-    return await protocolOperations.createInviteCode(req.body, {
+    return await protocolOperations.createInviteCode(caller.input, {
       ...caller.authority,
       assertOwnerHost: caller.assertHost,
       hostId: caller.hostId,
@@ -138,8 +138,8 @@ function mountInviteAdministration({
       req,
       "com.atproto.server.createInviteCodes",
     );
-    assertOnlyFields(req.body, ["codeCount", "useCount", "forAccounts"]);
-    const { codeCount, useCount, forAccounts } = req.body;
+    assertOnlyFields(caller.input, ["codeCount", "useCount", "forAccounts"]);
+    const { codeCount, useCount, forAccounts } = caller.input;
     if (
       !isTextList(forAccounts) ||
       !(forAccounts ?? []).every((name) => name === "admin" || isValidDid(name))
@@ -155,15 +155,15 @@ function mountInviteAdministration({
     });
   });
   route("get", "admin.getInviteCodes", async (req) => {
-    const { hostIds } = await adminCaller(
+    const { hostIds, input } = await adminCaller(
       req,
       "com.atproto.admin.getInviteCodes",
     );
-    const limit = queryText(req.query, "limit");
+    const limit = queryText(input, "limit");
     return await protocolOperations.getInviteCodes({
       hostIds,
-      sort: queryText(req.query, "sort"),
-      cursor: queryText(req.query, "cursor"),
+      sort: queryText(input, "sort"),
+      cursor: queryText(input, "cursor"),
       // Anything but plain digits is out of the bounds of the list.
       limit:
         limit === undefined || /^\d{1,3}$/.test(limit)
@@ -176,8 +176,8 @@ function mountInviteAdministration({
       req,
       "com.atproto.admin.disableInviteCodes",
     );
-    assertOnlyFields(req.body, ["codes", "accounts"]);
-    const { codes, accounts } = req.body;
+    assertOnlyFields(caller.input, ["codes", "accounts"]);
+    const { codes, accounts } = caller.input;
     if (!isTextList(codes) || !isTextList(accounts))
       throw invalid("Provide codes and accounts as lists of text");
     const { authority } = caller;
@@ -197,7 +197,7 @@ function mountInviteAdministration({
   ])
     route("post", `admin.${name}`, async (req) => {
       const caller = await adminCaller(req, `com.atproto.admin.${name}`);
-      const { account: did, note } = req.body;
+      const { account: did, note } = caller.input;
       if (
         typeof did !== "string" ||
         !isValidDid(did) ||

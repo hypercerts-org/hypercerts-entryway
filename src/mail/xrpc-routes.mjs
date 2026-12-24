@@ -9,9 +9,9 @@ export function mountMailXrpc({
   adminCaller,
 }) {
   route("post", "admin.sendEmail", async (req) => {
-    const { recipientDid, subject, content, senderDid } = req.body;
     if (isAdminRequest(req)) {
       const caller = await adminCaller(req, "com.atproto.admin.sendEmail");
+      const { recipientDid, subject, content, senderDid } = caller.input;
       const { actor, ...scope } = caller.authority;
       return await protocolOperations.sendAdminEmail(
         actor,
@@ -21,7 +21,7 @@ export function mountMailXrpc({
       );
     }
     const recipient = await authenticate(req, "com.atproto.admin.sendEmail");
-    if (!req.auth.service || recipient.did !== recipientDid)
+    if (!req.auth.service || recipient.did !== req.body.recipientDid)
       throw new HttpError(
         403,
         "Forbidden",

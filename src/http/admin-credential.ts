@@ -33,30 +33,22 @@ const LIST_PARAMETERS = new Set(["dids", "cids"]);
 
 /** The input that a UCAN Invocation must repeat, or undefined, which none can:
  * then something in the request would take effect without being signed, or could
- * be read as something else than the policies were asked about. A query is
- * replaced by the map that is compared, so its method reads the same. */
+ * be read as something else than the policies were asked about. The method must
+ * read its input from here, or with this parser: another one can read the same
+ * query otherwise. */
 export function signedInput(req: Request): unknown {
   const { searchParams } = new URL(req.originalUrl, "http://localhost");
-  const names = [...new Set(searchParams.keys())];
-  if (req.method === "POST") return names.length ? undefined : (req.body ?? {});
-  const entries = names.map(
-    (name) => [name, searchParams.getAll(name)] as const,
-  );
-  // The methods take an empty value for none, and one value for each parameter.
-  if (
-    !entries.every(
-      ([name, values]) =>
-        !values.includes("") &&
-        (values.length === 1 || LIST_PARAMETERS.has(name)),
-    )
-  )
-    return undefined;
-  const query = Object.fromEntries(
-    entries.map(([name, values]) => [
-      name,
-      values.length === 1 ? values[0]! : values,
-    ]),
-  );
-  req.query = query;
-  return query;
+  if (req.method === "POST")
+    return searchParams.size ? undefined : (req.body ?? {});
+  const query = new Map<string, string | string[]>();
+  for (const [name, value] of searchParams) {
+    const earlier = query.get(name);
+    // The methods take an empty value for none, and one value for each
+    // parameter.
+    if (!value || (earlier !== undefined && !LIST_PARAMETERS.has(name)))
+      return undefined;
+    if (Array.isArray(earlier)) earlier.push(value);
+    else query.set(name, earlier === undefined ? value : [earlier, value]);
+  }
+  return Object.fromEntries(query);
 }

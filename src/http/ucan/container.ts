@@ -25,6 +25,10 @@ const FORMATS = new Map<
 export const isContainer = (credential: string): boolean =>
   FORMATS.has(credential.charAt(0));
 
+/** Whether reading the container can cost much more than its length tells. */
+export const isCompressed = (container: string): boolean =>
+  FORMATS.get(container.charAt(0))?.gzip === true;
+
 function inflate(body: Uint8Array): Uint8Array {
   try {
     return gunzipSync(body, { maxOutputLength: MAX_INFLATED_BYTES });

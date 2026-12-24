@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { eq } from "drizzle-orm";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
-import { commandOf } from "../../dist/src/http/admin-gateway-commands.js";
+import {
+  commandOf,
+  GATEWAY_METHODS,
+} from "../../dist/src/http/admin-gateway-commands.js";
 import { MAX_CONTAINER_LENGTH } from "../../dist/src/http/ucan/container.js";
 import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 import { createChangeProbes } from "../support/change-probes.mjs";
@@ -89,6 +93,13 @@ const updateRow = (id, fields) =>
     fields,
     eq(world.db.tables.delegated_admin_keys.id, id),
   );
+const compressed = (authorization) => {
+  const tokens = Buffer.from(
+    authorization.slice("Bearer C".length),
+    "base64url",
+  );
+  return `Bearer P${gzipSync(tokens).toString("base64url")}`;
+};
 /** The codes that refused keys are logged with, from now on. */
 const refusals = (t) => {
   const lines = [];
@@ -452,6 +463,11 @@ test("everything in the request that can take effect is signed", async (t) => {
     query: { "did[a]": did },
     signed: { input: { did: { a: did } } },
   });
+  const names = new Array(3000).fill().map((_, index) => index.toString(36));
+  await refusedInput(INFO, {
+    query: names.map((name) => [name, ""]),
+    signed: { input: {} },
+  });
   // A list is signed as one.
   const several = { query: [did, two.did].map((value) => ["dids", value]) };
   assert.deepEqual(
@@ -464,6 +480,117 @@ test("everything in the request that can take effect is signed", async (t) => {
   // Without a body, the input is an empty map.
   const codes = "com.atproto.admin.getInviteCodes";
   assert.deepEqual(await ask(holder, codes, {}), DONE);
+});
+
+test("a policy holds for the account that the request is about", async () => {
+  const UPDATE_EMAIL = "com.atproto.admin.updateAccountEmail";
+  const STATUS = "com.atproto.admin.getSubjectStatus";
+  const [mine, other] = [one.did, two.did];
+  const { holder } = await newGrant();
+  const limited = async (selector) =>
+    holder.delegate(await newDelegate(), {
+      cmd: "/atproto/admin",
+      pol: [["==", selector, mine]],
+    });
+  const byDid = await limited(".input.did");
+  const bySubject = await limited(".input.subject.did");
+  const record = `at://${other}/app.bsky.feed.post/3kabcdefghi2a`;
+  const cid = "bafyreihffx5a2e7k5uwrmmgofbvzujc5cmw5h4espouwuxt3liqoflx3ee";
+  const before = await everything();
+  for (const [reader, nsid, request] of [
+    [byDid, INFOS, { query: { did: mine, dids: other } }],
+    [
+      byDid,
+      UPDATE_EMAIL,
+      { body: { account: other, email: "new@example.com", did: mine } },
+    ],
+    [byDid, STATUS, { query: { did: mine, uri: record } }],
+    [
+      bySubject,
+      UPDATE,
+      {
+        body: {
+          subject: {
+            $type: "com.atproto.repo.strongRef",
+            uri: record,
+            cid,
+            did: mine,
+          },
+          takedown: { applied: true },
+        },
+      },
+    ],
+  ])
+    assert.deepEqual(await ask(reader, nsid, request), REQUEST, nsid);
+  assert.deepEqual(await everything(), before);
+
+  // Express reads only the first 1000 parameters, and `[did]` as `did`.
+  const fillers = new Array(999).fill().map((_, index) => index.toString(36));
+  for (const [nsid, name, given, hidden] of [
+    [INFO, "did", mine, other],
+    ["com.atproto.admin.searchAccounts", "email", mine, "two"],
+  ]) {
+    const query = [
+      [`[${name}]`, hidden],
+      ...fillers.map((filler) => [filler, "1"]),
+      [name, given],
+    ];
+    const reader = await limited(`.input.${name}`);
+    const plain = await reader.authorize({
+      command: commandOf(nsid),
+      input: Object.fromEntries(query),
+    });
+    const answer = await world.call(nsid, {
+      query,
+      authorization: compressed(plain),
+    });
+    assert.deepEqual(outcomeOf(answer), REQUEST, nsid);
+  }
+});
+
+test("a grant opens no method to a field that the method does not use", async () => {
+  const { holder } = await newGrant();
+  const { secret } = await createKey(undefined);
+  const before = await everything();
+  for (const [nsid] of GATEWAY_METHODS) {
+    const isQuery = /\.(get|list|search)[A-Z]/.test(nsid);
+    const request = { [isQuery ? "query" : "body"]: { unknown: "x" } };
+    assert.deepEqual(await ask(holder, nsid, request), REQUEST, nsid);
+  }
+  assert.deepEqual(await everything(), before);
+
+  // A key with a secret is answered as the stock PDS answers.
+  const query = { did: two.did, dids: one.did };
+  const basic = Buffer.from(`admin:${secret}`).toString("base64");
+  const answer = await world.call(INFOS, {
+    query,
+    authorization: `Basic ${basic}`,
+  });
+  assert.deepEqual(outcomeOf(answer), DONE);
+});
+
+test("grants of another signing key do not count as refused keys", async (t) => {
+  const { holder } = await newGrant();
+  const request = { query: { did: one.did } };
+  const lines = refusals(t);
+  const signed = { sub: holder.did };
+  for (let turn = 0; turn < 61; turn += 1)
+    assert.deepEqual(await ask(holder, INFO, { ...request, signed }), REFUSED);
+  assert.deepEqual(lines, new Array(61).fill({ code: "ucan_subject" }));
+  assert.deepEqual(await ask(holder, INFO, request), DONE);
+
+  // Reading a compressed one can cost much more than sending it.
+  const authorization = compressed(
+    await holder.authorize({
+      command: commandOf(INFO),
+      input: request.query,
+      ...signed,
+    }),
+  );
+  for (let turn = 0; turn < 60; turn += 1)
+    await world.call(INFO, { ...request, authorization });
+  const [status] = await ask(holder, INFO, request);
+  assert.equal(status, 429);
 });
 
 test("refused grants count as refused keys, and are not verified over the limit", async (t) => {
@@ -555,17 +682,18 @@ test("without a signing key no grant is made or accepted, and a key with a secre
   assert.equal(service.did, null);
   const { did } = await plain.signUp("plain");
   const { secret } = await plain.succeeds(create, { ...plain.asAdmin(), body });
+  const authorization = await holder.authorize({
+    command: commandOf(INFO),
+    input: { did },
+  });
+  for (let turn = 0; turn < 61; turn += 1) {
+    const answer = await plain.call(INFO, { query: { did }, authorization });
+    assert.deepEqual(outcomeOf(answer), REFUSED);
+  }
+  assert.deepEqual(lines, new Array(61).fill({ code: "ucan_unconfigured" }));
+  // These requests did not count as refused keys.
   await plain.succeeds(INFO, {
     query: { did },
     authorization: `Basic ${Buffer.from(`admin:${secret}`).toString("base64")}`,
   });
-  const answer = await plain.call(INFO, {
-    query: { did },
-    authorization: await holder.authorize({
-      command: commandOf(INFO),
-      input: { did },
-    }),
-  });
-  assert.deepEqual(outcomeOf(answer), REFUSED);
-  assert.deepEqual(lines, [{ code: "ucan_unconfigured" }]);
 });

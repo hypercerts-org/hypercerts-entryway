@@ -135,8 +135,23 @@ test("a link that its predecessor did not name is refused", async () => {
 test("another subject is refused in every token", async () => {
   for (const index of [0, 1, 2])
     for (const sub of [stranger.did(), null])
-      await refuses("ucan_subject", altered(index, { sub }));
+      await refuses("ucan_link_subject", altered(index, { sub }));
   await refuses("ucan_subject", links(), { sub: stranger.did() });
+});
+
+test("the subject of the Invocation is checked before any signature", async () => {
+  const { proofs, invocation } = await sign(links());
+  const forged = [...proofs, invocation].map(({ bytes }) => {
+    const copy = Buffer.from(bytes);
+    copy[10] ^= 1;
+    return copy;
+  });
+  const bearer = writeContainer(forged);
+  await assert.rejects(verify(bearer), { reason: "ucan_signature" });
+  await assert.rejects(verify(bearer, { rootDid: stranger.did() }), {
+    reason: "ucan_subject",
+    rootCid: undefined,
+  });
 });
 
 test("a root that another key issued is refused", async () => {
@@ -302,6 +317,16 @@ test("a refusal names the root only after every signature was verified", async (
   const absent = await cidForLex("absent");
   const unknown = await sign(links(), {}, { prf: ([, b]) => [absent, b] });
   assert.deepEqual(await rootOf(unknown.bearer), ["ucan_proofs", undefined]);
+});
+
+test("a whole number that a double cannot tell from the next is refused", async () => {
+  const { bearer } = await sign(links(), {
+    args: { uri: HOST, input: { ...input, amount: 2n ** 53n } },
+  });
+  await assert.rejects(
+    verify(bearer, { input: { ...input, amount: 2 ** 53 } }),
+    { reason: "ucan_input" },
+  );
 });
 
 test("the policies of a chain share one limit", async () => {

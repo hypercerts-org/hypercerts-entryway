@@ -55,7 +55,15 @@ export function createGrantAuthentication({
 }) {
   return async (
     container: string,
-    request: { command: string; input: unknown },
+    {
+      isExact,
+      ...request
+    }: {
+      command: string;
+      input: unknown;
+      /** Whether the method uses every field of the input. */
+      isExact: boolean;
+    },
     /** Called with the live grant before anything is stored for the request.
      * Throws to stop it, and the Invocation can then be sent again. */
     admit: (key: AdminKey) => Promise<void>,
@@ -86,6 +94,8 @@ export function createGrantAuthentication({
     if (!key || !isGrantOf(key, verified))
       return { refused: { code: "ucan_grant", rootCid } };
     await admit(key);
+    // A policy could hold for a field that the method does not read.
+    if (!isExact) return { key, exceeded: "request" };
     // Before anything is done for the request, so a failure uses it up as well.
     if (!(await recordOnce(invocationCid, INVOCATION_REPLAY_MS)))
       return { refused: { code: "ucan_replay", rootCid } };

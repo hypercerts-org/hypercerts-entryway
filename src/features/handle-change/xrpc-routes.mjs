@@ -46,7 +46,7 @@ export function mountHandleChangeXrpc({
       req,
       "com.atproto.admin.updateAccountHandle",
     );
-    const { did, handle } = req.body;
+    const { did, handle } = caller.input;
     if (typeof did !== "string" || !isValidDid(did))
       throw new HttpError(400, "InvalidRequest", "Provide a valid DID");
     const actor = caller.actorFor(did);

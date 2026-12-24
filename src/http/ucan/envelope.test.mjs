@@ -320,6 +320,30 @@ test("a key that would become a prototype is refused", async () => {
   await refuses(await envelope(edKey, signed), "ucan_noncanonical");
 });
 
+test("a text that the decoder would change is refused", async () => {
+  const signedInput = async (input) => {
+    const payload = invocation(edKey, { args: { uri: "entryway", input } });
+    const message = encode(signedMap(edKey, payload, "ucan/inv@1.0.0"));
+    return Buffer.from(message);
+  };
+  const seal = async (message) =>
+    Buffer.concat([
+      Buffer.from("825840", "hex"),
+      await edKey.sign(message),
+      message,
+    ]);
+  const plain = await signedInput({ q: "\ufeffa" });
+  await refuses(await seal(plain), "ucan_noncanonical");
+
+  // The encoder writes no such object, so it is made from one with other names.
+  const message = await signedInput({ "!": "a", bytes: "a" });
+  await openToken(await seal(message));
+  const at = message.indexOf(Buffer.from("6121", "hex"));
+  assert.ok(at > 0);
+  message.write("/", at + 1);
+  await refuses(await seal(message), "ucan_noncanonical");
+});
+
 test("a value nested too deeply is refused", async () => {
   const nested = (levels) => {
     let value = 1;

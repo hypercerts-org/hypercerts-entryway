@@ -4,8 +4,9 @@ import { readContainer } from "./container.js";
 import {
   isDelegation,
   isInvocation,
-  openToken,
+  readToken,
   UcanError,
+  verifyToken,
   type Delegation,
   type Invocation,
   type UcanToken,
@@ -44,9 +45,8 @@ interface Expected {
 
 function checkInvocation(
   payload: Invocation,
-  { command, input, now, rootDid }: Expected,
+  { command, input, now }: Expected,
 ): void {
-  if (payload.sub !== rootDid) throw new UcanError("ucan_subject");
   if (payload.aud !== undefined) throw new UcanError("ucan_audience");
   if (payload.cmd !== command) throw new UcanError("ucan_command");
   const seconds = now / 1000;
@@ -99,7 +99,7 @@ function checkChain(
   const seconds = now / 1000;
   let previous: Delegation | undefined;
   for (const { payload } of chain) {
-    if (payload.sub !== rootDid) throw new UcanError("ucan_subject");
+    if (payload.sub !== rootDid) throw new UcanError("ucan_link_subject");
     if (!previous && payload.iss !== rootDid) throw new UcanError("ucan_root");
     if (previous && payload.iss !== previous.aud)
       throw new UcanError("ucan_alignment");
@@ -150,12 +150,17 @@ export async function verifyInvocation(
   bearer: string,
   expected: Expected,
 ): Promise<VerifiedInvocation> {
-  const tokens: UcanToken[] = [];
-  for (const bytes of readContainer(bearer))
-    tokens.push(await openToken(bytes));
-  const [invocation, ...others] = tokens.filter(isInvocation);
-  if (!invocation || others.length > 0)
+  const received = readContainer(bearer).map(readToken);
+  const [called, ...others] = received.filter(isInvocation);
+  if (!called || others.length > 0)
     throw new UcanError("ucan_invocation_count");
+  // Before the signatures: a request that is signed for another Entryway, or
+  // for a former key of this one, is not worth checking them.
+  if (called.payload.sub !== expected.rootDid)
+    throw new UcanError("ucan_subject");
+  const tokens: UcanToken[] = [];
+  for (const token of received) tokens.push(await verifyToken(token));
+  const invocation = tokens.find(isInvocation)!;
   try {
     return verifyTokens(invocation, tokens, expected);
   } catch (error) {

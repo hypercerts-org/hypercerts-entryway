@@ -573,6 +573,7 @@ async function xrpc(t, takedown, security) {
       admin: SHARED_PASSWORD_ACTOR,
     });
     return {
+      input: req.method === "POST" ? req.body : req.query,
       actorFor,
       authority: { actor: SHARED_PASSWORD_ACTOR },
       whileCallingPds: (work) => work(),

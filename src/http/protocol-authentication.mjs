@@ -25,7 +25,9 @@ import {
   isGatewayMethod,
 } from "./admin-gateway-commands.js";
 import { createGrantAuthentication } from "./admin-grants.js";
+import { isExactInput } from "./gateway-inputs.js";
 import { createGatewayLimits } from "./gateway-limits.js";
+import { isCompressed } from "./ucan/container.js";
 
 /** A service token whose key cannot be checked while the directory is down. */
 const directoryUnavailable = () =>
@@ -167,8 +169,18 @@ function createRefusedKeyLimit(gatewayLimits) {
   return { limit, count: (address) => refusals.increment(address) };
 }
 
+/** Whether a grant was refused only because this node has another signing key,
+ * or none. A tool must not lose its other keys to that. It is known before any
+ * signature is checked, so it costs little to find, except in a compressed
+ * container. */
+const isForeignGrant = ({ code }, { container }) =>
+  code === "ucan_unconfigured" ||
+  (code === "ucan_subject" && !isCompressed(container));
+
 /** Read it before anything is awaited: a closed connection has no address. */
 const refusedKeyAddress = (req) => ipKeyGenerator(req.ip ?? "");
+
+const givenInput = (req) => (req.method === "POST" ? req.body : req.query);
 
 /** The log line of a change by a delegated key, made or refused. */
 function logKeyAction({ adminKey, method, res }, nsid, outcome) {
@@ -603,7 +615,7 @@ export async function createProtocolRouting({
       oauth.stores.unique("ucan-invocation", nonce, timeFrame),
   });
   /** The valid key that was supplied, and by what the request exceeds it, or
-   * null. */
+   * why there is none. `input` is what the method must answer from. */
   const authenticateKey = async (req, supplied, nsid) => {
     // Every request with a delegated credential passes here, before anything
     // that it asks for.
@@ -616,19 +628,21 @@ export async function createProtocolRouting({
         supplied.id,
         adminKeyDigest(supplied),
       );
-      if (!key) return null;
+      if (!key) return { refused: {} };
       await admit(key);
       return {
         key,
+        input: givenInput(req),
         exceeded: covers(key.capabilities, commandOf(nsid)) ? null : "method",
       };
     }
+    const input = signedInput(req);
     const outcome = await authenticateGrant(
       supplied.container,
-      { command: commandOf(nsid), input: signedInput(req) },
+      { command: commandOf(nsid), input, isExact: isExactInput(nsid, input) },
       admit,
     );
-    if (!outcome.refused) return outcome;
+    if (!outcome.refused) return { ...outcome, input };
     // One that was used before was admitted, and is refused as any other.
     req.adminKey = undefined;
     const { operationId } = req.res.locals;
@@ -639,7 +653,7 @@ export async function createProtocolRouting({
         operationId,
       }),
     );
-    return null;
+    return outcome;
   };
   /** The valid delegated key in the request, for its own PDS only, or null.
    * `assertCovers` comes before anything that it does. */
@@ -647,12 +661,15 @@ export async function createProtocolRouting({
     const supplied = suppliedAdminKey(req);
     if (!supplied) return null;
     const address = refusedKeyAddress(req);
-    const authenticated = await authenticateKey(req, supplied, nsid);
-    if (!authenticated) {
-      await refusedKeys.count(address);
+    const { refused, key, exceeded, input } = await authenticateKey(
+      req,
+      supplied,
+      nsid,
+    );
+    if (refused) {
+      if (!isForeignGrant(refused, supplied)) await refusedKeys.count(address);
       return null;
     }
-    const { key, exceeded } = authenticated;
     const assertCovers = () => {
       if (exceeded)
         throw new HttpError(
@@ -701,6 +718,7 @@ export async function createProtocolRouting({
       keyId: key.id,
       hostId: key.hostId,
       hostIds: [key.hostId],
+      input,
       assertCovers,
       authority: { actor, ...authority },
       actorFor: (did) => ({
@@ -719,7 +737,8 @@ export async function createProtocolRouting({
   };
   /** Who calls a stock administrator method that a delegated key may reach: the
    * shared password, for every PDS, or a key whose capabilities cover the
-   * method. Nothing tells why a key is refused. */
+   * method. Nothing tells why a key is refused. The method reads its input from
+   * the caller, and not from the request. */
   const adminCaller = async (req, nsid) => {
     const caller = await keyCaller(req, nsid);
     if (caller) {
@@ -730,6 +749,7 @@ export async function createProtocolRouting({
     return {
       hostId: null,
       hostIds: undefined,
+      input: givenInput(req),
       authority: { actor: principal.admin },
       actorFor: (did) => ({ ...principal, did }),
       assertHost() {},

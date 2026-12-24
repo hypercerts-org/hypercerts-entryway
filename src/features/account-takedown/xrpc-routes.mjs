@@ -119,11 +119,9 @@ export function mountAccountTakedownXrpc({
       req,
       "com.atproto.admin.updateSubjectStatus",
     );
-    if (req.body.subject?.$type !== REPO_REF)
-      return updateContent(caller, req.body);
-    const { subject, takedown, deactivated } = parseAccountStatusUpdate(
-      req.body,
-    );
+    const { input } = caller;
+    if (input.subject?.$type !== REPO_REF) return updateContent(caller, input);
+    const { subject, takedown, deactivated } = parseAccountStatusUpdate(input);
     return caller.whileCallingPds(async () => {
       const answer = { subject };
       if (takedown !== undefined)
@@ -147,13 +145,14 @@ export function mountAccountTakedownXrpc({
   });
   route("get", "admin.getSubjectStatus", async (req) => {
     const caller = await adminCaller(req, "com.atproto.admin.getSubjectStatus");
-    if (req.query.uri || req.query.blob) {
-      const owned = await parseContentName(req.query);
+    const { input } = caller;
+    if (input.uri || input.blob) {
+      const owned = await parseContentName(input);
       return caller.whileCallingPds(() =>
         contentTakedown.status(owned, caller.assertHost),
       );
     }
-    const subject = repoSubject(req.query.did);
+    const subject = repoSubject(input.did);
     const status = await accountTakedown.status(subject.did, caller.assertHost);
     return {
       subject,

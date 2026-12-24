@@ -31,6 +31,7 @@ export type UcanRefusal =
   | "ucan_signature"
   | "ucan_invocation_count"
   | "ucan_subject"
+  | "ucan_link_subject"
   | "ucan_audience"
   | "ucan_command"
   | "ucan_lifetime"
@@ -122,7 +123,12 @@ const algorithmWhere = (
 // The length bound also bounds the base58 decoder, which is quadratic.
 const DID_KEY = /^did:key:(z[1-9A-HJ-NP-Za-km-z]{40,50})$/;
 
-function parseDidKey(did: string): { algorithm: Algorithm; key: Uint8Array } {
+interface DidKey {
+  algorithm: Algorithm;
+  key: Uint8Array;
+}
+
+function parseDidKey(did: string): DidKey {
   const multikey = DID_KEY.exec(did)?.[1];
   if (multikey === undefined) throw new UcanError("ucan_did");
   const bytes = multibaseToBytes(multikey);
@@ -201,14 +207,22 @@ type TaggedPayload =
 
 export type UcanToken = TaggedPayload & { cid: string };
 
-export const isDelegation = (
-  token: UcanToken,
-): token is Extract<UcanToken, { tag: typeof DELEGATION_TAG }> =>
+/** A token whose signature was not checked: anybody can have written it. */
+export type ReadToken = TaggedPayload & {
+  received: Uint8Array;
+  envelope: LexValue;
+  issuer: DidKey;
+  signature: Uint8Array;
+};
+
+export const isDelegation = <T extends TaggedPayload>(
+  token: T,
+): token is Extract<T, { tag: typeof DELEGATION_TAG }> =>
   token.tag === DELEGATION_TAG;
 
-export const isInvocation = (
-  token: UcanToken,
-): token is Extract<UcanToken, { tag: typeof INVOCATION_TAG }> =>
+export const isInvocation = <T extends TaggedPayload>(
+  token: T,
+): token is Extract<T, { tag: typeof INVOCATION_TAG }> =>
   token.tag === INVOCATION_TAG;
 
 function parsePayload(signed: Record<string, unknown>): TaggedPayload {
@@ -235,7 +249,7 @@ const SIGNATURE_LENGTH = 64;
 const SIGNED_OFFSET = 1 + 2 + SIGNATURE_LENGTH;
 
 async function isSignedBy(
-  { algorithm, key }: ReturnType<typeof parseDidKey>,
+  { algorithm, key }: DidKey,
   did: string,
   message: Uint8Array,
   signature: Uint8Array,
@@ -249,8 +263,8 @@ async function isSignedBy(
   }
 }
 
-/** Reads one signed token, or refuses it. */
-export async function openToken(received: Uint8Array): Promise<UcanToken> {
+/** Reads one token, or refuses it, without a check of its signature. */
+export function readToken(received: Uint8Array): ReadToken {
   const envelope = decodeCanonical(received);
   if (!Array.isArray(envelope) || envelope.length !== 2)
     throw new UcanError("ucan_envelope");
@@ -270,17 +284,39 @@ export async function openToken(received: Uint8Array): Promise<UcanToken> {
   const issuer = parseDidKey(iss);
   for (const did of [aud, sub]) if (typeof did === "string") parseDidKey(did);
   if (issuer.algorithm !== algorithm) throw new UcanError("ucan_key_type");
+  return {
+    ...token,
+    received,
+    envelope: envelope as LexValue,
+    issuer,
+    signature,
+  };
+}
+
+/** Checks the signature of a token, or refuses it. */
+export async function verifyToken({
+  received,
+  envelope,
+  issuer,
+  signature,
+  ...token
+}: ReadToken): Promise<UcanToken> {
   if (
     signature.length !== SIGNATURE_LENGTH ||
     !(await isSignedBy(
       issuer,
-      iss,
+      token.payload.iss,
       received.subarray(SIGNED_OFFSET),
       signature,
     ))
   )
     throw new UcanError("ucan_signature");
-  return { ...token, cid: String(await cidForLex(envelope as LexValue)) };
+  return { ...token, cid: String(await cidForLex(envelope)) };
+}
+
+/** Reads one signed token, or refuses it. */
+export async function openToken(received: Uint8Array): Promise<UcanToken> {
+  return verifyToken(readToken(received));
 }
 
 /** Signs one token. An Invocation names a Delegation as proof by its CID. */

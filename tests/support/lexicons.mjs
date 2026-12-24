@@ -42,6 +42,24 @@ const standardErrors = new Set([
   "InternalServerError",
 ]);
 
+/** What a compiled schema takes: `"value"`, `"list"`, an object by field name,
+ * or `{ byType }` for a union. */
+function shapeOf(schema) {
+  const byName = (entries, value) =>
+    Object.fromEntries(entries.map((entry) => [entry[0], value(entry[1])]));
+  if (schema.shape) return byName(Object.entries(schema.shape), shapeOf);
+  if (schema.type === "typedUnion")
+    return {
+      byType: byName(
+        schema.validators.map(({ validator }) => [validator.$type, validator]),
+        shapeOf,
+      ),
+    };
+  if (schema.type === "array") return "list";
+  const inner = schema.validator ?? schema.schema;
+  return inner ? shapeOf(inner) : "value";
+}
+
 /** What a stock XRPC server answers for a method without declaring it: the
  * names its server library derives from the HTTP status. */
 export const stockServerErrors = new Set([
@@ -113,6 +131,11 @@ export async function loadProtocolLexicons() {
           return [name, { isOptional, isList: type === "array" }];
         }),
       );
+    },
+    /** What the parameters or the body of a method can hold. */
+    inputShapeOf(nsid) {
+      const { type, parameters, input } = method(nsid, "query", "procedure");
+      return shapeOf(type === "query" ? parameters : input.schema);
     },
     /** Whether the server of the PDS accepts the pairs of a query string. */
     acceptsQuery(nsid, pairs) {
