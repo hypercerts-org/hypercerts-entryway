@@ -12,6 +12,9 @@ Most administrators notice nothing, because a PDS that is set up for this Entryw
 
 Keep one administrator whose account is outside this Entryway, or `ADMIN_PASSWORD` for scripts, for the time when Entryway cannot sign anybody in.
 
-Nodes can be upgraded one at a time, but the rule holds everywhere only once every node is upgraded. Console sessions from before the upgrade stay valid for up to 12 hours. We recommend ending them: when every node is upgraded, remove each administrator whose account is on one of your PDSes and add them again.
+Nodes can be upgraded one at a time, but the rule holds everywhere only once every node is upgraded. Console sessions from before the upgrade stay valid for up to 12 hours. We recommend ending them when every node is upgraded:
+
+1. Check that `/admin/admins` lists only DIDs you know, and remove any other.
+2. Remove each administrator whose account is on one of your PDSes, and add them again. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, call `org.hypercerts.entryway.admin.addAdmin` with `ADMIN_PASSWORD`.
 
 See [Who can sign in to the console](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#who-can-sign-in-to-the-console).

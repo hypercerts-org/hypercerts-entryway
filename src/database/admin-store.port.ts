@@ -22,7 +22,6 @@ export interface AdminOAuthKvStore<T = unknown> {
 export interface AdminStore {
   seedInitialAdmin(did: string): Promise<{ seeded: boolean }>;
   listAdmins(): Promise<AdminRecord[]>;
-  isAdmin(did: string): Promise<boolean>;
   addAdmin(did: string, addedByDid: string | null): Promise<AdminRecord>;
   removeAdmin(did: string): Promise<{ removed: boolean; remaining: number }>;
   /** Whether Entryway holds the account of the DID, so that only Entryway may

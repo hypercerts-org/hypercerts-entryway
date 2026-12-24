@@ -177,7 +177,8 @@ async function createAdminHarness(
   const pendingOAuth = new Map();
   const signedOut = [];
   // By DID: the server that answers a sign-in, when it is not `OUTSIDE`. Its
-  // `page` is the origin that the browser is sent to.
+  // `page` is the origin that the browser is sent to, and `failure` is what the
+  // OAuth client's callback ends with.
   const servers = new Map();
 
   const oauthAdapter = {
@@ -210,12 +211,14 @@ async function createAdminHarness(
       const saved = pendingOAuth.get(code);
       if (!saved) throw new Error("InvalidCode");
       pendingOAuth.delete(code);
+      const { failure, ...server } = servers.get(saved.did) ?? {};
+      if (failure) throw failure;
       return {
         session: {
           did: saved.did,
           issuer: OUTSIDE.issuer,
           pdsUrl: OUTSIDE.pdsUrl,
-          ...servers.get(saved.did),
+          ...server,
           signOut: async () => {
             signedOut.push(saved.did);
           },
@@ -612,7 +615,10 @@ test("ATProto handle login, non-admin refusal, seed admin replacement, and CSRF/
   assert.deepEqual(await adminStore.seedInitialAdmin(SEED_DID), {
     seeded: false,
   });
-  assert.equal(await adminStore.isAdmin(SEED_DID), false);
+  assert.deepEqual(
+    (await adminStore.listAdmins()).map((row) => row.did),
+    [SECOND_DID],
+  );
 
   const removeLast = await fetch(
     `${origin}/xrpc/org.hypercerts.entryway.admin.removeAdmin`,
@@ -683,6 +689,23 @@ test("a sign-in by another server than Entryway ends without a session, a cookie
     logged.map((line) => JSON.parse(line)),
     [refusal, refusal],
   );
+
+  // Another sign-in as the DID ran at the same time.
+  const replaced = "Another sign-in to this account ran at the same time.";
+  servers.set(SEED_DID, {
+    ...rogue,
+    page: "https://entryway.example",
+    failure: new HttpError(400, "AdminSignInReplaced", replaced),
+  });
+  const { callbackResponse: second } = await loginAs("alice.example.test");
+  assert.equal(second.status, 400);
+  assert.ok((await second.text()).includes(replaced));
+  assert.deepEqual(await db.read("admin_sessions"), []);
+  assert.deepEqual(JSON.parse(logged.at(-1)), {
+    ...refusal,
+    status: 400,
+    code: "AdminSignInReplaced",
+  });
 
   servers.set(SEED_DID, { ...rogue, issuer: "https://entryway.example" });
   const alice = await loginAs("alice.example.test");

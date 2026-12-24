@@ -144,14 +144,6 @@ export function createAdminStore(db: DatabaseExecutor): AdminStore {
       return rows.map(toAdminRecord);
     },
 
-    async isAdmin(did: string): Promise<boolean> {
-      if (typeof did !== "string" || !isValidDid(did)) return false;
-      const [row] = await db.read("admins", {
-        where: eq(adminsTable.did, did),
-      });
-      return Boolean(row);
-    },
-
     async addAdmin(
       did: string,
       addedByDid: string | null,

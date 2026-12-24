@@ -21,6 +21,9 @@ const signIn = (store, did, handle) =>
     pdsUrl: "https://pds-a.example.org/",
   });
 
+const adminDids = async (store) =>
+  (await store.listAdmins()).map((row) => row.did);
+
 async function openFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-admin-store-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -38,7 +41,7 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
 
   const first = await store.seedInitialAdmin(SEED_DID);
   assert.equal(first.seeded, true);
-  assert.equal(await store.isAdmin(SEED_DID), true);
+  assert.deepEqual(await adminDids(store), [SEED_DID]);
 
   // Idempotent repeat seeding does nothing.
   const second = await store.seedInitialAdmin(SEED_DID);
@@ -51,16 +54,12 @@ test("seedInitialAdmin seeds once and stays removed across restarts", async (t) 
 
   const removed = await store.removeAdmin(SEED_DID);
   assert.deepEqual(removed, { removed: true, remaining: 1 });
-  assert.equal(await store.isAdmin(SEED_DID), false);
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 
   // Simulating a restart with ADMIN_SEED_DID still set must NOT re-add it.
   const afterRestart = await store.seedInitialAdmin(SEED_DID);
   assert.equal(afterRestart.seeded, false);
-  assert.equal(await store.isAdmin(SEED_DID), false);
-  assert.deepEqual(
-    (await store.listAdmins()).map((row) => row.did),
-    [SECOND_DID],
-  );
+  assert.deepEqual(await adminDids(store), [SECOND_DID]);
 });
 
 test("removeAdmin rejects removing the last remaining admin atomically", async (t) => {
@@ -70,7 +69,7 @@ test("removeAdmin rejects removing the last remaining admin atomically", async (
     () => store.removeAdmin(SEED_DID),
     /LastAdminCannotBeRemoved/,
   );
-  assert.equal(await store.isAdmin(SEED_DID), true);
+  assert.deepEqual(await adminDids(store), [SEED_DID]);
   await assert.rejects(() => store.removeAdmin(OTHER_DID), /AdminNotFound/);
   await assert.rejects(
     () => store.addAdmin(SEED_DID, SEED_DID),
