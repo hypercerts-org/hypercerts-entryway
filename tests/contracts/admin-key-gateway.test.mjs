@@ -3,12 +3,17 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
-import { commandOf } from "../../dist/src/http/admin-gateway-commands.js";
+import { SHARED_PASSWORD_ACTOR } from "../../dist/src/accounts/admin-audit.js";
+import {
+  commandOf,
+  GATEWAY_METHODS,
+} from "../../dist/src/http/admin-gateway-commands.js";
 import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
 import { createAdminKeyStore } from "../../dist/src/database/drizzle/admin-keys.js";
 import { createAdminStore } from "../../dist/src/database/drizzle/admin-store.js";
 import { createOperatorGroupStore } from "../../dist/src/database/drizzle/operator-groups.js";
 import { createChangeProbes } from "../support/change-probes.mjs";
+import { loadInputShapes } from "../support/lexicons.mjs";
 import {
   bearer,
   createProtocolWorld,
@@ -47,6 +52,13 @@ const REFUSED = {
   body: {
     error: "AuthRequired",
     message: "Administrator credentials required",
+  },
+};
+const NOT_THAT_REQUEST = {
+  status: 403,
+  body: {
+    error: "Forbidden",
+    message: "This key does not allow that request",
   },
 };
 const NOT_ALLOWED = {
@@ -128,17 +140,21 @@ const newGrant = () =>
       ...audience,
     }),
   );
-const createAs = async (did, audience = {}) => {
+/** The headers of a new browser session of `did`. */
+const signedInAs = async (did) => {
   const session = await admins.createSession({
     did,
     byEntryway: true,
     pdsUrl: "https://pds-a.example.org/",
   });
-  return world.succeeds(`${ADMIN}createAdminKey`, {
-    headers: {
-      cookie: `entryway_admin_session=${session.id}`,
-      "x-admin-csrf": session.csrf,
-    },
+  return {
+    cookie: `entryway_admin_session=${session.id}`,
+    "x-admin-csrf": session.csrf,
+  };
+};
+const createAs = async (did, audience = {}) =>
+  world.succeeds(`${ADMIN}createAdminKey`, {
+    headers: await signedInAs(did),
     body: {
       hostId: HERE,
       label: "a tool",
@@ -147,7 +163,6 @@ const createAs = async (did, audience = {}) => {
       ...audience,
     },
   });
-};
 /** A key made in the browser session of `did`. */
 const newKeyOf = async (did) => {
   const { key, secret } = await createAs(did);
@@ -491,17 +506,170 @@ test("an account elsewhere and an unknown one get one refusal from a key, and no
       await place(did, ELSEWHERE);
       const calls = watchPds(sub);
       const before = await everything();
-      const names = [did, UNKNOWN];
-      if (name === "email change") names.push(handle, "nobody.example.test");
-      for (const named of names)
+      for (const named of [did, UNKNOWN])
         for (const { secret } of [key, grant])
           assert.deepEqual(await ask(secret, about(named)), NOT_YOURS, named);
+      if (name === "email change")
+        for (const named of [handle, "nobody.example.test"])
+          assert.deepEqual(
+            await ask(key.secret, about(named)),
+            NOT_YOURS,
+            named,
+          );
       assert.deepEqual(calls, []);
       assert.deepEqual(await everything(), before);
       // The shared password still learns that the account does not exist.
       const unknown = await ask(world.config.adminPassword, about(UNKNOWN));
       assert.equal(unknown.body.error, missing);
       assert.deepEqual(await everything(), before);
+    });
+});
+
+/** Valid values for what the repository reads need besides the account. */
+const OTHER_PARAMETERS = {
+  space: `at:space/${FLEET}/com.example.space/main`,
+  cid: CID,
+  cids: [CID],
+  collection: "app.bsky.feed.post",
+  rkey: "3jzfcijpj2z2a",
+};
+/** Each input that names `account` in one field that is a DID in the lexicon,
+ * with the name of the field. */
+function inputsNaming(account, shape) {
+  if (shape.byType)
+    return Object.entries(shape.byType).flatMap(([$type, inner]) =>
+      inputsNaming(account, inner).map(({ field, input }) => ({
+        field,
+        input: { $type, ...input },
+      })),
+    );
+  const others = Object.fromEntries(
+    Object.entries(OTHER_PARAMETERS).filter(([name]) => name in shape),
+  );
+  return Object.entries(shape).flatMap(([name, inner]) => {
+    const found =
+      typeof inner === "object"
+        ? inputsNaming(account, inner)
+        : inner === "did"
+          ? [{ field: name, input: account }]
+          : inner === "dids"
+            ? [{ field: name, input: [account] }]
+            : [];
+    return found.map(({ field, input }) => ({
+      field,
+      input: { ...others, [name]: input },
+    }));
+  });
+}
+
+test("no method takes a handle where its lexicon has a DID, whoever asks", async (t) => {
+  const { handle } = await newAccount();
+  const lexiconShape = await loadInputShapes();
+  const callers = {
+    "a key with a secret": (await newKey()).secret,
+    "a grant": (await newGrant()).secret,
+    "the shared password": world.config.adminPassword,
+  };
+  const calls = watchPds(t);
+  const before = await everything();
+  let refused = 0;
+  for (const [nsid] of GATEWAY_METHODS)
+    for (const { field, input } of inputsNaming(handle, lexiconShape(nsid))) {
+      const isQuery = /\.(get|list|search)[A-Z]/.test(nsid);
+      // One value of a list in a query is signed as a text.
+      const inQuery = Object.fromEntries(
+        Object.entries(input).map(([name, value]) => [name, String(value)]),
+      );
+      const request = isQuery
+        ? { nsid, query: inQuery }
+        : { nsid, body: input };
+      for (const [name, credential] of Object.entries(callers)) {
+        const { status, body } = await ask(credential, request);
+        const about = `${nsid} ${JSON.stringify(input)} by ${name}`;
+        assert.deepEqual([status, body.error], [400, "InvalidRequest"], about);
+        assert.match(body.message, new RegExp(`\\b${field}\\b`, "i"), about);
+        refused += 1;
+      }
+    }
+  assert.ok(refused > 0);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await everything(), before);
+
+  // An empty value in a query is none, as at the stock PDS.
+  const { did } = await newAccount();
+  publish({ did });
+  const { status } = await ask(callers["the shared password"], {
+    nsid: "com.atproto.admin.getSubjectStatus",
+    query: { uri: uriOf(did), did: "" },
+  });
+  assert.equal(status, 200);
+});
+
+test("a handle names an account where the lexicon allows it, but not with a grant", async () => {
+  const { did, handle } = await newAccount();
+  const [{ secret }, grant] = [await newKey(), await newGrant()];
+  const { about } = requests["email change"];
+  const before = await everything();
+  assert.deepEqual(await ask(grant.secret, about(handle)), NOT_THAT_REQUEST);
+  assert.deepEqual(
+    await ask(grant.secret, {
+      nsid: "com.atproto.admin.disableInviteCodes",
+      body: { accounts: [did, handle] },
+    }),
+    NOT_THAT_REQUEST,
+  );
+  assert.deepEqual(await everything(), before);
+  for (const credential of [secret, world.config.adminPassword]) {
+    assert.equal((await ask(credential, about(handle))).status, 200);
+    assert.ok(await requests["email change"].isDone({ did }));
+    await releaseAddress(did);
+  }
+});
+
+test("an operator who becomes a fleet administrator during the request makes and ends no key", async (t) => {
+  const { did: audienceDid } = await newDelegate();
+  const { id: here } = await newKey();
+  const { id: elsewhere } = await newKey({ hostId: ELSEWHERE });
+  const key = {
+    hostId: HERE,
+    label: "a tool",
+    preset: "read",
+    expiresAt: Date.now() + DAY,
+  };
+  const NO_PDS = {
+    error: "Forbidden",
+    message: "That PDS is not one you administer",
+  };
+  for (const [name, method, body] of [
+    ["a key", "createAdminKey", key],
+    ["a grant", "createAdminKey", { ...key, audienceDid }],
+    ["the end of a key", "revokeAdminKey", { keyId: here }],
+    ["the end of a key elsewhere", "revokeAdminKey", { keyId: elsewhere }],
+  ])
+    await t.test(name, async () => {
+      const stored = async () =>
+        (await world.db.read("delegated_admin_keys")).sort((a, b) =>
+          a.id < b.id ? -1 : 1,
+        );
+      const before = await stored();
+      let refusals = 0;
+      for (let position = 1; ; position += 1) {
+        const { did } = await newOperator();
+        const headers = await signedInAs(did);
+        const answer = await interrupted(
+          position,
+          () => admins.addAdmin(did, FLEET),
+          () => world.call(`${ADMIN}${method}`, { headers, body }),
+        );
+        if (answer === undefined) break;
+        // Before the session was read, the promotion has ended it.
+        if (answer.status !== 401) {
+          assert.deepEqual([answer.status, answer.body], [403, NO_PDS]);
+          refusals += 1;
+        }
+        assert.deepEqual(await stored(), before);
+      }
+      assert.ok(refusals > 0);
     });
 });
 
@@ -657,13 +825,13 @@ async function assertStoppedUntilMade(t, name, request, prepare) {
       () => ask(key.secret, about(did)),
     );
     if (answer === undefined || made) {
-      await keys.revoke(key.id, null);
+      await keys.revoke(key.id, SHARED_PASSWORD_ACTOR);
       break;
     }
     assert.deepEqual(answer, refusal, `before transaction ${position}`);
     assert.deepEqual(await ask(key.secret, about(did)), refusal);
     await restore?.();
-    await keys.revoke(key.id, null);
+    await keys.revoke(key.id, SHARED_PASSWORD_ACTOR);
     assert.deepEqual(calls, []);
     assert.deepEqual(await everything(), before);
     refusals += 1;
@@ -725,8 +893,10 @@ test("no key sets the password or the address of an account with a role in the c
             await everything(),
             await operations(),
           ];
-          // The deletion takes a DID only.
-          for (const named of name === "deletion" ? [did] : [did, handle])
+          // Only this one takes a handle, and not with a grant.
+          const takesHandle =
+            name === "email change" && maker !== "the password, for a did:key";
+          for (const named of takesHandle ? [did, handle] : [did])
             assert.deepEqual(
               await ask(secret, request.about(named)),
               HAS_ROLE,
@@ -1957,7 +2127,7 @@ test("the methods that name no single account take only a key that covers them",
         assert.deepEqual(answer, NOT_ALLOWED, name);
         assert.deepEqual(await everything(), before, name);
       }
-      await keys.revoke(id, null);
+      await keys.revoke(id, SHARED_PASSWORD_ACTOR);
     });
 });
 
@@ -1969,7 +2139,7 @@ test("a key that is revoked before the codes are disabled leaves them usable", a
   let refusals = 0;
   for (let position = 1; ; position += 1) {
     const { id, secret } = await newKey({ preset: "invite" });
-    const revoke = () => keys.revoke(id, null);
+    const revoke = () => keys.revoke(id, SHARED_PASSWORD_ACTOR);
     const answer = await interrupted(position, revoke, () =>
       ask(secret, {
         nsid: "com.atproto.admin.disableInviteCodes",

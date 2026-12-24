@@ -1445,7 +1445,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
             })),
           })),
         ),
-      caller.did,
+      caller,
     );
     return {
       keys: created.map(({ key }) => adminKeyView(key, caller)),
@@ -2990,7 +2990,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
           id: created.id,
           secretDigest: adminKeyDigest(created),
         },
-        caller.did,
+        caller,
       );
       return { key: adminKeyView(key, caller), secret: created.key };
     },
@@ -3010,7 +3010,7 @@ export function createAdminOperations(deps: AdminOperationsDependencies) {
         !KEY_ID_PATTERN.test(body.keyId)
       )
         throw invalid("Provide a valid keyId, and nothing else");
-      const key = await adminKeys.revoke(body.keyId, caller.did);
+      const key = await adminKeys.revoke(body.keyId, caller);
       return { key: adminKeyView(key, caller) };
     },
 

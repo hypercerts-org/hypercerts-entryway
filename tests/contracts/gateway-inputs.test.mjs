@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GATEWAY_METHODS } from "../../dist/src/http/admin-gateway-commands.js";
 import { inputOf, isExactInput } from "../../dist/src/http/gateway-inputs.js";
-import {
-  loadProtocolLexicons,
-  readLexiconDocuments,
-} from "../support/lexicons.mjs";
+import { loadInputShapes } from "../support/lexicons.mjs";
 
 const UPDATE = "com.atproto.admin.updateSubjectStatus";
 const STATUS = "com.atproto.admin.getSubjectStatus";
@@ -15,15 +12,24 @@ const RECORD = "com.atproto.repo.strongRef";
 
 /** The fields of the lexicons that have no effect at Entryway, always. */
 const WITHOUT_EFFECT = [
-  `${UPDATE}/subject/${BLOB}/recordUri`,
-  `${UPDATE}/deactivated/ref`,
-  "com.atproto.admin.sendEmail/comment",
+  `${UPDATE}/subject/${BLOB}/recordUri value`,
+  `${UPDATE}/deactivated/ref value`,
+  "com.atproto.admin.sendEmail/comment value",
 ];
 
-/** Every field with its place, and a list marked as one. */
+/** What the lexicons call the kinds that only Entryway has. */
+const IN_LEXICON = {
+  queryDid: "did",
+  owner: "did",
+  owners: "dids",
+  account: "value",
+  accounts: "list",
+};
+
+/** Every field with its place and kind. */
 function pathsOf(shape, path) {
-  if (shape === "value") return [path];
-  if (shape === "list") return [`${path}[]`];
+  if (typeof shape === "string")
+    return [`${path} ${IN_LEXICON[shape] ?? shape}`];
   return Object.entries(shape.byType ?? shape).flatMap(([name, inner]) =>
     pathsOf(inner, `${path}/${name}`),
   );
@@ -39,22 +45,8 @@ const plain = (shape) => {
   return shape.byType ? { byType: inner } : inner;
 };
 
-test("a grant can send every field of the lexicons that has an effect", async () => {
-  const protocol = await loadProtocolLexicons();
-  const own = new Map(
-    readLexiconDocuments().map(({ document }) => [document.id, document]),
-  );
-  const lexiconShape = (nsid) => {
-    const document = own.get(nsid);
-    if (!document) return protocol.inputShapeOf(nsid);
-    const { properties } = document.defs.main.input.schema;
-    return Object.fromEntries(
-      Object.entries(properties).map(([name, { type }]) => {
-        assert.equal(type, "string");
-        return [name, "value"];
-      }),
-    );
-  };
+test("a grant can send every field of the lexicons that has an effect, and a DID is one here as well", async () => {
+  const lexiconShape = await loadInputShapes();
   const known = GATEWAY_METHODS.flatMap(([nsid]) =>
     pathsOf(plain(inputOf(nsid)), nsid),
   );
@@ -62,6 +54,24 @@ test("a grant can send every field of the lexicons that has an effect", async ()
     pathsOf(lexiconShape(nsid), nsid),
   );
   assert.deepEqual([...known, ...WITHOUT_EFFECT].sort(), defined.sort());
+});
+
+test("an account is named by its DID in an exact input", () => {
+  const did = "did:plc:one";
+  for (const [nsid, inputFor] of [
+    [
+      "com.atproto.admin.updateAccountEmail",
+      (account) => ({ account, email: "a@example.com" }),
+    ],
+    [
+      "com.atproto.admin.disableInviteCodes",
+      (account) => ({ accounts: [did, account] }),
+    ],
+  ]) {
+    assert.equal(isExactInput(nsid, inputFor(did)), true, nsid);
+    for (const name of ["one.example.com", "DID:plc:one", ` ${did}`, 1])
+      assert.equal(isExactInput(nsid, inputFor(name)), false, nsid);
+  }
 });
 
 test("an input is exact when the method acts on all of it", () => {

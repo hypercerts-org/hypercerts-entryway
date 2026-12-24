@@ -42,8 +42,8 @@ const standardErrors = new Set([
   "InternalServerError",
 ]);
 
-/** What a compiled schema takes: `"value"`, `"list"`, an object by field name,
- * or `{ byType }` for a union. */
+/** What a compiled schema takes: `"value"` or `"did"`, `"list"` or `"dids"` for
+ * several of them, an object by field name, or `{ byType }` for a union. */
 function shapeOf(schema) {
   const byName = (entries, value) =>
     Object.fromEntries(entries.map((entry) => [entry[0], value(entry[1])]));
@@ -55,9 +55,11 @@ function shapeOf(schema) {
         shapeOf,
       ),
     };
-  if (schema.type === "array") return "list";
   const inner = schema.validator ?? schema.schema;
-  return inner ? shapeOf(inner) : "value";
+  if (schema.type === "array")
+    return shapeOf(inner) === "did" ? "dids" : "list";
+  if (inner) return shapeOf(inner);
+  return schema.options?.format === "did" ? "did" : "value";
 }
 
 /** What a stock XRPC server answers for a method without declaring it: the
@@ -163,6 +165,26 @@ export async function loadProtocolLexicons() {
       // One that is not JSON, such as a CAR file, has no schema.
       if (output.schema) assertValid(output.schema.safeParse(body));
     },
+  };
+}
+
+/** Reads the lexicons, and answers with what tells the input shape of a method,
+ * a stock one or Entryway's. */
+export async function loadInputShapes() {
+  const protocol = await loadProtocolLexicons();
+  const own = new Map(
+    readLexiconDocuments().map(({ document }) => [document.id, document]),
+  );
+  return (nsid) => {
+    const document = own.get(nsid);
+    if (!document) return protocol.inputShapeOf(nsid);
+    const { properties } = document.defs.main.input.schema;
+    return Object.fromEntries(
+      Object.entries(properties).map(([name, { type, format }]) => {
+        if (type !== "string") throw new Error(`Unexpected type of ${name}`);
+        return [name, format === "did" ? "did" : "value"];
+      }),
+    );
   };
 }
 

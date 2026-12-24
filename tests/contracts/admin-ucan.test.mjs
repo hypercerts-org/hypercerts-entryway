@@ -546,6 +546,19 @@ test("a policy holds for the account that the request is about", async () => {
     ],
   ])
     assert.deepEqual(await ask(reader, nsid, request), REQUEST, nsid);
+  // A policy that forbids one account is not passed with its handle.
+  const spared = await holder.delegate(await newDelegate(), {
+    cmd: "/atproto/admin",
+    pol: [["!=", ".input.account", other]],
+  });
+  for (const account of [other, two.handle])
+    assert.deepEqual(
+      await ask(spared, UPDATE_EMAIL, {
+        body: { account, email: "new@example.com" },
+      }),
+      REQUEST,
+      account,
+    );
   assert.deepEqual(await everything(), before);
 
   // Express reads only the first 1000 parameters, and `[did]` as `did`.

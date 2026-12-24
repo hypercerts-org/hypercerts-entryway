@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { eq } from "drizzle-orm";
+import { fleetAdmin } from "../../dist/src/accounts/admin-audit.js";
 import {
   adminKeyDigest,
   newAdminKey,
@@ -18,6 +19,11 @@ const OTHER_ADMIN = "did:plc:secondadmin1234567890123";
 const ALICE = "did:plc:operatoralice12345678901";
 const BOB = "did:plc:operatorbob1234567890123";
 const DAY = 24 * 60 * 60_000;
+
+const operator = (did) => ({ did, role: "pds-operator" });
+/** Alice and Bob sign in as operators, and everybody else as an administrator. */
+const actorOf = (did) =>
+  [ALICE, BOB].includes(did) ? operator(did) : fleetAdmin(did);
 
 /** Two served PDSes, two administrators, and Alice and Bob in one group with
  * both PDSes. Alice is in a second group with pds-a as well. */
@@ -45,7 +51,12 @@ async function openFixture(t) {
   };
   const shared = await addGroup("shared", ["pds-a", "pds-b"], [ALICE, BOB]);
   /** Creates a key, and answers with what its holder has. */
-  const create = async (actorDid, hostId = "pds-a", overrides = {}) => {
+  const create = async (
+    did,
+    hostId = "pds-a",
+    overrides = {},
+    actor = actorOf(did),
+  ) => {
     const credential = newAdminKey();
     const key = await store.create(
       {
@@ -57,7 +68,7 @@ async function openFixture(t) {
         secretDigest: adminKeyDigest(credential),
         ...overrides,
       },
-      actorDid,
+      actor,
     );
     return { ...credential, stored: key };
   };
@@ -140,7 +151,7 @@ test("a key authenticates with its secret only, and the secret is not stored", a
   });
   await f.rewrite(id, { expires_at: (await f.db.databaseTime()) + DAY });
   assert.equal(await f.works(credential), true);
-  await f.store.revoke(id, ADMIN);
+  await f.store.revoke(id, actorOf(ADMIN));
   assert.equal(await f.works(credential), false);
   await assert.rejects(f.store.assertUsable(other.id), {
     message: "AdminKeyUnusable",
@@ -164,7 +175,7 @@ test("whether a key is usable is read on the caller's transaction", async (t) =>
   await assert.rejects(
     f.db.transact(async () => {
       await f.store.assertUsable(id);
-      await f.store.revoke(id, ADMIN);
+      await f.store.revoke(id, actorOf(ADMIN));
       await f.store.assertUsable(id);
     }),
     { message: "AdminKeyUnusable" },
@@ -340,7 +351,7 @@ test("a grant is stored as one key for each root, for the group of its maker, an
     groupsSeen.push(groupId);
     return roots;
   };
-  const created = await f.store.createGrant(input, sign, BOB);
+  const created = await f.store.createGrant(input, sign, actorOf(BOB));
   assert.deepEqual(groupsSeen, [f.shared]);
   assert.deepEqual(
     created.map(({ root }) => root),
@@ -369,7 +380,7 @@ test("a grant is stored as one key for each root, for the group of its maker, an
 
   await f.groups.removeMember(f.shared, BOB, ADMIN);
   for (const { cid } of roots) assert.equal(await f.store.readGrant(cid), null);
-  await assert.rejects(f.store.createGrant(input, sign, BOB), {
+  await assert.rejects(f.store.createGrant(input, sign, actorOf(BOB)), {
     message: "PdsNotAdministered",
   });
   assert.equal(groupsSeen.length, 1);
@@ -386,7 +397,7 @@ test("a grant that exceeds the limit of a PDS stores none of its keys", async (t
         expiresAt: Date.now() + DAY,
       },
       async () => names.map((cid) => ({ cid, command: "/atproto/admin/read" })),
-      null,
+      actorOf(null),
     );
   await grant(Array.from({ length: 99 }, (_, index) => `cid-${index}`));
   await assert.rejects(grant(["one", "two"]), {
@@ -432,7 +443,7 @@ test("a PDS has at most 100 usable keys, and the ended ones make room", async (t
     message: "PdsNotAdministered",
   });
 
-  await f.store.revoke("key-2", ADMIN);
+  await f.store.revoke("key-2", actorOf(ADMIN));
   await f.create(ADMIN);
   await assert.rejects(f.create(ADMIN), refused);
   await f.rewrite("key-3", { expires_at: now - 1 });
@@ -446,27 +457,74 @@ test("a key is revoked once, by who may, and the others learn nothing", async (t
     await f.create(ALICE, "pds-b"),
     await f.create(ADMIN, "pds-b"),
   ];
-  const revoked = await f.store.revoke(first.id, BOB);
+  const revoked = await f.store.revoke(first.id, actorOf(BOB));
   assert.equal(revoked.revokedByDid, BOB);
-  assert.deepEqual(await f.store.revoke(first.id, ADMIN), revoked);
+  assert.deepEqual(await f.store.revoke(first.id, actorOf(ADMIN)), revoked);
 
   await f.groups.revokeHost(f.shared, "pds-b", ADMIN);
   const unknown = newAdminKey().id;
   for (const id of [second.id, unknown])
-    await assert.rejects(f.store.revoke(id, BOB), {
+    await assert.rejects(f.store.revoke(id, actorOf(BOB)), {
       message: "PdsNotAdministered",
     });
-  await assert.rejects(f.store.revoke(unknown, ADMIN), {
+  await assert.rejects(f.store.revoke(unknown, actorOf(ADMIN)), {
     message: "AdminKeyNotFound",
   });
   assert.equal(await f.works(second), true);
-  assert.equal((await f.store.revoke(second.id, null)).revokedByDid, null);
+  assert.equal(
+    (await f.store.revoke(second.id, actorOf(null))).revokedByDid,
+    null,
+  );
 
   assert.deepEqual(
     (await f.store.listForHost("pds-b")).map(({ id }) => id).sort(),
     [first.id, second.id].sort(),
   );
   assert.deepEqual(await f.store.listForHost("pds-a"), []);
+});
+
+test("an operator who was made a fleet administrator since the sign-in makes and ends no key", async (t) => {
+  const f = await openFixture(t);
+  const [here, elsewhere] = [
+    await f.create(BOB),
+    await f.create(ADMIN, "pds-b"),
+  ];
+  await f.groups.revokeHost(f.shared, "pds-b", ADMIN);
+  const promoted = operator(ALICE);
+  const signed = [];
+  const attempts = [
+    () => f.create(ALICE, "pds-a", {}, promoted),
+    () => f.create(ALICE, "pds-b", {}, promoted),
+    () =>
+      f.store.createGrant(
+        {
+          label: "a signer",
+          hostId: "pds-a",
+          audienceDid: "did:key:zDelegate",
+          expiresAt: Date.now() + DAY,
+        },
+        async (groupId) => {
+          signed.push(groupId);
+          return [{ cid: "cid-one", command: "/atproto/admin/read" }];
+        },
+        promoted,
+      ),
+    () => f.store.revoke(here.id, promoted),
+    () => f.store.revoke(elsewhere.id, promoted),
+    () => f.store.revoke(newAdminKey().id, promoted),
+  ];
+  await f.admins.addAdmin(ALICE, ADMIN);
+  const before = await f.db.read("delegated_admin_keys");
+  for (const attempt of attempts)
+    await assert.rejects(attempt(), { message: "PdsNotAdministered" });
+  assert.deepEqual(signed, []);
+  assert.deepEqual(await f.db.read("delegated_admin_keys"), before);
+
+  // Signed in again, the same person can.
+  const again = fleetAdmin(ALICE);
+  const made = await f.create(ALICE, "pds-b", {}, again);
+  assert.equal(made.stored.groupId, null);
+  assert.equal((await f.store.revoke(elsewhere.id, again)).revokedByDid, ALICE);
 });
 
 test("the use of a key is written once per window, and never after its end", async (t) => {
@@ -501,7 +559,7 @@ test("the use of a key is written once per window, and never after its end", asy
   assert.ok((await usedAt()) >= first);
 
   await f.rewrite(credential.id, { last_used_at: earlier });
-  await f.store.revoke(credential.id, ADMIN);
+  await f.store.revoke(credential.id, actorOf(ADMIN));
   assert.equal(await f.works(credential), false);
   assert.equal(await usedAt(), earlier);
 });

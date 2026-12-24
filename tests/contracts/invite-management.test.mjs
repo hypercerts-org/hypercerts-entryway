@@ -711,7 +711,7 @@ test("through the application, a bound code places its account and never leaves 
 
   const unbound = await world.succeeds("com.atproto.server.createInviteCode", {
     headers: world.asAdmin(),
-    body: { useCount: 1, hostId: "pds2" },
+    body: { useCount: 1 },
   });
   const anywhere = await signUp({ inviteCode: unbound.code });
   assert.equal(await hostOf(anywhere.body.did), "pds1");
@@ -951,7 +951,30 @@ test("codes that a key creates are bound to its PDS, and none is made for an acc
       });
       assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
     }
+  // The method for one code ignores what the stock one does not have, but not
+  // what was meant to limit the code.
+  const createOne = "server.createInviteCode";
+  for (const who of ["key", "password"]) {
+    for (const hostId of ["pds1", "pds2", null]) {
+      const { status, body } = await ask(who, createOne, {
+        body: { useCount: 1, hostId },
+      });
+      assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+      assert.match(body.message, /hostId/);
+    }
+    const { status, body } = await ask(who, createOne, {
+      body: { useCount: 1, forAccount: here.handle },
+    });
+    assert.deepEqual([status, body.error], [400, "InvalidRequest"]);
+  }
   assert.deepEqual(await world.db.list(INVITES), before);
+  for (const who of ["key", "password"])
+    for (const forAccount of ["admin", here.did]) {
+      const { code } = await run(who, createOne, {
+        body: { useCount: 1, forAccount, note: "ignored" },
+      });
+      assert.equal((await stored(code)).forAccount, forAccount);
+    }
 });
 
 test("a key and an operator create no code for a full PDS, by any method, and the password does", async (t) => {

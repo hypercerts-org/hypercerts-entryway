@@ -1,3 +1,5 @@
+import type { AdminActor } from "../accounts/admin-audit.js";
+
 /** A credential that acts on one PDS, without its secret or digest. */
 export interface AdminKey {
   /** The public part of a Basic key, or the CID of the root Delegation of a
@@ -27,9 +29,11 @@ export interface AdminKey {
 
 /** Delegated admin keys. A key is revoked, for good, in the transaction of any
  * change that takes the right of its creator to its PDS. A refusal is an `Error`
- * whose message is its code. */
+ * whose message is its code. An `actor` has the role that it was authenticated
+ * with. A PDS operator who is none any more gets `PdsNotAdministered`, also one
+ * who was made a fleet administrator since: that needs a new sign-in. */
 export interface AdminKeyStore {
-  /** Reads the right of `actorDid` to the PDS in the creating transaction, and
+  /** Reads the right of `actor` to the PDS in the creating transaction, and
    * files the key under the group that gives it. A PDS has at most 100 usable
    * keys at a time; the ended ones do not count. */
   create(
@@ -37,7 +41,7 @@ export interface AdminKeyStore {
       AdminKey,
       "id" | "label" | "hostId" | "capabilities" | "expiresAt"
     > & { secretDigest: Buffer },
-    actorDid: string | null,
+    actor: AdminActor,
   ): Promise<AdminKey>;
   /** Stores a grant to a `did:key` as one key for each root Delegation, all or
    * none, under the rules of `create`. `sign` makes the Delegations for the
@@ -48,7 +52,7 @@ export interface AdminKeyStore {
       audienceDid: string;
     },
     sign: (groupId: string | null) => Promise<Root[]>,
-    actorDid: string | null,
+    actor: AdminActor,
   ): Promise<{ key: AdminKey; root: Root }[]>;
   /** Newest first. */
   listForHost(hostId: string): Promise<AdminKey[]>;
@@ -65,7 +69,7 @@ export interface AdminKeyStore {
   /** Throws `AdminKeyUnusable` unless the key is still usable. Joins the
    * caller's transaction. */
   assertUsable(id: string): Promise<void>;
-  /** Reads the right of `actorDid` to the key's PDS in the same transaction.
+  /** Reads the right of `actor` to the key's PDS in the same transaction.
    * Repeated, it keeps the first time and actor. */
-  revoke(id: string, actorDid: string | null): Promise<AdminKey>;
+  revoke(id: string, actor: AdminActor): Promise<AdminKey>;
 }

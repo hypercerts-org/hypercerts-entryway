@@ -25,7 +25,7 @@ import {
   isGatewayMethod,
 } from "./admin-gateway-commands.js";
 import { createGrantAuthentication } from "./admin-grants.js";
-import { isExactInput } from "./gateway-inputs.js";
+import { assertDids, isExactInput } from "./gateway-inputs.js";
 import { createGatewayLimits } from "./gateway-limits.js";
 import { isCompressed } from "./ucan/container.js";
 
@@ -668,7 +668,8 @@ export async function createProtocolRouting({
     return outcome;
   };
   /** The valid delegated key in the request, for its own PDS only, or null.
-   * `assertCovers` comes before anything that it does. */
+   * `assertCovers` comes before anything that it does, and refuses what is no
+   * request of the method as well. */
   const keyCaller = async (req, nsid) => {
     const supplied = suppliedAdminKey(req);
     if (!supplied) return null;
@@ -690,6 +691,7 @@ export async function createProtocolRouting({
           "Forbidden",
           `This key does not allow that ${exceeded}`,
         );
+      assertDids(nsid, input);
     };
     // On the transaction it is called in, where the key can be revoked since.
     const assertUsable = async () => {
@@ -759,10 +761,12 @@ export async function createProtocolRouting({
       return caller;
     }
     const principal = await admin(req);
+    const input = givenInput(req);
+    assertDids(nsid, input);
     return {
       hostId: null,
       hostIds: undefined,
-      input: givenInput(req),
+      input,
       authority: { actor: principal.admin },
       actorFor: (did) => ({ ...principal, did }),
       assertHost() {},

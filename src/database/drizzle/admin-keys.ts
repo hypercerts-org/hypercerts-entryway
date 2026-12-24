@@ -10,7 +10,9 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import type { AdminActor } from "../../accounts/admin-audit.js";
 import type { AdminKey, AdminKeyStore } from "../admin-keys.port.js";
+import type { AdminScope } from "../admin-store.port.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
 import { equalPdsDigest } from "../pds-registry-crypto.js";
 import { readAdminScope } from "./admin-scope.js";
@@ -64,18 +66,30 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
   const isUsable = (row: StoredRow<"delegated_admin_keys">, now: number) =>
     row.revoked_at === null && row.expires_at > now;
 
-  /** The group that a key of `did` for the host belongs to: null for a fleet
+  /** What the actor administers now, and never more than the role that it was
+   * authenticated with. Null without a role. */
+  const currentScopeOf = async ({ did, role }: AdminActor) => {
+    const scope: AdminScope | null =
+      did === null
+        ? { role: "fleet-admin", allowedHostIds: "all" }
+        : await readAdminScope(db, did);
+    if (role !== "fleet-admin" && scope?.role !== "pds-operator")
+      throw new Error("PdsNotAdministered");
+    return scope;
+  };
+
+  /** The group that a key of the actor for the host belongs to: null for a fleet
    * administrator. */
   const groupFor = async (
-    did: string | null,
+    actor: AdminActor,
     hostId: string,
   ): Promise<string | null> => {
-    const scope = did === null ? null : await readAdminScope(db, did);
-    if (did === null || scope?.role === "fleet-admin") return null;
+    const scope = await currentScopeOf(actor);
+    if (scope?.role === "fleet-admin") return null;
     const [grant] = await db.read("operator_group_pds_grants", {
       where: and(
         eq(grants.host_id, hostId),
-        sql`${grants.group_id} IN (SELECT ${members.group_id} FROM ${members} WHERE ${members.did} = ${did})`,
+        sql`${grants.group_id} IN (SELECT ${members.group_id} FROM ${members} WHERE ${members.did} = ${actor.did})`,
       ),
       orderBy: [asc(grants.group_id)],
       limit: 1,
@@ -121,10 +135,10 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
         secret_hash: string | null;
       })[]
     >,
-    actorDid: string | null,
+    actor: AdminActor,
   ) =>
     db.transact(async () => {
-      const groupId = await groupFor(actorDid, hostId);
+      const groupId = await groupFor(actor, hostId);
       const [host] = await db.read("pds_hosts", {
         where: eq(db.tables.pds_hosts.id, hostId),
         limit: 1,
@@ -151,7 +165,7 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
           label,
           host_id: hostId,
           group_id: groupId,
-          created_by_did: actorDid,
+          created_by_did: actor.did,
           audience_did,
           capabilities: JSON.stringify(capabilities),
           secret_hash,
@@ -170,17 +184,17 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
     });
 
   return {
-    async create({ id, capabilities, secretDigest, ...input }, actorDid) {
+    async create({ id, capabilities, secretDigest, ...input }, actor) {
       const secret_hash = secretDigest.toString("base64");
       const [created] = await createRows(
         input,
         async () => [{ id, capabilities, audience_did: null, secret_hash }],
-        actorDid,
+        actor,
       );
       return created!.key;
     },
 
-    async createGrant({ audienceDid, ...input }, sign, actorDid) {
+    async createGrant({ audienceDid, ...input }, sign, actor) {
       const created = await createRows(
         input,
         async (groupId) =>
@@ -191,7 +205,7 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
             audience_did: audienceDid,
             secret_hash: null,
           })),
-        actorDid,
+        actor,
       );
       return created.map(({ key, credential: { root } }) => ({ key, root }));
     },
@@ -231,24 +245,18 @@ export function createAdminKeyStore(db: DatabaseExecutor): AdminKeyStore {
         throw new Error("AdminKeyUnusable");
     },
 
-    revoke: (id, actorDid) =>
+    revoke: (id, actor) =>
       db.transact(async () => {
         const row = await readRow(id);
-        const scope =
-          actorDid === null ? null : await readAdminScope(db, actorDid);
-        const isFleet = actorDid === null || scope?.role === "fleet-admin";
+        const scope = await currentScopeOf(actor);
         // The same refusal for a key that does not exist.
         if (
-          !isFleet &&
-          !(
-            row &&
-            scope?.role === "pds-operator" &&
-            scope.allowedHostIds.has(row.host_id)
-          )
+          scope?.role !== "fleet-admin" &&
+          !(row && scope?.allowedHostIds.has(row.host_id))
         )
           throw new Error("PdsNotAdministered");
         if (!row) throw new Error("AdminKeyNotFound");
-        await revokeAdminKeys(db, eq(keys.id, id), actorDid);
+        await revokeAdminKeys(db, eq(keys.id, id), actor.did);
         return toKey((await readRow(id))!);
       }),
   };

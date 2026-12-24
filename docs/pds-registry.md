@@ -194,6 +194,8 @@ curl -fsS -u "admin:$ENTRYWAY_ADMIN_KEY" \
 | `403 Forbidden` | The key does not allow the method, or the account, also that of a record, a blob or a repository, is not on the key's PDS. An account that does not exist gets the same answer. Or the account has a role in the console and the key may not make this change to it, which the message says. A method that lists, searches or disables several things leaves out what is not of the key's PDS and does not say so |
 | `429 RateLimitExceeded` | A limit below is reached. Or within 15 minutes, 60 requests from this client address were refused with `401` because of their key, or with `429` because of the [600 requests a minute](#delegated-admin-keys) of a PDS. Each process counts for itself, and only the refused requests; one with a UCAN grant for another signing key of Entryway, sent without gzip, is not counted. Until the time in `Retry-After` has passed, it refuses every key from the address, valid ones as well. `ADMIN_PASSWORD` is not affected |
 
+**Name accounts by their DID.** A field that is a DID in the lexicon of the method takes no handle, whoever asks: `400 InvalidRequest`. That includes `recipientDid` and `senderDid` of `sendEmail`, and `forAccount` of `createInviteCode`, which also takes `admin`. Only `updateAccountEmail` takes a handle, in `account`.
+
 **Limits.** They count all keys of one PDS together, whoever made them, and each process counts for itself. One request too many gets `429 RateLimitExceeded` with `Retry-After`, and nothing is changed:
 
 - **600 requests a minute** for one PDS, with any method that takes a key. A request above that also counts as one with a refused key: after 60 of them within 15 minutes, every key from the client address is refused, also a key for another PDS. So wait for `Retry-After` before you go on.
@@ -280,6 +282,7 @@ A tool that can sign needs no secret. Name its public key as the **Delegate key*
 
 - **`input`** repeats the request. For a `POST` it is the JSON body, and `{}` without one; the URL has no query then. For a `GET` it is a map of the query parameters as text. `dids` and `cids` can be repeated and are a list then; any other parameter is there once, and none is empty.
 - **Only what the method uses.** With a grant, the input holds no field that the method does not act on, at any level: otherwise a policy could hold for a field that changes nothing. So a request is refused with a field that is not in the lexicon, with `comment` in `sendEmail`, with `ref` in `takedown` unless `applied` is `true`, with `ref` in `deactivated`, with `recordUri` in the subject of a blob, and with `uri` next to `did` or `blob` in `getSubjectStatus`. A key with a secret can send them, and as in the stock PDS they have no effect. The one exception is `senderDid` in `sendEmail`: it must be there and has no effect, so a statement about it limits nothing.
+- **Accounts by DID.** With a grant, the input names every account by its DID. A handle in `account` of `updateAccountEmail`, or anything but a DID in `accounts` of `disableInviteCodes`, is refused with `403`: a policy compares text, and one that forbids a DID with `!=` would let the handle pass. With a key with a secret and with `ADMIN_PASSWORD`, `updateAccountEmail` takes a handle as well.
 - **Once.** Entryway accepts an Invocation once, on all nodes together. It is used up also when the change that it asks for is refused or fails, so sign a new one for each try.
 
 **Exact format.** Entryway takes Delegation 1.0.0, Invocation 1.0.0, Container 0.1.0 and Varsig 1, in one spelling of each:
@@ -309,14 +312,14 @@ A tool that can sign needs no secret. Name its public key as the **Delegate key*
 
 A policy must cover every field that can name a target, or compare the whole `.input` with `==`: with a statement about `accounts` alone, `disableInviteCodes` still takes any `codes`.
 
-Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. A name in a selector has only letters, digits and `_`, and does not start with a digit, so `.input.subject.$type` is refused. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another form, such as a handle in `updateAccountEmail`, or several in a list.
+Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and selectors made of field names, such as `.input.subject.did`. A name in a selector has only letters, digits and `_`, and does not start with a digit, so `.input.subject.$type` is refused. Say what is allowed with `==` and `like`, and not what is forbidden: a method can take the same account in another field, as `getSubjectStatus` does in `did` and in `uri`, or several in a list.
 
 **Entryway refuses what it does not interpret**, where the specification allows more:
 
 - Any other operator, selector, field, algorithm or DID method; `meta`, `cause` and `aud` in an Invocation; the command `/`; `null` for `sub` or `exp`; a `\` in a pattern that is not before `*`; Delegations in the container that the Invocation does not name.
 - A container that is not canonical, is not sorted or holds a token twice; base64 in another spelling.
 - A signed UCAN Revocation. Only Entryway's own [revocation](#end-a-key) ends a grant.
-- A field in the input that the method does not use.
+- A field in the input that the method does not use, and an account that is not named by its DID.
 - A statement about a value that is not in the request, also under `not` and `!=`. The specification takes a missing value for `null` there.
 - More than 5 Delegations, 64 statements in all of them, or 12 KiB for the whole container as it is sent. Node.js takes 16 KiB for all headers together and answers `431` above that. `args` repeats the body, so a long mail or a long list of codes does not fit: use a key with a secret for those.
 - A body with a value that DAG-CBOR cannot repeat: a fraction, a whole number beyond 2^53 − 1, `-0`, a text with an unpaired surrogate or with a byte order mark at its start, and an object with the name `__proto__`, or with `/` and `bytes` that have the same value.
@@ -324,7 +327,7 @@ Entryway takes the operators `==`, `!=`, `like`, `and`, `or` and `not`, and sele
 | Answer | Meaning |
 | --- | --- |
 | `401 AuthRequired` | A token is not valid, expired, used before or not for this request, or the grant is revoked, expired or not known. The answer does not say which; the [log](deployment.md#observe) does |
-| `403 Forbidden` | The grant is good, but a link does not allow the method or the request, or the input has a field that the method does not use. Or as for a key with a secret |
+| `403 Forbidden` | The grant is good, but a link does not allow the method or the request, or the input has a field that the method does not use or names an account by its handle. Or as for a key with a secret |
 
 #### End a key
 
@@ -337,6 +340,8 @@ Use **Revoke** on the page of the PDS, or `revokeAdminKey` with the `id`. For a 
 | An operator group is deleted | Every key made under the group |
 | A fleet administrator is removed, also one who stays as an operator | The keys that they made as a fleet administrator |
 | The PDS is retired | Every key for the PDS |
+
+An operator who is made a fleet administrator signs in again before making or ending a key; a request that was under way is refused.
 
 An operator's key belongs to one group. If the operator has the PDS through several, it is the one with the lowest id. A key that was made with `ADMIN_PASSWORD` names no person, so only revoking it, its expiry or the retirement of the PDS ends it. Changing `ADMIN_PASSWORD` does not.
 
@@ -1093,7 +1098,7 @@ Entryway serves the stock methods in this table, because the PDS refuses them as
 | `com.atproto.admin.disableInviteCodes` | Any code | The codes bound to the key's PDS; others are left as they are, without a word |
 | `com.atproto.admin.disableAccountInvites`, `enableAccountInvites` | Any account | An account on the key's PDS; any other gets `403` |
 
-- `createInviteCodes` and `disableInviteCodes` refuse a field that the stock method does not have. To bind a code to a PDS with the admin password, use `org.hypercerts.entryway.admin.createInviteCodes`.
+- `createInviteCodes` and `disableInviteCodes` refuse a field that the stock method does not have. `createInviteCode` ignores such a field, as the stock method does, but refuses `hostId`: ignored, it would give a code for any PDS. To bind a code to a PDS with the admin password, use `org.hypercerts.entryway.admin.createInviteCodes`.
 - `getInviteCodes` adds `hostId` to each code: the PDS it is bound to, or `null`. `sort` is `recent` (newest first) or `usage` (most used first). Codes that are used while you read the pages by `usage` can appear twice or be missed.
 - **Stop new codes for an account.** At Entryway an account gets a code only when an administrator creates one for it. After `disableAccountInvites`, creating a code for the account is refused with `400`, by every method and on the **Invites** page. Its existing codes still admit; disable them with `disableInviteCodes` and its DID in `accounts`. `enableAccountInvites` allows new codes again. `invitesDisabled` in `getAccountInfo` shows the state. A repeated `disableAccountInvites` with another `note` replaces the note.
 - **What is kept.** Each change leaves an [audit record](deployment.md#observe), `admin-invites-disabled` or `admin-invites-enabled`, with the optional `note` and who made it. The records stay after the invites are enabled again and after the account is deleted, and no method shows them. A repeat that changes nothing leaves none.

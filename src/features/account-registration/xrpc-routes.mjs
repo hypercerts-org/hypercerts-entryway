@@ -127,6 +127,11 @@ function mountInviteAdministration({
       req,
       "com.atproto.server.createInviteCode",
     );
+    // Any other field is ignored, as the stock method does.
+    if (caller.input?.hostId !== undefined)
+      throw invalid(
+        "This method binds no code to a hostId; use org.hypercerts.entryway.admin.createInviteCodes",
+      );
     return await protocolOperations.createInviteCode(caller.input, {
       ...caller.authority,
       assertOwnerHost: caller.assertHost,
@@ -140,11 +145,8 @@ function mountInviteAdministration({
     );
     assertOnlyFields(caller.input, ["codeCount", "useCount", "forAccounts"]);
     const { codeCount, useCount, forAccounts } = caller.input;
-    if (
-      !isTextList(forAccounts) ||
-      !(forAccounts ?? []).every((name) => name === "admin" || isValidDid(name))
-    )
-      throw invalid("Name each account by its DID");
+    if (!isTextList(forAccounts))
+      throw invalid("Provide forAccounts as a list of DIDs");
     return await protocolOperations.createInviteCodes({
       codeCount,
       useCount,
