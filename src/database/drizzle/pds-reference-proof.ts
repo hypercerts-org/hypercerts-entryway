@@ -591,7 +591,7 @@ export const hostFreeState = {
     "entryway:challenges":
       "Extra-code challenge: digest, attempts, expiry, DID and security version.",
     "entryway:invites":
-      "Invite code, capacity, the DIDs that used it; no host field.",
+      "Invite code, capacity, the DIDs that used it and, optionally, the host it is bound to. The host only gates the code and can suggest a host for a new account, which placement checks against the registry.",
     "entryway:invite-reservations":
       "Invite held for a signup email and, later, the DID that used it; no host field.",
     "entryway:limits": "Rate-limit counter: count and expiry.",

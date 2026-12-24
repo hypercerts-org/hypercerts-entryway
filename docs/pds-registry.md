@@ -47,6 +47,7 @@ The following table maps each admin area to its web page and XRPC endpoints unde
 | Policy and credentials | `/admin/pds/<hostId>` | `getPdsPolicy`, `transitionPdsPolicy`, `revokePdsCallback` |
 | Lifecycle, drain, and retirement | `/admin/pds/<hostId>` | `transitionPdsLifecycle`, `getPdsDrain`, `startPdsDrain`, `cancelPdsDrain`, `getPdsRetirement`, `releasePdsRetention` |
 | Accounts | `/admin/accounts`, `/admin/accounts/<did>` | `listAccounts`, `getAccount`, `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword` (no page), `sendAccountEmail`, `setAccountStatus`, `revokeAccountSessions`, `moveAccount`, `getAccountMove`, `cancelAccountMove`, `deleteAccount`, `authorizeAccountRecovery` |
+| Invites | `/admin/invites` | `createInviteCodes`, `listInviteCodes`, `disableInviteCodes` |
 | Administrators | `/admin/admins` | `listAdmins`, `addAdmin`, `removeAdmin`, `resolveHandle` |
 | Clients and settings | `/admin/clients` | `listTrustedClients`, `addTrustedClient`, `removeTrustedClient`, `getRuntimeSettings`, `updateRuntimeSettings`, `setResendWebhook` |
 
@@ -736,11 +737,23 @@ While the address is unconfirmed, browser Email OTP sign-in and password reset c
 
 ### Invite codes
 
-Create invite codes at Entryway with `com.atproto.server.createInviteCode` and Entryway's admin password. Accounts can list their own codes with `com.atproto.server.getAccountInviteCodes`.
+Create, list and disable invite codes on the **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. `com.atproto.server.createInviteCode` with Entryway's admin password still creates one code at a time, for any PDS.
 
-Operators cannot list or disable codes. A leaked code can be stopped only in Entryway's database.
+A code that still has uses is a secret: whoever holds it can create an account. The page and `listInviteCodes` show it to every administrator. Entryway writes no code into a URL or a log line.
 
-Neither Entryway nor the PDS serves these methods; the PDS refuses them as managed by Entryway:
+- **Create.** One request creates 1 to 100 codes for each account it names, at most 1,000 in all, and each code has 1 to 1,000 uses. A code can belong to an account, which lists its own codes with `com.atproto.server.getAccountInviteCodes`. That answer has the stock fields only: neither the PDS of a code nor the administrator who created it.
+- **Bind to a PDS.** A code bound to a PDS puts the new account on that PDS, ahead of the default placement. A request that names another `pdsId` is refused with `InvalidInviteCode`, as an unknown code is. This holds whether or not a code is required (`inviteCodeRequired`).
+- **A bound code does not open its PDS.** While that PDS is disabled, draining, unhealthy or retired, the sign-up is refused with `PdsLifecycleIneligible`. An unused code does not block the retirement of its PDS.
+- **Arrivals.** An account that [arrives from another server](incoming-migration.md) has its destination chosen before it presents a code. A bound code only restricts it: the code is refused when the destination is another PDS.
+- **Disable.** A disabled code cannot be enabled again. Accounts it already created stay, and a sign-up or arrival that already started with it can still finish. To disable every code of an account, pass its DID in `accounts` to `disableInviteCodes`. The method does not report a code that does not exist.
+
+Once any code exists, the browser sign-up form shows a field for one, also when no code is required. The exception is the `random` [handle mode](architecture.md#signup-handle-modes): when no code is required, Entryway creates the account at once, so the user is never asked for a code and the account goes to the default PDS. An application can select that mode. A sign-up through XRPC takes a code in every mode.
+
+**A code held by a failed sign-up.** A sign-up that fails half-way can leave its code reserved for the email address, and the next sign-up of that address uses it again. If the code cannot serve that sign-up, because it was disabled or is bound to another PDS, a different valid code replaces it, and so does no code when none is required. The held code gets its use back. A sign-up or arrival that can still finish keeps its code.
+
+**Several nodes.** Until every node runs a release that has the Invites page, create no bound code and no code for an account. A node of an earlier release ignores the binding and accepts the code for any PDS. It also shows an account every stored field of the account's codes, including the DID of the administrator who created them. Both apply again if you go back to an earlier release.
+
+Neither Entryway nor the PDS serves these stock methods; the PDS refuses them as managed by Entryway:
 
 - `createInviteCodes`
 - `admin.getInviteCodes`

@@ -8,10 +8,12 @@
     SlidersHorizontal,
     Menu,
     ArrowLeft,
+    Ticket,
   } from "@lucide/svelte";
   import type { AdminFlashMessage } from "./types.js";
 
-  type Section = "fleet" | "accounts" | "authority" | "clients" | "admins";
+  type Section =
+    "fleet" | "accounts" | "invites" | "authority" | "clients" | "admins";
 
   interface Props {
     section: Section;
@@ -51,6 +53,12 @@
       href: "/admin/accounts",
       label: "Accounts",
       icon: Users,
+    },
+    {
+      section: "invites",
+      href: "/admin/invites",
+      label: "Invites",
+      icon: Ticket,
     },
     {
       section: "authority",

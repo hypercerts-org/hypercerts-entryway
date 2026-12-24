@@ -2215,6 +2215,100 @@
           "knownValues": ["observe", "retry-if-safe"]
         }
       }
+    },
+    "inviteCode": {
+      "type": "object",
+      "description": "An invite code as administrators see it: the stock com.atproto.server.defs#inviteCode with the host it is bound to, its remaining uses and who created it. A code with remaining uses is a secret.",
+      "required": [
+        "code",
+        "available",
+        "disabled",
+        "forAccount",
+        "createdBy",
+        "createdAt",
+        "uses",
+        "hostId",
+        "remaining",
+        "createdByDid"
+      ],
+      "nullable": ["hostId", "createdByDid"],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "available": {
+          "type": "integer",
+          "description": "How many accounts the code can create in all."
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "forAccount": {
+          "type": "string",
+          "description": "The DID of the account that the code belongs to, or admin for a code that belongs to no account."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Always admin, as the stock method answers. createdByDid names the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "A string, as in the stock definition, and not epoch milliseconds."
+        },
+        "uses": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#inviteCodeUse"
+          }
+        },
+        "hostId": {
+          "type": "string",
+          "description": "The one host the code admits onto, or null when it admits onto any host."
+        },
+        "remaining": {
+          "type": "integer",
+          "description": "How many more accounts the code can create. A sign-up that has started holds one, before it is listed in uses.",
+          "minimum": 0
+        },
+        "createdByDid": {
+          "type": "string",
+          "format": "did",
+          "description": "The administrator who created the code. Null for the shared administrator password, and for a code created before this was recorded."
+        }
+      }
+    },
+    "inviteCodeUse": {
+      "type": "object",
+      "required": ["usedBy", "usedAt"],
+      "properties": {
+        "usedBy": {
+          "type": "string",
+          "format": "did"
+        },
+        "usedAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    },
+    "accountInviteCodes": {
+      "type": "object",
+      "description": "The new codes of one account.",
+      "required": ["account", "codes"],
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "The DID of the account, or admin."
+        },
+        "codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     }
   }
 }

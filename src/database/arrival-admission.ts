@@ -18,7 +18,11 @@ export function createArrivalAdmission({
     reserveInvite(
       code: unknown,
       email: string,
-      options?: { readonly returningDid?: string },
+      options: {
+        readonly returningDid: string;
+        readonly hostId: string;
+        readonly operationId: string;
+      },
     ): Promise<void>;
     completeInvite(account: { email: string; did: string }): Promise<void>;
   };
@@ -64,7 +68,11 @@ export function createArrivalAdmission({
             await invitation.reserveInvite(
               input.inviteCode,
               aggregate.arrival.email,
-              { returningDid: aggregate.arrival.did },
+              {
+                returningDid: aggregate.arrival.did,
+                hostId: aggregate.arrival.pdsId,
+                operationId: input.facts.operationId,
+              },
             );
           return result;
         }),

@@ -9,6 +9,7 @@ import {
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
 import { handlePickerScript } from "./handle-picker-script.mjs";
+import { readHeldInviteCode } from "./invites.mjs";
 import {
   createPendingArrivalGuard,
   pendingArrivalMessage,
@@ -174,17 +175,23 @@ export function createSignupForm({
     const initialHandle = retry
       ? pending.handle
       : (requestedHandle ?? assigned ?? prefilledHandle ?? available[0] ?? "");
-    const reservedInvite = flow.authEmail
-      ? (await db.get("entryway:invite-reservations", flow.authEmail))?.code
-      : undefined;
+    // Only a saved setup is tied to its code. A failed one can leave a code
+    // behind, which the user may replace.
+    let reservedInvite;
+    if (retry)
+      reservedInvite = (
+        await db.get("entryway:invite-reservations", flow.authEmail)
+      )?.code;
+    else if (flow.authEmail)
+      reservedInvite = await readHeldInviteCode(db, flow.authEmail);
     const invite =
       config.inviteCodeRequired ||
       config.invites ||
-      (await db.list("entryway:invites")).length
+      (await db.has("entryway:invites"))
         ? {
             required: Boolean(config.inviteCodeRequired),
             value: reservedInvite ?? "",
-            readonly: Boolean(reservedInvite),
+            readonly: retry && Boolean(reservedInvite),
           }
         : null;
     // Entryway places the account; an unfinished setup keeps its saved server.

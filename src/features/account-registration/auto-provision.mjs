@@ -4,6 +4,7 @@ import {
   effectiveHandleMode,
   isHandleGenerationFailure,
 } from "./handle-selection.mjs";
+import { readHeldInviteCode, readInviteHost } from "./invites.mjs";
 
 const COLLISION_ATTEMPTS = 3;
 
@@ -59,12 +60,13 @@ export function createRandomHandleProvisioner({
       (await accounts.pendingRegistration(email))
     )
       return null;
-    const pdsId = await accounts.selectRegistrationPds();
+    const inviteCode = await readHeldInviteCode(db, email);
+    const pdsId =
+      (await readInviteHost(db, inviteCode)) ??
+      (await accounts.selectRegistrationPds());
     if (!pdsId) return null;
     // An application asking for a particular account can only get that one.
     if (flowLoginHints(flow).length > 0) return null;
-    const inviteCode =
-      (await db.get("entryway:invite-reservations", email))?.code ?? undefined;
     const registrationIdentity = {
       kind: "better-auth",
       userId: identity.userId,

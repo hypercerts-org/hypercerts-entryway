@@ -21,6 +21,7 @@ export interface MountAdminFeatureOptions extends Omit<
   config: AdminAuthConfig &
     AdminOperationsDependencies["config"] & {
       handleDomains?: string[];
+      inviteCodeRequired?: boolean;
     };
   adminStore: AdminStore;
   oauthAdapter?: AdminOAuthAdapter;
@@ -51,6 +52,7 @@ export function mountAdminFeature(options: MountAdminFeatureOptions) {
     app,
     auth,
     operations,
+    inviteCodeRequired: config.inviteCodeRequired === true,
     ...(config.handleDomains ? { handleDomains: config.handleDomains } : {}),
   });
   return { auth, operations };

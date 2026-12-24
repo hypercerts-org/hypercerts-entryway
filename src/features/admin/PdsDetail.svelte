@@ -241,6 +241,14 @@
         View accounts on this PDS
       </a>
     </p>
+    <p>
+      <a
+        href={`/admin/invites?hostId=${encodeURIComponent(host.hostId)}`}
+        data-testid="pds-invites-link"
+      >
+        Invite codes for this PDS
+      </a>
+    </p>
   </div>
 </div>
 

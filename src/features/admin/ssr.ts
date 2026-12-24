@@ -8,6 +8,7 @@ import AdminsPage from "./AdminsPage.svelte";
 import AuthorityPage from "./AuthorityPage.svelte";
 import ClientsSettingsPage from "./ClientsSettingsPage.svelte";
 import FleetOverview from "./FleetOverview.svelte";
+import InvitesPage from "./InvitesPage.svelte";
 import PdsDetail from "./PdsDetail.svelte";
 import PdsStageForm from "./PdsStageForm.svelte";
 
@@ -47,6 +48,9 @@ export const renderAccountsPage = (
 export const renderAccountDetail = (
   props: ComponentProps<typeof AccountDetail>,
 ) => render(AccountDetail, { props });
+
+export const renderInvitesPage = (props: ComponentProps<typeof InvitesPage>) =>
+  render(InvitesPage, { props });
 
 export const renderAdminsPage = (props: ComponentProps<typeof AdminsPage>) =>
   render(AdminsPage, { props });

@@ -25,6 +25,9 @@ declare module "#entryway-ssr/admin" {
   export function renderAccountDetail(
     props: Record<string, unknown>,
   ): RenderedHtml;
+  export function renderInvitesPage(
+    props: Record<string, unknown>,
+  ): RenderedHtml;
   export function renderAdminsPage(
     props: Record<string, unknown>,
   ): RenderedHtml;

@@ -7,6 +7,7 @@ import {
   did,
   fixture,
   hash,
+  hosts,
   hotKey,
   otherDid,
   persistedVersion,
@@ -16,7 +17,7 @@ import { createArrivalAdmission } from "../../dist/src/database/arrival-admissio
 import { composeIncomingArrival } from "../../dist/src/compose-incoming-arrival.mjs";
 import { createInvites } from "../../dist/src/features/account-registration/invites.mjs";
 
-async function admissionFixture(required = true) {
+async function admissionFixture(required = true, arrivalOverrides = {}) {
   const f = await fixture();
   const config = {
     inviteCodeRequired: required,
@@ -29,6 +30,7 @@ async function admissionFixture(required = true) {
   };
   const accounts = {
     ...registryAccountResources(f.registryFixture.placement),
+    storage: f.accounts,
     registryVerifier: f.registryFixture.seeded.verifier,
     get: (value) => f.accounts.get(value),
     assertArrivalHandle: async () => {},
@@ -43,7 +45,7 @@ async function admissionFixture(required = true) {
     legacy: await createLegacy({ db: f.db, config, accounts }),
     browserFlow: { checkCsrf() {}, loadBrowser() {} },
   });
-  const prepared = await f.prepareUnclaimed();
+  const prepared = await f.prepareUnclaimed(arrivalOverrides);
   // Creation admission needs the claim that handoff admission takes.
   const claimed = await f.arrivals.claimArrival(f.claim, prepared.version, {
     operationId: prepared.operationId,
@@ -102,6 +104,84 @@ for (const required of [true, false]) {
     }
   });
 }
+
+test("a bound code admits only an arrival for its host", async () => {
+  for (const [host, admitted] of [
+    [hosts[0], false],
+    [hosts[1], true],
+  ]) {
+    const f = await admissionFixture(true, {
+      pdsId: host.id,
+      endpoint: host.url,
+    });
+    try {
+      const { codes } = await f.invites.createInviteCodes({
+        useCount: 1,
+        hostId: hosts[1].id,
+        actor: { did: null, role: "fleet-admin" },
+      });
+      const [code] = codes[0].codes;
+      if (admitted) await f.admit(code);
+      else
+        await assert.rejects(f.admit(code), {
+          error: "InvalidInviteCode",
+          message: "Invite code is invalid",
+        });
+      assert.equal(
+        (await f.db.get("entryway:invites", code)).remaining,
+        admitted ? 0 : 1,
+      );
+      assert.equal(
+        (await f.db.read("arrival_replay")).length,
+        admitted ? 1 : 0,
+      );
+    } finally {
+      await f.db.close();
+    }
+  }
+});
+
+test("an accepted arrival keeps its disabled code; one that is not accepted replaces a leftover", async () => {
+  const f = await admissionFixture();
+  const email = "dest@example.test";
+  const remaining = async (code) =>
+    (await f.db.get("entryway:invites", code)).remaining;
+  const held = () => f.db.get("entryway:invite-reservations", email);
+  const create = async () =>
+    (await f.invites.createInviteCode({ useCount: 1 })).code;
+  const disable = (code) =>
+    f.invites.disableInviteCodes({
+      codes: [code],
+      actor: { did: null, role: "fleet-admin" },
+    });
+  try {
+    const [leftover, own, other] = [
+      await create(),
+      await create(),
+      await create(),
+    ];
+    // Left by a sign-up that has ended.
+    await f.invites.reserveInvite(leftover, email);
+    await disable(leftover);
+    await assert.rejects(f.admit(undefined), { error: "InvalidInviteCode" });
+    await f.admit(own);
+    assert.equal((await held()).code, own);
+    assert.deepEqual([await remaining(leftover), await remaining(own)], [1, 0]);
+
+    await disable(own);
+    await assert.rejects(
+      f.invites.reserveInvite(other, email, {
+        hostId: "pds1",
+        operationId: "a-sign-up",
+      }),
+      { error: "InvalidInviteCode" },
+    );
+    assert.equal((await held()).code, own);
+    assert.deepEqual([await remaining(own), await remaining(other)], [0, 1]);
+  } finally {
+    await f.db.close();
+  }
+});
 
 for (const write of ["arrival_replay", "capacity", "reservation"]) {
   test(`creation rolls back admission and invite after ${write} failure`, async () => {

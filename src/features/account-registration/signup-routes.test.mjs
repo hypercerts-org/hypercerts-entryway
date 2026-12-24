@@ -27,6 +27,7 @@ function fixture({
   invalidCreations = 0,
   selectedPds = "placed",
   handleDomains = ["entryway.example.test"],
+  invites = {},
 } = {}) {
   const handlers = new Map();
   const created = [];
@@ -48,8 +49,8 @@ function fixture({
   mountSignupRoutes({
     app: fakeApp(handlers),
     db: {
-      async get() {
-        return null;
+      async get(namespace, key) {
+        return namespace === "entryway:invites" ? (invites[key] ?? null) : null;
       },
       async transact(operation) {
         return await operation();
@@ -166,6 +167,30 @@ test("the form cannot choose the data server", async () => {
     full.pages.map(({ status }) => status),
     [409],
   );
+});
+
+test("a code bound to a data server chooses it, except for a saved signup", async () => {
+  const invites = {
+    bound: { code: "bound", hostId: "second" },
+    unbound: { code: "unbound" },
+    disabled: { code: "disabled", hostId: "second", disabled: true },
+  };
+  const placed = async (inviteCode, options = {}) => {
+    const f = fixture({ invites, ...options });
+    await f.submit(undefined, { inviteCode });
+    return f.created[0]?.pdsId;
+  };
+  assert.equal(await placed("bound"), "second");
+  for (const other of ["unbound", "disabled", "unknown", "", undefined])
+    assert.equal(await placed(other), "placed", String(other));
+  const savedIntent = {
+    email,
+    handle: "owner.example.test",
+    pdsId: "original",
+    recoveryKey: null,
+    registrationIdentity: { kind: "better-auth", userId: "user", email },
+  };
+  assert.equal(await placed("bound", { savedIntent }), "original");
 });
 
 test("a bare signup name gets the hosted handle domain; a full handle is kept", async () => {

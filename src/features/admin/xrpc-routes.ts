@@ -160,7 +160,7 @@ export function mountAdminXrpcRoutes(options: {
     );
   };
 
-  /** A procedure whose audit record names the caller. */
+  /** A procedure whose stored record names the caller. */
   const accountAction = (
     method: string,
     action: (body: unknown, actor: AdminActor) => Promise<unknown>,
@@ -259,6 +259,15 @@ export function mountAdminXrpcRoutes(options: {
   );
   accountAction("authorizeAccountRecovery", (body, actor) =>
     operations.authorizeAccountRecovery(body, actor),
+  );
+
+  // Invite codes
+  accountAction("createInviteCodes", (body, actor) =>
+    operations.createInviteCodes(body, actor),
+  );
+  query("listInviteCodes", (req) => operations.listInviteCodes(req.query));
+  accountAction("disableInviteCodes", (body, actor) =>
+    operations.disableInviteCodes(body, actor),
   );
 
   // Administrator roster & handle resolution
