@@ -611,11 +611,17 @@ test("every blob of an account is looked at before its move, a few at the same t
   const answer = globalThis.fetch;
   let open = 0;
   let most = 0;
+  // The reads wait until several are open, and then a moment for one too many.
+  // Reads that stay alone go on after the deadline, and the count tells.
+  const released = Promise.withResolvers();
+  const deadline = setTimeout(released.resolve, 10_000);
+  t.after(() => clearTimeout(deadline));
   t.mock.method(globalThis, "fetch", async (input, init) => {
     if (!String(input).includes("getSubjectStatus")) return answer(input, init);
     open += 1;
     most = Math.max(most, open);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (open === 3) setTimeout(released.resolve, 100);
+    await released.promise;
     open -= 1;
     return answer(input, init);
   });
@@ -623,7 +629,7 @@ test("every blob of an account is looked at before its move, a few at the same t
     error: "MigrationBlobsUnavailable",
     message: /3 of the account's blobs: 3 taken down, 0 missing/,
   });
-  assert.ok(most > 1 && most <= 8, `${most} at the same time`);
+  assert.ok(most >= 3 && most <= 8, `${most} at the same time`);
 });
 
 test("an account with too many bytes stays deactivated until the limit is raised, and then moves by itself", async (t) => {
