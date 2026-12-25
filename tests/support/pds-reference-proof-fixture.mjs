@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { cidForCbor } from "@atproto/common";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import {
   Repo,
   MemoryBlockstore,
@@ -119,6 +119,7 @@ export async function world(
     });
   } else {
     const signingKey = await Secp256k1Keypair.create();
+    const kemKey = await P256Keypair.create();
     if (!pdsDoubles.has(t)) {
       const double = {};
       pdsDoubles.set(t, double);
@@ -127,13 +128,13 @@ export async function world(
         request.write = () => true;
         request.end = () =>
           queueMicrotask(() => {
-            const response = Readable.from([
-              JSON.stringify(
-                new URL(url).pathname.endsWith("reserveSigningKey")
-                  ? { signingKey: double.signingKey.did() }
-                  : {},
-              ),
-            ]);
+            const { pathname } = new URL(url);
+            let result = {};
+            if (pathname.endsWith("reserveSigningKey"))
+              result = { signingKey: double.signingKey.did() };
+            else if (pathname.endsWith("reserveKemKey"))
+              result = { kemKey: double.kemKey.did() };
+            const response = Readable.from([JSON.stringify(result)]);
             response.statusCode = 200;
             response.headers = { "content-type": "application/json" };
             respond(response);
@@ -142,6 +143,7 @@ export async function world(
       });
     }
     pdsDoubles.get(t).signingKey = signingKey;
+    pdsDoubles.get(t).kemKey = kemKey;
   }
   const accounts = await createAccounts({
     db,

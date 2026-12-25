@@ -38,6 +38,7 @@ type CustodyEvent = StoredRow<"custody_history">;
 
 const attemptMethods = new Map([
   ["reserve-signing-key", "com.atproto.server.reserveSigningKey"],
+  ["reserve-kem-key", "com.atproto.server.reserveKemKey"],
   ["create-account", "com.atproto.server.createAccount"],
 ]);
 
@@ -66,23 +67,31 @@ function signupPlacement(
   ];
 }
 
-function assertTargetSteps(reservation: Reservation): void {
+function assertTargetSteps(reservation: Reservation): boolean {
   let steps: unknown;
   try {
     steps = JSON.parse(reservation.target_steps);
   } catch {
-    unmapped();
+    return unmapped();
   }
+  if (!Array.isArray(steps) || !steps.every((step) => typeof step === "string"))
+    return unmapped();
+  const unique = new Set(steps);
   if (
-    !Array.isArray(steps) ||
-    steps.length !== 2 ||
-    !steps.includes("create-account") ||
-    !steps.includes("reserve-signing-key")
+    unique.size !== steps.length ||
+    !unique.has("create-account") ||
+    !unique.has("reserve-signing-key")
   )
-    unmapped();
+    return unmapped();
+  if (steps.length === 2) return false;
+  if (steps.length === 3 && unique.has("reserve-kem-key")) return true;
+  return unmapped();
 }
 
-function assertCompletedOperation(group: ReservedGroup): void {
+function assertCompletedOperation(
+  group: ReservedGroup,
+  expectsKemKey: boolean,
+): void {
   const { operation, reservation } = group;
   if (
     !operation ||
@@ -93,10 +102,14 @@ function assertCompletedOperation(group: ReservedGroup): void {
   )
     unmapped();
   const linked = group.attempts;
+  const hasKemAttempt = linked.some(
+    (attempt) => attempt.step === "reserve-kem-key",
+  );
   if (
     !linked.some((attempt) => attempt.step === "reserve-signing-key") ||
     !linked.some((attempt) => attempt.step === "create-account") ||
-    !linked.some((attempt) => attempt.id === reservation.first_attempt_id)
+    !linked.some((attempt) => attempt.id === reservation.first_attempt_id) ||
+    hasKemAttempt !== expectsKemKey
   )
     unmapped();
   for (const attempt of linked) {
@@ -147,9 +160,9 @@ function assertRefusalLeftNothing(group: ReservedGroup): void {
 }
 
 function assertSignupOperation(group: ReservedGroup): void {
-  assertTargetSteps(group.reservation);
+  const expectsKemKey = assertTargetSteps(group.reservation);
   if (group.reservation.state === "released") assertRefusedOperation(group);
-  else assertCompletedOperation(group);
+  else assertCompletedOperation(group, expectsKemKey);
 }
 
 function assertRegistrationIdentity(identity: unknown): void {
@@ -231,6 +244,47 @@ async function parseSignedGenesis(signedGenesis: unknown, did: string) {
   }
 }
 
+function parseKemAttemptResult(raw: string | null): string | null {
+  if (typeof raw !== "string") return unmapped();
+  const parsed = object(raw);
+  if (
+    !only(parsed, ["kemKey"]) ||
+    (parsed.kemKey !== null && typeof parsed.kemKey !== "string")
+  )
+    return unmapped();
+  return parsed.kemKey;
+}
+
+function assertRetiredKemAttempt(raw: string | null): void {
+  if (typeof raw !== "string") unmapped();
+  const parsed = object(raw);
+  if (!only(parsed, ["recovery"]) || parsed.recovery !== "replay-safe")
+    unmapped();
+}
+
+function assertKemAttemptMatchesGenesis(
+  group: ReservedGroup,
+  genesis: plc.Operation,
+): void {
+  if (!assertTargetSteps(group.reservation)) return;
+  const kemAttempts = group.attempts
+    .filter((attempt) => attempt.step === "reserve-kem-key")
+    .sort(
+      (a, b) =>
+        a.created_at - b.created_at ||
+        Number(a.id > b.id) - Number(a.id < b.id),
+    );
+  const finalAttempt = kemAttempts.at(-1);
+  if (!finalAttempt) unmapped();
+  for (const prior of kemAttempts.slice(0, -1))
+    assertRetiredKemAttempt(prior.result);
+  if (
+    (genesis.verificationMethods.atproto_kem ?? null) !==
+    parseKemAttemptResult(finalAttempt.result)
+  )
+    unmapped();
+}
+
 async function assertHostReference(
   group: ReservedGroup,
   context: ProofContext,
@@ -250,6 +304,7 @@ async function assertHostReference(
   assertAccountPlaced(context, did);
   const data = object(account.data);
   const genesis = await parseSignedGenesis(reference.signedGenesis, did);
+  assertKemAttemptMatchesGenesis(group, genesis);
   const cid = String(await cidForCbor(genesis));
   const hasSignedEvent = group.history.some(
     (event) =>

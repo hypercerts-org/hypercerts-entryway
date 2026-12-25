@@ -4,6 +4,7 @@ import * as plc from "@did-plc/lib";
 import { PlcError } from "./errors.js";
 import {
   type DestinationKeys,
+  publicRotationKey,
   publicUpdateCandidate,
   relocatedVerificationMethods,
   validateUnsignedOperation,
@@ -115,13 +116,34 @@ export class Secp256k1MigrationPlcSigner {
   }
   public async signGenesis(input: {
     signingKey: string;
+    kemKey?: string;
     rotationKeys: string[];
     handle: string;
     pds: string;
   }): Promise<{ did: string; op: plc.Operation }> {
-    const facts = validateUnsignedOperation(
-      plc.formatAtprotoOp({ ...input, prev: null }),
-    );
+    const verificationMethods: plc.UnsignedOperation["verificationMethods"] = {
+      atproto: input.signingKey,
+      ...(input.kemKey !== undefined
+        ? { atproto_kem: publicRotationKey(input.kemKey) }
+        : {}),
+    };
+    const facts = validateUnsignedOperation({
+      type: "plc_operation",
+      rotationKeys: [...input.rotationKeys],
+      verificationMethods,
+      alsoKnownAs: [
+        input.handle.startsWith("at://")
+          ? input.handle
+          : `at://${input.handle}`,
+      ],
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: input.pds,
+        },
+      },
+      prev: null,
+    });
     if (new Set(facts.rotationKeys).size !== facts.rotationKeys.length)
       throw new PlcError(
         "InvalidPlcOperation",

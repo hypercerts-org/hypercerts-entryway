@@ -2345,13 +2345,12 @@ test("the signup reference proof maps a registration on a promoted revision and 
     request.write = () => true;
     request.end = () =>
       queueMicrotask(() => {
-        const response = Readable.from([
-          JSON.stringify(
-            new URL(url).pathname.endsWith("reserveSigningKey")
-              ? { signingKey: signingKey.did() }
-              : {},
-          ),
-        ]);
+        const method = new URL(url).pathname.split(".").at(-1);
+        const replies = {
+          reserveSigningKey: { signingKey: signingKey.did() },
+          reserveKemKey: { kemKey: signingKey.did() },
+        };
+        const response = Readable.from([JSON.stringify(replies[method] ?? {})]);
         response.statusCode = 200;
         response.headers = { "content-type": "application/json" };
         respond(response);

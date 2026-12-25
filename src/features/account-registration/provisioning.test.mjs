@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { cidForCbor } from "@atproto/common";
 import { createCustodyInventoryStorage } from "../../../dist/src/database/drizzle/migration-custody.js";
 import assert from "node:assert/strict";
@@ -1359,10 +1359,16 @@ test("placement refusal stops before repository key allocation", async (t) => {
     f.accounts.create({ ...alice, pdsSelection: "implicit" }),
     { code: "PdsLifecycleIneligible" },
   );
-  assert.deepEqual(steps, ["reserve-signing-key", "create-account"]);
+  assert.deepEqual(steps, [
+    "reserve-signing-key",
+    "reserve-kem-key",
+    "create-account",
+  ]);
   assert.equal(
     f.calls.filter(
-      (call) => call.method === "com.atproto.server.reserveSigningKey",
+      (call) =>
+        call.method === "com.atproto.server.reserveSigningKey" ||
+        call.method === "com.atproto.server.reserveKemKey",
     ).length,
     0,
   );
@@ -1750,5 +1756,126 @@ test("a refusal interrupted before its owner's release is taken over by the next
   await assert.rejects(
     f.db.transact(() => assertNoPdsHostReferences(f.db, "pds1")),
     /PdsEnrollmentReferencesExist/,
+  );
+});
+
+test("registration reserves genesis atproto_kem, omits only on absent route, and fails closed", async (t) => {
+  const kem = await P256Keypair.create();
+  const replyKem =
+    (reply) =>
+    ({ method }) =>
+      method === "com.atproto.server.reserveKemKey" ? reply : undefined;
+  const fOk = await fixture(t, replyKem({ body: { kemKey: kem.did() } }));
+  const row = await fOk.accounts.create(alice);
+  assert.equal(
+    createAccountCalls(fOk.calls)[0].body.plcOp.verificationMethods.atproto_kem,
+    kem.did(),
+  );
+  const ref = await fOk.db.get("registration:host-references", row.did);
+  assert.equal(ref.signedGenesis.verificationMethods.atproto_kem, kem.did());
+  const [custody] = await fOk.db.read("custody_operations");
+  assert.equal(
+    JSON.parse(custody.operation).verificationMethods.atproto_kem,
+    kem.did(),
+  );
+  const okAttempt = (await fOk.db.read("external_operation_attempts")).find(
+    (a) => a.step === "reserve-kem-key",
+  );
+  assert.equal(okAttempt?.state, "acknowledged");
+  assert.deepEqual(JSON.parse(okAttempt.result), { kemKey: kem.did() });
+
+  for (const reply of [
+    { status: 501, body: { error: "NotImplemented" } },
+    { status: 404, body: { error: "NotFound" } },
+    { status: 400, body: { error: "MethodNotImplemented" } },
+    {
+      status: 400,
+      body: {
+        error: "InvalidRequest",
+        message: "No service configured for com.atproto.server.reserveKemKey",
+      },
+    },
+  ]) {
+    const f = await fixture(t, replyKem(reply));
+    const created = await f.accounts.create(alice);
+    const createdRef = await f.db.get(
+      "registration:host-references",
+      created.did,
+    );
+    assert.equal(
+      "atproto_kem" in createdRef.signedGenesis.verificationMethods,
+      false,
+    );
+    const attempt = (await f.db.read("external_operation_attempts")).find(
+      (a) => a.step === "reserve-kem-key",
+    );
+    assert.deepEqual(JSON.parse(attempt.result), { kemKey: null });
+  }
+  for (const reply of [
+    { status: 401, body: { error: "AuthRequired" } },
+    { status: 500, body: { error: "InternalServerError" } },
+    { status: 400, body: { error: "InvalidRequest", message: "Other" } },
+    { status: 200, body: {} },
+    { status: 200, body: { kemKey: null } },
+    { status: 200, body: { kemKey: "not-a-key" } },
+  ]) {
+    const f = await fixture(t, replyKem(reply));
+    await assert.rejects(f.accounts.create(alice));
+    assertNothingPublished(f);
+    assert.equal((await f.db.read("custody_operations")).length, 0);
+  }
+});
+
+test("reserve-kem-key lost response replays safely and create-account recovery does not re-reserve", async (t) => {
+  const [firstKem, secondKem] = await Promise.all([
+    P256Keypair.create(),
+    P256Keypair.create(),
+  ]);
+  let failKem = true;
+  const f1 = await fixture(t, ({ method }) => {
+    if (method !== "com.atproto.server.reserveKemKey") return;
+    if (failKem) {
+      failKem = false;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+    return { body: { kemKey: secondKem.did() } };
+  });
+  await assert.rejects(f1.accounts.create(alice), { error: "Unavailable" });
+  await assert.rejects(f1.accounts.create(alice), {
+    error: "OperationRecoveryRequired",
+  });
+  await f1.recover(`email:${alice.email}`);
+  const recovered = await f1.accounts.create(alice);
+  const recoveredRef = await f1.db.get(
+    "registration:host-references",
+    recovered.did,
+  );
+  assert.equal(
+    recoveredRef.signedGenesis.verificationMethods.atproto_kem,
+    secondKem.did(),
+  );
+
+  let failCreate = true;
+  const f2 = await fixture(t, ({ method }) => {
+    if (method === "com.atproto.server.reserveKemKey")
+      return { body: { kemKey: firstKem.did() } };
+    if (method === "com.atproto.server.createAccount" && failCreate) {
+      failCreate = false;
+      return { status: 503, body: { error: "Unavailable" } };
+    }
+  });
+  await assert.rejects(f2.accounts.create(alice), { error: "Unavailable" });
+  const [pending] = await f2.accounts.storage.listByEmail(alice.email);
+  await f2.recover(pending.did);
+  const completed = await f2.accounts.create(alice);
+  const completedRef = await f2.db.get(
+    "registration:host-references",
+    completed.did,
+  );
+  assert.deepEqual(completedRef.signedGenesis, pending.op);
+  assert.equal(
+    f2.calls.filter((c) => c.method === "com.atproto.server.reserveKemKey")
+      .length,
+    1,
   );
 });

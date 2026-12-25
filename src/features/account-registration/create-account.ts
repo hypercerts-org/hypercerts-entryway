@@ -1,4 +1,5 @@
 import {
+  kemKeyResult,
   noExternalResult,
   signingKeyResult,
 } from "../../accounts/operation-ownership.js";
@@ -12,6 +13,11 @@ import {
   type RegistrationInput,
 } from "../../accounts/input-schema.js";
 import { registryXrpc } from "../../pds/client.mjs";
+import {
+  isReservedKemKey,
+  reportsNoKemReservation,
+  reserveKemKeyMethod,
+} from "../../pds/xrpc-response.js";
 import {
   authorizeRegistryAttempt,
   authorizeRegistryTarget,
@@ -426,7 +432,7 @@ export function createRegistration({
         ownership.currentClaim!,
         "registration",
         ownership.currentClaim!.requestDigest,
-        ["reserve-signing-key", "create-account"],
+        ["reserve-signing-key", "reserve-kem-key", "create-account"],
         pdsId,
       );
       assertSavedPlacement(reservation, pdsId, pds);
@@ -581,8 +587,63 @@ export function createRegistration({
       },
     );
     const { signingKey } = signingKeyResult.resume(reserved);
+    const reservedKem = await ownership.dispatch<unknown>(
+      {
+        step: "reserve-kem-key",
+        target: pds.url,
+        method: reserveKemKeyMethod,
+        intent: {},
+        authorizeAttempt: authorizeRegistryAttempt(
+          db,
+          placement,
+          registryVerifier,
+          { ...pds, revision: placed.revision },
+        ),
+      },
+      {
+        send: async () => {
+          await authorizeRegistryTarget(placement, registryVerifier, {
+            ...pds,
+            revision: placed.revision,
+          });
+          try {
+            const reply = await registryXrpc(
+              pds.internalUrl,
+              reserveKemKeyMethod,
+              {},
+              undefined,
+              registryVerifier,
+              registryTransport,
+            );
+            if (
+              !reply ||
+              typeof reply !== "object" ||
+              !("kemKey" in reply) ||
+              !isReservedKemKey(reply.kemKey)
+            )
+              throw new HttpError(
+                503,
+                "SchemaConflict",
+                "The reserved KEM key requires operator inspection",
+              );
+            return reply;
+          } catch (error) {
+            if (
+              error instanceof HttpError &&
+              reportsNoKemReservation(error.status, error.error, error.message)
+            )
+              return { kemKey: null };
+            throw error;
+          }
+        },
+        ...kemKeyResult,
+        observe: () => Promise.resolve({ state: "replay-safe" as const }),
+      },
+    );
+    const { kemKey } = kemKeyResult.resume(reservedKem);
     const { did, op } = await plcSigner.signGenesis({
       signingKey,
+      ...(kemKey ? { kemKey } : {}),
       rotationKeys: savedIntent.rotationKeys,
       handle,
       pds: registryPlcEndpoint(pds.url, pds.stagedIncomingMigration === true),

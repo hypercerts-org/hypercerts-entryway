@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { and, eq, sql } from "drizzle-orm";
@@ -27,6 +26,7 @@ import {
 import {
   createPlcGenesis,
   recordDeparturePlcSign,
+  seedDepartureRegistration,
   seedDepartureUserState,
   unsignedFacts as facts,
 } from "../support/departure-settlement-fixture.mjs";
@@ -2292,6 +2292,7 @@ async function laneFixture(
     moveRotationKeys,
     moveVerificationMethods,
     moveEndpoint = "https://outside.example.test",
+    includeReserveKemKey = false,
   } = {},
 ) {
   const harness = await openDepartureHarness(t);
@@ -2316,21 +2317,15 @@ async function laneFixture(
     offline.did(),
     hot.did(),
   ];
-  const { did, op: genesis } = await plc.createOp({
+  const { did, genesis, envelope, anchor } = await createPlcGenesis({
     signingKey: oldRepo.did(),
+    ...(includeReserveKemKey ? { kemKey: oldKem.did() } : {}),
     rotationKeys: genesisKeys,
     handle,
     pds: sourceOrigin,
     signer: hot,
+    at,
   });
-  const envelope = async (operation, nullified = false) => ({
-    did,
-    operation,
-    cid: String(await cidForCbor(operation)),
-    nullified,
-    createdAt: at,
-  });
-  const anchor = await envelope(genesis);
   const priorRotationKeys = [
     ...(userKeyAtGenesis && !dropUserKeyBeforeMove ? [userRecovery.did()] : []),
     ...(userKeyAddedPreMove ? [userRecovery.did()] : []),
@@ -2393,11 +2388,17 @@ async function laneFixture(
   );
   const move = await envelope(moveOp);
 
-  const registrationOperationId = await seedRegisteredAccount(harness, {
+  const registrationOperationId = await seedDepartureRegistration({
+    ...harness,
+    sourceId: source.id,
+    email,
+    directoryUrl,
+    at,
     did,
     handle,
     genesis,
     anchor,
+    includeReserveKemKey,
     accountExtras: {
       genesisRotationKeys: genesisKeys,
       ...(userKeyAtGenesis ? { recoveryKey: userRecovery.did() } : {}),
@@ -3002,4 +3003,27 @@ test("D-8 Lane (b) negative cases: operator-offline-signed, hot-signed, forged, 
       assert.equal(await settlement.readDeparture(f.did, 1), null);
     });
   }
+});
+
+test("3-step signup with genesis atproto_kem settles departure and rejects predecessor KEM reuse", async (t) => {
+  const settled = await laneFixture(t, { includeReserveKemKey: true });
+  const run = (f) =>
+    f.settle(async (expected, admit) => admit(await f.evidenceFor(expected)));
+  const settlement = run(settled);
+  assert.equal(
+    (await settlement.observeAndSettle(settled.did)).kind,
+    "applied",
+  );
+  assert.equal(
+    (await settlement.readDeparture(settled.did, 1))?.did,
+    settled.did,
+  );
+  const reused = await laneFixture(t, {
+    includeReserveKemKey: true,
+    moveVerificationMethods: (k) => ({
+      atproto: k.newRepo,
+      atproto_kem: k.oldKem,
+    }),
+  });
+  assert.deepEqual(await run(reused).observeAndSettle(reused.did), unqualified);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cidForCbor } from "@atproto/common";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { eq } from "drizzle-orm";
 import { createAccountDepartureSettlement } from "../../dist/src/database/drizzle/account-departure.js";
@@ -29,6 +29,7 @@ import { createPdsHealthSampler } from "../../dist/src/pds/registry-health-sampl
 import { snapshotPdsRegistryVerifier } from "../../dist/src/pds/registry-targets.mjs";
 import { validateAuditObservation } from "../../dist/src/plc/observations.js";
 import {
+  createPlcGenesis,
   recordDeparturePlcSign,
   seedDepartureRegistration,
 } from "../support/departure-settlement-fixture.mjs";
@@ -1765,6 +1766,64 @@ test(
     await assert.rejects(
       f.db.transact(() => assertNoPdsHostReferences(f.db, "other")),
       UNMAPPED_REFERENCES,
+    );
+  },
+);
+
+test(
+  "legacy 2-step and 3-step KEM signups decode for unrelated host retirement",
+  { timeout },
+  async (t) => {
+    const f = await fixture(t);
+    const store = createOperationOwnershipStore(f.db);
+    const ownership = createOperationOwnership({ store, heartbeatMs: 0 });
+    const placement = f.seeded.placement();
+    const storage = createAccountStorage(
+      f.db,
+      placementClaimVerifier(placement, ownership),
+    );
+    const ledger = createCustodyInventoryStorage(f.db);
+    const [signer, kemKey] = await Promise.all([
+      Secp256k1Keypair.create(),
+      P256Keypair.create(),
+    ]);
+    const at = "2026-01-02T03:04:05.000Z";
+    for (const [name, kemKeyDid, includeReserveKemKey] of [
+      ["legacy", undefined, false],
+      ["withkem", kemKey.did(), true],
+      ["nokem", undefined, true],
+    ]) {
+      const { did, genesis, anchor } = await createPlcGenesis({
+        signingKey: (await Secp256k1Keypair.create()).did(),
+        kemKey: kemKeyDid,
+        rotationKeys: [signer.did()],
+        handle: `${name}.example.test`,
+        pds: urlFor("host"),
+        signer,
+        at,
+      });
+      await seedDepartureRegistration({
+        db: f.db,
+        ownership,
+        placement,
+        store,
+        storage,
+        ledger,
+        sourceId: "host",
+        did,
+        email: `${name}@example.test`,
+        handle: `${name}.example.test`,
+        genesis,
+        anchor,
+        directoryUrl: "https://plc.example.test",
+        at,
+        includeReserveKemKey,
+      });
+    }
+    await f.db.transact(() => assertNoPdsHostReferences(f.db, "other"));
+    await assert.rejects(
+      f.db.transact(() => assertNoPdsHostReferences(f.db, "host")),
+      EXISTS,
     );
   },
 );

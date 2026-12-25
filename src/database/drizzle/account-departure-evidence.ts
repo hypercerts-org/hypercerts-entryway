@@ -221,6 +221,7 @@ async function checkManagedAnchor(
   });
   const methods = new Map([
     ["reserve-signing-key", "com.atproto.server.reserveSigningKey"],
+    ["reserve-kem-key", "com.atproto.server.reserveKemKey"],
     ["create-account", "com.atproto.server.createAccount"],
   ]);
   requireQualification(

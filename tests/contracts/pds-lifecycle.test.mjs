@@ -1200,9 +1200,11 @@ test("registration uses real registry reservation and pinned host for both targe
       queueMicrotask(() => {
         const parsed = new URL(url);
         calls.push(parsed);
-        const result = parsed.pathname.endsWith("reserveSigningKey")
-          ? { signingKey: signingKey.did() }
-          : {};
+        let result = {};
+        if (parsed.pathname.endsWith("reserveSigningKey"))
+          result = { signingKey: signingKey.did() };
+        else if (parsed.pathname.endsWith("reserveKemKey"))
+          result = { kemKey: signingKey.did() };
         const response = Readable.from([JSON.stringify(result)]);
         response.statusCode = 200;
         response.headers = { "content-type": "application/json" };
@@ -1232,12 +1234,13 @@ test("registration uses real registry reservation and pinned host for both targe
     calls.map((url) => url.pathname),
     [
       "/xrpc/com.atproto.server.reserveSigningKey",
+      "/xrpc/com.atproto.server.reserveKemKey",
       "/xrpc/com.atproto.server.createAccount",
     ],
   );
   assert.ok(calls.every((url) => url.origin === "https://host.example"));
   assert.equal(
-    JSON.parse(bodies[1]).plcOp.services.atproto_pds.endpoint,
+    JSON.parse(bodies[2]).plcOp.services.atproto_pds.endpoint,
     "https://host.example",
   );
   assert.equal(
@@ -3148,14 +3151,14 @@ test("a draining host a signup tried to use and was refused retires once its acc
     request.write = () => true;
     request.end = () =>
       queueMicrotask(() => {
-        calls.push(new URL(url).pathname);
-        const response = Readable.from([
-          JSON.stringify(
-            new URL(url).pathname.endsWith("reserveSigningKey")
-              ? { signingKey: signingKey.did() }
-              : {},
-          ),
-        ]);
+        const { pathname } = new URL(url);
+        calls.push(pathname);
+        let result = {};
+        if (pathname.endsWith("reserveSigningKey"))
+          result = { signingKey: signingKey.did() };
+        else if (pathname.endsWith("reserveKemKey"))
+          result = { kemKey: signingKey.did() };
+        const response = Readable.from([JSON.stringify(result)]);
         response.statusCode = 200;
         response.headers = { "content-type": "application/json" };
         respond(response);

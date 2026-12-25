@@ -13,19 +13,30 @@ export const unsignedFacts = ({ sig: _signature, ...unsigned }) => unsigned;
  */
 export async function createPlcGenesis({
   signingKey,
+  kemKey,
   rotationKeys,
   handle,
   pds,
   signer,
   at,
 }) {
-  const { did, op: genesis } = await plc.createOp({
-    signingKey,
-    rotationKeys,
-    handle,
-    pds,
+  const genesis = await plc.signOperation(
+    {
+      type: "plc_operation",
+      rotationKeys: [...rotationKeys],
+      verificationMethods: {
+        atproto: signingKey,
+        ...(kemKey ? { atproto_kem: kemKey } : {}),
+      },
+      alsoKnownAs: [handle.startsWith("at://") ? handle : `at://${handle}`],
+      services: {
+        atproto_pds: { type: "AtprotoPersonalDataServer", endpoint: pds },
+      },
+      prev: null,
+    },
     signer,
-  });
+  );
+  const did = await plc.didForCreateOp(genesis);
   const envelope = async (operation, nullified = false) => ({
     did,
     operation,
@@ -58,6 +69,8 @@ export async function seedDepartureRegistration({
   anchor,
   directoryUrl,
   at,
+  accountExtras = {},
+  includeReserveKemKey = false,
 }) {
   return ownership.run(
     `email:${email}`,
@@ -68,7 +81,9 @@ export async function seedDepartureRegistration({
     },
     async () => {
       const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
+      const steps = includeReserveKemKey
+        ? ["reserve-signing-key", "reserve-kem-key", "create-account"]
+        : ["reserve-signing-key", "create-account"];
       const intent = { did };
       const intentDigest = requestDigest(intent);
       const placed = await placement.reserve(
@@ -87,8 +102,19 @@ export async function seedDepartureRegistration({
       });
       assert.equal(first.kind, "dispatched");
       await store.acknowledgeExternal(claim, first.attempt, null);
+      if (includeReserveKemKey) {
+        const kem = await store.beginExternal(claim, {
+          step: "reserve-kem-key",
+          target: placed.public_target,
+          method: "com.atproto.server.reserveKemKey",
+          intentDigest,
+        });
+        await store.acknowledgeExternal(claim, kem, {
+          kemKey: genesis.verificationMethods.atproto_kem ?? null,
+        });
+      }
       const second = await store.beginExternal(claim, {
-        step: steps[1],
+        step: steps.at(-1),
         target: placed.public_target,
         method: "com.atproto.server.createAccount",
         intentDigest,
@@ -108,6 +134,7 @@ export async function seedDepartureRegistration({
           ...(status === "deactivated"
             ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
             : {}),
+          ...accountExtras,
         });
         await db.set("operations", `create:${did}`, {
           id: `create:${did}`,
