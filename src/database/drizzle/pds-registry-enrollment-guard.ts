@@ -33,6 +33,8 @@ export function sameHostInboundDigest(
 
 // This first-enrollment guard deliberately requires an empty product authority.
 // It does not attempt to interpret or migrate historical workflow journals.
+// spaces_kem_migration_state is host-free, account-free singleton worker pacing
+// state (like pds_health_sweep) and is intentionally excluded from productTables.
 const productTables: TableName[] = [
   "user",
   "session",
@@ -68,6 +70,7 @@ const productTables: TableName[] = [
   "authority_operations",
   "operation_admissions",
   "external_operation_attempts",
+  "spaces_kem_migrations",
 ];
 
 function canonicalDid(did: string): string {
@@ -361,6 +364,7 @@ const decodedProductTables = new Set<TableName>([
   "custody_history",
   "custody_observations",
   "migration_custody_inventory",
+  "spaces_kem_migrations",
 ]);
 
 async function assertImportHostReferences(
@@ -384,6 +388,24 @@ async function assertImportHostReferences(
     if (row.host_id !== hostId) continue;
     const kind: ReferenceKind = row.state === "open" ? "placement" : "history";
     if (effectiveRefusing.has(kind))
+      throw new Error("PdsEnrollmentReferencesExist");
+  }
+}
+
+async function assertSpacesMigrationHostReferences(
+  db: DatabaseExecutor,
+  hostId: string,
+  refusing: ReadonlySet<ReferenceKind> | undefined,
+): Promise<void> {
+  const effectiveRefusing = refusing ?? allReferenceKinds;
+  const accountsByDid = new Map(
+    (await db.read("accounts")).map((account) => [account.did, account.pds_id]),
+  );
+  for (const row of await db.read("spaces_kem_migrations")) {
+    const accountPdsId = accountsByDid.get(row.did);
+    if (!accountPdsId || row.pds_id !== accountPdsId)
+      throw new Error("PdsEnrollmentReferencesUnmapped");
+    if (row.pds_id === hostId && effectiveRefusing.has("placement"))
       throw new Error("PdsEnrollmentReferencesExist");
   }
 }
@@ -443,6 +465,7 @@ export async function assertNoPdsHostReferences(
     refusing,
   );
   await assertImportHostReferences(db, hostId, refusing);
+  await assertSpacesMigrationHostReferences(db, hostId, refusing);
   await assertNoUndecodedProductRows(db);
 }
 
