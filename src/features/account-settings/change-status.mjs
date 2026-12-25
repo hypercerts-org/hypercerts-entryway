@@ -9,6 +9,7 @@ export function createStatusChange({
   assertNoMigration,
   admin,
   ownership,
+  onReactivated,
 }) {
   // `confirm` re-checks request authority under the account's lock, after
   // the row is read and before the PDS or the row changes. Callers that
@@ -71,6 +72,7 @@ export function createStatusChange({
         await db.transact(async () => {
           await save(row);
           await journal({ ...op, phase: "complete" });
+          if (status === "active") await onReactivated?.(did, row.pdsId);
         });
         return row;
       },

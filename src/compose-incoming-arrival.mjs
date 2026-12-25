@@ -69,6 +69,7 @@ export async function createIncomingArrival({
   legacy,
   oauth,
   registryTransport = registryPdsFetch,
+  onArrivalActivated,
 }) {
   return composeIncomingArrival({
     db,
@@ -78,6 +79,7 @@ export async function createIncomingArrival({
     legacy,
     authentication: oauth,
     registryTransport,
+    onArrivalActivated,
     browserFlow: {
       loadBrowser: (request) => oauth.loadBrowser(request, request.res),
       checkCsrf: oauth.checkCsrf,
@@ -94,6 +96,7 @@ export async function composeIncomingArrival({
   authentication,
   browserFlow,
   registryTransport = registryPdsFetch,
+  onArrivalActivated,
 }) {
   const invitation = await createInvites({ db, config, accounts });
   const { rateLimit } = await createProtocolChallenges({
@@ -301,6 +304,7 @@ export async function composeIncomingArrival({
     checkCsrf: browserFlow.checkCsrf,
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
+    onArrivalActivated,
   });
   const verify = createIncomingAuthorization({
     serviceDid: config.serviceDid,
@@ -368,6 +372,7 @@ export async function composeIncomingArrival({
     checkCsrf: browserFlow.checkCsrf,
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
+    onArrivalActivated,
   });
   // Tool surfaces carry no cookie. Accepted by both developers: the
   // current arrival code selects the arrival and its saved user (see
@@ -439,6 +444,7 @@ export async function composeIncomingArrival({
     checkCsrf: browserFlow.checkCsrf,
     loadBrowser: browserFlow.loadBrowser,
     rateLimit,
+    onArrivalActivated,
   });
   return {
     ...admission,

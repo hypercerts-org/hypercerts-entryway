@@ -34,6 +34,7 @@ export const databaseDomains = {
     "admin-ucan",
     "src/features/account-takedown/set-takedown.test.mjs",
     "src/mail/admin-message.test.mjs",
+    "spaces-kem-worker",
   ],
   protocol: [
     "oauth-stores",

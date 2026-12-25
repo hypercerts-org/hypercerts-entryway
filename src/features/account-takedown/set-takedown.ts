@@ -43,6 +43,7 @@ export interface AccountTakedownDeps {
   ): Promise<void>;
   /** Stores the audit record on the caller's transaction. */
   recordEvent(event: AdminAuditEvent & { ref: string | null }): Promise<void>;
+  onTakedownReversed?(did: string, pdsId: string): Promise<unknown>;
   now?: () => Date;
 }
 
@@ -192,6 +193,8 @@ export function createAccountTakedown(deps: AccountTakedownDeps) {
         await deps.revokeAccount(did, {
           preserveBrowserSessions: hostScoped === true,
         });
+      else if (row.status === "active")
+        await deps.onTakedownReversed?.(did, row.pdsId);
     });
     // A new state is a new intent: an earlier failure's pause no longer applies.
     retryAfter.delete(did);

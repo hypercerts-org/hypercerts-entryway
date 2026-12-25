@@ -38,6 +38,7 @@ export async function loadConfig() {
   config.lifecycle = loadLifecycleConfiguration(process.env);
   config.operationLease = loadOperationLeaseConfiguration(process.env);
   config.pdsHealth = loadPdsHealthConfiguration(process.env);
+  config.spacesMigration = loadSpacesMigrationConfiguration(process.env);
   return config;
 }
 
@@ -489,4 +490,45 @@ export function loadPdsHealthConfiguration(env) {
   )
     throw new Error("InvalidPdsHealthConfiguration");
   return { intervalMs, timeoutMs };
+}
+
+/** Backfill enablement and fleet-wide pacing bounds for Spaces KEM publication. */
+export function loadSpacesMigrationConfiguration(env) {
+  const invalid = () => {
+    const error = new Error("InvalidSpacesMigrationConfiguration");
+    error.code = "InvalidSpacesMigrationConfiguration";
+    throw error;
+  };
+  let enabled = true;
+  if (env.SPACES_MIGRATION_PUBLISH_ENABLED !== undefined) {
+    if (
+      env.SPACES_MIGRATION_PUBLISH_ENABLED !== "true" &&
+      env.SPACES_MIGRATION_PUBLISH_ENABLED !== "false"
+    )
+      invalid();
+    enabled = env.SPACES_MIGRATION_PUBLISH_ENABLED === "true";
+  }
+  const parseBoundedInt = (raw, fallback, min, max) => {
+    if (raw === undefined) return fallback;
+    if (!/^\d+$/.test(raw)) invalid();
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max)
+      invalid();
+    return parsed;
+  };
+  return {
+    enabled,
+    publishIntervalMs: parseBoundedInt(
+      env.SPACES_MIGRATION_PUBLISH_INTERVAL_MS,
+      4_500,
+      0,
+      3_600_000,
+    ),
+    jitterWindowMs: parseBoundedInt(
+      env.SPACES_MIGRATION_JITTER_WINDOW_MS,
+      86_400_000,
+      0,
+      604_800_000,
+    ),
+  };
 }
