@@ -125,6 +125,7 @@ export async function createApp({
       priority: 1,
       reopenOnHostChange: true,
     });
+    await spacesMigrationStore.bumpPriority(did, pdsId);
     spacesMigration?.wake();
   };
   const accounts = await createAccounts({
