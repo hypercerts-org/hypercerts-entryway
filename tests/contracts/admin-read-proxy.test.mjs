@@ -633,23 +633,26 @@ test("in a Space the account is the repository's, and not the one that owns the 
 });
 
 test("no other method is forwarded, and none for a change", async () => {
-  for (const [method, nsid] of [
-    ["GET", "com.atproto.sync.listRepos"],
-    ["GET", "com.atproto.sync.getRepoStatus"],
-    ["GET", "com.atproto.space.listSpaces"],
-    ["GET", "com.atproto.space.listWriters"],
-    ["GET", "com.atproto.repo.getRecord"],
-    ["GET", "com.atproto.sync.getRepo/../../admin"],
-    ["POST", "com.atproto.space.createRecord"],
-    ["POST", GET_REPO],
+  for (const [method, nsid, expectedStatus] of [
+    ["GET", "com.atproto.sync.listRepos", 404],
+    ["GET", "com.atproto.sync.getRepoStatus", 404],
+    ["GET", "com.atproto.space.listSpaces", 501],
+    ["GET", "com.atproto.space.listWriters", 501],
+    ["GET", "com.atproto.repo.getRecord", 404],
+    ["GET", "com.atproto.sync.getRepo/../../admin", 404],
+    ["POST", "com.atproto.space.createRecord", 501],
+    ["POST", GET_REPO, 404],
   ]) {
-    const { status } = await read(
+    const { status, body } = await read(
       world.config.adminPassword,
       nsid,
       { did: account.did },
       { method },
     );
-    assert.equal(status, 404, nsid);
+    assert.equal(status, expectedStatus, nsid);
+    if (expectedStatus === 501) {
+      assert.equal(JSON.parse(body).error, "MethodNotImplemented", nsid);
+    }
   }
   assert.deepEqual(pds.requests, []);
 });
