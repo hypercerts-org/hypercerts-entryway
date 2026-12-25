@@ -88,6 +88,12 @@ This responsibility model draws on revision `d95d4993bba24fbf18d7851c24b3466258a
 
 Entryway's PLC key custody model follows [Rust Entryway in atproto-crates](https://tangled.org/ngerakines.me/atproto-crates) at revision `02421130930198fcc0c2636bcffd531c748ef9cf`. Its `genesis.rs` orders rotation keys as optional user key, operator offline key, and hot Entryway key, keeping the PDS repository key separate under `verificationMethods.atproto`. This is design provenance only, not imported runtime code or adoption of unrelated Rust extensions. Operational key provisioning and recovery procedures remain separate work.
 
+### Spaces custody and migration design reference
+
+Entryway's Spaces `#atproto_kem` custody and backfill design also references [atproto-crates](https://tangled.org/ngerakines.me/atproto-crates) at revision `19b34ef1` alongside the recorded stock `@atproto/pds` 0.7.1 Spaces contract (`com.atproto.server.reserveKemKey`, `internal.pds.prepareSpacesMigration`, `internal.pds.completeSpacesMigration`, `_health.spacesMigration`, and the `ACCESS_FULL` and `com.atproto.takendown` Space routes).
+
+This is design provenance only; no Rust runtime code is imported. Where design choices diverge, Entryway follows stock `@atproto/pds` 0.7.1 rather than Rust `atproto-crates`: it adopts stock `ACCESS_FULL` Spaces access parity (rejecting app passwords with HTTP `400 InvalidToken`), uses unmodified stock PDS hooks, persists multi-node PLC pacing and global backoff in the authority database, and enables KEM backfill by default (`SPACES_MIGRATION_PUBLISH_ENABLED=true`).
+
 ## Operator onboarding reference
 
 Operator onboarding adapts section 4 of `docs/deploy-entryway.md` from the same `atproto-crates` revision (`keys show`, apply PDS settings and restart, then `pds add` and `pds check`). Its check verifies the `describeServer` DID, protected-resource `authorization_servers` against the Entryway issuer, and the PDS admin password. Its [callback check](https://tangled.org/ngerakines.me/atproto-crates/blob/02421130930198fcc0c2636bcffd531c748ef9cf/crates/atproto-entryway/src/pds/check.rs#L129) performs an Entryway-to-PDS `GET com.atproto.admin.getAccountInfos` using the PDS admin password rather than testing a PDS-to-Entryway credential. Because Rust's `registry::add` stores records before running live checks, it does not enforce Entryway's [configuration-before-association gate](architecture.md#operator-onboarding).

@@ -41,7 +41,7 @@ Each external attempt follows strict persistence rules:
 
 - **Pre-dispatch recording.** Before dispatch, Entryway records the operation, execution attempt, fence, target, method, and public intent.
 - **Public-only projections.** Acknowledgement stores only an explicit public projection. Raw tokens, private keys, and full transport payloads are never retained. Resuming an acknowledged step reuses its validated projection without redispatching.
-- **Replay-safe key allocation.** Allocating another unbound repository key is labeled `replay-safe`, because the first key may already exist on the PDS; it is never treated as proof that the earlier allocation did not apply.
+- **Replay-safe key allocation.** Allocating another unbound repository signing key or KEM key during signup or move recovery is labeled `replay-safe`, because the first key may already exist on the PDS; it is never treated as proof that the earlier allocation did not apply.
 
 ### Narrow completed rejections on hosted PLC submission
 
