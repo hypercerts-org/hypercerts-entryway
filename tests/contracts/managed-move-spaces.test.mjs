@@ -301,6 +301,72 @@ test("failing or SSRF-blocked remote notifyRepoUpdate logs warning without faili
   }
 });
 
+test("member Space hosted on another enrolled managed PDS routes notifyRepoUpdate via registry internalUrl while non-managed private endpoints stay SSRF-blocked", async (t) => {
+  const f = await fixture(t, {
+    thirdHost: true,
+    thirdInternalUrl: "https://pds3.internal/",
+  });
+  await enableSpacesHosts(f, ["pds1", "pds2", "pds3"]);
+  const managedPeerDid = "did:plc:managedpeer2345672345672";
+  const privatePeerDid = "did:plc:privatepeer2345672345672";
+  const managedSpace = spaceUri(managedPeerDid, "peer-space");
+  const blockedSpace = spaceUri(privatePeerDid, "blocked-space");
+  await seedSpace(f.state.source, {
+    space: managedSpace,
+    isAuthority: false,
+    repoDid: f.row.did,
+  });
+  await seedSpace(f.state.source, {
+    space: blockedSpace,
+    isAuthority: false,
+    repoDid: f.row.did,
+  });
+  f.state.remoteDocuments.set(managedPeerDid, {
+    id: managedPeerDid,
+    service: [
+      {
+        id: "#atproto_pds",
+        type: "AtprotoPersonalDataServer",
+        serviceEndpoint: "https://pds3.example",
+      },
+    ],
+  });
+  f.state.remoteDocuments.set(privatePeerDid, {
+    id: privatePeerDid,
+    service: [
+      {
+        id: "#atproto_pds",
+        type: "AtprotoPersonalDataServer",
+        serviceEndpoint: "https://[::ffff:172.16.0.5]",
+      },
+    ],
+  });
+  let externalDials = 0;
+  f.spaceNotifyTransport = async () => {
+    externalDials += 1;
+    return new Response(null, { status: 200 });
+  };
+
+  const res = await importAccountTo(f, "pds2");
+  assert.equal(res.status, "complete");
+  assert.equal(externalDials, 0);
+  assert.equal(f.state.spaceNotifications.length, 1);
+  assert.equal(f.state.spaceNotifications[0].pdsId, "pds3");
+  assert.equal(
+    f.state.spaceNotifications[0].url,
+    "https://pds3.internal/xrpc/com.atproto.space.notifyRepoUpdate",
+  );
+  assert.equal(
+    f.state.spaceNotifications[0].auth,
+    `Bearer service-jwt:${spaceHostAud(managedPeerDid)}:com.atproto.space.notifyRepoUpdate`,
+  );
+  assert.equal(f.state.spaceNotifications[0].body.space, managedSpace);
+  assert.equal(f.state.spaceNotifications[0].body.repo, f.row.did);
+  assert.equal(f.state.spaceNotifications[0].redirect, "error");
+  assert.equal(f.spaceNotifyWarnings.length, 1);
+  assert.equal(f.spaceNotifyWarnings[0].code, "SpacesNotifyRepoUpdateFailed");
+});
+
 test("empty authority Space copies meta and skips space.getRepo/importRepo", async (t) => {
   const f = await fixture(t);
   await enableSpacesHosts(f);

@@ -98,6 +98,31 @@ test("verifySpaceRepoSnapshot and verifySpaceRepoMatches validate records and Lt
   );
   assert.equal(res.recordCount, 1);
   assert.equal(res.dataHex, Buffer.from(data).toString("hex"));
+  const unpadded = Buffer.from(data).toString("base64").replace(/=+$/, "");
+  assert.equal(unpadded.endsWith("="), false);
+  const unpaddedRes = await verifySpaceRepoSnapshot(
+    bytes,
+    SPACE,
+    DID,
+    unpadded,
+  );
+  assert.equal(unpaddedRes.recordCount, 1);
+  assert.equal(unpaddedRes.dataHex, res.dataHex);
+  const flipped = Buffer.from(data);
+  flipped[0] ^= 0x01;
+  await assert.rejects(
+    verifySpaceRepoSnapshot(
+      bytes,
+      SPACE,
+      DID,
+      flipped.toString("base64").replace(/=+$/, ""),
+    ),
+    RECOVERY,
+  );
+  await assert.rejects(
+    verifySpaceRepoSnapshot(bytes, SPACE, DID, `${unpadded}===`),
+    RECOVERY,
+  );
   await assert.rejects(
     verifySpaceRepoSnapshot(
       bytes,
