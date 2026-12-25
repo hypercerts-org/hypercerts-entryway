@@ -1,5 +1,5 @@
 ---
-"hypercerts-entryway": minor
+"hypercerts-entryway": patch
 ---
 
 Expand the built-in default `reservedHandles` list (applied when no custom list is saved in **Clients & Settings** or via `updateRuntimeSettings`) from `admin` and `auth` to 26 common infrastructure, mail, and service labels: `admin`, `api`, `app`, `auth`, `autoconfig`, `autodiscover`, `bounce`, `dns`, `entryway`, `ftp`, `imap`, `login`, `mail`, `mx1`, `mx2`, `ns1`, `ns2`, `oauth`, `pds`, `pop`, `send`, `smtp`, `status`, `support`, `www`, and `xrpc`.
