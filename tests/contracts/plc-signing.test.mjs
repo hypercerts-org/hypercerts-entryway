@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
 import { fixture, alice } from "../support/account-fixture.mjs";
@@ -127,5 +127,34 @@ test("concrete signer contains private material and releases only after authoriz
   await assert.rejects(
     signer.signPublicUpdate(departed, {}, async () => {}),
     { code: "AuthorityNotDelegated" },
+  );
+});
+
+test("signGenesis publishes a valid P-256 kemKey, omits it when absent, and rejects invalid keys", async () => {
+  const rotation = await Secp256k1Keypair.create({ exportable: true });
+  const signing = await Secp256k1Keypair.create();
+  const kem = await P256Keypair.create();
+  const signer = await Secp256k1MigrationPlcSigner.fromHex(
+    Buffer.from(await rotation.export()).toString("hex"),
+  );
+  const base = {
+    signingKey: signing.did(),
+    rotationKeys: [rotation.did()],
+    handle: "alice.example.com",
+    pds: "https://pds.example.com",
+  };
+  const withKem = await signer.signGenesis({ ...base, kemKey: kem.did() });
+  assert.equal(withKem.op.verificationMethods.atproto, signing.did());
+  assert.equal(withKem.op.verificationMethods.atproto_kem, kem.did());
+  assert.equal(await plc.didForCreateOp(withKem.op), withKem.did);
+  await plc.assureValidOp(withKem.op);
+  await plc.assureValidSig(withKem.op.rotationKeys, withKem.op);
+
+  const withoutKem = await signer.signGenesis(base);
+  assert.equal("atproto_kem" in withoutKem.op.verificationMethods, false);
+
+  await assert.rejects(
+    signer.signGenesis({ ...base, kemKey: "not-a-did-key" }),
+    { code: "InvalidPlcOperation" },
   );
 });

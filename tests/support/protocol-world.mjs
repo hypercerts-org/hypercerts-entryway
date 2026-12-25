@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
-import { Secp256k1Keypair } from "@atproto/crypto";
+import { P256Keypair, Secp256k1Keypair } from "@atproto/crypto";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
 import { cidForCbor } from "@atproto/common";
@@ -426,6 +426,8 @@ function createStockPds(directory, domains) {
         keys.set(keypair.did(), keypair);
         return { body: { signingKey: keypair.did() } };
       }
+      case "com.atproto.server.reserveKemKey":
+        return { body: { kemKey: (await P256Keypair.create()).did() } };
       case "com.atproto.server.createAccount":
         directory.set(body.did, [body.plcOp]);
         accounts.set(body.did, {

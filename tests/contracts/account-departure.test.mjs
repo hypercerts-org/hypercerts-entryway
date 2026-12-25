@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
 import { and, eq, sql } from "drizzle-orm";
@@ -84,14 +83,23 @@ async function openDepartureHarness(t) {
 
 async function seedRegisteredAccount(
   { db, placement, store, ownership, storage, ledger },
-  { did, handle, genesis, anchor, accountExtras = {} },
+  {
+    did,
+    handle,
+    genesis,
+    anchor,
+    accountExtras = {},
+    includeReserveKemKey = false,
+  },
 ) {
   return ownership.run(
     `email:${email}`,
     { kind: "create", request: { email }, completeOnReturn: true },
     async () => {
       const claim = ownership.currentClaim;
-      const steps = ["reserve-signing-key", "create-account"];
+      const steps = includeReserveKemKey
+        ? ["reserve-signing-key", "reserve-kem-key", "create-account"]
+        : ["reserve-signing-key", "create-account"];
       const intent = { did };
       const intentDigest = requestDigest(intent);
       const placed = await placement.reserve(
@@ -110,8 +118,19 @@ async function seedRegisteredAccount(
       });
       assert.equal(first.kind, "dispatched");
       await store.acknowledgeExternal(claim, first.attempt, null);
+      if (includeReserveKemKey) {
+        const kem = await store.beginExternal(claim, {
+          step: "reserve-kem-key",
+          target: placed.public_target,
+          method: "com.atproto.server.reserveKemKey",
+          intentDigest,
+        });
+        await store.acknowledgeExternal(claim, kem, {
+          kemKey: genesis.verificationMethods.atproto_kem ?? null,
+        });
+      }
       const second = await store.beginExternal(claim, {
-        step: steps[1],
+        step: steps.at(-1),
         target: placed.public_target,
         method: "com.atproto.server.createAccount",
         intentDigest,
@@ -2292,6 +2311,7 @@ async function laneFixture(
     moveRotationKeys,
     moveVerificationMethods,
     moveEndpoint = "https://outside.example.test",
+    includeReserveKemKey = false,
   } = {},
 ) {
   const harness = await openDepartureHarness(t);
@@ -2316,21 +2336,15 @@ async function laneFixture(
     offline.did(),
     hot.did(),
   ];
-  const { did, op: genesis } = await plc.createOp({
+  const { did, genesis, envelope, anchor } = await createPlcGenesis({
     signingKey: oldRepo.did(),
+    ...(includeReserveKemKey ? { kemKey: oldKem.did() } : {}),
     rotationKeys: genesisKeys,
     handle,
     pds: sourceOrigin,
     signer: hot,
+    at,
   });
-  const envelope = async (operation, nullified = false) => ({
-    did,
-    operation,
-    cid: String(await cidForCbor(operation)),
-    nullified,
-    createdAt: at,
-  });
-  const anchor = await envelope(genesis);
   const priorRotationKeys = [
     ...(userKeyAtGenesis && !dropUserKeyBeforeMove ? [userRecovery.did()] : []),
     ...(userKeyAddedPreMove ? [userRecovery.did()] : []),
@@ -2398,6 +2412,7 @@ async function laneFixture(
     handle,
     genesis,
     anchor,
+    includeReserveKemKey,
     accountExtras: {
       genesisRotationKeys: genesisKeys,
       ...(userKeyAtGenesis ? { recoveryKey: userRecovery.did() } : {}),
@@ -3002,4 +3017,27 @@ test("D-8 Lane (b) negative cases: operator-offline-signed, hot-signed, forged, 
       assert.equal(await settlement.readDeparture(f.did, 1), null);
     });
   }
+});
+
+test("3-step signup with genesis atproto_kem settles departure and rejects predecessor KEM reuse", async (t) => {
+  const settled = await laneFixture(t, { includeReserveKemKey: true });
+  const run = (f) =>
+    f.settle(async (expected, admit) => admit(await f.evidenceFor(expected)));
+  const settlement = run(settled);
+  assert.equal(
+    (await settlement.observeAndSettle(settled.did)).kind,
+    "applied",
+  );
+  assert.equal(
+    (await settlement.readDeparture(settled.did, 1))?.did,
+    settled.did,
+  );
+  const reused = await laneFixture(t, {
+    includeReserveKemKey: true,
+    moveVerificationMethods: (k) => ({
+      atproto: k.newRepo,
+      atproto_kem: k.oldKem,
+    }),
+  });
+  assert.deepEqual(await run(reused).observeAndSettle(reused.did), unqualified);
 });

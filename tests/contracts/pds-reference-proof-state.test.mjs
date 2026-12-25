@@ -1184,3 +1184,33 @@ test("where an account is placed is read from its custody records and compared w
     ),
   );
 });
+
+test("signup reference proof enforces 3-step KEM consistency and accepts legacy 2-step", async (t) => {
+  const f = await world(t);
+  const opId = f.signups.one.operationId;
+  const twoSteps = JSON.stringify(["reserve-signing-key", "create-account"]);
+  const delKem = () =>
+    f.run(
+      sql`DELETE FROM external_operation_attempts WHERE operation_id = ${opId} AND step = 'reserve-kem-key'`,
+    );
+  const setKem = (result) =>
+    f.db.update(
+      "external_operation_attempts",
+      { result },
+      sql`operation_id = ${opId} AND step = 'reserve-kem-key'`,
+    );
+  const setTwoSteps = () =>
+    f.db.update(
+      "pds_placement_reservations",
+      { target_steps: twoSteps },
+      sql`operation_id = ${opId}`,
+    );
+  await f.rolledBack(delKem, UNMAPPED);
+  await f.rolledBack(() => setKem(JSON.stringify({ kemKey: null })), UNMAPPED);
+  await f.rolledBack(() => setKem("{bad-json"), UNMAPPED);
+  await f.rolledBack(setTwoSteps, UNMAPPED);
+  await f.accepted(async () => {
+    await setTwoSteps();
+    await delKem();
+  });
+});
