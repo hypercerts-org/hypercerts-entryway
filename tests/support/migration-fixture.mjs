@@ -678,7 +678,7 @@ export async function fixture(
     },
     "com.atproto.admin.getSubjectStatus": ({ node, url }) => {
       const cid = url.searchParams.get("blob");
-      if (!node.blobs.has(cid))
+      if (!node.blobs.has(cid) && !node.spaceBlobs.has(cid))
         return Response.json({ error: "NotFound" }, { status: 400 });
       return {
         subject: {
@@ -786,7 +786,7 @@ export async function fixture(
       node.spaces.set(archive.space, {
         ...prev,
         metaStar: bytes,
-        spaceRev: archive.writers[0]?.spaceRev ?? "3laaaaaaaaaab",
+        spaceRev: archive.writers[0]?.spaceRev,
       });
       return {};
     },

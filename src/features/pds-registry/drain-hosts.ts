@@ -197,9 +197,10 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     try {
       const status = await deps.transferStatus(transferId);
       if (status === null) {
-        return isNonRetryableDrainBlocker(item.lastErrorCode)
-          ? "open"
-          : "start";
+        if (!isNonRetryableDrainBlocker(item.lastErrorCode)) return "start";
+        return (await drains.releaseDeparted(run.id, item.did, transferId))
+          ? "complete"
+          : "open";
       }
       return await settle(run, item, transferId, status, null);
     } catch (error) {

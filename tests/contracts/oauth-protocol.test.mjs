@@ -703,7 +703,28 @@ test("universal space read_self scope requires consent acknowledgment and surviv
     assert.equal(decodeJwt(tokens.access_token).scope, tokens.scope);
     const granted = new ScopePermissionsTransition(tokens.scope);
     assert.equal(granted.allowsSpace(anySpace, { action: "read_self" }), true);
-    assert.equal(granted.allowsSpace(anySpace, { action: "write" }), false);
+    assert.equal(granted.allowsSpace(anySpace, { action: "read" }), false);
+    assert.equal(
+      granted.allowsSpace(anySpace, {
+        action: "create",
+        collection: "app.bsky.feed.post",
+      }),
+      false,
+    );
+    assert.equal(
+      granted.allowsSpace(anySpace, {
+        action: "update",
+        collection: "app.bsky.feed.post",
+      }),
+      false,
+    );
+    assert.equal(
+      granted.allowsSpace(anySpace, {
+        action: "delete",
+        collection: "app.bsky.feed.post",
+      }),
+      false,
+    );
   }
 });
 

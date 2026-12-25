@@ -17,6 +17,7 @@ import {
 } from "../../accounts/operation-ownership.js";
 import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
+import https from "node:https";
 import { isIP } from "node:net";
 import { importJWK, SignJWT } from "jose";
 import * as plc from "@did-plc/lib";
@@ -191,16 +192,62 @@ const safeNotifyOrigin = async (raw, checkDns) => {
     /\.(localhost|local|internal)$/.test(h)
   )
     throw new Error("UnsafeEndpoint");
-  if (isIP(h)) {
+  const family = isIP(h);
+  if (family) {
     if (isPrivateIp(h)) throw new Error("UnsafeEndpoint");
-    return u.origin;
+    return { origin: u.origin, address: h, family };
   }
-  if (checkDns) {
-    const addrs = await lookup(h, { all: true });
-    if (!addrs.length || addrs.some((r) => isPrivateIp(r.address)))
-      throw new Error("UnsafeEndpoint");
+  if (!checkDns) return { origin: u.origin, address: null, family: 0 };
+  const addrs = await lookup(h, { all: true });
+  if (!addrs.length || addrs.some((r) => isPrivateIp(r.address)))
+    throw new Error("UnsafeEndpoint");
+  return {
+    origin: u.origin,
+    address: addrs[0].address,
+    family: addrs[0].family || isIP(addrs[0].address),
+  };
+};
+const postPinnedNotify = (url, target, init) =>
+  new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const body = Buffer.from(init.body, "utf8");
+    const req = https.request(
+      url,
+      {
+        method: "POST",
+        rejectUnauthorized: true,
+        agent: false,
+        autoSelectFamily: false,
+        lookup: (_h, _o, cb) => cb(null, target.address, target.family),
+        headers: {
+          ...init.headers,
+          "content-length": String(body.length),
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        res.destroy();
+        done(resolve, { ok: status >= 200 && status < 300, status });
+      },
+    );
+    req.on("error", (err) => done(reject, err));
+    timer = setTimeout(() => {
+      req.destroy();
+      done(reject, new Error("NotifyTimeout"));
+    }, 5000);
+    req.end(body);
+  });
+const addSpaceOnlyCids = (repoBlobs, spaceOnlyBlobs, cids) => {
+  for (const cid of cids) {
+    if (!repoBlobs.has(cid)) spaceOnlyBlobs.add(cid);
   }
-  return u.origin;
 };
 
 /** Known-account migration between configured PDSs sharing this entryway's trust.
@@ -1802,7 +1849,7 @@ export async function createAccountMigration({
     const hosts = await placement.associatedResources();
     return hosts.find((host) => canonicalOrigin(host.url) === origin) ?? null;
   };
-  const notifyOneMemberSpace = async (op, target, item, entry, transport) => {
+  const notifyOneMemberSpace = async (op, target, item, entry) => {
     const dataB64 = spaceDataBase64(entry?.data);
     if (!entry?.repoRev || !dataB64) throw new Error("MissingTargetState");
     const { spaceDid } = SpaceRef.parse(item.space);
@@ -1837,23 +1884,30 @@ export async function createAccountMigration({
       signal: AbortSignal.timeout(5000),
     };
     const managed = await findManagedNotifyHost(svc?.serviceEndpoint);
-    const res = managed
-      ? await fetchPds(
-          managed,
-          new URL(
-            "/xrpc/com.atproto.space.notifyRepoUpdate",
-            managed.internalUrl,
-          ),
-          init,
-          METADATA_LIMIT,
-        )
-      : await transport(
-          new URL(
-            "/xrpc/com.atproto.space.notifyRepoUpdate",
-            await safeNotifyOrigin(svc?.serviceEndpoint, !spaceNotifyTransport),
-          ).toString(),
-          init,
-        );
+    let res;
+    if (managed) {
+      res = await fetchPds(
+        managed,
+        new URL(
+          "/xrpc/com.atproto.space.notifyRepoUpdate",
+          managed.internalUrl,
+        ),
+        init,
+        METADATA_LIMIT,
+      );
+    } else {
+      const targetEndpoint = await safeNotifyOrigin(
+        svc?.serviceEndpoint,
+        !spaceNotifyTransport,
+      );
+      const notifyUrl = new URL(
+        "/xrpc/com.atproto.space.notifyRepoUpdate",
+        targetEndpoint.origin,
+      );
+      res = spaceNotifyTransport
+        ? await spaceNotifyTransport(notifyUrl.toString(), init)
+        : await postPinnedNotify(notifyUrl, targetEndpoint, init);
+    }
     if (!res.ok) throw new Error("NotifyFailed");
   };
   const notifyMemberSpaceAuthorities = async (op, target, targetSpaces) => {
@@ -1861,7 +1915,6 @@ export async function createAccountMigration({
       (s) => !s.isAuthority && s.hasRepo,
     );
     if (!members.length) return;
-    const transport = spaceNotifyTransport ?? fetch;
     for (const item of members) {
       try {
         await notifyOneMemberSpace(
@@ -1869,7 +1922,6 @@ export async function createAccountMigration({
           target,
           item,
           targetSpaces?.get(item.space),
-          transport,
         );
       } catch {
         const ev = {
@@ -3087,6 +3139,50 @@ export async function createAccountMigration({
       );
     return { source, expectedBlobs };
   };
+  const inspectBlobBatch = async (
+    did,
+    pinned,
+    cids,
+    counts,
+    maxListed,
+    isDecided,
+  ) => {
+    for await (const cid of cids) {
+      if (isDecided()) return;
+      counts.listed += 1;
+      if (counts.listed > maxListed) throw uncheckedAccount();
+      const status = await contentTakedown.read(pinned, { did, cid });
+      if (status === null) counts.missing += 1;
+      else if (status.takedown.applied) counts.takenDown += 1;
+      if (isDecided()) return;
+    }
+  };
+  const checkBlobAvailability = async (
+    did,
+    source,
+    cids,
+    { isCounted = true, audience = "operator", maxListed = Infinity } = {},
+  ) => {
+    const pinned = await contentTakedown.target(source).catch(() => {
+      throw uncheckedAccount();
+    });
+    const counts = { listed: 0, takenDown: 0, missing: 0 };
+    const isDecided = () => !isCounted && counts.takenDown + counts.missing > 0;
+    // The first that fails ends the list for the others.
+    const inspected = await Promise.allSettled(
+      Array.from({ length: BLOB_STATUS_READS }, () =>
+        inspectBlobBatch(did, pinned, cids, counts, maxListed, isDecided),
+      ),
+    );
+    if (!isDecided() && inspected.some(({ status }) => status === "rejected"))
+      throw uncheckedAccount();
+    if (counts.takenDown + counts.missing > 0)
+      throw error(
+        "MigrationBlobsUnavailable",
+        blobText.unavailable(audience, counts.takenDown, counts.missing),
+        409,
+      );
+  };
   /** Refuses an account whose blobs a move cannot copy: too many, or one that
    * the source lists and does not hand out. The move itself would find that
    * only after it has deactivated the account, and could not go on. With
@@ -3100,38 +3196,12 @@ export async function createAccountMigration({
   ) => {
     const { source, expectedBlobs } = await assertBlobCount(row, audience);
     if (expectedBlobs === 0) return;
-    const { did } = row;
-    const cids = listSourceBlobs(did, source);
-    let listed = 0;
-    let takenDown = 0;
-    let missing = 0;
-    const isDecided = () => !isCounted && takenDown + missing > 0;
-    const pinned = await contentTakedown.target(source).catch(() => {
-      throw uncheckedAccount();
-    });
-    const inspect = async () => {
-      for await (const cid of cids) {
-        if (isDecided()) return;
-        listed += 1;
-        if (listed > maxBlobs) throw uncheckedAccount();
-        const status = await contentTakedown.read(pinned, { did, cid });
-        if (status === null) missing += 1;
-        else if (status.takedown.applied) takenDown += 1;
-        if (isDecided()) return;
-      }
-    };
-    // The first that fails ends the list for the others.
-    const inspected = await Promise.allSettled(
-      Array.from({ length: BLOB_STATUS_READS }, inspect),
+    await checkBlobAvailability(
+      row.did,
+      source,
+      listSourceBlobs(row.did, source),
+      { isCounted, audience, maxListed: maxBlobs },
     );
-    if (!isDecided() && inspected.some(({ status }) => status === "rejected"))
-      throw uncheckedAccount();
-    if (takenDown + missing > 0)
-      throw error(
-        "MigrationBlobsUnavailable",
-        blobText.unavailable(audience, takenDown, missing),
-        409,
-      );
   };
   /** The check of a move that its owner is about to start, at the request for
    * the code and again before the code is used. Each run reads the source once
@@ -3197,7 +3267,7 @@ export async function createAccountMigration({
       const isAuthority = SpaceRef.parse(entry.space).spaceDid === row.did;
       if (
         !sourceUris.has(entry.space) ||
-        (entry.spaceRev !== undefined) !== isAuthority
+        (!isAuthority && entry.spaceRev !== undefined)
       )
         throw error(
           "SpacesRetainedDivergence",
@@ -3206,26 +3276,35 @@ export async function createAccountMigration({
         );
     }
   };
-  const assertSpaceBlobCountLimit = async (did, source, spaces) => {
-    const seenBlobs = new Set();
+  const collectSpaceOnlyBlobs = async (did, source, spaces) => {
+    const repoBlobs = new Set();
+    const spaceOnlyBlobs = new Set();
     try {
-      for await (const cid of listSourceBlobs(did, source)) seenBlobs.add(cid);
+      for await (const cid of listSourceBlobs(did, source)) repoBlobs.add(cid);
       for (const entry of spaces.filter((s) => s.repoRev !== undefined)) {
-        for (const cid of await listSpaceBlobs(did, source, entry.space))
-          seenBlobs.add(cid);
-        if (seenBlobs.size > maxBlobs)
+        addSpaceOnlyCids(
+          repoBlobs,
+          spaceOnlyBlobs,
+          await listSpaceBlobs(did, source, entry.space),
+        );
+        if (repoBlobs.size + spaceOnlyBlobs.size > maxBlobs)
           throw error(
             "SpacesMigrationLimitExceeded",
             "Too many blobs across Spaces",
             413,
           );
       }
+      return spaceOnlyBlobs;
     } catch (e) {
       if (e?.error === "SpacesMigrationLimitExceeded") throw e;
       throw uncheckedAccount();
     }
   };
-  const assertMovableSpaces = async (row, targetPdsId) => {
+  const assertMovableSpaces = async (
+    row,
+    targetPdsId,
+    blobOptions = { isCounted: true, audience: "operator" },
+  ) => {
     const source = await sourceOf(row);
     const { spaces } = await listSourceSpaces(row.did, source).catch(() => {
       throw uncheckedAccount();
@@ -3242,7 +3321,14 @@ export async function createAccountMigration({
         `The account has ${spaces.length} Spaces, and a move may copy ${maxSpaces}`,
         413,
       );
-    await assertSpaceBlobCountLimit(row.did, source, spaces);
+    const spaceOnlyBlobs = await collectSpaceOnlyBlobs(row.did, source, spaces);
+    if (spaceOnlyBlobs.size > 0)
+      await checkBlobAvailability(
+        row.did,
+        source,
+        spaceOnlyBlobs.values(),
+        blobOptions,
+      );
     const target = await chooseTarget(targetPdsId);
     const actor = await probeTarget({ did: row.did }, target).catch(() => {
       throw uncheckedAccount();
@@ -3441,7 +3527,10 @@ export async function createAccountMigration({
           // Before the proof is used up, so that a refused owner can try
           // again with the same code.
           await assertOwnerMovableBlobs(principal, row);
-          await assertMovableSpaces(row, target.id);
+          await assertMovableSpaces(row, target.id, {
+            isCounted: true,
+            audience: "owner",
+          });
           return await admit({
             row,
             target,
@@ -3518,7 +3607,10 @@ export async function createAccountMigration({
       if (early.complete) return drainResult(early.complete);
       if (early.admit) {
         await assertMovableBlobs(early.admit, { isCounted: false });
-        await assertMovableSpaces(early.admit, targetPdsId);
+        await assertMovableSpaces(early.admit, targetPdsId, {
+          isCounted: false,
+          audience: "operator",
+        });
       }
       return drainResult(
         await performMove(request, drainRefusal, async () => {
