@@ -51,6 +51,8 @@ The following table records current storage ownership across Entryway and hostin
 | Transfer progress | PDS fleet workflow | Managed move journals (`migration:history`, `migration:operations`) and versioned workflow and checkpoint tables (`migration_workflow`) |
 | Public custody evidence | Identity | Import-time and directory-observed custody inventory; not a complete key lifecycle registry |
 | Repository, blobs, and repository key | Hosting PDS | Reference PDS-managed storage |
+| Spaces data and KEM private key (`#atproto_kem`) | Hosting PDS | Reference PDS-managed actor storage (`space*`, `space_record_blob`, and the private KEM keypair) |
+| Spaces KEM publication state | Identity and PDS fleet | Per-DID publication state (`spaces_kem_migrations`) and fleet-wide pacing and backoff state (`spaces_kem_migration_state`), added with the Spaces schema migration |
 
 Entryway stores account authority, browser authentication, OAuth state, mail, and workflow journals in one authority database: `account-authority.sqlite` under `STATE_DIRECTORY` (default `/data`) for SQLite, or the configured PostgreSQL database. Tables use purpose-based names without project prefixes: `accounts` stores DID authority, `account_bindings` links a DID to a verified Better Auth user (distinct from Better Auth's own `account` table), `email_claims`, `handle_claims`, and `backup_emails` hold account claims, `migration_reservations` holds destination reservations, `key_value_state` holds namespaced JSON state, and `schema_identity` records the exact fresh schema asset hash. Upstream PDS configuration keys retain their mandated names.
 
@@ -191,6 +193,35 @@ Every Entryway-signed move names the destination PDS's own reserved `#atproto_ke
 - **Allowed omission.** A move omits `#atproto_kem` only when the destination reports none: HTTP 501, HTTP 404, the XRPC `MethodNotImplemented` error code, a 0.5.x catch-all HTTP 400 `InvalidRequest` with the exact message `No service configured for com.atproto.server.reserveKemKey`, or existing-account credentials that omit `atproto_kem`.
 - **Fail-closed outcomes.** Every other response—5xx errors, network failures, authorization refusals, or a 200 reply with a null, missing, or unparseable `did:key`—fails closed with nothing signed, created, or published. A 0.5.x destination configured with an AppView responds 401, so fresh-create moves to it fail closed. Any client-supplied staged move naming a different `#atproto_kem` is refused before recording or publication. For arrival persistence rules, see [How incoming account migration works](incoming-migration.md).
 
+### Spaces key custody, publication, and access
+
+Entryway manages public `#atproto_kem` publication in PLC while each hosting PDS retains exclusive custody of the private KEM keypair and Spaces data.
+
+- **Genesis `#atproto_kem` reservation.** New account signups always reserve `#atproto_kem` via `com.atproto.server.reserveKemKey` immediately after `reserveSigningKey` and include it in the signed genesis operation. Signup follows the same allowed-omission and fail-closed rules as fresh-create moves.
+- **Existing-account KEM backfill.** Behind Entryway, stock PDS 0.7.1 sets its publisher state to `"entryway"` and does not publish `#atproto_kem` keys itself. Entryway publishes `#atproto_kem` for eligible accounts using its hot PLC rotation key while preserving every other DID document fact.
+- **Backfill defaults, pacing, and triggers.** Backfill defaults to enabled (`SPACES_MIGRATION_PUBLISH_ENABLED=true`, `SPACES_MIGRATION_PUBLISH_INTERVAL_MS=4500`, `SPACES_MIGRATION_JITTER_WINDOW_MS=86400000`); invalid values fail startup with `InvalidSpacesMigrationConfiguration`. Multi-node deployments share database-backed pacing and a global PLC backoff (`30s` to `1h`) on HTTP `429`, `5xx`, or timeouts. Three triggers feed publication: a periodic reconcile and seed scan, post-move or activation enqueueing, and a non-throwing `onTokenCreated` priority bump when an OAuth grant includes a `space:` scope (priority rows skip start jitter and publish pace).
+
+The following table defines how the KEM backfill worker handles each account state, custody condition, and host readiness signal.
+
+| State or signal | Worker action | Re-entry condition |
+| --- | --- | --- |
+| `active` and `takedown_ref` is null on an eligible host | Publish (respecting jitter, pace, and backoff; priority `1` skips jitter and pace) | None |
+| `deactivated` | Park (`next_attempt_at` is null; no PLC call or pace consumed) | Unparks atomically on account activation |
+| Taken down (`takedown_ref` is not null) | Park (`next_attempt_at` is null; no PLC call or pace consumed) | Unparks atomically when takedown is reversed on an `active` account |
+| `provisioning`, `deleted`, or `departed` | Exclude from seeding and drop any existing row | Seeded only once `active` or after return |
+| Active migration or transfer | Defer transiently without recording a permanent failure | Retries after the transfer completes |
+| `did:web` or tombstoned DID | Mark permanently `unpublishable` (`did-web` or `tombstoned`) | None (terminal) |
+| `AuthorityNotDelegated` (such as `existing-stock` imports awaiting `plc-key-rotation`) | Exponential transient backoff (`1m` to `24h`) | Next due retry or rotation completion |
+| `signing-key-not-held` or `#atproto_pds` endpoint mismatch | Exclude without signing (`signing-key-not-held` or `wrong-host`) | Re-evaluated on managed move, return, or reconciliation |
+| Pre-0.7.1 host (`_health.spacesMigration` absent) or `PDS_SPACES_MIGRATION=complete` (`publisher: "complete"`, or `publisher: "entryway"` with summary omitted) | Skip host during selection and seeding | Re-included automatically if `_health` later reports a summary |
+
+Clients send `com.atproto.space.*` and `com.atproto.memberspace.*` requests directly to the hosting PDS origin; Entryway does not proxy Space data. Stock PDS 0.7.1 enforces `ACCESS_FULL` (`com.atproto.access`) on authenticated Space endpoints:
+
+- **OAuth sessions.** Require matching `space:` scopes granted at Entryway.
+- **Main-password sessions (`com.atproto.access`).** Have full Spaces access without OAuth `space:` scopes.
+- **App passwords (`com.atproto.appPass` and `com.atproto.appPassPrivileged`).** Rejected with HTTP `400 InvalidToken`.
+- **Taken-down sessions (`com.atproto.takendown`).** Accepted on exactly five export routes (`com.atproto.space.listSpaces`, `com.atproto.space.exportSpaceMeta`, `com.atproto.space.getRepo`, `com.atproto.space.listBlobs`, and `com.atproto.space.getBlob`) and rejected on all other authenticated Space routes.
+
 ### Signer isolation and directory audit observations
 
 Entryway separates private signing material from durable custody records:
@@ -240,6 +271,7 @@ The following table defines custody ownership and remaining operational work for
 | Offline PLC recovery key | Operator, offline | Recovery authority; see [Rotate or use the operator offline recovery key](backup-and-recovery.md#rotate-or-use-the-operator-offline-recovery-key) |
 | User recovery key, when supplied | User or user-authorized custodian | Optional PLC rotation authority; may be added at signup, during incoming migration, or through an authorized PLC operation |
 | Repository signing private key | Hosting PDS | Distinct from PLC rotation; never copy into Entryway account or workflow state; rotated via managed move to a fresh destination PDS (moving back to a retained host reuses its former key) or fresh-PDS recovery |
+| Spaces KEM private key (`#atproto_kem`) | Hosting PDS | Distinct from PLC rotation and repository signing keys; created and held exclusively in PDS actor storage and never copied into Entryway account or workflow state. Entryway persists and publishes only the public `did:key` reference. Rotated on fresh-destination moves, reused on retained-host returns, and excluded from post-move keys on departure settlement |
 | Registry keyring | Operator, on every node | Encrypts stored host credentials; distinct from repository signing and PLC rotation keys |
 | Delegated admin key | Issued by Entryway to an administrator or an operator, for one PDS | Shown once and stored as a digest only; expires, and ends with the right of its creator. Distinct from the PDS admin password, which Entryway still never hands out. See [Delegated admin keys](pds-registry.md#delegated-admin-keys) |
 | UCAN root signing key | Operator, on every node; used only by the root signer | Signs only the root of an admin grant that is issued to a `did:key`. On its own a stolen key gives no access: a root counts only while its grant is stored. Distinct from the JWT, PLC and repository keys; optional and replaceable. See [Delegated grants](#delegated-grants) |
@@ -302,7 +334,7 @@ The following custody boundaries apply when recovering a DID without Entryway:
   - **Repository blobs.** Recovery omits media and binary blobs referenced by records without an external blob backup.
   - **Unpublished or post-backup writes.** Recovery omits source-PDS writes made after the last external export.
   - **AppView preferences and external state.** Preferences live outside Entryway and the PDS repository.
-  - **Spaces (permissioned data).** Entryway does not support Spaces yet, so recovery does not preserve or transfer Spaces data.
+  - **Spaces (permissioned data).** Reclaiming DID control without Entryway does not recover hosted Spaces metadata, Space repositories, or Space-only blobs from an unreachable source PDS. Without a reachable source PDS or an external Space export (`exportSpaceMeta`, `space.getRepo`, `space.listBlobs`, `space.getBlob`), recovery omits Spaces data.
 
 ## Scheduled deletion
 
@@ -357,8 +389,9 @@ What a taken-down account can do at Entryway:
 | Host drain | Not moved, `DrainAccountIneligible`, like a deactivated account |
 | An administrator's [move of one account](pds-registry.md#move-one-account-to-another-host) | Refused, 409 `AccountUnavailable`, like a deactivated account |
 | PLC key rotation after an import | Continues, so that signing a move away works |
+| Spaces KEM backfill | Parked while taken down; resumes automatically when the takedown is reversed on an active account |
 
-The takendown session opens exactly the three allowed methods, and the stock PDS accepts the token for the repository export; it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
+The takendown session opens exactly the three allowed methods at Entryway, and stock PDS 0.7.1 accepts the token for repository export and for the five Space export routes (`com.atproto.space.listSpaces`, `com.atproto.space.exportSpaceMeta`, `com.atproto.space.getRepo`, `com.atproto.space.listBlobs`, and `com.atproto.space.getBlob`); it does not accept it for the service token a move to another PDS needs, which is the PDS's own rule and not changed here. Every new way to sign in or change an account must check `isTakenDown`.
 
 ### Takedown of a record or a blob
 
@@ -493,7 +526,7 @@ Operators recovering a synthetic external import must note that the first-target
 
 ### Spaces limitation
 
-Spaces (permissioned data) is not yet supported behind Entryway. An Entryway-run move between hosts copies repository records and blobs only and does not carry Spaces data. This is a documented limit rather than a refusal: the move proceeds without transferring Spaces data. An administrator can [read](#repository-reads-by-an-administrator) what a PDS holds of a Space; Entryway stores and changes nothing of it.
+An Entryway-run move between hosts currently copies repository records and blobs only and does not yet carry Spaces data. This is a documented interim limit rather than a refusal: the move proceeds without transferring Spaces data. An administrator can [read](#repository-reads-by-an-administrator) what a PDS holds of a Space without Entryway storing or changing it.
 
 ### Retained source after public departure
 
@@ -502,7 +535,7 @@ The following rules define the approved target policy for an account's source st
 - **Verified departure criteria.** A departure is verified only when two independent conditions hold. First, a validated canonical PLC update points away from the managed host with approved replacement custody. Second, the source PDS is independently observed as deactivated. Either fact alone indicates a partial move and is held for operator reconciliation.
 - **Immediate credential revocation.** Once departure is verified, all old credentials are revoked immediately with no grace window. Revoked credentials include browser sessions, OTPs, app passwords, legacy access and refresh tokens, and OAuth Demonstrating Proof of Possession (DPoP) access and refresh tokens. Metadata and session reads return HTTP 200 with `active: false`. Side effects (write, sign, activate, app-password issuance, and OTP reclaim) are refused, and old credentials never reactivate the source.
 - **Reserved handle and email claims.** Handle and email claims stay reserved for the same DID and are not released to other accounts. A returning DID reclaims them only through the supported [public return](#what-is-implemented) path. A matching inactive same-DID row is history, never authority.
-- **Data retention and explicit erasure.** Repository data, blobs, and backups are kept by default. Erasure requires an operator-authorized procedure with explicit per-DID authority when no move, retry, return, or conflicting hold is unresolved. The operator must explicitly acknowledge which copies will be lost. There is no automatic deletion, timer, or auto-purge of shared bytes.
+- **Data retention and explicit erasure.** Repository data, blobs, and backups are kept by default, and retained deactivated source copies also retain any Spaces metadata, Space repositories, and Space blobs held on that PDS until explicit operator erasure. Erasure requires an operator-authorized procedure with explicit per-DID authority when no move, retry, return, or conflicting hold is unresolved. The operator must explicitly acknowledge which copies will be lost. There is no automatic deletion, timer, or auto-purge of shared bytes.
 - **Indefinite hold on partial moves.** Partial or uncertain moves stay held indefinitely for operator reconciliation. Entryway never automatically retries, completes, or reverts them.
 - **AppView preferences excluded.** Preferences are AppView state outside this policy. Departure verification must not require, fabricate, bypass, or claim preferences transfer. A client warning about skipped preferences is expected behavior.
 - **Staged return path.** The adopted incoming and return path uses staged deferred cutover, superseding early PLC cutover for public return. The destination account is created deactivated while the DID still points at the source with its original rotation keys. After the client transfers and verifies data, one source-signed PLC operation moves the DID and retires only explicitly selected keys. For details, see [Stage the transfer before moving the DID](incoming-migration.md#stage-the-transfer-before-moving-the-did). The reference PDS includes [upstream PDS PR #5831](https://github.com/bluesky-social/atproto/pull/5831), so the sandbox runs this path on its one recorded image.
@@ -560,7 +593,7 @@ The database, verification, and reconciliation layers implement departure storag
   - **Same-host actor reuse.** On a former host with a retained deactivated actor (`checkAccountStatus().activated === false`), Entryway adopts its `#atproto` and `#atproto_kem` keys. Entryway skips `createAccount` and updates the actor handle if changed.
   - **Different-host return and activation checks.** Returning to another managed host runs the standard staged `createAccount` flow and saves the repository key the new actor installed. Activation verifies the canonical DID endpoint, `#atproto` signing key, and `#atproto_kem` key before restoring `active` status.
 - **Limits and policy differences.** The current implementation differs from the preceding target policy and has the following boundaries:
-  - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Stock PDS instances accept those tokens until expiry for methods they serve themselves: after settlement a retained source still answers `uploadBlob` (a temporary, unreferenced blob) and an authenticated owner `getRepo` with HTTP 200. `createRecord` is refused because the source is deactivated, and `submitPlcOperation` because the operation no longer names the source's rotation key. Methods the source forwards to Entryway (sessions, app passwords, account status, PLC signing, deletion) are refused at settlement.
+  - **Stateless PDS access tokens.** Settlement does not invalidate an access token verified statelessly by a stock PDS, even if first presented after settlement. Stock PDS instances accept those tokens until expiry for methods they serve themselves: after settlement a retained source still answers `uploadBlob` (a temporary, unreferenced blob) and an authenticated owner `getRepo` with HTTP 200. `createRecord` is refused because the source is deactivated, and `submitPlcOperation` because the operation no longer names the source's rotation key. After settlement, a deactivated retained source refuses Space mutations (`checkDeactivated: true`) while still answering authenticated owner Space routes until the presented stateless token expires: for ordinary access tokens, the five-minute window (`ACCESS_SECONDS = 300`) covers all listed Space read and export routes (`listSpaces`, `getSpace`, `exportSpaceMeta`, `getRepo`, `getLatestCommit`, `getRecord`, `listRecords`, `listRepoOps`, `listBlobs`, `getBlob`); for `com.atproto.takendown` tokens, the two-hour window (`TAKENDOWN_ACCESS_SECONDS = 7200`) covers the five Space export routes that accept `AuthScope.Takendown` (`listSpaces`, `exportSpaceMeta`, `getRepo`, `listBlobs`, `getBlob`). Methods the source forwards to Entryway (sessions, app passwords, account status, PLC signing, deletion) are refused at settlement.
   - **Fail-closed responses.** Unlike the target policy, revoked Entryway credentials fail closed with HTTP 400, 401, or 403 rather than returning HTTP 200 with `active: false`.
   - **Shared browser sessions.** Browser cutoff removes only the departed DID's `account_bindings` row and leaves shared Better Auth `session` rows intact for sibling DIDs.
   - **Held account credentials.** Held accounts keep their Entryway credentials usable until an operator reconciles them. Meanwhile, host drains exclude them and host retirement remains blocked.

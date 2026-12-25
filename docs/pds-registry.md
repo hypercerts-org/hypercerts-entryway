@@ -1215,6 +1215,7 @@ Plan fleet capacity and interpret health observations using these rules:
 - **Expiry.** Observations expire after 45 seconds.
 - **Split failures.** A split observation reports which route (public or internal) failed.
 - **Lifecycle isolation.** Health observations never automatically enable placement or change lifecycle state.
+- **Spaces migration status.** On stock PDS 0.7.1, `/xrpc/_health` reports `spacesMigration` with `publisher: "entryway"` behind Entryway and omits the summary counters once `PDS_SPACES_MIGRATION=complete`. Entryway skips pre-0.7.1 hosts (where `spacesMigration` is absent) and already-complete hosts (`publisher: "complete"`, or `publisher: "entryway"` with summary counters omitted) during KEM backfill.
 
 ## Health incident notifications
 
@@ -1668,7 +1669,7 @@ Reference checks skip moved-account repository and blob copy payloads and sessio
   - Sandbox synthetic test-client rows (`client:`).
 - **Completed work.**
   - Completed password or email changes and operator custody refreshes, which write no host reference.
-  - Completed registry signups with signed genesis and linked custody evidence.
+  - Completed registry signups with signed genesis and linked custody evidence. Once genesis KEM reservation lands, completed signups may also include a `reserve-kem-key` attempt (`com.atproto.server.reserveKemKey`) alongside `reserve-signing-key` and `create-account`, while legacy two-step signups continue to decode.
   - Signups refused by an ineligible host, which settle on refusal with no pending operation.
   - Completed handle changes.
   - Completed account status changes or deletions.
@@ -1708,6 +1709,7 @@ Associating or retiring any host remains blocked (HTTP 409 `OperationConflict`, 
   - A standalone `reserveSigningKey` without a DID has no protocol correlation ID.
   - A lost response can leave an uncertain allocation, and a retry can allocate another key. Draining does not erase them.
   - Once completed, an unbound standalone signing-key reservation counts as a retained obligation (`retention.reservedKeys`) on its host until released. It keeps that address blocked for new association.
+  - An unfinished signup with an unbound KEM or signing-key reservation remains blocked until completed or recovered. Entryway exposes no standalone unbound `reserveKemKey` endpoint, so `retention.reservedKeys` remains scoped to standalone `reserveSigningKey` reservations and unused move keys.
 - **Unrecognized records.** Any of these:
   - Older signup records without signed genesis and linked custody evidence.
   - Independent user-authorized PLC signing evidence outside mapped history.
