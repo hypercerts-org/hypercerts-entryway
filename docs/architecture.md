@@ -229,10 +229,10 @@ Administrators set the hosted handle domains on **Clients & Settings** (`/admin/
 
 Administrators set the reserved handles on **Clients & Settings** or through `updateRuntimeSettings` under the key `reservedHandles`, an array of up to 500 lowercase labels:
 
-- **Default and override.** Unset means `admin` and `auth`. A stored list replaces the default, a blank field returns to it, and an empty array reserves nothing.
+- **Default and override.** Unset uses the built-in default list of common infrastructure, mail, and service labels: `admin`, `api`, `app`, `auth`, `autoconfig`, `autodiscover`, `bounce`, `dns`, `entryway`, `ftp`, `imap`, `login`, `mail`, `mx1`, `mx2`, `ns1`, `ns2`, `oauth`, `pds`, `pop`, `send`, `smtp`, `status`, `support`, `www`, and `xrpc`. A stored list replaces the default, a blank field returns to it, and an empty array reserves nothing.
 - **One label, every domain.** An entry is a single label and applies under every hosted handle domain. A handle on someone's own domain, such as `admin.alice.net`, is never affected.
 - **Where it applies.** Sign-up, handle change and incoming migration (at preparation) refuse a reserved handle with `409 HandleNotAvailable`, the answer a stock PDS gives. Import never checks the list, and a handle that its DID already holds or has claimed stays valid.
-- **Service host names.** Add the first label of every service host under a handle domain, such as `entryway` for `entryway.example.org`.
+- **Service and DNS host names.** Add the first label of every service host and explicit DNS or mail record under a handle domain, such as `entryway` for `entryway.example.org` or `bounce` for a mail return-path subdomain. An explicit DNS record takes precedence over the wildcard handle record and stops a handle at that name from resolving.
 
 ### Handles on a user's own domain
 

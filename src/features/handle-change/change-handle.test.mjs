@@ -221,7 +221,7 @@ test("handle policy failures and conflicts cause no signing or remote mutation",
 test("handle updates reserve only the administrator's list, not other labels", async (t) => {
   const f = await fixture(t);
   const account = await f.accounts.create(alice);
-  for (const label of ["entryway", "client", "pds1", "pds2"]) {
+  for (const label of ["client", "pds1", "pds2"]) {
     const handle = `${label}.entryway.atmosbox.test`;
     assert.equal(
       (await f.accounts.updateHandle(account.did, handle)).handle,
@@ -243,12 +243,16 @@ test("a change to a reserved handle is refused before signing", async (t) => {
     f.accounts.updateHandle(account.did, "admin.entryway.atmosbox.test"),
     { status: 409, error: "HandleNotAvailable" },
   );
+  await assert.rejects(
+    f.accounts.updateHandle(account.did, "bounce.entryway.atmosbox.test"),
+    { status: 409, error: "HandleNotAvailable" },
+  );
   await createRuntimeSettingsStore(f.db).updateSettings(
-    { reservedHandles: ["support"] },
+    { reservedHandles: ["billing"] },
     null,
   );
   await assert.rejects(
-    f.accounts.updateHandle(account.did, "support.entryway.atmosbox.test"),
+    f.accounts.updateHandle(account.did, "billing.entryway.atmosbox.test"),
     { status: 409, error: "HandleNotAvailable" },
   );
   assert.equal(signatures, 0);
@@ -265,10 +269,10 @@ test("a change that claimed its handle before it was reserved completes on resum
   const a = await accounts.create(alice);
   accounts.plcClient.sendOperation = async () => {};
   await assert.rejects(
-    accounts.updateHandle(a.did, "support.entryway.atmosbox.test"),
+    accounts.updateHandle(a.did, "billing.entryway.atmosbox.test"),
   );
   await createRuntimeSettingsStore(db).updateSettings(
-    { reservedHandles: ["support"] },
+    { reservedHandles: ["billing"] },
     null,
   );
   fail = false;
@@ -276,7 +280,7 @@ test("a change that claimed its handle before it was reserved completes on resum
   assert.equal((await accounts.reconcile())[0].status, "complete");
   assert.equal(
     (await accounts.get(a.did)).handle,
-    "support.entryway.atmosbox.test",
+    "billing.entryway.atmosbox.test",
   );
 });
 

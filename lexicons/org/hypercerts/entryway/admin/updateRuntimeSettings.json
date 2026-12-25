@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Store runtime settings. defaultHandleMode, otpLength, otpCharset, serviceHandleDomains, reservedHandles, termsOfServiceUrl and privacyPolicyUrl are validated (termsOfServiceUrl and privacyPolicyUrl are each an https URL without credentials, of at most 2048 characters, that sign-in and consent pages link only once both are set; serviceHandleDomains is an array of 1 to 20 lowercase domains, each with a leading dot, and none that accounts use may be removed; reservedHandles is an array of up to 500 lowercase labels that nobody may newly take under any handle domain, where unset means admin and auth and an empty array reserves nothing); other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
+      "description": "Store runtime settings. defaultHandleMode, otpLength, otpCharset, serviceHandleDomains, reservedHandles, termsOfServiceUrl and privacyPolicyUrl are validated (termsOfServiceUrl and privacyPolicyUrl are each an https URL without credentials, of at most 2048 characters, that sign-in and consent pages link only once both are set; serviceHandleDomains is an array of 1 to 20 lowercase domains, each with a leading dot, and none that accounts use may be removed; reservedHandles is an array of up to 500 lowercase labels that nobody may newly take under any handle domain, where unset uses the built-in default list of infrastructure, mail, and service labels and an empty array reserves nothing); other keys are stored as given. A null value deletes the setting: it is stored nowhere and appears in neither result array.",
       "input": {
         "encoding": "application/json",
         "schema": {

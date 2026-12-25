@@ -54,7 +54,7 @@ before(async () => {
   world = await createProtocolWorld({
     configuration: { clientUrl: clientHost },
   });
-  account = await world.signUp("oauth");
+  account = await world.signUp("oauth-user");
   browser = createBrowser(world);
   await browser.signIn(account.email);
 });

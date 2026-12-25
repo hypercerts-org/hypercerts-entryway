@@ -183,8 +183,10 @@
     Nobody can newly take these names under any handle domain, at sign-up, in a
     handle change or in an incoming migration. Accounts that already hold one
     keep it, and imported accounts are never refused. Add the first name of
-    every service host under these domains, such as <code>entryway</code> for
-    <code>entryway.example.org</code>. Leave blank to use the default.
+    every service host or explicit DNS record under these domains, such as
+    <code>entryway</code> for <code>entryway.example.org</code> or
+    <code>bounce</code> for mail return-path records. Saving a list replaces the default;
+    leave blank to return to the default.
   </p>
   <p>
     Reserved:
@@ -204,7 +206,7 @@
       name="names"
       type="text"
       value={reservedHandles.join(", ")}
-      placeholder="admin, auth"
+      placeholder="admin, auth, bounce, entryway, mail, www"
     />
     <div class="admin-form-actions">
       <Button type="submit">Save reserved handles</Button>
