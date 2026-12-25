@@ -74,6 +74,7 @@ const safeCodes = new Set([
   "InvalidStatus",
   "InvalidToken",
   "InvalidUpstreamResponse",
+  "KemKeyNotPublished",
   "LastAdminCannotBeRemoved",
   "MailDeliveryFailed",
   "ManualRecoveryRequired",
