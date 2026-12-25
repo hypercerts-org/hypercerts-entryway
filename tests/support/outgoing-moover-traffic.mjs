@@ -127,6 +127,19 @@ const sameShape = (entry, role, method, pathname) =>
   entry.method === method &&
   entry.pathname === pathname;
 
+function classifyTargetOrTransferSpace(role, method, pathname, searchParams) {
+  if (sameShape(targetPost, role, method, pathname))
+    return { role, kind: "space-target-post" };
+  for (const [kind, rule] of withSpacesRules) {
+    if (
+      sameShape(rule, role, method, pathname) &&
+      (method !== "GET" || searchParams.has("space"))
+    )
+      return { role, kind };
+  }
+  return null;
+}
+
 // Pure classification of one request. Returns `{ role, kind }` where `role` is
 // an origin role or "foreign". `url` is the absolute request URL.
 export function classifyRequest({ method, url }, runtime) {
@@ -155,15 +168,13 @@ export function classifyRequest({ method, url }, runtime) {
           ? "space-managed-list"
           : "space-managed-read",
     };
-  if (sameShape(targetPost, role, method, pathname))
-    return { role, kind: "space-target-post" };
-  for (const [kind, rule] of withSpacesRules) {
-    if (
-      sameShape(rule, role, method, pathname) &&
-      (method !== "GET" || searchParams.has("space"))
-    )
-      return { role, kind };
-  }
+  const space = classifyTargetOrTransferSpace(
+    role,
+    method,
+    pathname,
+    searchParams,
+  );
+  if (space) return space;
   if (!readMethods.includes(method)) {
     if (pathname.startsWith(xrpcPrefix))
       return { role, kind: "move-write-candidate" };
@@ -535,12 +546,7 @@ export function createTrafficRecorder(
         records.map((record) => {
           const facts = structuredClone(record.facts);
           const meta = captureMeta.get(record);
-          if (
-            facts &&
-            (record.kind === "space-managed-read" ||
-              record.kind === "space-managed-list" ||
-              managedSpaceTransferKinds.has(record.kind))
-          ) {
+          if (facts && sourceSessionSpaceKinds.has(record.kind)) {
             facts.sourceSession =
               meta !== undefined &&
               facts.proof === true &&
@@ -549,11 +555,7 @@ export function createTrafficRecorder(
               (approvedSourceTokens.size === 0 ||
                 approvedSourceTokens.has(meta.tokenHash));
           }
-          if (
-            facts &&
-            (record.kind === "space-target-post" ||
-              targetSpaceTransferKinds.has(record.kind))
-          ) {
+          if (facts && destinationSessionSpaceKinds.has(record.kind)) {
             facts.destinationSession =
               meta !== undefined &&
               meta.scheme === "bearer" &&
@@ -628,7 +630,13 @@ const managedSpaceTransferKinds = new Set([
   "space-managed-list-blobs",
   "space-managed-get-blob",
 ]);
-const targetSpaceTransferKinds = new Set([
+const sourceSessionSpaceKinds = new Set([
+  "space-managed-read",
+  "space-managed-list",
+  ...managedSpaceTransferKinds,
+]);
+const destinationSessionSpaceKinds = new Set([
+  "space-target-post",
   "space-target-import-meta",
   "space-target-import-repo",
 ]);
@@ -825,6 +833,48 @@ function evaluateWithSpacesTransfer(entries, { inTransfer, fail }) {
   return { ok: true, count };
 }
 
+const admittedSpaceKinds = (mode) =>
+  mode === "with-spaces"
+    ? [...spaceKinds, ...withSpacesTransferKinds]
+    : spaceKinds;
+
+const targetCredentialsAllowed = (target, inTx, mode) =>
+  !inTx
+    ? target.facts.authorization === false
+    : target.facts.destinationSession ||
+      (mode === "with-spaces" && target.facts.authorization === false);
+
+function checkLoadTargetCountsWithMode(targets, opts) {
+  const { spacesMode, inTransfer, transferTargetPosts } = opts;
+  const maxInTransfer =
+    transferTargetPost.maxPerTransfer +
+    (spacesMode === "with-spaces"
+      ? withSpacesTransfer.targetUnauthPost.maxPerTransfer
+      : 0);
+  const check = checkLoadTargetCounts(targets, { ...opts, maxInTransfer });
+  if (check.offender !== null || spacesMode !== "with-spaces") return check;
+  const inTx = targets.filter(inTransfer);
+  const unauth = inTx.filter((t) => t.facts.authorization === false);
+  const authed = inTx.filter((t) => t.facts.destinationSession);
+  const offender =
+    unauth[withSpacesTransfer.targetUnauthPost.maxPerTransfer] ??
+    authed[transferTargetPost.maxPerTransfer] ??
+    null;
+  return offender ? { offender, transferTargetPosts } : check;
+}
+
+function finishSpacesAdmission(records, counts, opts) {
+  if (opts.spacesMode === "with-spaces") {
+    const entries = records.filter((e) =>
+      withSpacesTransferKinds.includes(e.kind),
+    );
+    const res = evaluateWithSpacesTransfer(entries, opts);
+    if (!res.ok) return res;
+    counts.transferSpaceOps = res.count;
+  }
+  return { ok: true, counts: Object.freeze(counts) };
+}
+
 export function evaluateSpacesAdmission(
   records,
   destinationMarks = [],
@@ -863,10 +913,7 @@ export function evaluateSpacesAdmission(
   };
   const fail = (rule, entry) => ({ ok: false, rule, seq: entry.seq });
 
-  const admittedKinds =
-    spacesMode === "with-spaces"
-      ? [...spaceKinds, ...withSpacesTransferKinds]
-      : spaceKinds;
+  const admittedKinds = admittedSpaceKinds(spacesMode);
   // Requests that are Space requests by method, whatever their origin.
   for (const entry of records) {
     if (!spaceMethodPath.test(entry.pathname)) continue;
@@ -975,10 +1022,11 @@ export function evaluateSpacesAdmission(
         return fail("space-target-post-answer", target);
       // Inside transfer: destination-session (and at most one unauthenticated
       // pre-account probe in with-spaces mode). Outside: unauthenticated only.
-      const allowed = inTransfer(target)
-        ? target.facts.destinationSession ||
-          (spacesMode === "with-spaces" && target.facts.authorization === false)
-        : target.facts.authorization === false;
+      const allowed = targetCredentialsAllowed(
+        target,
+        inTransfer(target),
+        spacesMode,
+      );
       if (target.facts.proof !== false || !allowed)
         return fail("space-target-post-credentials", target);
       if (
@@ -987,40 +1035,21 @@ export function evaluateSpacesAdmission(
       )
         return fail("space-target-post-answer", target);
     }
-    const targetCheck = checkLoadTargetCounts(targets, {
+    const targetCheck = checkLoadTargetCountsWithMode(targets, {
       transferStartSeq,
       transferEndSeq,
       transferTargetPosts,
-      maxInTransfer:
-        spacesMode === "with-spaces"
-          ? transferTargetPost.maxPerTransfer +
-            withSpacesTransfer.targetUnauthPost.maxPerTransfer
-          : transferTargetPost.maxPerTransfer,
+      inTransfer,
+      spacesMode,
     });
     if (targetCheck.offender !== null)
       return fail("space-target-post-repeated", targetCheck.offender);
-    if (spacesMode === "with-spaces") {
-      const inTxTargets = targets.filter(inTransfer);
-      const unauth = inTxTargets.filter((t) => t.facts.authorization === false);
-      const authed = inTxTargets.filter((t) => t.facts.destinationSession);
-      if (unauth.length > withSpacesTransfer.targetUnauthPost.maxPerTransfer)
-        return fail("space-target-post-repeated", unauth[1]);
-      if (authed.length > transferTargetPost.maxPerTransfer)
-        return fail("space-target-post-repeated", authed[1]);
-    }
     transferTargetPosts = targetCheck.transferTargetPosts;
     counts.targetPosts += targets.length;
   }
-  if (spacesMode === "with-spaces") {
-    const transferEntries = records.filter((entry) =>
-      withSpacesTransferKinds.includes(entry.kind),
-    );
-    const result = evaluateWithSpacesTransfer(transferEntries, {
-      inTransfer,
-      fail,
-    });
-    if (!result.ok) return result;
-    counts.transferSpaceOps = result.count;
-  }
-  return { ok: true, counts: Object.freeze(counts) };
+  return finishSpacesAdmission(records, counts, {
+    inTransfer,
+    fail,
+    spacesMode,
+  });
 }
