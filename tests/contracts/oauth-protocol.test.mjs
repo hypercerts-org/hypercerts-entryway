@@ -635,3 +635,122 @@ test("a permission set becomes exact permissions in the token", async () => {
   assert.equal(oauthError(missing), "invalid_scope");
   assert.equal((await world.db.list("oauth:requests")).length, before);
 });
+
+test("PAR without a DPoP nonce returns 400 use_dpop_nonce with a fresh DPoP-Nonce header", async () => {
+  const client = await publicClient();
+  const challenged = await client.push({}, { retryNonce: false });
+  assert.equal(challenged.status, 400);
+  assert.equal(oauthError(challenged), "use_dpop_nonce");
+  assert.ok(challenged.headers["dpop-nonce"], "missing DPoP-Nonce header");
+  assert.equal(challenged.headers["cache-control"], "no-store");
+  assert.match(
+    challenged.headers["access-control-expose-headers"] ?? "",
+    /\bDPoP-Nonce\b/,
+  );
+
+  const accepted = await client.push({}, { retryNonce: false });
+  assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+  assert.ok(accepted.body.request_uri);
+});
+
+test("universal space read_self scope requires consent acknowledgment and survives refresh", async () => {
+  const scope = "atproto space:*?authority=*&action=read_self";
+  const clientId = `${publicId}?scope=${encodeURIComponent(scope)}`;
+  const client = await publicClient({ clientId, scope });
+
+  const pushed = await client.push();
+  assert.equal(pushed.status, 201, JSON.stringify(pushed.body));
+
+  const consent = await browser.consentPage(clientId, pushed.body.request_uri);
+  assert.ok(consent.page.text.includes("All spaces on the network"));
+  assert.ok(consent.page.text.includes('name="acknowledge"'));
+  assert.ok(consent.page.text.includes('value="acknowledged"'));
+
+  const refused = await consent.submit({ decision: "approve" });
+  assert.equal(refused.status, 400);
+  assert.ok(
+    refused.text.includes(
+      "Confirm that you trust this app before you authorize it.",
+    ),
+  );
+
+  const approved = await consent.submit({
+    decision: "approve",
+    acknowledge: "acknowledged",
+  });
+  assert.equal(approved.status, 303);
+  const callback = new URL(approved.headers.location);
+  assert.equal(callback.searchParams.get("iss"), issuer);
+  assert.equal(callback.searchParams.get("state"), pushed.state);
+
+  const first = await client.exchange({
+    code: callback.searchParams.get("code"),
+    verifier: pushed.verifier,
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const refreshed = await client.refresh(first.body.refresh_token);
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+
+  const anySpace = {
+    space: "did:plc:example00000000000000001",
+    authority: "did:plc:other0000000000000000001",
+  };
+  for (const tokens of [first.body, refreshed.body]) {
+    assert.ok(
+      tokens.scope.split(" ").includes("space:*?authority=*&action=read_self"),
+      tokens.scope,
+    );
+    assert.equal(decodeJwt(tokens.access_token).scope, tokens.scope);
+    const granted = new ScopePermissionsTransition(tokens.scope);
+    assert.equal(granted.allowsSpace(anySpace, { action: "read_self" }), true);
+    assert.equal(granted.allowsSpace(anySpace, { action: "write" }), false);
+  }
+});
+
+test("space authority=self rewrites to the account DID in issued and refreshed tokens", async () => {
+  const scope = "atproto space:*?authority=self&action=read";
+  const clientId = `${publicId}?scope=${encodeURIComponent(scope)}`;
+  const client = await publicClient({ clientId, scope });
+
+  const pushed = await client.push();
+  assert.equal(pushed.status, 201, JSON.stringify(pushed.body));
+
+  const consent = await browser.consentPage(clientId, pushed.body.request_uri);
+  assert.ok(!consent.page.text.includes('name="acknowledge"'));
+
+  const approved = await consent.submit({ decision: "approve" });
+  assert.equal(approved.status, 303);
+  const callback = new URL(approved.headers.location);
+  const first = await client.exchange({
+    code: callback.searchParams.get("code"),
+    verifier: pushed.verifier,
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const refreshed = await client.refresh(first.body.refresh_token);
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+
+  for (const tokens of [first.body, refreshed.body]) {
+    assert.ok(!tokens.scope.includes("authority=self"), tokens.scope);
+    assert.ok(tokens.scope.includes(`authority=${account.did}`), tokens.scope);
+    assert.equal(decodeJwt(tokens.access_token).scope, tokens.scope);
+  }
+});
+
+test("a non-space atproto client requires no acknowledgment checkbox on consent", async () => {
+  const client = await publicClient({ scope: "atproto" });
+  const pushed = await client.push({ prompt: "consent" });
+  assert.equal(pushed.status, 201, JSON.stringify(pushed.body));
+
+  const consent = await browser.consentPage(publicId, pushed.body.request_uri);
+  assert.ok(!consent.page.text.includes('name="acknowledge"'));
+
+  const approved = await consent.submit({ decision: "approve" });
+  assert.equal(approved.status, 303);
+  const callback = new URL(approved.headers.location);
+  const tokens = await client.exchange({
+    code: callback.searchParams.get("code"),
+    verifier: pushed.verifier,
+  });
+  assert.equal(tokens.status, 200, JSON.stringify(tokens.body));
+  assert.equal(tokens.body.scope, "atproto");
+});

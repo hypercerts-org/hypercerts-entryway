@@ -243,6 +243,39 @@ test("an approved app that asks for a new scope sees consent again, and only for
   await expectNoCodeSent(carol.email, since);
 });
 
+test("universal space read_self scope renders space details and enforces required acknowledgment", async () => {
+  await page.goto(
+    loginUrl({
+      client: "untrusted",
+      email: carol.email,
+      scope: "atproto space:*?authority=*&action=read_self",
+    }),
+  );
+  const consent = consentFor(page, carol.did);
+  await expect(consent).toBeVisible();
+  await expect(consent).toContainText("Spaces");
+  await expect(consent).toContainText("All spaces on the network");
+  await expect(consent).toContainText("Read own data");
+  await expect(consent).toContainText(
+    "Every space and all of your personal data",
+  );
+  const ack = consent.getByLabel(
+    "I trust this app with sensitive access to my account",
+  );
+  await expect(ack).toBeVisible();
+  await expect(ack).toBeChecked({ checked: false });
+  const authorize = consent.getByRole("button", {
+    name: "Authorize",
+    exact: true,
+  });
+  await authorize.click();
+  await expect(consent).toBeVisible();
+  await expect(signedInAs(page)).toHaveCount(0);
+  await ack.check();
+  await authorize.click();
+  await expect(signedInAs(page)).toHaveText(carol.did);
+});
+
 test("new account through a trusted app that opts in skips consent, while returning still sees consent", async ({
   browser,
 }) => {
