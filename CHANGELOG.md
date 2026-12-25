@@ -1,5 +1,225 @@
 # hypercerts-entryway
 
+## 0.5.0
+
+### Minor Changes
+
+- 9346c39: Administrators can act on an account from its page in the admin console (`/admin/accounts/<did>`), and every such action records who made it.
+
+  - **Change the email.** The new address is unconfirmed; the password, app passwords, sessions and sign-in link are removed. The administrator types the account's handle to confirm.
+  - **Send mail** to the account's primary email.
+  - **Delete the account** with its repository and blobs. This cannot be undone. The administrator types the account's handle to confirm. Until now the console had no way to delete an account; every listed administrator now has one.
+  - **Authorize recovery** of an operation whose outcome at the PDS or the PLC directory is uncertain. The preconditions in [Supported operator recovery](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/shared-operations.md#supported-operator-recovery) still apply.
+
+  Scripts can run the same actions, the takedown and a password change with six new procedures: `setAccountTakedown`, `updateAccountEmail`, `updateAccountPassword`, `sendAccountEmail`, `deleteAccount` and `authorizeAccountRecovery` under `org.hypercerts.entryway.admin.*`. The console has no form for a password.
+
+  Each action stores an audit record with the account, the administrator's DID and role, and the time. The DID is `null` when the shared `ADMIN_PASSWORD` was used, which includes the existing `com.atproto.admin.*` methods. A record never holds a password or the text of a mail. See [Observe](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#observe) for where the records are.
+
+  When an administrator's sign-in fails because their account's sign-in service cannot be reached or refuses, Entryway now logs an error code for it, without the handle or DID that was entered.
+
+  `POST /_operations/recovery` now names a refused authorization `InvalidOperationRecovery` instead of `RequestFailed`.
+
+  No action is needed, and nodes can be upgraded one at a time.
+
+- 16b442f: The **Accounts** page of the admin console (`/admin/accounts`) now lists every account in the fleet, newest first and 50 to a page. Search by full DID, full email address or the start of a handle, and filter by PDS, status or a state that needs attention: a takedown, a takedown the PDS has not confirmed, a departure hold, a move, an arrival or an unfinished operation.
+
+  - Each account has its own page with its email addresses, PDS, status, scheduled deletion, session and connected-app counts, moves and uncertain operations. It never shows passwords, tokens or codes. The takedown form is now on this page.
+  - Each PDS page links to the accounts on that PDS.
+  - The list and the account page also work before the authority is activated, so accounts imported during bootstrap are visible. Connected-app counts and uncertain operations appear only on nodes that serve accounts.
+  - Two new queries return the same data to scripts: `org.hypercerts.entryway.admin.listAccounts` (1 to 100 accounts per page, default 50, continued with `cursor`) and `org.hypercerts.entryway.admin.getAccount`.
+
+  A search term is part of the request URL. If a proxy in front of Entryway logs request URLs, its log records the term, which can be an email address. See [Observe](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#observe).
+
+- d59b3c1: An administrator can move one account to another PDS of the fleet, from the account's page (`/admin/accounts/<did>`) or with `org.hypercerts.entryway.admin.moveAccount`. It needs neither the owner's proof nor a drain of the whole host.
+
+  **The first administrator's move needs a coordinated cutover: start none until every node runs this release.** A node of the previous release cannot read the record that such a move leaves. It answers `409 OperationConflict` to every association and retirement of a host until it is upgraded, and it does so again if you go back to that release. There is no schema change, and as long as no administrator's move was started, nodes can be upgraded one at a time. See [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+  **If your `SERVICE_CONFIG_PATH` file sets `migrationMaxBlobs` or `migrationMaxBytes`, check them before you upgrade.** Each must be a positive whole number without quotes, such as `5000`. Any other value now stops startup with `InvalidServiceConfiguration`; earlier releases accepted it, and then failed or did not limit a move. Most deployments set neither key.
+
+  The page lists what a move does and asks for the account's handle:
+
+  - Entryway signs the change of the DID document with its own rotation key, and refuses the move when the DID does not list that key. The repository signing key and the `#atproto_kem` key change to keys of the new PDS.
+  - Every session and app password of the account ends, and so does the browser sign-in at Entryway of every account of the same sign-in identity. The main password stays.
+  - The repository and its blobs are copied, Spaces data is not.
+  - A move copies at most 1,000 blobs and 256 MiB. An account with more blobs is refused, and nothing is changed. More bytes are found only half-way: the account then stays deactivated until you raise the limit. To raise a limit, set `migrationMaxBlobs` or `migrationMaxBytes` in the `SERVICE_CONFIG_PATH` file of every node and restart the nodes; Entryway then goes on with the move.
+  - The source PDS keeps an inactive copy, which blocks its retirement until its retention is released.
+
+  The account's page and `getAccountMove` show the current or latest move, also one that the owner or a drain started. `cancelAccountMove`, or **Cancel move** on the page, gives up an administrator's move that has not started. `getAccount` also returns `move` and `moveDestinations`. The audit records are `admin-move` and `admin-move-cancelled`.
+
+  See [Move one account to another host](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#move-one-account-to-another-host) for the conditions, the recovery of a move that stops, and the rules for cancelling.
+
+- e6b46ab: Administrators can deactivate and reactivate an account, end all of its sessions, and find accounts by more than an exact address.
+
+  - **Deactivate or reactivate** on the account's page (`/admin/accounts/<did>`) or with `org.hypercerts.entryway.admin.setAccountStatus`. Deactivation ends every session and schedules no deletion. Reactivation cancels a deletion that the user scheduled; the page says so first. An account cannot be reactivated while it is taken down or has a departure hold.
+  - **Revoke all sessions** on the same page or with `org.hypercerts.entryway.admin.revokeAccountSessions`. The main password and the app passwords still work.
+  - **`com.atproto.admin.updateSubjectStatus`** at Entryway now accepts `deactivated`, alone or with `takedown`. Until now it refused a request that held it.
+  - **The account list** (`/admin/accounts` and `listAccounts`) filters by confirmed or unconfirmed email. The search also finds accounts by the start of an email address or a DID. A term without `@` or `did:` now matches email addresses as well as handles.
+
+  Each action stores an audit record, of type `admin-deactivate`, `admin-reactivate` or `admin-sessions-revoked`. See [Observe](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#observe) for the search rules and the records, and [Deactivating an account](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#deactivating-an-account) for a change that the PDS does not confirm and for access tokens already issued.
+
+  No action is needed, and nodes can be upgraded one at a time.
+
+- 06ba31b: Nine more stock administrator methods work at Entryway, which answers them from its own data. A PDS behind an Entryway refuses them or does not have the data. Call them with `ADMIN_PASSWORD`, for every PDS, or with a [delegated admin key](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#delegated-admin-keys), for the accounts and invite codes of its PDS only.
+
+  - **Accounts (`read`).** `com.atproto.admin.getAccountInfo`, `getAccountInfos` and `searchAccounts`, by an email address or the start of one; a whole address also finds longer ones that start with it. The answer has the added field `emailConfirmed`. Entryway does not keep when an address was confirmed: `emailConfirmedAt` is the PDS's time when the PDS has the same address, and otherwise the time the account was indexed. When the PDS of an account cannot be read, the request fails.
+  - **Invite codes (`invite`).** `com.atproto.server.createInviteCodes`, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites`. After `disableAccountInvites` nobody can create a code for the account, also not on the **Invites** page. Its existing codes stay valid. Each change in either direction leaves an audit record, `admin-invites-disabled` or `admin-invites-enabled`, with the note of the request.
+  - **Handles (`account-write`).** `com.atproto.admin.updateAccountHandle` changes the handle of an account and signs the change of its DID document. The rules are the user's: reserved names, hosted domains and the proof of an own domain hold, and nothing skips them. When the PDS refuses an own domain before the change is saved, the administrator, and now also the user, gets a fixed text instead of the PDS's own. Add administrators and operators by their DID, not by a handle that an administrator of a PDS can give away.
+  - **Sessions (`account-write`).** A key can call `org.hypercerts.entryway.admin.revokeAccountSessions`. It ends the sessions of the account and keeps its passwords and the person's browser sign-in. No other `org.hypercerts.entryway.*` method takes a key.
+
+  **Scripts that name an account by its handle need its DID now**, also with `ADMIN_PASSWORD`. Where the lexicon of a stock administrator method has a DID, a handle is refused with `400 InvalidRequest`: in `recipientDid` and `senderDid` of `com.atproto.admin.sendEmail` and in `forAccount` of `com.atproto.server.createInviteCode`. `updateAccountEmail` still takes a handle.
+
+  **This release is a coordinated cutover**, also where another note says that nodes can be upgraded one at a time. A node of the previous release cannot read the record that `disableAccountInvites` writes: it still creates codes for the account, and while an account is disabled it refuses to associate or retire a PDS. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes), and use `disableAccountInvites` only after every node runs this release. Before you go back to an earlier release, call `enableAccountInvites` for every account that is disabled, also for deleted and departed ones; the [guide](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#stock-methods-for-invite-codes) says how to find them. There is no schema change.
+
+- 7fe8cda: Administrators can take down single records and blobs, and read repositories, through Entryway. Call the stock methods at Entryway with `ADMIN_PASSWORD`, for every PDS, or with a [delegated admin key](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#delegated-admin-keys), for its PDS only. The caller needs no PDS admin password.
+
+  - **Records and blobs (`moderation`).** `com.atproto.admin.updateSubjectStatus` now takes down and restores a record or a blob, and `getSubjectStatus` reads its status. Until now both refused anything but an account. The PDS keeps the state. Each request for a change leaves an audit record of the type `admin-content-takedown`.
+  - **Repositories (`read`).** `com.atproto.sync.getRepo`, `getBlob`, `getBlocks`, `getLatestCommit`, `getRecord`, `listBlobs`, `getCheckout` and `getHead`, and `com.atproto.space.getRepo`, `getBlob`, `getLatestCommit`, `getRecord`, `listBlobs`, `listRecords` and `listRepoOps`. They also work for accounts that are taken down or deactivated. Without an administrator's credential they answer `401`; public reads still go to the PDS.
+  - **Limits of a read.** 256 MiB for one answer, or `migrationMaxBytes` when it is set, 10 minutes, 30 seconds in which nothing arrives or is taken, and 60 reads a minute for each key, or for each client address with the password. In each process 10 reads of one PDS can be open at the same time, whoever makes them; more get `429`. A node that stops cuts off its open reads. An answer that fails half-way is cut off, so check that a transfer was complete.
+  - **Logs.** Each read that Entryway accepts for a PDS writes an `admin.read_proxy` line to stdout. If you alert on unknown log events, add it.
+
+  **Entryway now uses the stored PDS admin password for more.** Until now it served account changes, checks and moves. It now also serves content takedowns and repository reads for whoever holds `ADMIN_PASSWORD` or such a key.
+
+  **A move refuses an account with a blob that its PDS does not hand out**, because it is taken down or missing. Every new move, by the owner, an administrator or a drain, answers `409 MigrationBlobsUnavailable` before anything is changed; until now the account was deactivated and the move stopped half-way. A drain and a move by the owner now also refuse an account with more blobs than `migrationMaxBlobs` before it is deactivated. The owner is told before the code is mailed, and again before it is used up; Entryway makes this check at most 10 times in 10 minutes for each account. In a drain the account keeps the error code and the others go on. While a move is unfinished, Entryway refuses the takedown of a blob of the account with `409 MigrationPending`. Restore the blobs, move the account, and repeat all of its takedowns afterwards: none goes with a move. See [Takedown of a record or a blob](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/data-custody.md#takedown-of-a-record-or-a-blob).
+
+  This release is a coordinated cutover, because delegated admin keys add a table that a node of the previous release refuses. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+- 8c45c8c: Administrators can create, list and disable invite codes on the new **Invites** page (`/admin/invites`), or with `createInviteCodes`, `listInviteCodes` and `disableInviteCodes` under `org.hypercerts.entryway.admin.*`. Until now a code could only be created, one at a time, with `com.atproto.server.createInviteCode`. With `ADMIN_PASSWORD` that method works as before, with three exceptions. It refuses an account whose invites an administrator has disabled. It takes only a DID or `admin` in `forAccount`: with a handle, earlier releases made a code that the account's own list did not show. And it refuses a `hostId`, which it does not act on.
+
+  A code can be bound to one PDS. A sign-up with a bound code is placed on that PDS, ahead of the default placement, and the code is refused for every other PDS. It does not make a PDS accept accounts: while the PDS is disabled, draining or unhealthy, the sign-up is refused. An account that arrives from another server keeps the destination it was prepared for, and a code bound to another PDS is refused.
+
+  **The first bound code, and the first code for an account, need a coordinated cutover: create neither until every node runs this release.** A node of the previous release ignores the binding and accepts the code for any PDS. It also shows an account every stored field of the account's codes, including the DID of the administrator who created them. Both apply again if you go back to that release. There is no schema change, existing codes stay valid for any PDS, and as long as no such code was created, nodes can be upgraded one at a time. See [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+  A PDS operator or a delegated admin key can bring a PDS to at most 10,000 bound codes that nobody has used, disabled ones included. Above that, creating codes answers `409 OperationConflict`. Fleet administrators and `ADMIN_PASSWORD` are not limited.
+
+  An email address is no longer locked out by the code of a failed sign-up. If that code was disabled or is bound to another PDS, a different valid code replaces it, and so does no code when none is required. The held code gets its use back.
+
+  `com.atproto.server.getAccountInviteCodes` now returns only the fields of the stock definition.
+
+  See [Invite codes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#invite-codes).
+
+- ecb3e0a: An admin key can be made for a `did:key` instead of with a secret. Its holder signs each request as a UCAN 1.0 Invocation, and can delegate less to other keys without asking Entryway: fewer methods, a shorter time, or a policy such as one account only.
+
+  - **Turn it on.** Set the new optional `ADMIN_UCAN_SIGNING_KEY`, a secp256k1 private key of 64 hexadecimal characters that `scripts/generate-secrets.mjs` now generates. It must differ from the JWT signing key and the PLC keys. Without it, Entryway makes and accepts no such keys.
+  - **Setting, changing or removing it needs a coordinated cutover** of all nodes: a node with another key, or without one, refuses the requests. A new key ends every UCAN grant, so issue them again. Compare `fingerprint.signing.adminUcanDid` on every node.
+  - **Create a key** on the page of the PDS with the new field **Delegate key**, or with `audienceDid` in `createAdminKey`, which then answers with `keys` and `delegations`. Entryway shows the delegations once. The new method `getAdminKeyService` tells the DID and the commands to sign for.
+  - **Same rules.** Such a key can do what a key with a secret and the same commands can do, on one PDS, and ends in the same cases. The limits on requests count both kinds together. Revoking it ends everything that was delegated from it at the next request.
+  - **Limits.** Each Invocation is accepted once and lives at most 300 seconds. The tokens travel in one header of at most 12 KiB and repeat the request, so a long mail needs a key with a secret. Entryway refuses what it does not interpret, also a field in the request that the method does not use and an account that is named by its handle. For an answer of `401`, the log line `admin.key_refused` has the reason.
+
+  Keys with a secret work as before. In the answers of `createAdminKey`, `listAdminKeys` and `revokeAdminKey`, a key has the new field `audienceDid`, which is `null` for them.
+
+  This release is a coordinated cutover, because delegated admin keys add a table that a node of the previous release refuses. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+  The wire format and the policies are in [Keys for a `did:key`](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#keys-for-a-didkey-ucan), and the replacement of the key in [Replace the UCAN signing key](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#replace-the-ucan-signing-key).
+
+- 0190be1: **An account on a PDS of this Entryway can sign in to the admin console (`/admin`) through Entryway only.** If its PDS names another sign-in server, the console refuses the sign-in with `403` and logs `request.failed` with the code `AdminSignInElsewhere`. An account on a PDS outside this Entryway signs in there, as before.
+
+  The rule holds for administrators and for PDS operators. Most of them notice nothing, because a PDS that is set up for this Entryway already sends them to Entryway. Someone must act in these cases:
+
+  - **A PDS does not name this Entryway.** Its accounts cannot sign in to the console. Run the outbound check on the page of each PDS before you upgrade. If it reports `metadata-mismatch`, have the `PDS_ENTRYWAY_*` settings of the PDS corrected.
+  - **The account of an administrator or PDS operator has moved elsewhere, but Entryway still lists it as active.** Run `org.hypercerts.entryway.admin.reconcile` with its `did`. If the account then has a departure hold, give the role to another DID.
+  - **The account of an administrator or PDS operator was deleted here.** It cannot sign in to the console any more. Give the role to another DID.
+
+  Keep one administrator whose account is outside this Entryway, or `ADMIN_PASSWORD` for scripts, for the time when Entryway cannot sign anybody in.
+
+  Nodes can be upgraded one at a time, but the rule holds everywhere only once every node is upgraded. Console sessions from before the upgrade stay valid for up to 12 hours. We recommend ending them when every node is upgraded:
+
+  1. Check that `/admin/admins` and the operator groups list only DIDs you know, and remove any other.
+  2. Remove each administrator whose account is on one of your PDSes, and add them again. Entryway refuses to remove the last administrator, so with only one, add another DID first. If nobody else can sign in to add the removed DID again, call `org.hypercerts.entryway.admin.addAdmin` with `ADMIN_PASSWORD`.
+  3. Remove each PDS operator with such an account from every operator group, and add them again. For someone who is also an administrator, step 2 is enough: adding an administrator ends every session of the DID.
+
+  See [Who can sign in to the console](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#who-can-sign-in-to-the-console).
+
+- 3691cf4: Administrators can create **admin keys** for one PDS, so a script or a stock admin tool no longer needs the shared `ADMIN_PASSWORD`. Fleet administrators can create them for every associated PDS, and PDS operators for their own, under **Admin keys** on the page of the PDS or with the new methods `createAdminKey`, `listAdminKeys` and `revokeAdminKey` under `org.hypercerts.entryway.admin.*`.
+
+  - **Use.** Point the tool at Entryway's URL, not the PDS's, with the user name `admin` and the key as the password. A key has the form `ewk1.<id>.<secret>`. Entryway shows it once and stores only a digest.
+  - **Methods.** Depending on its capabilities, a key can call, for the accounts on its PDS only:
+    - `read`: `com.atproto.admin.getSubjectStatus`, `getAccountInfo`, `getAccountInfos` and `searchAccounts`, and fifteen reads of `com.atproto.sync` and `com.atproto.space`. **This includes the full contents of repositories, blobs and Spaces, also of accounts that are taken down or deactivated.**
+    - `moderation`: `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus`, for accounts, records and blobs.
+    - `account-write`: `com.atproto.admin.updateAccountEmail`, `updateAccountPassword`, `updateAccountHandle`, `sendEmail` and `deleteAccount`, and `org.hypercerts.entryway.admin.revokeAccountSessions`.
+    - `invite`: `com.atproto.server.createInviteCode` and `createInviteCodes`, and `com.atproto.admin.getInviteCodes`, `disableInviteCodes`, `disableAccountInvites` and `enableAccountInvites`.
+
+    Any other account answers `403`. So does setting the email or the password of an account that has a role in the admin console, and deleting it, whoever made the key. A key opens no page and no other `org.hypercerts.entryway.*` method.
+
+  - **A key grows with later releases.** Every preset, not only `full`, also covers what later releases add below its commands. For a key without that, tick single methods in the form, or give the whole command of each method in `capabilities`, such as `/atproto/admin/account/write/send-email`.
+  - **Expiry.** Required, and at most 366 days ahead.
+  - **Revocation.** A key can be revoked at any time. It also ends for good when its operator group loses the PDS or is deleted, when the operator who made it leaves the group, when the fleet administrator who made it is removed, and when the PDS is retired.
+  - **What stays.** Invite codes, passwords and addresses that were set with a key stay when the key ends. The **Invites** page and `listInviteCodes` show the id of the key that created a code (`createdByKeyId`).
+  - **Limits.** A PDS can have 100 keys that are neither revoked nor expired. After 60 requests with a refused key from one client address within 15 minutes, a node answers `429` to every key from that address. Requests with a valid key do not count there, except those above the 600 below. All valid keys of one PDS together can make 600 requests a minute in one process, and have 20 requests at the same time that call the PDS; more get `429` with `Retry-After`. The password is not affected.
+
+  `ADMIN_PASSWORD` works as before. Audit records name the key in `keyId` with the role `delegated-key`, and each change with a key writes an `admin.action` log line. Each `getAccountInfo`, `getAccountInfos`, `searchAccounts`, `getSubjectStatus` and `getInviteCodes` with a key writes an `admin.read` line, which has the key and the PDS but nothing of what was asked for. If you alert on unknown log events, add it.
+
+  How to create, use and revoke keys is in [Delegated admin keys](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#delegated-admin-keys).
+
+  **This release is a coordinated cutover**, also where another note says that nodes can be upgraded one at a time. It adds the table `delegated_admin_keys`, and a node of the previous release refuses the migrated database. Back up the database and follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes). Existing data is unchanged.
+
+- f76b09d: PDS operators can now manage the accounts on their PDSes. On an account's page, or with the matching methods under `org.hypercerts.entryway.admin.*`, an operator can take the account down, deactivate or reactivate it, end its sessions, change its email, send it mail, delete it and authorize the recovery of an uncertain request to one of their PDSes. An operator who holds both PDSes can also move an account between them. Setting a password works through `updateAccountPassword` only; the console has no form for it. On the **Invites** page, or with the three invite methods, an operator creates, lists and disables codes for their PDSes.
+
+  As at any PDS, someone who can set an account's email or password can sign in as that account. Each change stores an audit record with the operator's DID and the role `pds-operator`.
+
+  **An operator cannot take over or delete an account that has a role in the console.** Setting the email or the password of a fleet administrator or a PDS operator, and deleting the account, answers `403` to an operator, also for the operator's own account. A member of an operator group counts as well, also while the group has no PDS. A fleet administrator can still do it. An operator can still take such an account down or deactivate it; a fleet administrator can reverse that. Keep one administrator whose account is on no PDS of an operator, or `ADMIN_PASSWORD`.
+
+  **Check an account before you give it a role in the console.** An operator can have set its email or password while it had no role, and may still be able to sign in as it. Before you add an administrator or a group member, look for `admin-password-set` and `admin-email-change` records of that DID, and look again afterwards. An imported account has no such record, although whoever ran its PDS can have chosen its email and password. See [Roles](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#roles).
+
+  - An operator's change ends the sessions, grants and remembered devices of that account. It does not end the person's browser sign-in at Entryway, which can cover accounts on PDSes the operator does not hold. The same change by a fleet administrator still ends it.
+  - An operator can reverse a takedown that a fleet administrator applied. While an unfinished move takes an account to a PDS the operator does not hold, the operator can neither take it down nor reverse a takedown.
+  - The operator's PDSes and the account's PDS are read again when the change is made. A PDS that was just revoked, an account that just moved, or an operator who was just made a fleet administrator stops it with `403`.
+  - An account on another PDS and one that does not exist get the same `403`.
+
+  **Deactivating an account through an app no longer signs the user out of Entryway in the browser.** `com.atproto.server.deactivateAccount` ended the browser sign-in for every account with the same email address, although an app acts for one account only. It still ends all sessions, app access and remembered devices of the deactivated account, so opening that account at Entryway needs a new sign-in. To end the browser sign-in as well, use **Sign out all browsers** in account settings.
+
+  What needs a fleet administrator, and why, is in [Roles](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#roles).
+
+  The sign-up form again shows the invite code that a failed sign-up left behind as fixed when the code is valid for any PDS, because a different code is refused then. A code for one PDS can still be replaced.
+
+  This release is a coordinated cutover, because operator groups add tables that a node of the previous release refuses. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+- d8ba0bf: Administrators can define operator groups on the new **Operator Groups** page (`/admin/operators`). A group has members, added by handle or DID, and the PDSes granted to it. Its members can sign in to the console and manage the accounts on those PDSes.
+
+  Scripts can do the same with nine new methods under `org.hypercerts.entryway.admin.*`: `listOperatorGroups`, `getOperatorGroup`, `createOperatorGroup`, `updateOperatorGroup`, `deleteOperatorGroup`, `addOperatorGroupMember`, `removeOperatorGroupMember`, `grantOperatorGroupPds` and `revokeOperatorGroupPds`.
+
+  **This release is a coordinated cutover**, also where another note says that nodes can be upgraded one at a time. It adds three tables, `operator_groups`, `operator_group_members` and `operator_group_pds_grants`, and a node of the previous release refuses the migrated database. Back up the database and follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes). Existing data is unchanged.
+
+- 9536b0e: Members of an operator group that has a PDS can now sign in to the admin console (`/admin`) with their AT Protocol account. They see the status and health of the group's PDSes and the accounts on them. Every page and method for the whole fleet answers `403`. An operator never sees accounts, email addresses or operations of another PDS, including accounts that share an email with one of theirs, and gets the same `403` for an account on another PDS and for one that does not exist. See [Roles](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/pds-registry.md#roles).
+
+  - Removing a member, revoking a PDS or removing an administrator takes effect at the next request. A DID that loses its last role gets `403` once, with the reason, and is signed out. Before, a removed administrator was sent to the sign-in page at once.
+  - A new role needs a new sign-in. Adding an administrator ends every console session of that DID, so an operator who becomes an administrator signs in again.
+  - Two new queries under `org.hypercerts.entryway.admin.*` return the same status to scripts: `listPdsHostStatuses` and `getPdsHostStatus`.
+  - Every administrative change, made or refused, writes an `admin.action` log line to stdout with the administrator's DID and role, the method or page, the operation ID and the outcome. It holds nothing that was sent. If you alert on unknown log events, add it.
+  - `resolveHandle`, `addAdmin` and `addOperatorGroupMember` answer `HandleResolutionFailed` instead of `RequestFailed` when a handle cannot be looked up (status 502, unchanged).
+
+  This release is a coordinated cutover, because operator groups add tables that a node of the previous release refuses. Follow [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
+
+- 28d304e: Extend readiness diagnostics, operator status endpoints, abuse controls, and outage error handling:
+
+  - **Operator readiness diagnostics (`GET /_ready`):** Mount `/_ready` before admission so authenticated operators receive HTTP 503 with structured `status`, `reason`, `dependencies`, and (in serving phase) `recovery` counts even while draining, missing keyring keys, or disconnected from the database.
+  - **Operator operation and account diagnostics:** Add `GET /_operations/pending` and `POST /_operations/account-diagnostics`, and add `diagnosticCategory` and `pendingOperation` to `POST /_operations/status` for secret-free recovery, mail outbox, and independent recovery diagnostics without direct SQL.
+  - **Diagnostic precision and error redaction:** Distinguish `ExpiredToken` from `InvalidToken` on protocol confirmation challenges (including PLC signing), add actionable staged-arrival readiness messages for missing repository data, incomplete blobs, and pending DID publication, and mask unexpected 5xx error messages across application error boundaries.
+  - **Fleet-wide administrator and authentication abuse controls:** Add shared database-backed IPv6 `/56`-normalized failure rate limiting (`30` failures / 15m with `Retry-After`) across Basic administrator routes, verify deletion proofs before account or password checks in `com.atproto.server.deleteAccount`, and add per-IP limits, cross-replacement hourly lockouts, and per-DID hosted handle limits (`10` / 5m) while keeping valid security proofs uncounted.
+  - **Outage OAuth CORS and error responses:** Update shipped ingress (`ingress/Caddyfile`) and application lifecycle 503 refusals to emit CORS headers and OAuth-shaped `temporarily_unavailable` JSON on `/oauth/*` and `/.well-known/oauth-authorization-server`.
+
+- e9ed6ba: Add fail-closed restore and trust-rotation guards, plus operator backup verification and PLC key-rotation scripts:
+
+  - **Authority identity and SQLite integrity guards on startup:** Fail startup with `AuthorityIdentityConflict` when stored host manifests belong to a different `OAUTH_ISSUER_URL` or `SERVICE_DID`, and run `PRAGMA quick_check` (`DatabaseIntegrityConflict`) and `PRAGMA foreign_key_check` (`SchemaConflict`) when opening existing SQLite databases.
+  - **Registry `"trust"` successor revisions and `/_ready` mismatch visibility:** Fail closed on authenticated host placement when `JWT_PUBLIC_KEY_HEX` or `PLC_ROTATION_KEY_DID` diverges from active manifests, and list affected host IDs under `custody.trustMismatchedHostIds` on `GET /_ready`.
+  - **Trust-only rotation and stock arrival guard:** Allow staging, checking, and promoting a `"trust"` successor revision without dummy credential or mode edits, and fail stock incoming arrivals with HTTP 409 `OperationConflict` when Entryway's hot PLC key no longer matches their approved keys.
+  - **Operator backup and PLC rotation CLIs:** Ship `scripts/authority-backup.mjs` (WAL-safe SQLite backup and read-only SQLite and PostgreSQL schema, migration-journal, trust, and AES-256-GCM keyring verification) and `scripts/rotate-plc-keys.mjs` (in-place hot and offline PLC key replacement with `If-Match` preconditions and `[optional user, operator offline, Entryway hot]` slot priority) in the container image. See [Backup, restore, signing keys, and rollback](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/backup-and-recovery.md).
+
+- 222e205: Apps that call Entryway's XRPC methods now receive the error names a stock PDS sends, or the standard XRPC names, so they can act on them instead of seeing `RequestFailed` or `InvalidToken`. Callers and alerts that matched the old names need updating:
+
+  - `AppPasswordAlreadyExists`, `AppPasswordLimit`, `AuthFactorTokenUnsupported`, `RegistrationProvenanceInvalid` and `IncorrectKemKey` are no longer replaced by `RequestFailed`.
+  - A request body that is not valid JSON answers 400 `InvalidRequest`, one over 64 kB answers 413 `PayloadTooLarge`, and an unsupported charset or encoding answers 415 `UnsupportedMediaType`. These are the standard XRPC names for those statuses; a stock PDS sends the parser's own names. The message no longer quotes the body.
+  - A DPoP-bound OAuth call that fails answers with the OAuth error name (`invalid_dpop_proof`, `invalid_token` or `use_dpop_nonce`) and its `WWW-Authenticate` header, including for a revoked token. Previously these were `InvalidToken` with no header for a revoked token. A request whose `Authorization` header cannot be read now answers 400 `invalid_request` instead of 401.
+  - A failure of Entryway's own database while checking a DPoP-bound token keeps its own status (500, or 503 `AuthorityBusy` with `Retry-After`) and no `WWW-Authenticate` header, so clients do not read it as an invalid token. A token whose account has no current PDS answers 403 `AccountUnavailable`.
+  - `createAccount` with a handle on a domain this service does not host answers `UnsupportedDomain` instead of `InvalidHandle`.
+  - The `code` of `request.failed` log lines now carries these names where it carried `RequestFailed` before, so alerts keyed on that code change.
+
+### Patch Changes
+
+- 9f3ae58: `com.atproto.admin.sendEmail` no longer answers `413 PayloadTooLarge` to a mail within the limit of 16,000 characters. A client that writes other characters than ASCII as `\uXXXX` escapes, as Python does by default, could exceed the 64 KB limit of a request body with such a mail. The limit of this method is now 105,728 bytes (about 103 KB); that of the other methods is unchanged. No action is needed.
+- 65032d6: In the admin console, taking an account down, reversing a takedown and authorizing the recovery of an operation now need a checked box that names the account, like the other actions on the account's page. Until now one click took an account down. The `org.hypercerts.entryway.admin.*` and `com.atproto.admin.*` methods are unchanged.
+
+  No action is needed, and nodes can be upgraded one at a time. If a form that was opened before the upgrade answers "Check the box that names the account to confirm.", reload the page.
+
 ## 0.4.0
 
 > **Important:** This release is a coordinated cutover for multi-node deployments. It adds two columns to `accounts`, adds the `pds_host_key_rotations` and `pds_host_key_rotation_items` tables, and introduces sign-in endpoints (`/auth/remembered-login`, `/auth/another-account`, `/auth/choose`) that older nodes reject. Back up the database before deploying, and replace all nodes together instead of rolling one at a time. See [Cut over to a release that changes the schema](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#cut-over-to-a-release-that-changes-the-schema) and [Upgrade several nodes](https://github.com/hypercerts-org/hypercerts-entryway/blob/main/docs/deployment.md#upgrade-several-nodes).
