@@ -1125,6 +1125,7 @@ const changes = {
     reads: [
       "com.atproto.admin.getAccountInfo",
       "com.atproto.server.checkAccountStatus",
+      "com.atproto.space.listSpaces",
     ],
     record: "admin-move",
     // Like the one of `startMove`. `migration-admin-moves.test.mjs` completes
@@ -1659,6 +1660,10 @@ test("a takedown during the owner's own request for a move stops it before anyth
     Boolean(await world.db.get("migration:operations", `migrate:${did}`));
   const refusals = [];
   for (let position = 1; ; position += 1) {
+    await world.db.deleteMany(
+      "security:limits",
+      (await world.db.list("security:limits")).map(({ key }) => key),
+    );
     let saved = false;
     const answer = await interrupted(
       position,
