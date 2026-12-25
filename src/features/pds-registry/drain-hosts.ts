@@ -249,7 +249,13 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
           });
         } else {
           console.warn(
-            `drain departure pre-check failed run=${run.id} host=${hostId} did=${item.did} code=${errorCode}`,
+            JSON.stringify({
+              event: "drain.precheck.failed",
+              runId: run.id,
+              hostId,
+              did: item.did,
+              code: errorCode,
+            }),
           );
         }
       }

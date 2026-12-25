@@ -45,9 +45,9 @@ Email-level session revocation remains conservative for a shared user, while OAu
 
 The raw interoperability profile passes: Entryway serves `com.atproto.admin.updateSubjectStatus` and `getSubjectStatus` for accounts (see [Account takedown](data-custody.md#account-takedown)) and forwards those of [records and blobs](data-custody.md#takedown-of-a-record-or-a-blob) to the PDS.
 
-### Credential lifetime defect
+### Credential lifetime handling
 
-`src/pds/access-token.ts` and the managed migration signer in `src/features/pds-migration/move-between-pds.mjs` call `.setIssuedAt()` and `.setExpirationTime("60s")` separately. Crossing a second boundary between those calls can produce `exp - iat = 61`, violating the strict 60-second lifetime bound. Both claims must use a single time sample; this defect remains open.
+`src/pds/access-token.ts` and the managed migration signer in `src/features/pds-migration/move-between-pds.mjs` sample `issuedAt` once and derive `exp = issuedAt + 60`, keeping the 60-second short-lived service-token bound intact.
 
 ### Migration and custody
 

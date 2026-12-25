@@ -321,18 +321,37 @@ export class ArrivalPdsClient {
       status.importedBlobs < status.expectedBlobs;
     const emptyCommit =
       typeof status.repoCommit === "string" && status.repoCommit.length === 0;
-    if (
-      status.validDid !== afterCutover ||
-      (!afterCutover && status.activated !== false) ||
-      key !== signingKey ||
-      blobs.length > 0 ||
-      incompleteBlobs ||
-      emptyCommit
-    )
+    if (emptyCommit)
       throw new DomainError(
         "OperationConflict",
         409,
-        "The destination repository is not ready for this migration step",
+        "Destination repository data is missing (empty commit); import the repository before continuing",
+      );
+    if (blobs.length > 0 || incompleteBlobs)
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        "Destination blob data is incomplete; upload missing blobs before continuing",
+      );
+    if (status.validDid !== afterCutover)
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        afterCutover
+          ? "Destination DID publication is still pending; wait for PLC resolution before continuing"
+          : "Destination DID is already pointing at this host before cutover",
+      );
+    if (!afterCutover && status.activated !== false)
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        "Destination account is already activated",
+      );
+    if (key !== signingKey)
+      throw new DomainError(
+        "OperationConflict",
+        409,
+        "Destination signing key does not match the prepared arrival",
       );
   }
 

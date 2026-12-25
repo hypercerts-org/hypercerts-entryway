@@ -644,11 +644,20 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 
 - **Liveness.** `GET /_health` returns `{"status":"ok","role":…}` (`registry-bootstrap` before activation, `entryway` afterward).
 - **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it. `unavailable` also covers a multi-node process whose registry keyring lacks a key that stored credentials reference; see [Rotate the registry keyring](pds-registry.md#rotate-the-registry-keyring).
-- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers a bare 401 without it (429 after 60 rejected credentials from one client address within 15 minutes, per process; valid requests are not counted). Its `instance` object names the process that answered: `instanceId` (equal to the `x-entryway-instance` response header and to the `instanceId` in that process's `entryway.started` log line), `deploymentMode`, `hostname`, and `platform` with `replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`. In both phases the response carries `instance`, `fingerprint` and `authorityPhase`; after activation it also carries `status`, `schema`, `pending`, and `custody`:
+- **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers HTTP 401 without it. After 60 rejected credentials in 15 minutes from one IPv6 `/56`-normalized client address (shared through the database per role, with a bounded in-memory outage fallback), Entryway returns HTTP 429 with `Retry-After`; valid credentials are never counted.
+  - Mounted before admission so operators still receive HTTP 503 diagnostics (`status`, `reason`, `dependencies`, and, in serving phase, `recovery`) while a node is draining, missing keyring keys, or disconnected from the database.
+  - Because Caddy's `reverse_proxy` removes any replica whose `/_readyz` is unready, requests to the public issuer URL only reach ready replicas (or receive a generic 503 from Caddy when no replica is ready). To inspect a draining or unready replica's HTTP 503 `/_ready` diagnostics directly, query that replica's private/internal address with the issuer `Host` header:
 
   ```sh
+  # Through ingress (answers from a ready replica):
   curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
+
+  # Directly against an unready or draining replica:
+  curl -sS -u "admin:$ADMIN_PASSWORD" -H "Host: entryway.example.org" http://<replica-internal-address>:3000/_ready
   ```
+
+  - Both phases return `instance`, `fingerprint`, and `authorityPhase`; in bootstrap phase, HTTP 200 returns only those three fields, while HTTP 503 adds `status`, `reason`, and `dependencies` (`database` and `keyring`). After activation, serving responses also include `status`, `reason`, `schema`, `pending`, `dependencies` (`database`, `keyring`, `pdsFleet`, `mail`), `recovery`, and `custody` (with `pdsFleet` and `recovery` set to `null` during database outages).
+  - The `instance` object names the answering process: `instanceId` (matching `x-entryway-instance` and `entryway.started`), `deploymentMode`, `hostname`, and `platform` (`replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`):
 
   The `instance` object looks like this (placeholder values; `platform` is omitted when neither variable is set):
 
@@ -670,6 +679,8 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
   - `healthContacts.digest`: a plain SHA-256 of the contact list. It shows a difference between nodes; someone who can read it could confirm a guessed list.
 
   Nodes that report the same `fingerprint.digest` loaded the same values for these inputs. Other settings are not covered: `ADMIN_PASSWORD`, the private signing keys, SMTP, `SERVICE_HANDLE_DOMAINS` (nor the list an administrator stores, which nodes share through the database), `PLC_DIRECTORY_URL` and the tuning variables. The fingerprint holds identifiers, digests and check values only. `authorityPhase` is read from the database on every request and is not part of the digest; a node whose `fingerprint.authority` differs from `authorityPhase.phase` needs a restart.
+
+- **Operator operation and account diagnostics.** Use Basic-authenticated `GET /_operations/pending`, `POST /_operations/status`, `POST /_operations/account-diagnostics`, and `POST /_operations/recovery` to inspect secret-free pending operations, uncertain external attempts, redacted mail outbox failures, and per-account independent recovery authority without direct SQL. For categories, fields, and Basic-auth lockout limits, see [Shared account operation ownership and recovery](shared-operations.md#abuse-controls-and-rateattempt-limits).
 
 - **Which node answered.** The `x-entryway-instance` response header carries the same `instanceId`; `/_readyz` sends it as well.
 - **Admin interface and XRPC.** Inspect fleet health, per-host details, active drains, and retirement blockers at `/admin` and `/admin/pds/<hostId>`, find accounts at `/admin/accounts` and read one at `/admin/accounts/<did>`, or query `/xrpc/org.hypercerts.entryway.admin.*` from scripts. On the account's page an administrator can change the email, send mail, deactivate or reactivate the account, revoke all its sessions, [move it to another PDS](pds-registry.md#move-one-account-to-another-host), take it down, delete it and authorize recovery of an uncertain operation. Each form names the account and is confirmed with a checked box or, for an email change, a move and a deletion, with the typed handle. Reactivating cancels a deletion that the user scheduled; an administrator cannot schedule one. Revoking the sessions keeps the main password and the app passwords, but signs the user out of every account of the same sign-in identity.

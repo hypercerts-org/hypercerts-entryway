@@ -216,6 +216,7 @@ export async function createProtocolRouting({
   adminKeys,
   adminUcanSigner,
   consoleRoleOf,
+  adminAuthGuard,
 }) {
   const fullLegacy = new Set([
     "createAppPassword",
@@ -598,15 +599,25 @@ export async function createProtocolRouting({
   };
   const admin = async (req, did) => {
     const supplied = canonicalBasic(req.headers.authorization);
-    const basicCredentials = Buffer.from(
-      `admin:${config.adminPassword}`,
-    ).toString("base64");
-    if (!equalSecret(supplied, `Basic ${basicCredentials}`))
+    if (!supplied) {
       throw new HttpError(
         401,
         "AuthRequired",
         "Administrator credentials required",
       );
+    }
+    if (adminAuthGuard) await adminAuthGuard.assertAllowed(req);
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    if (!equalSecret(supplied, `Basic ${basicCredentials}`)) {
+      if (adminAuthGuard) await adminAuthGuard.recordFailure(req);
+      throw new HttpError(
+        401,
+        "AuthRequired",
+        "Administrator credentials required",
+      );
+    }
     return {
       did,
       kind: "admin",
@@ -755,8 +766,9 @@ export async function createProtocolRouting({
    * method. Nothing tells why a key is refused. The method reads its input from
    * the caller, and not from the request. */
   const adminCaller = async (req, nsid) => {
-    const caller = await keyCaller(req, nsid);
-    if (caller) {
+    if (suppliedAdminKey(req)) {
+      const caller = await keyCaller(req, nsid);
+      if (!caller) throw administratorRequired();
       caller.assertCovers();
       return caller;
     }

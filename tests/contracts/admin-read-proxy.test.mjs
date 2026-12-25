@@ -8,7 +8,7 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import { newAdminKey } from "../../dist/src/database/admin-key-digest.js";
 import { commandOf } from "../../dist/src/http/admin-gateway-commands.js";
 import { UcanRootSigner } from "../../dist/src/http/ucan/root-signer.js";
@@ -163,6 +163,10 @@ beforeEach(async () => {
     for (const { handle } of route?.stack ?? [])
       for (const key of ["127.0.0.1", ...world.hosts.map(({ id }) => id)])
         await handle.resetKey?.(key);
+  await world.db.remove(
+    "key_value_state",
+    like(world.db.tables.key_value_state.key, "admin-auth-ip:%"),
+  );
 });
 
 const newKey = async (preset = "read", hostId = HERE) => {

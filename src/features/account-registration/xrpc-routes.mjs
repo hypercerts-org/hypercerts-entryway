@@ -3,6 +3,7 @@ import { HttpError } from "../../http/http-error.mjs";
 import { hostCheckOf } from "../../accounts/admin-audit.js";
 import { queryText } from "../../accounts/account-query.js";
 import { emailAddress } from "../../accounts/input.mjs";
+import { normalizeClientIp } from "../../accounts/rate-limit.js";
 import { registrationAccountForEmail } from "./create-account.js";
 import { readHeldInviteCode, readInviteHost } from "./invites.mjs";
 
@@ -229,11 +230,17 @@ export function mountAccountRegistrationXrpc({
   adminCaller,
 }) {
   entrywayRoute("post", "signup.requestCode", async (req) => {
-    await protocolOperations.rateLimit(`signup-ip:${req.ip}`, 30);
+    await protocolOperations.rateLimit(
+      `signup-ip:${normalizeClientIp(req.ip)}`,
+      30,
+    );
     return await protocolOperations.requestSignup(req.body);
   });
   route("post", "server.createAccount", async (req) => {
-    await protocolOperations.rateLimit(`create-ip:${req.ip}`, 30);
+    await protocolOperations.rateLimit(
+      `create-ip:${normalizeClientIp(req.ip)}`,
+      30,
+    );
     if (req.body.did) {
       const result = await migration.importAccount(
         await migrationPrincipal(req),
@@ -336,7 +343,10 @@ export function mountAccountRegistrationXrpc({
     ...(a.status === "provisioning" ? { placeInQueue: 1 } : {}),
   }));
   route("post", "temp.requestPhoneVerification", async (req) => {
-    await protocolOperations.rateLimit(`phone-ip:${req.ip}`, 30);
+    await protocolOperations.rateLimit(
+      `phone-ip:${normalizeClientIp(req.ip)}`,
+      30,
+    );
     return await protocolOperations.requestPhoneVerification(req.body);
   });
 }

@@ -11,6 +11,7 @@ import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
 import { createClientMetadataResolver } from "../../oauth/client-metadata.js";
 import { createClientEmailRenderer } from "../../mail/client-template.js";
+import { requestFailureEvent } from "../../logging/request-event.js";
 import { trustedClientIds } from "./trusted-clients.mjs";
 
 /** Serve registry-backed discovery from current associated resources on each request. */
@@ -275,8 +276,15 @@ export async function createOAuth({
   // before any global Express body parser. No provider routers are mutated.
   mountAssociatedResourceMetadata(app, provider, accounts);
   const protocol = oauthMiddleware(provider, {
-    onError(_req, _res, error, message) {
-      console.error(message, error.message);
+    onError(_req, res, error) {
+      const status = Number(error?.status ?? error?.statusCode ?? 500);
+      const operationId =
+        typeof res?.locals?.operationId === "string"
+          ? res.locals.operationId
+          : "";
+      console.error(
+        JSON.stringify(requestFailureEvent(status, error, operationId)),
+      );
     },
   });
   const protocolPaths = new Set([

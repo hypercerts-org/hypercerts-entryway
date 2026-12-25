@@ -2,6 +2,7 @@ import express from "express";
 import { page } from "../ui/html.mjs";
 import { renderAccountChooser, renderNotice } from "#entryway-ssr/ui";
 import { HttpError } from "./http-error.mjs";
+import { requestFailureEvent } from "../logging/request-event.js";
 import { isTakenDown, takenDownMessage } from "../accounts/takedown.js";
 import {
   createPendingArrivalGuard,
@@ -50,28 +51,49 @@ export function createAccountConsole({
   const { startPage, confirmPage, endedPage, expiredPage, unusablePage } =
     createRecentLoginPages(renderRecentLogin);
   const pendingArrival = createPendingArrivalGuard(accounts.storage);
+  const renderGuardedError = (res, error) => {
+    const rawStatus = Number(error?.status ?? error?.statusCode ?? 500);
+    const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    const code = error?.code ?? error?.error;
+    const recovery = code === "OperationRecoveryRequired";
+    if (code === "AccountMismatch") delete res.locals.accountUrl;
+    const operationId =
+      typeof res?.locals?.operationId === "string"
+        ? res.locals.operationId
+        : "";
+    console.error(
+      JSON.stringify(requestFailureEvent(status, error, operationId)),
+    );
+    if (
+      Number.isInteger(error?.retryAfterSeconds) &&
+      error.retryAfterSeconds > 0
+    )
+      res.setHeader?.("Retry-After", String(error.retryAfterSeconds));
+    const title = recovery
+      ? "Account change waiting for recovery"
+      : "Account operation could not be completed";
+    const message =
+      status < 500
+        ? String(error?.message ?? "")
+        : "The operation could not be completed. Retry or inspect service logs.";
+    page(
+      res,
+      title,
+      renderAccountError({
+        message,
+        accountUrl: res.locals?.accountUrl ?? "/account",
+        recovery,
+      }).body,
+      status,
+      { layout: "settings" },
+    );
+  };
   const guarded = (handler) => async (req, res, next) => {
     try {
       await handler(req, res);
     } catch (error) {
       if (res.headersSent) return next(error);
-      const status = Number(error.status ?? error.statusCode ?? 400);
-      const code = error.code ?? error.error;
-      const recovery = code === "OperationRecoveryRequired";
-      if (code === "AccountMismatch") delete res.locals.accountUrl;
-      page(
-        res,
-        recovery
-          ? "Account change waiting for recovery"
-          : "Account operation could not be completed",
-        renderAccountError({
-          message: String(error.message ?? ""),
-          accountUrl: res.locals?.accountUrl ?? "/account",
-          recovery,
-        }).body,
-        status >= 400 && status < 600 ? status : 400,
-        { layout: "settings" },
-      );
+      renderGuardedError(res, error);
     }
   };
   const noAccount = (res) => {

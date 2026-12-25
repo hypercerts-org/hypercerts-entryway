@@ -5,6 +5,7 @@ import { HttpError } from "../../http/http-error.mjs";
 import { otpInputScript } from "../../ui/otp-input.js";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
 import { PROOF_CODE_POLICY } from "../../accounts/otp-policy.js";
+import { normalizeClientIp } from "../../accounts/rate-limit.js";
 
 // Recovery codes are account proofs (`<challengeId>.<code>`), which keep their
 // fixed shape regardless of the Admin sign-in code policy.
@@ -16,7 +17,13 @@ const recoveryCode = {
 const codeStepBody = (body, scriptNonce) =>
   body + scriptTag(scriptNonce, otpInputScript());
 
-export function mountRecoveryPage({ app, oauth, security, console }) {
+export function mountRecoveryPage({
+  app,
+  oauth,
+  security,
+  console,
+  rateLimit,
+}) {
   const { guarded, needed } = console;
   app.get(
     "/recover",
@@ -43,6 +50,8 @@ export function mountRecoveryPage({ app, oauth, security, console }) {
       // The code steps share one nonce for their form script and page policy.
       const scriptNonce = newScriptNonce();
       if (req.params.action === "request") {
+        if (rateLimit)
+          await rateLimit(`recover-ip:${normalizeClientIp(req.ip)}`, 30);
         const issued = await security.requestRecoveryForBrowser({
           email: value("email"),
         });
@@ -63,6 +72,8 @@ export function mountRecoveryPage({ app, oauth, security, console }) {
         );
       }
       if (req.params.action === "verify") {
+        if (rateLimit)
+          await rateLimit(`recover-verify-ip:${normalizeClientIp(req.ip)}`, 60);
         const issued = await security.completeRecoveryForBrowser({
           token: `${value("challengeId")}.${value("token")}`,
           newEmail: value("newEmail"),
@@ -84,6 +95,8 @@ export function mountRecoveryPage({ app, oauth, security, console }) {
         );
       }
       if (req.params.action === "complete") {
+        if (rateLimit)
+          await rateLimit(`recover-verify-ip:${normalizeClientIp(req.ip)}`, 60);
         await security.completeRecoveryEmail({
           token: `${value("challengeId")}.${value("token")}`,
         });
@@ -181,7 +194,7 @@ export function mountSetEmailPage({
     const identifier = field("identifier");
     const email = field("email");
     const { value, refusal } = await attempt(async () => {
-      await rateLimit(`login-ip:${req.ip}`, 60);
+      await rateLimit(`login-ip:${normalizeClientIp(req.ip)}`, 60);
       return await security.startSetEmail({
         identifier,
         // The password is compared as typed; trimming would change it.
@@ -203,15 +216,17 @@ export function mountSetEmailPage({
       challengeId: value.challengeId,
     });
   });
-  post("/recover/email/confirm", async ({ res, browser, field }) => {
+  post("/recover/email/confirm", async ({ req, res, browser, field }) => {
     const challengeId = field("challengeId");
     const email = field("email");
-    const { value, refusal } = await attempt(() =>
-      security.completeSetEmail({
+    const { value, refusal } = await attempt(async () => {
+      if (rateLimit)
+        await rateLimit(`recover-verify-ip:${normalizeClientIp(req.ip)}`, 60);
+      return await security.completeSetEmail({
         token: `${challengeId}.${field("token")}`,
         deviceId: browser.deviceId,
-      }),
-    );
+      });
+    });
     if (refusal)
       return view(
         res,

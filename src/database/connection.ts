@@ -30,13 +30,134 @@ import type {
   NewRow,
   SelectOptions,
 } from "./executor.js";
-import { and, count, eq, asc, lt, ne, inArray } from "drizzle-orm";
+import { and, count, eq, asc, desc, lt, ne, inArray } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { serialize, deserialize } from "./serialization.js";
 import type { OperationClaim } from "./operation-ownership.port.js";
 import { DomainError } from "../accounts/errors.js";
+import { classifyExternalAttempt } from "../accounts/operation-ownership.js";
 import { createDeviceAccountMemberships } from "./drizzle/oauth-device-accounts.js";
+
+function extractRotationKeys(value: unknown): string[] | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (record.type === "plc_tombstone") return [];
+  if (!Array.isArray(record.rotationKeys)) return null;
+  const keys = record.rotationKeys.filter(
+    (item): item is string => typeof item === "string",
+  );
+  return keys.length > 0 ? keys : null;
+}
+
+function readObservationTimestamp(
+  parsed: Record<string, unknown>,
+  snapshot: Record<string, unknown> | null,
+): string | null {
+  const candidates = [
+    snapshot?.at,
+    parsed.at,
+    snapshot?.observedAt,
+    parsed.observedAt,
+    parsed.createdAt,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return null;
+}
+
+function readObservationRotationKeys(
+  parsed: Record<string, unknown>,
+  snapshot: Record<string, unknown> | null,
+): string[] | null {
+  if (snapshot?.tombstone === true) return [];
+  const entries = Array.isArray(parsed.entries)
+    ? (parsed.entries as Record<string, unknown>[])
+    : null;
+  if (snapshot && typeof snapshot.headCid === "string" && entries !== null) {
+    const head = entries.find((entry) => entry?.cid === snapshot.headCid);
+    const headKeys = extractRotationKeys(head?.operation);
+    if (headKeys !== null) return headKeys;
+  }
+  return extractRotationKeys(parsed) ?? extractRotationKeys(parsed.operation);
+}
+
+function resolveObservedRotationKeys(
+  observations: readonly { value: string }[],
+): { keys: string[] | null; observedAt: string | null } {
+  let latestKeys: string[] | null = null;
+  let observedAt: string | null = null;
+  for (const obs of observations) {
+    let parsed: Record<string, unknown>;
+    try {
+      const decoded = JSON.parse(obs.value) as unknown;
+      if (!decoded || typeof decoded !== "object") continue;
+      parsed = decoded as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const snapshot =
+      parsed.snapshot && typeof parsed.snapshot === "object"
+        ? (parsed.snapshot as Record<string, unknown>)
+        : null;
+    const keys = readObservationRotationKeys(parsed, snapshot);
+    if (keys === null) continue;
+    const at = readObservationTimestamp(parsed, snapshot);
+    const isNewer =
+      latestKeys === null ||
+      (at !== null &&
+        (observedAt === null ||
+          at > observedAt ||
+          (at === observedAt && (keys.length === 0 || latestKeys.length > 0))));
+    if (isNewer) {
+      latestKeys = keys;
+      observedAt = at;
+    }
+  }
+  return { keys: latestKeys, observedAt };
+}
+
+function resolveCustodyOpRotationKeys(
+  custodyOps: readonly { cid: string; operation: string }[],
+  custodyHistory: readonly { cid: string }[],
+): string[] | null {
+  const parsedOps = new Map<string, { keys: string[]; prev: string | null }>();
+  for (const op of custodyOps) {
+    try {
+      const parsed = JSON.parse(op.operation) as Record<string, unknown>;
+      const keys = extractRotationKeys(parsed);
+      if (keys) {
+        parsedOps.set(op.cid, {
+          keys,
+          prev: typeof parsed.prev === "string" ? parsed.prev : null,
+        });
+      }
+    } catch {
+      // Ignore malformed custody operation projections.
+    }
+  }
+  for (const event of custodyHistory) {
+    const match = parsedOps.get(event.cid);
+    if (match) return match.keys;
+  }
+  if (parsedOps.size === 0) return null;
+  const referencedAsPrev = new Set<string>();
+  for (const op of parsedOps.values()) {
+    if (op.prev) referencedAsPrev.add(op.prev);
+  }
+  for (const [cid, op] of parsedOps) {
+    if (!referencedAsPrev.has(cid)) return op.keys;
+  }
+  return parsedOps.values().next().value?.keys ?? null;
+}
+
+function independentRecoveryReason(hasUserRecoveryKey: boolean | null): string {
+  if (hasUserRecoveryKey === true) return "independent-user-key-present";
+  if (hasUserRecoveryKey === false)
+    return "missing-independent-recovery-authority";
+  return "custody-unobserved";
+}
 
 type Orm = BetterSQLite3Database | NodePgDatabase;
 type Context = {
@@ -1581,6 +1702,341 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
             where: inArray(tables.mail_outbox.state, ["queued", "sending"]),
           })
         ).length,
+      };
+    },
+    async diagnosticsSummary() {
+      const [
+        mailRows,
+        externalAttempts,
+        pendingOps,
+        activeDrains,
+        activeDepartureHoldCount,
+        takedownPending,
+        hosts,
+        healthRows,
+        policyRows,
+      ] = await executor.snapshot(async () => {
+        const [
+          mail,
+          attempts,
+          ops,
+          drains,
+          holds,
+          takedown,
+          hostRows,
+          health,
+          policies,
+        ] = await Promise.all([
+          executor.read("mail_outbox"),
+          executor.read("external_operation_attempts", {
+            where: inArray(tables.external_operation_attempts.state, [
+              "dispatched",
+              "recovery-approved",
+            ]),
+          }),
+          executor.read("authority_operations", {
+            where: eq(tables.authority_operations.pending, true),
+          }),
+          executor.read("pds_host_drains", {
+            where: eq(tables.pds_host_drains.state, "active"),
+          }),
+          executor.read("account_departure_holds"),
+          executor.read("accounts", {
+            where: eq(tables.accounts.takedown_sync_pending, true),
+          }),
+          executor.read("pds_hosts"),
+          executor.read("pds_host_health"),
+          executor.read("pds_host_verifier_policies"),
+        ]);
+        let activeHolds = 0;
+        if (holds.length > 0) {
+          const heldDids = [...new Set(holds.map((hold) => hold.did))];
+          const heldAccounts = await executor.read("accounts", {
+            where: inArray(tables.accounts.did, heldDids),
+          });
+          const generationByDid = new Map(
+            heldAccounts.map((row) => [row.did, row.hosting_generation]),
+          );
+          for (const hold of holds) {
+            if (generationByDid.get(hold.did) === hold.hosting_generation)
+              activeHolds++;
+          }
+        }
+        return [
+          mail,
+          attempts,
+          ops,
+          drains,
+          activeHolds,
+          takedown,
+          hostRows,
+          health,
+          policies,
+        ] as const;
+      });
+      const healthByHost = new Map(healthRows.map((row) => [row.host_id, row]));
+      const policyByHost = new Map(policyRows.map((row) => [row.host_id, row]));
+      let healthy = 0;
+      let unhealthy = 0;
+      let unprobed = 0;
+      let placementEnabled = 0;
+      for (const host of hosts) {
+        if (host.association === "associated" && host.lifecycle === "enabled")
+          placementEnabled++;
+        const health = healthByHost.get(host.id);
+        const policy = policyByHost.get(host.id);
+        const isCurrentObservation =
+          host.association === "associated" &&
+          host.active_revision !== null &&
+          health !== undefined &&
+          health.observed_at !== null &&
+          health.revision === host.active_revision &&
+          policy !== undefined &&
+          policy.revision === health.revision &&
+          policy.generation === health.policy_generation &&
+          policy.fingerprint === health.policy_fingerprint;
+        if (!isCurrentObservation || health.state === "unknown") unprobed++;
+        else if (health.state === "healthy") healthy++;
+        else unhealthy++;
+      }
+      return {
+        mail: {
+          queued: mailRows.filter((row) => row.state === "queued").length,
+          sending: mailRows.filter((row) => row.state === "sending").length,
+          failed: mailRows.filter((row) => row.state === "failed").length,
+          deliveryUncertain: mailRows.filter(
+            (row) => row.delivery_uncertain === true,
+          ).length,
+        },
+        recovery: {
+          uncertainExternalAttempts: externalAttempts.filter(
+            (row) => row.state === "dispatched",
+          ).length,
+          recoveryApprovedAttempts: externalAttempts.filter(
+            (row) => row.state === "recovery-approved",
+          ).length,
+          pendingAuthorityOperations: pendingOps.length,
+          activeDrains: activeDrains.length,
+          departureHolds: activeDepartureHoldCount,
+          takedownSyncPending: takedownPending.length,
+        },
+        pdsFleet: {
+          total: hosts.length,
+          healthy,
+          unhealthy,
+          unprobed,
+          placementEnabled,
+        },
+      };
+    },
+    async pendingDiagnostics({ limit = 50 }: { limit?: number } = {}) {
+      const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+      const [externalRows, pendingOps, admissions, mailRows] =
+        await executor.snapshot(() =>
+          Promise.all([
+            executor.read("external_operation_attempts", {
+              where: inArray(tables.external_operation_attempts.state, [
+                "dispatched",
+                "recovery-approved",
+              ]),
+              orderBy: [desc(tables.external_operation_attempts.updated_at)],
+              limit: bounded,
+            }),
+            executor.read("authority_operations", {
+              where: eq(tables.authority_operations.pending, true),
+              orderBy: [desc(tables.authority_operations.updated_at)],
+              limit: bounded,
+            }),
+            executor.read("operation_admissions"),
+            executor.read("mail_outbox", {
+              orderBy: [desc(tables.mail_outbox.created_at)],
+            }),
+          ]),
+        );
+      const resourceByOp = new Map<string, string>();
+      for (const admission of admissions)
+        if (!resourceByOp.has(admission.operation_id))
+          resourceByOp.set(admission.operation_id, admission.resource);
+      const parseAuthorization = (
+        raw: string | null,
+      ): { id: string; version: number; action: string } | null => {
+        if (!raw) return null;
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          const latest = Array.isArray(parsed) ? parsed.at(-1) : null;
+          if (
+            latest &&
+            typeof latest === "object" &&
+            "id" in latest &&
+            "version" in latest &&
+            "action" in latest &&
+            typeof latest.id === "string" &&
+            typeof latest.version === "number" &&
+            typeof latest.action === "string"
+          )
+            return {
+              id: latest.id,
+              version: latest.version,
+              action: latest.action,
+            };
+        } catch {
+          return null;
+        }
+        return null;
+      };
+      const attentionMail = mailRows
+        .filter(
+          (row) => row.state === "failed" || row.delivery_uncertain === true,
+        )
+        .slice(0, bounded)
+        .map((row) => ({
+          id: row.id,
+          purpose: row.purpose,
+          messageKind: row.message_kind,
+          state: row.state,
+          attempts: row.attempt_count,
+          deliveryUncertain: row.delivery_uncertain === true,
+          lastErrorCode: row.last_error_code,
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+        }));
+      return {
+        uncertainAttempts: externalRows.map((row) => ({
+          externalAttemptId: row.id,
+          operationId: row.operation_id,
+          executionAttemptId: row.execution_attempt_id,
+          resource: resourceByOp.get(row.operation_id) ?? null,
+          workerId: row.worker_id,
+          target: row.target,
+          step: row.step,
+          method: row.method,
+          state: row.state,
+          diagnosticCategory: classifyExternalAttempt(row.step, row.method),
+          authorization: parseAuthorization(row.recovery),
+          updatedAt: row.updated_at,
+        })),
+        pendingOperations: pendingOps.map((row) => ({
+          operationId: row.id,
+          resource: resourceByOp.get(row.id) ?? null,
+          kind: row.kind,
+          phase: row.phase,
+          state: row.state,
+          workerId: row.worker_id,
+          leaseExpiresAt: row.lease_expires_at,
+          lastErrorCode: row.last_error_code,
+          updatedAt: row.updated_at,
+        })),
+        mailOutbox: {
+          summary: {
+            queued: mailRows.filter((row) => row.state === "queued").length,
+            sending: mailRows.filter((row) => row.state === "sending").length,
+            failed: mailRows.filter((row) => row.state === "failed").length,
+            deliveryUncertain: mailRows.filter(
+              (row) => row.delivery_uncertain === true,
+            ).length,
+          },
+          attention: attentionMail,
+        },
+      };
+    },
+    async pendingOperationForResource(resource: string) {
+      const admission = (
+        await executor.read("operation_admissions", {
+          where: eq(tables.operation_admissions.resource, resource),
+          limit: 1,
+        })
+      )[0];
+      if (!admission) return null;
+      const op = (
+        await executor.read("authority_operations", {
+          where: eq(tables.authority_operations.id, admission.operation_id),
+          limit: 1,
+        })
+      )[0];
+      if (!op?.pending) return null;
+      return {
+        operationId: op.id,
+        kind: op.kind,
+        phase: op.phase,
+        state: op.state,
+        workerId: op.worker_id,
+        leaseExpiresAt: op.lease_expires_at,
+        lastErrorCode: op.last_error_code,
+        updatedAt: op.updated_at,
+      };
+    },
+    async accountCustodyDiagnostics(
+      did: string,
+      operatorRotationKeys: readonly string[],
+    ) {
+      const [accountRow, observations, custodyHistory, custodyOps, holdRows] =
+        await executor.snapshot(() =>
+          Promise.all([
+            executor
+              .read("accounts", {
+                where: eq(tables.accounts.did, did),
+                limit: 1,
+              })
+              .then((rows) => rows[0] ?? null),
+            executor.read("custody_observations", {
+              where: eq(tables.custody_observations.did, did),
+              orderBy: [asc(tables.custody_observations.id)],
+            }),
+            executor.read("custody_history", {
+              where: eq(tables.custody_history.did, did),
+              orderBy: [
+                desc(tables.custody_history.at),
+                desc(tables.custody_history.id),
+              ],
+            }),
+            executor.read("custody_operations", {
+              where: eq(tables.custody_operations.did, did),
+              orderBy: [asc(tables.custody_operations.cid)],
+            }),
+            executor.read("account_departure_holds", {
+              where: eq(tables.account_departure_holds.did, did),
+            }),
+          ]),
+        );
+      const operatorSet = new Set(operatorRotationKeys.filter(Boolean));
+      const observed = resolveObservedRotationKeys(observations);
+      const latestRotationKeys =
+        observed.keys ??
+        resolveCustodyOpRotationKeys(custodyOps, custodyHistory);
+      const userRecoveryKeys = latestRotationKeys
+        ? latestRotationKeys.filter((key) => !operatorSet.has(key))
+        : null;
+      const hasUserRecoveryKey =
+        userRecoveryKeys === null ? null : userRecoveryKeys.length > 0;
+      const departureHoldActive =
+        accountRow !== null &&
+        holdRows.some(
+          (hold) => hold.hosting_generation === accountRow.hosting_generation,
+        );
+      return {
+        account: accountRow
+          ? {
+              did: accountRow.did,
+              handle: accountRow.handle,
+              status: accountRow.status,
+              pdsId: accountRow.pds_id,
+              takedownApplied: accountRow.takedown_ref !== null,
+              takedownSyncPending: accountRow.takedown_sync_pending === true,
+              departureHoldActive,
+            }
+          : null,
+        independentRecovery: {
+          hasUserRecoveryKey,
+          rotationKeyCount: latestRotationKeys
+            ? latestRotationKeys.length
+            : null,
+          userRecoveryKeyCount: userRecoveryKeys
+            ? userRecoveryKeys.length
+            : null,
+          observedAt: observed.observedAt,
+          reason: independentRecoveryReason(hasUserRecoveryKey),
+          note: "Whole-authority outages do not become independent user recovery merely because replicas or operator offline keys exist.",
+        },
       };
     },
     async close() {

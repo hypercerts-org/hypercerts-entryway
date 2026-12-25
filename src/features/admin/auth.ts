@@ -17,6 +17,7 @@ import type {
 import { canonicalBasic } from "../../http/authorization-scheme.js";
 import { HttpError } from "../../http/http-error.mjs";
 import { equalSecret } from "../../secret-equality.js";
+import type { AdminAuthFailureGuard } from "../../http/instance-status.js";
 
 export const ADMIN_SESSION_COOKIE = "entryway_admin_session";
 export const ADMIN_LOGIN_CSRF_COOKIE = "entryway_admin_login_csrf";
@@ -299,8 +300,9 @@ export function createAdminAuth(options: {
   oauthAdapter?: AdminOAuthAdapter;
   handleResolver?: AdminHandleLookup;
   fetchImpl?: typeof fetch;
+  basicAuthGuard?: AdminAuthFailureGuard;
 }) {
-  const { config, adminStore, fetchImpl } = options;
+  const { config, adminStore, fetchImpl, basicAuthGuard } = options;
   const issuerOrigin = new URL(config.issuer).origin;
   const defaultResolver = new HandleResolver();
   const handleLookup: AdminHandleLookup = options.handleResolver ?? {
@@ -553,15 +555,19 @@ export function createAdminAuth(options: {
         };
       }
       const suppliedBasic = canonicalBasic(req.headers.authorization);
-      if (suppliedBasic && equalSecret(suppliedBasic, expectedBasic())) {
-        return {
-          kind: "admin-password",
-          did: null,
-          handle: null,
-          session: null,
-          role: "fleet-admin",
-          allowedHostIds: "all",
-        };
+      if (suppliedBasic) {
+        if (basicAuthGuard) await basicAuthGuard.assertAllowed(req);
+        if (equalSecret(suppliedBasic, expectedBasic())) {
+          return {
+            kind: "admin-password",
+            did: null,
+            handle: null,
+            session: null,
+            role: "fleet-admin",
+            allowedHostIds: "all",
+          };
+        }
+        if (basicAuthGuard) await basicAuthGuard.recordFailure(req);
       }
       throw new HttpError(
         401,

@@ -17,7 +17,7 @@
 (atproto_cors) {
 	@preflight {
 		method OPTIONS
-		path /xrpc/* /.well-known/atproto-did
+		path /xrpc/* /.well-known/atproto-did /oauth/* /.well-known/oauth-authorization-server
 	}
 	handle @preflight {
 		header Access-Control-Allow-Origin "*"
@@ -55,6 +55,10 @@
 		header /xrpc/* Access-Control-Allow-Origin "*"
 		header /xrpc/* Access-Control-Expose-Headers "DPoP-Nonce, WWW-Authenticate, Retry-After"
 		header /.well-known/atproto-did Access-Control-Allow-Origin "*"
+		header /oauth/* Access-Control-Allow-Origin "*"
+		header /oauth/* Access-Control-Expose-Headers "DPoP-Nonce, WWW-Authenticate, Retry-After"
+		header /.well-known/oauth-authorization-server Access-Control-Allow-Origin "*"
+		header /.well-known/oauth-authorization-server Access-Control-Expose-Headers "DPoP-Nonce, WWW-Authenticate, Retry-After"
 		# Only "no upstream available" invites a retry.
 		@unavailable expression {err.status_code} == 503
 		header @unavailable Retry-After "2"
@@ -71,6 +75,11 @@
 			file_server {
 				root /srv/ingress
 			}
+		}
+		@oauth path /oauth/* /.well-known/oauth-authorization-server
+		handle @oauth {
+			header Content-Type "application/json"
+			respond `{"error":"temporarily_unavailable","error_description":"The service is temporarily unavailable. Check https://certified.instatus.com for current status.","message":"The service is temporarily unavailable. Check https://certified.instatus.com for current status."}` {err.status_code}
 		}
 		handle {
 			header Content-Type "application/json"

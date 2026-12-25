@@ -4,7 +4,8 @@ import { and, asc, eq, gt, isNotNull, ne, sql } from "drizzle-orm";
 import { HttpError } from "../../http/http-error.mjs";
 import { adminAuditEvent } from "../../accounts/admin-audit.js";
 import { normalizeEmail } from "../../accounts/rules.js";
-const fail = (status, error, message) => new HttpError(status, error, message);
+const fail = (status, error, message, options) =>
+  new HttpError(status, error, message, options);
 
 const constantTimeEqualHex = (left, right) => {
   const a = Buffer.from(String(left ?? ""), "hex");
@@ -486,7 +487,14 @@ export function createAccountAuthority({ db, accounts }) {
         };
       });
     },
-    async consumeChallenge({ id, purpose, hash, expected, malformed }) {
+    async consumeChallenge({
+      id,
+      purpose,
+      hash,
+      expected,
+      malformed,
+      consume = true,
+    }) {
       const result = await tx(async () => {
         const row = await db.get("security:challenges", id);
         const bad = () => ({
@@ -500,33 +508,42 @@ export function createAccountAuthority({ db, accounts }) {
           return bad();
         const current = await accounts.get(row.did);
         if (current?.status === "departed") return bad();
-        const limitKey = `failed/${row.email}/${Math.floor(Date.now() / 3_600_000)}`;
+        const now = Date.now();
+        const limitKey = `failed/${row.email}/${Math.floor(now / 3_600_000)}`;
         const count = (await db.get("security:limits", limitKey)) ?? 0;
-        if (count >= 15)
+        if (count >= 15) {
+          const until = (Math.floor(now / 3_600_000) + 1) * 3_600_000;
           return {
             error: fail(
               429,
               "RateLimitExceeded",
               "Too many attempts; try again later",
+              {
+                retryAfterSeconds: Math.max(1, Math.ceil((until - now) / 1000)),
+              },
             ),
           };
-        await db.set("security:limits", limitKey, count + 1);
-        row.attempts++;
-        await db.set("security:challenges", id, row);
+        }
         if (
           !constantTimeEqualHex(hash, row.hash) ||
           (expected.did && row.did !== expected.did) ||
           (expected.email && row.email !== expected.email)
-        )
+        ) {
+          await db.set("security:limits", limitKey, count + 1);
+          row.attempts++;
+          await db.set("security:challenges", id, row);
           return bad();
+        }
         if (
           !current ||
           current.did !== row.did ||
           ["deleted", "provisioning", "departed"].includes(current.status)
         )
           return bad();
-        row.consumedAt = Date.now();
-        await db.set("security:challenges", id, row);
+        if (consume) {
+          row.consumedAt = now;
+          await db.set("security:challenges", id, row);
+        }
         return { row };
       });
       if (result.error) throw result.error;

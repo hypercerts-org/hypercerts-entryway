@@ -1789,7 +1789,17 @@ test("release and status answer the administrator only, and a refused caller cha
       assert.equal(refused.text.includes(didFor("gone")), false);
     }
   }
-  assert.deepEqual(await tableRows(f.db), before);
+  const after = await tableRows(f.db);
+  const withoutAuthLimits = (rows) => ({
+    ...rows,
+    key_value_state: rows.key_value_state.filter(
+      (item) => !item.includes('"admin-auth-ip:'),
+    ),
+  });
+  assert.deepEqual(withoutAuthLimits(after), withoutAuthLimits(before));
+  assert.ok(
+    after.key_value_state.some((item) => item.includes('"admin-auth-ip:')),
+  );
 });
 
 test("a release takes exactly its four fields, each acknowledgement the boolean true, and writes nothing for another body", async (t) => {

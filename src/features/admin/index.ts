@@ -1,5 +1,6 @@
 import type { Express } from "express";
 import type { AdminStore } from "../../database/admin-store.port.js";
+import type { AdminAuthFailureGuard } from "../../http/instance-status.js";
 import {
   createAdminAuth,
   type AdminAuthConfig,
@@ -28,6 +29,7 @@ export interface MountAdminFeatureOptions extends Omit<
   handleResolver?: AdminHandleLookup;
   fetchImpl?: typeof fetch;
   adminKeyAccess?: AdminKeyAccess;
+  basicAuthGuard?: AdminAuthFailureGuard;
 }
 
 export function mountAdminFeature(options: MountAdminFeatureOptions) {
@@ -39,6 +41,7 @@ export function mountAdminFeature(options: MountAdminFeatureOptions) {
     handleResolver,
     fetchImpl,
     adminKeyAccess,
+    basicAuthGuard,
   } = options;
   const auth = createAdminAuth({
     config,
@@ -46,6 +49,7 @@ export function mountAdminFeature(options: MountAdminFeatureOptions) {
     ...(oauthAdapter ? { oauthAdapter } : {}),
     ...(handleResolver ? { handleResolver } : {}),
     ...(fetchImpl ? { fetchImpl } : {}),
+    ...(basicAuthGuard ? { basicAuthGuard } : {}),
   });
   const operations = createAdminOperations({
     ...options,

@@ -683,6 +683,20 @@ async function verificationFixture(
       clientUrl: "https://client.example.test",
     },
   });
+  const getFlow = flows.getFlow;
+  let pausedVerification = false;
+  flows.getFlow = async (req, res) => {
+    const loaded = await getFlow(req, res);
+    if (
+      stage === "verification" &&
+      !pausedVerification &&
+      req.body?.otp !== undefined
+    ) {
+      pausedVerification = true;
+      await gate.pause();
+    }
+    return loaded;
+  };
   const loadBrowser = flows.loadBrowser;
   flows.loadBrowser = async (req, res, rotate) => {
     const loaded = await loadBrowser(req, res, rotate);
@@ -770,7 +784,6 @@ async function verificationFixture(
         };
       },
       async verifySignInCode({ email, otp }) {
-        if (stage === "verification") await gate.pause();
         if (stage === "multiple-accounts" && otp !== "valid-proof")
           return { ok: false, status: 400 };
         const principal = {
@@ -1610,10 +1623,9 @@ test("consent association and final flow save roll back together before committi
       throw Error("Controlled final flow write failure");
     return set(namespace, key, value);
   };
-  assert.equal(
-    (await f.request("/auth/verify", { otp: "controlled-proof" })).statusCode,
-    400,
-  );
+  const failed = await f.request("/auth/verify", { otp: "controlled-proof" });
+  assert.equal(failed.statusCode, 500);
+  assert.doesNotMatch(failed.body, /Controlled final flow write failure/);
   assert.equal(f.cookies, 0);
   assert.equal(await f.db.get("fixture-device-accounts", "browser"), null);
   const current = await f.db.get("auth-flows", f.flow.id);

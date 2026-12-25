@@ -2,6 +2,7 @@ import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import { HttpError } from "../../http/http-error.mjs";
+import { normalizeClientIp } from "../../accounts/rate-limit.js";
 import { page } from "../../ui/html.mjs";
 import { otpInputScript } from "../../ui/otp-input.js";
 import { newScriptNonce, scriptTag } from "../../ui/page-script.js";
@@ -159,7 +160,8 @@ export function mountIncomingRoutes({
         "InvalidRequest",
         "Invalid form origin or CSRF token",
       );
-    if (perIp) await rateLimit(`signup-ip:${request.ip}`, 30);
+    if (perIp)
+      await rateLimit(`signup-ip:${normalizeClientIp(request.ip)}`, 30);
   };
   const failure = (
     request: Request,

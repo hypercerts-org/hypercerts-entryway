@@ -4,10 +4,12 @@ import { HttpError } from "./http/http-error.mjs";
 import { canonicalBasic } from "./http/authorization-scheme.js";
 import { equalSecret } from "./secret-equality.js";
 import {
+  createAdminAuthFailureGuard,
+  gateOperatorReadyRequest,
   instanceStatus,
-  operatorStatusAuthorized,
-  operatorStatusRateLimit,
   readInstanceLocator,
+  resolveReadinessReason,
+  withDeadline,
 } from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
 import { bodyParserFailure } from "./http/body-parser-failure.js";
@@ -126,6 +128,12 @@ export function createRegistryBootstrap({
     res.setHeader("x-request-id", res.locals.operationId);
     next();
   });
+  const adminAuthGuard = createAdminAuthFailureGuard(db);
+  const readyAuthGuard = createAdminAuthFailureGuard(db, {
+    scope: "ready-auth-ip:bootstrap",
+    limit: 60,
+    windowMs: 15 * 60_000,
+  });
   app.get("/_health", (_req, res) =>
     res.json({ status: "ok", role: "registry-bootstrap" }),
   );
@@ -133,29 +141,62 @@ export function createRegistryBootstrap({
     "/_readyz",
     lifecycle.readinessWithProbe((timeout) => db.probeBootstrap(timeout)),
   );
-  app.use(lifecycle.admission);
-  app.get("/_ready", operatorStatusRateLimit(), async (req, res, next) => {
+  // Operator diagnostics stay reachable even when the bootstrap node is
+  // draining, activated out of bootstrap, or disconnected from the database.
+  app.get("/_ready", async (req, res, next) => {
     try {
-      if (
-        !operatorStatusAuthorized(
-          req.get("authorization"),
-          config.adminPassword,
-        )
-      )
-        return res.sendStatus(401);
-      res.json({
+      res.setHeader("x-entryway-instance", lifecycle.instanceId);
+      res.set("Cache-Control", "no-store");
+      const life = lifecycle.status();
+      const gate = await gateOperatorReadyRequest(req, res, {
+        db,
+        adminPassword: config.adminPassword,
+        readyAuthGuard,
+        probeTimeoutMs: life.probeTimeoutMs,
+      });
+      if (!gate.authorized) return;
+      const { dbOk } = gate;
+      const bootstrapOk = dbOk
+        ? await db.probeBootstrap(life.probeTimeoutMs).catch(() => false)
+        : false;
+      const authorityPhase = dbOk
+        ? await withDeadline(
+            phase.read().catch(() => null),
+            life.probeTimeoutMs,
+            null,
+          )
+        : null;
+      const ready = dbOk && life.initialized && !life.leaving && !life.unusable;
+      const base = {
         instance: instanceStatus({
           instanceId: lifecycle.instanceId,
           deploymentMode: config.database.mode,
           locator: instanceLocator,
         }),
         fingerprint: configFingerprint("bootstrap"),
-        authorityPhase: await phase.read(),
+        authorityPhase,
+      };
+      if (ready && bootstrapOk) return res.json(base);
+      const reason = resolveReadinessReason(life, dbOk, "bootstrap-inactive");
+      res.status(503).json({
+        status: life.leaving ? "draining" : "unavailable",
+        reason,
+        dependencies: {
+          database: {
+            status: dbOk ? "ready" : "unavailable",
+            backend: config.database.backend,
+          },
+          keyring: {
+            status: life.unusable ? "unusable" : "ready",
+          },
+        },
+        ...base,
       });
     } catch (error) {
       next(error);
     }
   });
+  app.use(lifecycle.admission);
   mountBrandAssets(app);
   app.use("/admin/pds-registry", express.json({ limit: "64kb" }));
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
@@ -166,16 +207,27 @@ export function createRegistryBootstrap({
     return next(error);
   });
   const admin = async (req) => {
-    const basicCredentials = Buffer.from(
-      `admin:${config.adminPassword}`,
-    ).toString("base64");
-    const expected = `Basic ${basicCredentials}`;
-    if (!equalSecret(canonicalBasic(req.headers.authorization), expected))
+    const supplied = canonicalBasic(req.headers.authorization);
+    if (!supplied) {
       throw new HttpError(
         401,
         "AuthRequired",
         "Administrator credentials required",
       );
+    }
+    await adminAuthGuard.assertAllowed(req);
+    const basicCredentials = Buffer.from(
+      `admin:${config.adminPassword}`,
+    ).toString("base64");
+    const expected = `Basic ${basicCredentials}`;
+    if (!equalSecret(supplied, expected)) {
+      await adminAuthGuard.recordFailure(req);
+      throw new HttpError(
+        401,
+        "AuthRequired",
+        "Administrator credentials required",
+      );
+    }
   };
   const registry = createPdsRegistry(db, registryKeyring, () =>
     pdsPublicTrust(config),
@@ -287,6 +339,7 @@ export function createRegistryBootstrap({
     adminUcanSigner,
     runtimeSettingsStore,
     resendWebhook: createResendWebhookSettings(db, registryKeyring),
+    basicAuthGuard: adminAuthGuard,
     trust: () => pdsPublicTrust(config),
     keyring: registryKeyring,
     registry,
@@ -330,6 +383,11 @@ export function createRegistryBootstrap({
     const status = Number(error.status ?? error.statusCode ?? 500);
     const failure = requestFailureEvent(status, error, res.locals.operationId);
     console.error(JSON.stringify(failure));
+    if (
+      Number.isInteger(error?.retryAfterSeconds) &&
+      error.retryAfterSeconds > 0
+    )
+      res.set("Retry-After", String(error.retryAfterSeconds));
     res.status(status >= 400 && status < 600 ? status : 500).json({
       error: failure.code,
       message:

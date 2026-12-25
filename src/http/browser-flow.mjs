@@ -8,6 +8,7 @@ import {
 } from "@atproto/oauth-provider/errors";
 import { page } from "../ui/html.mjs";
 import { hidden } from "../ui/forms.mjs";
+import { HttpError } from "./http-error.mjs";
 import { requestFailureEvent } from "../logging/request-event.js";
 import { resolveBrand, strictHttpSource } from "../ui/experience.js";
 import {
@@ -458,11 +459,37 @@ export function createBrowserFlow({
             410,
           );
         }
+        const rawStatus = Number(err?.status ?? err?.statusCode ?? 500);
+        const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+        const explicitSafeError = err instanceof HttpError;
+        if (!(explicitSafeError && status >= 500)) {
+          console.error(
+            JSON.stringify(
+              requestFailureEvent(
+                status,
+                err,
+                typeof res?.locals?.operationId === "string"
+                  ? res.locals.operationId
+                  : "",
+              ),
+            ),
+          );
+        }
+        if (
+          Number.isInteger(err?.retryAfterSeconds) &&
+          err.retryAfterSeconds > 0
+        )
+          res.setHeader?.("Retry-After", String(err.retryAfterSeconds));
         page(
           res,
           "Unable to continue",
-          renderFlowError({ message: err.message }).body,
-          err.status >= 400 && err.status < 600 ? err.status : 400,
+          renderFlowError({
+            message:
+              status < 500 || explicitSafeError
+                ? String(err?.message ?? "")
+                : "The operation could not be completed. Retry or inspect service logs.",
+          }).body,
+          status,
           { layout: "standalone" },
         );
       } catch (error) {

@@ -1,6 +1,10 @@
 import { InvalidRequestError } from "@atproto/oauth-provider/errors";
 import { rateLimit } from "express-rate-limit";
 import { HttpError } from "../../http/http-error.mjs";
+import {
+  createRateLimit,
+  normalizeClientIp,
+} from "../../accounts/rate-limit.js";
 import { matchesFlowHints } from "../../accounts/rules.js";
 import { creationFailure } from "./auto-provision.mjs";
 import { registrationAccountForEmail } from "./create-account.js";
@@ -246,11 +250,18 @@ export function mountSignupRoutes({
       return await pageForFlow(res, title, body, flow, 200, policy);
     }),
   );
+  const BROWSER_CREATE_IP_LIMIT = 150;
+  const createIpRateLimit = createRateLimit(db);
   app.post(
     "/auth/account",
     form,
     guarded(async (req, res) => {
       const { flow, browser } = await getFlow(req, res);
+      if (typeof db?.set === "function")
+        await createIpRateLimit(
+          `browser-create-ip:${normalizeClientIp(req.ip)}`,
+          BROWSER_CREATE_IP_LIMIT,
+        );
       if (!flow.authEmail)
         throw new InvalidRequestError(
           "Verify your email before creating an account",

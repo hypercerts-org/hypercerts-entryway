@@ -2,6 +2,7 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { decodeProtectedHeader } from "jose";
 import { z } from "zod";
 import { HttpError } from "../../http/http-error.mjs";
+import { normalizeClientIp } from "../../accounts/rate-limit.js";
 import { schemeCredential } from "../../http/authorization-scheme.js";
 import type { TrackedArrivalSession } from "./arrival-credentials.js";
 import { arrivalDestinationChangedMessage } from "./submit-handoff.js";
@@ -137,7 +138,10 @@ export function mountIncomingXrpc({
         (input) => incoming.createIncomingAccount(input),
         create,
         (request) =>
-          protocolOperations.rateLimit(`create-ip:${request.ip}`, 30),
+          protocolOperations.rateLimit(
+            `create-ip:${normalizeClientIp(request.ip)}`,
+            30,
+          ),
       ),
       {
         onlyWithCode: true,

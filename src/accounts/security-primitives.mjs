@@ -18,8 +18,8 @@ const reconfirmSchema = z.strictObject({
 });
 // Browser sessions that confirmed it's you by email code, keyed by session ID.
 const RECONFIRMED = "account:reconfirm";
-export const fail = (status, error, message) =>
-  new HttpError(status, error, message);
+export const fail = (status, error, message, options) =>
+  new HttpError(status, error, message, options);
 const invalidToken = () =>
   fail(400, "InvalidToken", "Invalid or already used token");
 export const normalizeEmail = (email) => {
@@ -145,14 +145,21 @@ export function createSecurityPrimitives({
     interval = TEN_MINUTES,
   ) =>
     db.transact(async () => {
-      const key = `${bucket}/${email}/${Math.floor(Date.now() / interval)}`;
+      const now = Date.now();
+      const bucketIndex = Math.floor(now / interval);
+      const key = `${bucket}/${email}/${bucketIndex}`;
       const count = (await db.get("security:limits", key)) ?? 0;
-      if (count >= maximum)
+      if (count >= maximum) {
+        const until = (bucketIndex + 1) * interval;
         throw fail(
           429,
           "RateLimitExceeded",
           "Too many attempts; try again later",
+          {
+            retryAfterSeconds: Math.max(1, Math.ceil((until - now) / 1000)),
+          },
         );
+      }
       await db.set("security:limits", key, count + 1);
     });
   const digest = (id, purpose, secret) =>
@@ -256,7 +263,7 @@ export function createSecurityPrimitives({
     return null;
   };
 
-  const consume = async (token, purpose, expected = {}) => {
+  const consume = async (token, purpose, expected = {}, options = {}) => {
     const [id, code, excess] = String(token ?? "").split(".");
     return await authority.consumeChallenge({
       id,
@@ -264,8 +271,14 @@ export function createSecurityPrimitives({
       expected,
       malformed: Boolean(excess),
       hash: digest(id, purpose, code ?? ""),
+      consume: options.consume !== false,
     });
   };
+  /** Verifies a proof without consuming it, while still committing failed
+   * attempt counters on wrong guesses. Used when an unauthenticated caller
+   * must prove token possession before password or account-state checks run. */
+  const verifyProof = async (token, purpose, expected = {}) =>
+    await consume(token, purpose, expected, { consume: false });
   // Negative proof attempts commit their counters; a valid proof and its local
   // authority mutation commit together. Callbacks here must contain no I/O.
   const commitProof = async (token, purpose, expected, change) => {
@@ -458,6 +471,7 @@ export function createSecurityPrimitives({
     activeChallengeId,
     matchesProof,
     consume,
+    verifyProof,
     commitProof,
     revokeAccount,
     currentPassword,

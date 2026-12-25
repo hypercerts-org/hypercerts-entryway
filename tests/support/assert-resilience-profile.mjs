@@ -88,11 +88,13 @@ for (const name of commands) {
 }
 const initial = await read("readiness-initial.json");
 const rejoined = await read("readiness-rejoin.json");
+const killRejoined = await read("readiness-kill-rejoin.json");
 const unavailable = await read("readiness-lost.json");
 const recovered = await read("readiness-recovered.json");
 for (const [receipt, bound] of [
   [initial, 10000],
   [rejoined, 10000],
+  [killRejoined, 10000],
   [unavailable, 8000],
   [recovered, 10000],
 ]) {
