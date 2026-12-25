@@ -11,9 +11,19 @@ import { verifyRepoCar } from "@atproto/repo";
 import {
   formatDidKey,
   multibaseToBytes,
+  P256Keypair,
   SECP256K1_JWT_ALG,
   P256_JWT_ALG,
 } from "@atproto/crypto";
+import {
+  COMMIT_MAC_PROFILE,
+  createSpaceSigHeaders,
+  encapsulate,
+  formatMacRequest,
+  readRepoStar,
+  readSpaceMetaStar,
+  verifyRepoStarFull,
+} from "@atproto/space";
 import {
   openAccountSection,
   openAccountView,
@@ -22,6 +32,8 @@ import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import {
   confirmMoveByXrpc,
+  createAccountOnHost,
+  postMoveRequest,
   requestMoveByXrpc,
 } from "../support/helpers/xrpc-account.mjs";
 
@@ -97,7 +109,19 @@ async function move(page, email, did, host) {
     pdsId: host.id,
     ...proof,
   });
-  expect(confirmation.status(), `migration to ${host.id}`).toBe(200);
+  let confirmDiag = "";
+  if (confirmation.status() !== 200) {
+    const body = await confirmation.json().catch(() => ({}));
+    const opRes = await page.request.post(
+      new URL("/_operations/status", config.issuer).href,
+      { headers: adminAuth(), data: { resource: did } },
+    );
+    const op = await opRes.json().catch(() => ({}));
+    confirmDiag = ` error=${body.error} message=${body.message} opStatus=${op.status} method=${op.attempt?.method}`;
+  }
+  expect(confirmation.status(), `migration to ${host.id}${confirmDiag}`).toBe(
+    200,
+  );
   await signIn(page, email, false);
   await verifyPlacement(page, did, host);
   const status = await page.request.post(
@@ -276,6 +300,268 @@ async function plcAudit(page, did) {
   return await response.json();
 }
 
+const SP = "com.atproto.space.";
+const byStr = (a, b) => Number(a > b) - Number(a < b);
+const adminAuth = () => ({
+  authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+});
+
+async function xrpc(page, method, origin, nsid, opts = {}) {
+  const url = new URL(`/xrpc/${nsid}`, origin).href;
+  const res =
+    method === "GET"
+      ? await page.request.get(url, opts)
+      : await page.request.post(url, opts);
+  expect(res.ok(), `${method} ${nsid} HTTP ${res.status()}`).toBeTruthy();
+  return res;
+}
+
+const setMainPassword = (page, did, password) =>
+  xrpc(page, "POST", config.issuer, "com.atproto.admin.updateAccountPassword", {
+    headers: adminAuth(),
+    data: { did, password },
+  });
+
+async function mainSession(page, host, did, identifier, password) {
+  const res = await xrpc(
+    page,
+    "POST",
+    host.url,
+    "com.atproto.server.createSession",
+    { data: { identifier, password } },
+  );
+  const auth = { authorization: `Bearer ${(await res.json()).accessJwt}` };
+  const get = (nsid, params, headers = auth) =>
+    xrpc(page, "GET", host.url, nsid, { headers, params });
+  const post = (nsid, data, headers = auth) =>
+    xrpc(page, "POST", host.url, nsid, { headers, data });
+  return {
+    page,
+    host,
+    did,
+    auth,
+    get,
+    post,
+    jget: async (n, p, h) => (await get(n, p, h)).json(),
+    jpost: async (n, d, h) => (await post(n, d, h)).json(),
+  };
+}
+
+async function writeSpaceRecord(s, space, bytes) {
+  const { blob } = await s.jpost("com.atproto.repo.uploadBlob", bytes, {
+    ...s.auth,
+    "content-type": "text/plain",
+  });
+  const { uri, cid } = await s.jpost(`${SP}createRecord`, {
+    space,
+    repo: s.did,
+    collection: "org.hypercerts.space.note",
+    validate: false,
+    record: { $type: "org.hypercerts.space.note", text: bytes, blob },
+  });
+  return { uri, cid, blob: blob.ref.$link, bytes };
+}
+
+async function createAuthoritySpace(s, memberDid, bytes) {
+  const { space } = await s.jpost(`${SP}createSpace`, {
+    spaceType: "org.hypercerts.space.transfer",
+    policy: { $type: "com.atproto.memberspace.policy" },
+  });
+  if (memberDid)
+    await s.post("com.atproto.memberspace.putMembers", {
+      space,
+      members: [{ did: memberDid, read: true, write: true }],
+    });
+  return {
+    space,
+    isAuthority: true,
+    memberDid: memberDid ?? null,
+    records: [await writeSpaceRecord(s, space, bytes)],
+  };
+}
+
+const readSpaceMeta = async (s, space) =>
+  readSpaceMetaStar([
+    new Uint8Array(
+      await (await s.get(`${SP}exportSpaceMeta`, { space })).body(),
+    ),
+  ]);
+
+async function drainSpaceRecords(verified, space, did) {
+  const records = [];
+  try {
+    for await (const r of verified.records)
+      records.push({
+        uri: `${space}/${did}/${r.collection}/${r.rkey}`,
+        cid: String(r.cid),
+      });
+    return records.sort((a, b) => byStr(a.uri, b.uri));
+  } finally {
+    await verified[Symbol.asyncDispose]?.();
+  }
+}
+
+async function verifyOneSpace(s, entry, pubCids) {
+  const { space } = entry;
+  const repo = s.did;
+  if (entry.isAuthority) {
+    const meta = await readSpaceMeta(s, space);
+    expect(meta.space).toBe(space);
+    expect(meta.policy.$type).toBe("com.atproto.memberspace.policy");
+    if (entry.memberDid) {
+      const { members } = await s.jget("com.atproto.memberspace.listMembers", {
+        space,
+      });
+      expect(
+        members.some((m) => m.did === entry.memberDid && m.read && m.write),
+      ).toBeTruthy();
+    }
+  }
+  const repoRes = await s.get(`${SP}getRepo`, { space, repo });
+  const verified = await readRepoStar([new Uint8Array(await repoRes.body())]);
+  const records = await drainSpaceRecords(verified, space, repo);
+  const dataHex = Buffer.from(verified.commit.data).toString("hex");
+  expect(records).toEqual(
+    entry.records
+      .map(({ uri, cid }) => ({ uri, cid }))
+      .sort((a, b) => byStr(a.uri, b.uri)),
+  );
+  if (entry.dataHex) expect(dataHex).toBe(entry.dataHex);
+  const { cids } = await s.jget(`${SP}listBlobs`, { space, repo });
+  for (const r of entry.records) {
+    expect(cids).toContain(r.blob);
+    expect(pubCids.has(r.blob)).toBe(false);
+    const blob = await s.get(`${SP}getBlob`, { space, repo, cid: r.blob });
+    expect(await blob.text()).toBe(r.bytes);
+  }
+  entry.dataHex = dataHex;
+  return { rev: verified.commit.rev, dataHex };
+}
+
+async function verifySpaces(s, expected) {
+  const { spaces } = await s.jget(`${SP}listSpaces`);
+  const listed = new Set(spaces.map((item) => item.space));
+  const { cids } = await s.jget(
+    "com.atproto.sync.listBlobs",
+    { did: s.did },
+    {},
+  );
+  const pubCids = new Set(cids);
+  const out = {};
+  for (const entry of expected) {
+    expect(
+      listed.has(entry.space),
+      `missing space on ${s.host.id}`,
+    ).toBeTruthy();
+    out[entry.space] = await verifyOneSpace(s, entry, pubCids);
+  }
+  return out;
+}
+
+async function appendSpaceRecord(s, spaces, idx, bytes) {
+  const rec = await writeSpaceRecord(s, spaces[idx].space, bytes);
+  spaces[idx].records.push(rec);
+  spaces[idx].dataHex = undefined;
+  await verifySpaces(s, spaces);
+  return rec;
+}
+
+async function verifyCrossPdsSync(auth, member, space, expectedUri) {
+  const { did } = auth;
+  const { token: delegationToken } = await member.jget(
+    `${SP}getDelegationToken`,
+    { space },
+  );
+  const keypair = await P256Keypair.create();
+  const { credential } = await auth.jpost(
+    `${SP}authorizeSpaceSync`,
+    { space, credentialKey: keypair.did(), delegationToken },
+    {},
+  );
+  const docRes = await auth.page.request.get(
+    new URL(`/${encodeURIComponent(did)}`, config.plcUrl).href,
+  );
+  expect(docRes.ok()).toBeTruthy();
+  const kem = (await docRes.json()).verificationMethod?.find((m) =>
+    m.id?.endsWith("#atproto_kem"),
+  );
+  expect(kem?.publicKeyMultibase, "PLC #atproto_kem").toBeTruthy();
+  const enc = await encapsulate(`did:key:${kem.publicKeyMultibase}`);
+  const sig = await createSpaceSigHeaders({
+    authorization: `Atproto-Space-Credential ${credential}`,
+    audience: did,
+    keypair,
+  });
+  const mac = formatMacRequest(COMMIT_MAC_PROFILE, enc.keyShare);
+  const repoRes = await auth.get(
+    `${SP}getRepo`,
+    { space, repo: did },
+    {
+      ...sig.headers,
+      "accept-signature": mac,
+    },
+  );
+  const verified = await verifyRepoStarFull(
+    [new Uint8Array(await repoRes.body())],
+    {
+      ...enc,
+      headers: new Headers(repoRes.headers()),
+      space,
+      repo: did,
+    },
+  );
+  expect(
+    (await drainSpaceRecords(verified, space, did)).map((r) => r.uri),
+  ).toContain(expectedUri);
+}
+
+async function verifyAuthorityWriterRev(auth, space, writerDid, expectedRev) {
+  const meta = await readSpaceMeta(auth, space);
+  expect(
+    meta.writers.find((w) => w.did === writerDid)?.repoRev,
+    "remote authority notifyRepoUpdate writer rev",
+  ).toBe(expectedRev);
+}
+
+async function setupSpacesOnA(page, a, shape, label, did, handle, secret) {
+  await setMainPassword(page, did, secret);
+  const as = await mainSession(page, a, did, handle, secret);
+  if (shape !== "populated") {
+    const spaces = [
+      await createAuthoritySpace(as, null, `retained space ${run} on A`),
+    ];
+    await verifySpaces(as, spaces);
+    return { spaces, peerSession: null };
+  }
+  const peer = await createAccountOnHost(config, undefined, {
+    email: `peer-${run}-${shape}@example.com`,
+    handle: `peer-${label}.entryway.atmosbox.test`,
+    pdsId: a.id,
+  });
+  const ps = await mainSession(page, a, peer.did, peer.handle, peer.password);
+  const peerSpace = await createAuthoritySpace(
+    ps,
+    did,
+    `peer space ${run} on A`,
+  );
+  const memberRec = await writeSpaceRecord(
+    as,
+    peerSpace.space,
+    `member space ${run} on A`,
+  );
+  const spaces = [
+    await createAuthoritySpace(as, peer.did, `authority space ${run} on A`),
+    {
+      space: peerSpace.space,
+      isAuthority: false,
+      memberDid: null,
+      records: [memberRec],
+    },
+  ];
+  await verifySpaces(as, spaces);
+  return { spaces, peerSession: ps };
+}
+
 for (const shape of ["empty", "populated", "retained-host-return"]) {
   test(`${shape} transfer history ${phase}`, async ({ page }) => {
     test.setTimeout(240000);
@@ -309,6 +595,18 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
           saved.retainedReturn.audit,
         );
       }
+      if (saved.spaces?.length) {
+        const secret = `Pass-${randomUUID()}`;
+        await setMainPassword(page, saved.did, secret);
+        const s = await mainSession(
+          page,
+          finalHost,
+          saved.did,
+          saved.handle,
+          secret,
+        );
+        await verifySpaces(s, saved.spaces);
+      }
       console.log(
         `transfer-history shape=${shape} restart-placement-and-inventory=verified`,
       );
@@ -324,7 +622,11 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
     const did = await page.getByTestId("account-did").textContent();
     await verifyPlacement(page, did, a);
     const fixtures = [];
-    if (shape !== "empty")
+    let spaces = [];
+    const secret = `Pass-${randomUUID()}`;
+    const sess = (h) => mainSession(page, h, did, handle, secret);
+    let peerSession = null;
+    if (shape !== "empty") {
       fixtures.push(
         await addBlobRecord(
           page,
@@ -334,12 +636,26 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
           `transfer history ${run} ${shape} on A`,
         ),
       );
+      ({ spaces, peerSession } = await setupSpacesOnA(
+        page,
+        a,
+        shape,
+        label,
+        did,
+        handle,
+        secret,
+      ));
+      await signIn(page, email, false);
+    }
     const originalRepo = await verifyInventory(page, did, a, fixtures);
     const first = await move(page, email, did, b);
     await verifyInventory(page, did, b, fixtures);
     let retainedReturn;
     let second;
     if (returning) {
+      const bs = await sess(b);
+      await verifySpaces(bs, spaces);
+      await appendSpaceRecord(bs, spaces, 0, `retained space ${run} on B`);
       await expectRepoActive(page, did, a, false);
       fixtures.push(
         await addBlobRecord(
@@ -361,6 +677,9 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
       });
       second = await move(page, email, did, a);
       const returnedRepo = await verifyInventory(page, did, a, fixtures);
+      const as = await sess(a);
+      await verifySpaces(as, spaces);
+      await appendSpaceRecord(as, spaces, 0, `retained space ${run} on A2`);
       expect(returnedRepo.signingKey).toBe(originalRepo.signingKey);
       expect(returnedRepo.repoCommit).not.toBe(originalRepo.repoCommit);
       await expectRepoActive(page, did, a, true);
@@ -381,8 +700,27 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
       );
       retainedReturn = { originalRepo, sourceRepo, returnedRepo, audit };
     } else {
+      if (spaces.length) {
+        const bs = await sess(b);
+        const bMap = await verifySpaces(bs, spaces);
+        const mSpace = spaces[1].space;
+        await verifyAuthorityWriterRev(
+          peerSession,
+          mSpace,
+          did,
+          bMap[mSpace].rev,
+        );
+        const bRec = await appendSpaceRecord(
+          bs,
+          spaces,
+          0,
+          `auth space ${run} on B`,
+        );
+        await verifyCrossPdsSync(bs, peerSession, spaces[0].space, bRec.uri);
+      }
       second = await move(page, email, did, c);
       await verifyInventory(page, did, c, fixtures);
+      if (spaces.length) await verifySpaces(await sess(c), spaces);
     }
     expect(first.id).not.toBe(second.id);
     expect(first.sourcePdsId).toBe(a.id);
@@ -391,8 +729,10 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
       receipt(shape),
       JSON.stringify({
         email,
+        handle,
         did,
         fixtures,
+        spaces,
         operations: [first, second],
         retainedReturn,
       }),
@@ -400,6 +740,42 @@ for (const shape of ["empty", "populated", "retained-host-return"]) {
     console.log(
       `transfer-history shape=${shape} moves=complete distinct-operations=verified`,
     );
+  });
+}
+
+if (phase === "before" && process.env.MANAGED_RETURN_RESTART !== "1") {
+  test("uncarriable space refuses managed return before source freeze", async ({
+    page,
+  }) => {
+    test.setTimeout(240000);
+    const [a, b] = hosts;
+    const tag = createHash("sha256")
+      .update(`uncarriable-${run}`)
+      .digest("hex")
+      .slice(0, 10);
+    const acct = await createAccountOnHost(config, undefined, {
+      email: `uncarriable-${run}@example.com`,
+      handle: `uncar-${tag}.entryway.atmosbox.test`,
+      pdsId: a.id,
+    });
+    await signIn(page, acct.email, false);
+    const sess = (h) =>
+      mainSession(page, h, acct.did, acct.handle, acct.password);
+    const space = await createAuthoritySpace(await sess(a), null, `del ${run}`);
+    await move(page, acct.email, acct.did, b);
+    await expectRepoActive(page, acct.did, a, false);
+    const bs = await sess(b);
+    await verifySpaces(bs, [space]);
+    await bs.post(`${SP}deleteSpace`, { space: space.space });
+    const beforeAudit = await plcAudit(page, acct.did);
+    await openAccountView(page, "Account");
+    const { response } = await postMoveRequest(page, config, { pdsId: a.id });
+    expect(response.status()).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: "SpacesRetainedDivergence",
+    });
+    await expectRepoActive(page, acct.did, b, true);
+    expect(await plcAudit(page, acct.did)).toEqual(beforeAudit);
   });
 }
 
@@ -450,9 +826,14 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       .digest("hex")
       .slice(0, 10);
     const handle = `move-${label}.entryway.atmosbox.test`;
-    await signIn(page, email, true, handle);
+    const acct = await createAccountOnHost(config, undefined, {
+      email,
+      handle,
+      pdsId: a.id,
+    });
+    const did = acct.did;
+    await signIn(page, email, false);
     step("signed-in");
-    const did = await page.getByTestId("account-did").textContent();
     const kept = await addBlobRecord(
       page,
       a,
@@ -468,10 +849,18 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
       `delete away ${run}`,
     );
     const original = await verifyInventory(page, did, a, [kept, deleted]);
+    const sess = (h) => mainSession(page, h, did, handle, acct.password);
+    const as = await sess(a);
+    const keptSpaces = [
+      await createAuthoritySpace(as, null, `restart ${run} A`),
+    ];
+    await verifySpaces(as, keptSpaces);
     step("original-inventory");
     const first = await move(page, email, did, b);
+    await appendSpaceRecord(await sess(b), keptSpaces, 0, `restart ${run} B`);
     step("moved-b");
     const second = await move(page, email, did, c);
+    await appendSpaceRecord(await sess(c), keptSpaces, 0, `restart ${run} C`);
     step("moved-c");
     expect(first.id).not.toBe(second.id);
     await openAccountView(page, "Apps");
@@ -705,6 +1094,9 @@ if (process.env.MANAGED_RETURN_RESTART === "1")
     const returned = await verifyInventory(page, did, a, fixtures, [
       deleted.blob,
     ]);
+    const aReturn = await sess(a);
+    await verifySpaces(aReturn, keptSpaces);
+    await appendSpaceRecord(aReturn, keptSpaces, 0, `restart ${run} A2`);
     expect(returned.signingKey).toBe(original.signingKey);
     expect(fixtures.some((fixture) => fixture.uri === deleted.uri)).toBe(false);
     await expectRepoActive(page, did, a, true);

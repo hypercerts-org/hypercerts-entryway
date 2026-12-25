@@ -1580,7 +1580,7 @@ The owner is not asked. Entryway runs the same steps as for a drain:
 
 - It signs the change of the DID document with its own rotation key. The document then names the destination, with a repository signing key and, if that host has one, an `#atproto_kem` key of the destination.
 - It ends every session and grant and deletes the app passwords, when the source is frozen and again when the move completes. The main password stays. The browser sign-in at Entryway also ends, for every account of the same sign-in identity, unless a PDS operator started the move.
-- It copies the repository and its blobs. [Spaces data is not copied](data-custody.md#spaces-limitation).
+- It copies the repository, its blobs, and active Spaces data. See [Spaces in managed moves](data-custody.md#spaces-in-managed-moves).
 - It leaves the source PDS with an inactive copy of the account, which blocks the retirement of that host until you [release retention](#release-retained-obligations-and-retire-the-host).
 - It leaves the account `active`.
 
