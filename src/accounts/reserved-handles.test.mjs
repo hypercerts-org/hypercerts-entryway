@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { validateHostedHandle } from "../../dist/src/accounts/input-schema.js";
 import {
   DEFAULT_RESERVED_HANDLES,
   MAX_RESERVED_HANDLES,
@@ -33,9 +34,60 @@ test("a reserved list is up to 500 distinct lowercase labels, and empty is valid
 test("a stored list replaces the default and an unusable one falls back to it", () => {
   assert.deepEqual(resolveReservedHandles(undefined), DEFAULT_RESERVED_HANDLES);
   assert.deepEqual(resolveReservedHandles(["Bad"]), DEFAULT_RESERVED_HANDLES);
-  assert.deepEqual(resolveReservedHandles(["support"]), ["support"]);
+  assert.deepEqual(resolveReservedHandles(["billing"]), ["billing"]);
   assert.deepEqual(resolveReservedHandles([]), []);
-  assert.deepEqual([...DEFAULT_RESERVED_HANDLES], ["admin", "auth"]);
+  assert.equal(isReservedHandles([...DEFAULT_RESERVED_HANDLES]), true);
+  for (const label of DEFAULT_RESERVED_HANDLES)
+    validateHostedHandle(`${label}.example.org`, [".example.org"]);
+  assert.deepEqual(
+    [...DEFAULT_RESERVED_HANDLES],
+    [
+      "admin",
+      "api",
+      "app",
+      "auth",
+      "autoconfig",
+      "autodiscover",
+      "bounce",
+      "dns",
+      "entryway",
+      "ftp",
+      "imap",
+      "login",
+      "mail",
+      "mx1",
+      "mx2",
+      "ns1",
+      "ns2",
+      "oauth",
+      "pds",
+      "pop",
+      "send",
+      "smtp",
+      "status",
+      "support",
+      "www",
+      "xrpc",
+    ],
+  );
+  assert.equal(
+    isReservedHandle("bounce.hypercerts.cloud", DEFAULT_RESERVED_HANDLES, [
+      ".hypercerts.cloud",
+    ]),
+    true,
+  );
+  assert.equal(
+    isReservedHandle("bouncer.hypercerts.cloud", DEFAULT_RESERVED_HANDLES, [
+      ".hypercerts.cloud",
+    ]),
+    false,
+  );
+  assert.equal(
+    isReservedHandle("bounce.example.org", DEFAULT_RESERVED_HANDLES, [
+      ".hypercerts.cloud",
+    ]),
+    false,
+  );
 });
 
 test("administrator text becomes lowercase labels without repeats", () => {

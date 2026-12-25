@@ -638,14 +638,7 @@ test("registration rejects invalid hosted handles before signing or PDS mutation
 
 test("registration accepts boundary labels and reserves only the administrator's list", async (t) => {
   const f = await fixture(t);
-  for (const label of [
-    "abc",
-    "a".repeat(18),
-    "entryway",
-    "client",
-    "pds1",
-    "pds2",
-  ]) {
+  for (const label of ["abc", "a".repeat(18), "client", "pds1", "pds2"]) {
     const handle = `${label}.entryway.atmosbox.test`;
     const row = await f.accounts.create({
       ...alice,
@@ -671,13 +664,16 @@ test("a reserved handle answers 409 before signing, and the setting applies with
     });
   await refused("admin.entryway.atmosbox.test");
   await refused("auth.entryway.atmosbox.test");
+  await refused("bounce.entryway.atmosbox.test");
+  await refused("entryway.entryway.atmosbox.test");
+  await refused("www.entryway.atmosbox.test");
   assert.equal(signatures, 0);
   assert.equal(f.calls.length, 0);
   await createRuntimeSettingsStore(f.db).updateSettings(
-    { reservedHandles: ["support"] },
+    { reservedHandles: ["billing"] },
     null,
   );
-  await refused("support.entryway.atmosbox.test");
+  await refused("billing.entryway.atmosbox.test");
   const row = await f.accounts.create({
     ...alice,
     handle: "admin.entryway.atmosbox.test",

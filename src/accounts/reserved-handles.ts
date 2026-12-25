@@ -1,8 +1,37 @@
 import { hostedLabel } from "./hosted-domain.js";
 
-/** Admin-managed labels nobody may newly take; unset means the default. */
+/** Admin-managed labels nobody may newly take; unset means the default.
+ * Default entries cover common service hosts and explicit mail/DNS records that
+ * would shadow the wildcard handle record and break handle resolution. */
 export const RESERVED_HANDLES_SETTING = "reservedHandles";
-export const DEFAULT_RESERVED_HANDLES: readonly string[] = ["admin", "auth"];
+export const DEFAULT_RESERVED_HANDLES: readonly string[] = [
+  "admin",
+  "api",
+  "app",
+  "auth",
+  "autoconfig",
+  "autodiscover",
+  "bounce",
+  "dns",
+  "entryway",
+  "ftp",
+  "imap",
+  "login",
+  "mail",
+  "mx1",
+  "mx2",
+  "ns1",
+  "ns2",
+  "oauth",
+  "pds",
+  "pop",
+  "send",
+  "smtp",
+  "status",
+  "support",
+  "www",
+  "xrpc",
+];
 export const MAX_RESERVED_HANDLES = 500;
 
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
