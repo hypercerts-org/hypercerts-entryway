@@ -5,6 +5,7 @@ import {
   readCarWithRoot,
   verifyCommitSig,
 } from "@atproto/repo";
+import { readRepoStar, readSpaceMetaStar } from "@atproto/space";
 import { createOperationOwnership } from "../../dist/src/accounts/operation-ownership.js";
 import { createOperationOwnershipStore } from "../../dist/src/database/drizzle/operation-ownership.js";
 import assert from "node:assert/strict";
@@ -39,8 +40,10 @@ export async function fixture(
     drainAfterHint = false,
     initialExtraRecord = false,
     thirdHost = false,
+    thirdInternalUrl = "https://pds3.example/",
     drainAdmission = true,
     observeCustody = false,
+    canonicalGenesisPds = false,
   } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-migration-"));
@@ -78,7 +81,7 @@ export async function fixture(
       id: "pds3",
       did: "did:web:pds3.example",
       url: "https://pds3.example/",
-      internalUrl: "https://pds3.example/",
+      internalUrl: thirdInternalUrl,
       adminPassword: randomBytes(16).toString("hex"),
     });
   const config = {
@@ -90,7 +93,12 @@ export async function fixture(
     targets: new Map([
       ["https://pds1.example", ["127.0.0.1"]],
       ["https://pds2.example", ["127.0.0.1"]],
-      ...(thirdHost ? [["https://pds3.example", ["127.0.0.1"]]] : []),
+      ...(thirdHost
+        ? [
+            ["https://pds3.example", ["127.0.0.1"]],
+            [new URL(thirdInternalUrl).origin, ["127.0.0.1"]],
+          ]
+        : []),
     ]),
     ca: Buffer.from("fixture"),
   };
@@ -142,7 +150,7 @@ export async function fixture(
     signingKey: sourceKey.did(),
     rotationKeys: [rotation.did()],
     handle: "alice.entryway.atmosbox.test",
-    pds: hosts[0].url,
+    pds: canonicalGenesisPds ? new URL(hosts[0].url).origin : hosts[0].url,
     signer: rotation,
   });
   let currentOp = genesis.op;
@@ -187,6 +195,7 @@ export async function fixture(
     ),
     plcClient: {
       url: config.plcUrl,
+      getDocument: async (did) => state.remoteDocuments.get(did) ?? null,
       getLastOp: async () => currentOp,
       getAuditableLog: async () =>
         Promise.all(
@@ -293,8 +302,15 @@ export async function fixture(
   let targetRepo = await Repo.create(targetStorage, row.did, targetKey);
   let thirdStorage = new MemoryBlockstore();
   let thirdRepo = await Repo.create(thirdStorage, row.did, thirdKey);
+  const makeNode = (base) => ({
+    ...base,
+    spacesSupported: false,
+    spaces: new Map(),
+    spaceBlobs: new Map(),
+    spaceReferences: new Set(),
+  });
   const state = {
-    source: {
+    source: makeNode({
       exists: true,
       active: true,
       imported: true,
@@ -302,8 +318,8 @@ export async function fixture(
       blobs: new Map([[blobCid, blob]]),
       references: new Set([blobCid]),
       commit: sourceRepo.cid.toString(),
-    },
-    target: {
+    }),
+    target: makeNode({
       exists: false,
       active: false,
       imported: false,
@@ -311,8 +327,8 @@ export async function fixture(
       blobs: new Map(),
       references: new Set(),
       commit: targetRepo.cid.toString(),
-    },
-    third: {
+    }),
+    third: makeNode({
       exists: false,
       active: false,
       imported: false,
@@ -320,9 +336,11 @@ export async function fixture(
       blobs: new Map(),
       references: new Set(),
       commit: thirdRepo.cid.toString(),
-    },
+    }),
     /** Blobs that no host hands out, though it lists them. */
     takenDownBlobs: new Set(),
+    remoteDocuments: new Map(),
+    spaceNotifications: [],
     failures: new Map(),
     calls: [],
     /** The accounts that a token may name. */
@@ -559,8 +577,12 @@ export async function fixture(
       0x55,
       await sha256.digest(bytes),
     ).toString();
-    if (!state.failures.get("drop-blob-upload"))
-      node.blobs.set(uploadedCid, bytes);
+    if (!state.failures.get("drop-blob-upload")) {
+      if (node.references.has(uploadedCid) || !node.spacesSupported)
+        node.blobs.set(uploadedCid, bytes);
+      if (node.spaceReferences.has(uploadedCid))
+        node.spaceBlobs.set(uploadedCid, bytes);
+    }
     node.blob = true;
     if (state.failures.get("source-active-after-import"))
       state.source.active = true;
@@ -656,7 +678,7 @@ export async function fixture(
     },
     "com.atproto.admin.getSubjectStatus": ({ node, url }) => {
       const cid = url.searchParams.get("blob");
-      if (!node.blobs.has(cid))
+      if (!node.blobs.has(cid) && !node.spaceBlobs.has(cid))
         return Response.json({ error: "NotFound" }, { status: 400 });
       return {
         subject: {
@@ -721,6 +743,126 @@ export async function fixture(
       importRepo(pds, node, init),
     "com.atproto.repo.uploadBlob": ({ node, init }) => uploadBlob(node, init),
     "com.atproto.repo.applyWrites": applyEmptyWrite,
+    "com.atproto.server.getServiceAuth": ({ url }) => ({
+      token: `service-jwt:${url.searchParams.get("aud")}:${url.searchParams.get("lxm")}`,
+    }),
+    "com.atproto.space.listSpaces": ({ node, authorization }) => {
+      if (!node.spacesSupported)
+        return Response.json(
+          { error: "MethodNotImplemented", message: "Not implemented" },
+          { status: 501 },
+        );
+      if (!authorization)
+        return Response.json(
+          { error: "AuthRequired", message: "Authentication Required" },
+          { status: 401 },
+        );
+      return {
+        spaces: [...node.spaces.values()].map((s) => ({
+          space: s.space,
+          ...(s.repoRev ? { repoRev: s.repoRev, data: s.data } : {}),
+          ...(s.spaceRev ? { spaceRev: s.spaceRev } : {}),
+        })),
+      };
+    },
+    "com.atproto.space.exportSpaceMeta": ({ node, url }) => {
+      const entry = node.spaces.get(url.searchParams.get("space"));
+      if (!entry?.metaStar)
+        return Response.json(
+          { error: "SpaceNotFound", message: "Space not found" },
+          { status: 400 },
+        );
+      return new Response(entry.metaStar, {
+        headers: { "content-type": "application/vnd.dasl.star" },
+      });
+    },
+    "com.atproto.space.importSpaceMeta": async ({ node, init }) => {
+      const bytes = Buffer.from(init.body);
+      const archive = await readSpaceMetaStar([bytes]);
+      const prev = node.spaces.get(archive.space) ?? {
+        space: archive.space,
+        blobCids: new Set(),
+      };
+      node.spaces.set(archive.space, {
+        ...prev,
+        metaStar: bytes,
+        spaceRev: archive.writers[0]?.spaceRev,
+      });
+      return {};
+    },
+    "com.atproto.space.getRepo": ({ node, url }) => {
+      const entry = node.spaces.get(url.searchParams.get("space"));
+      if (!entry?.repoStar)
+        return Response.json(
+          { error: "RepoNotFound", message: "Space repo not found" },
+          { status: 400 },
+        );
+      return new Response(entry.repoStar, {
+        headers: { "content-type": "application/vnd.dasl.star" },
+      });
+    },
+    "com.atproto.space.importRepo": async ({ node, init }) => {
+      const bytes = Buffer.from(init.body);
+      const verified = await readRepoStar([bytes]);
+      const blobCids = new Set();
+      let commit;
+      try {
+        commit = verified.commit;
+        for await (const rec of verified.records) {
+          const cid = rec.record?.attachment?.ref?.toString();
+          if (cid) {
+            blobCids.add(cid);
+            node.spaceReferences.add(cid);
+          }
+        }
+      } finally {
+        await verified[Symbol.asyncDispose]();
+      }
+      const prev = node.spaces.get(commit.space) ?? { space: commit.space };
+      node.spaces.set(commit.space, {
+        ...prev,
+        repoStar: bytes,
+        repoRev: commit.rev,
+        data: { $bytes: Buffer.from(commit.data).toString("base64") },
+        blobCids,
+      });
+      return {};
+    },
+    "com.atproto.space.listBlobs": ({ node, url }) => {
+      const entry = node.spaces.get(url.searchParams.get("space"));
+      return { cids: [...(entry?.blobCids ?? [])] };
+    },
+    "com.atproto.space.getBlob": ({ node, url }) => {
+      const entry = node.spaces.get(url.searchParams.get("space"));
+      const cid = url.searchParams.get("cid");
+      const bytes = entry?.blobCids.has(cid)
+        ? (node.spaceBlobs.get(cid) ?? node.blobs.get(cid))
+        : undefined;
+      if (!bytes)
+        return Response.json(
+          { error: "BlobNotFound", message: "Blob not found" },
+          { status: 400 },
+        );
+      return new Response(bytes, {
+        headers: { "content-type": "application/octet-stream" },
+      });
+    },
+    "com.atproto.space.notifyRepoUpdate": ({
+      pds,
+      url,
+      authorization,
+      body,
+      init,
+    }) => {
+      state.spaceNotifications.push({
+        pdsId: pds.id,
+        url: url.toString(),
+        auth: authorization,
+        body,
+        redirect: init.redirect,
+      });
+      return new Response(null, { status: 200 });
+    },
   };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
@@ -731,7 +873,10 @@ export async function fixture(
     const method = url.pathname.split("/").at(-1);
     state.calls.push(`${pds.id}/${method}`);
     const authorization = init.headers?.authorization;
-    if (authorization?.startsWith("Bearer "))
+    if (
+      authorization?.startsWith("Bearer ") &&
+      method !== "com.atproto.space.notifyRepoUpdate"
+    )
       await verifyBearer(authorization, pds);
     const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
     const handler = Object.hasOwn(hostHandlers, method)
@@ -769,6 +914,8 @@ export async function fixture(
     thirdKey,
     registryLifecycle,
     registryClient,
+    spaceNotifyWarnings: [],
+    spaceNotifyTransport: null,
     /** A second connection, on PostgreSQL only, for a worker that races the
      * move; null on SQLite. */
     peer,
@@ -1005,6 +1152,11 @@ export async function fixture(
       placement: registeredPlacement(connection),
       registryTransport: (url, options) => fetch(url, options),
       registryVerifier,
+      spaceNotifyTransport: (...args) =>
+        f.spaceNotifyTransport
+          ? f.spaceNotifyTransport(...args)
+          : fetch(...args),
+      onSpaceNotifyWarning: (event) => f.spaceNotifyWarnings.push(event),
       legacy: {},
       // Without it no drain move is admitted: the `drainAdmission` option.
       ...(drainAdmission
@@ -1053,12 +1205,18 @@ export const userMove = (f, pdsId = "pds2") => ({
 export const importAccountTo = (f, pdsId = "pds2") =>
   f.migration.importAccount(f.actor, userMove(f, pdsId));
 
-/** The reads of the source that come before the admission of an administrator's
- * or a drain's move. They change nothing. */
-export const sourceChecks = [
+/** The blob-only reads of the source before a blob preflight refusal. */
+export const blobChecks = [
   "pds1/com.atproto.server.checkAccountStatus",
   "pds1/com.atproto.sync.listBlobs",
   "pds1/com.atproto.admin.getSubjectStatus",
+];
+
+/** The reads of the source that come before the admission of an administrator's
+ * or a drain's move. They change nothing. */
+export const sourceChecks = [
+  ...blobChecks,
+  "pds1/com.atproto.space.listSpaces",
 ];
 
 export const effects = async (f) =>

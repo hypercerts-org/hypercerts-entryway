@@ -192,7 +192,11 @@ function assertValidPrivateNetworkClientMetadataUrl(value) {
 
 // Checked at load: a move reads its limits only after it has deactivated the account.
 function assertValidMoveLimits(config) {
-  for (const key of ["migrationMaxBlobs", "migrationMaxBytes"])
+  for (const key of [
+    "migrationMaxBlobs",
+    "migrationMaxBytes",
+    "migrationMaxSpaces",
+  ])
     if (
       Object.hasOwn(config, key) &&
       !(Number.isSafeInteger(config[key]) && config[key] > 0)

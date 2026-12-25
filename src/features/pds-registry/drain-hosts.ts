@@ -117,6 +117,18 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
   const window = deps.window ?? 200;
   const newTransferId = deps.newTransferId ?? randomUUID;
 
+  const NON_RETRYABLE_DRAIN_BLOCKERS = new Set([
+    "SpacesMigrationUnsupported",
+    "SpacesMigrationLimitExceeded",
+    "SpacesRetainedDivergence",
+  ]);
+
+  function isNonRetryableDrainBlocker(
+    code: string | null | undefined,
+  ): boolean {
+    return typeof code === "string" && NON_RETRYABLE_DRAIN_BLOCKERS.has(code);
+  }
+
   /** Settles an item's open move and writes what its saved state means for
    * the item, under the id that move was called with or asked about. `thrown`
    * is the code of a call that has just failed; without it the item is only
@@ -146,6 +158,13 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
           errorCode: null,
         });
         return "complete";
+      }
+      if (isNonRetryableDrainBlocker(status.lastError)) {
+        await drains.recordOutcome(run.id, item.did, transferId, {
+          state: "admitted",
+          errorCode: status.lastError,
+        });
+        return "open";
       }
       // The id is spent. The item takes a new one when it is started again.
       await drains.recordOutcome(run.id, item.did, transferId, {
@@ -177,7 +196,12 @@ export function createHostDrainer(deps: HostDrainerDeps): HostDrainPass {
     if (item.state === "pending" || transferId === null) return "start";
     try {
       const status = await deps.transferStatus(transferId);
-      if (status === null) return "start";
+      if (status === null) {
+        if (!isNonRetryableDrainBlocker(item.lastErrorCode)) return "start";
+        return (await drains.releaseDeparted(run.id, item.did, transferId))
+          ? "complete"
+          : "open";
+      }
       return await settle(run, item, transferId, status, null);
     } catch (error) {
       collect(failures, error);

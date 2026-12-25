@@ -65,6 +65,7 @@ export const databaseDomains = {
     "external-workflow",
     "migration-boundary",
     "migration-custody",
+    "managed-move-spaces",
     "incoming-arrival-admission",
     "incoming-arrival-storage",
     "incoming-arrival-storage-claims",

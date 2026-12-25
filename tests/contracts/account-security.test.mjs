@@ -397,8 +397,11 @@ async function ownerMoves(t, f) {
   const source = { blobs: 0 };
   globalThis.fetch = async (url) => {
     calls.push(String(url));
-    if (String(url).endsWith("/com.atproto.server.checkAccountStatus"))
+    const { pathname } = new URL(String(url));
+    if (pathname.endsWith("/com.atproto.server.checkAccountStatus"))
       return Response.json({ expectedBlobs: source.blobs });
+    if (pathname.endsWith("/com.atproto.space.listSpaces"))
+      return Response.json({ error: "MethodNotImplemented" }, { status: 501 });
     throw new Error("destination unavailable");
   };
   t.after(() => {
@@ -437,14 +440,14 @@ test("a browser-authorized managed move excludes a later move to another destina
   const callsAfterWinner = [...calls];
   // The source is asked for its blobs before the code is mailed and before it is
   // used, and not again while a move is saved.
-  assert.equal(callsAfterWinner.length, 3);
-  for (const url of callsAfterWinner.slice(0, 2))
+  assert.equal(callsAfterWinner.length, 5);
+  for (const url of callsAfterWinner.slice(0, 4))
     assert.match(
       url,
-      /^https:\/\/pds1\.entryway\.atmosbox\.test\/xrpc\/com\.atproto\.server\.checkAccountStatus$/,
+      /^https:\/\/pds1\.entryway\.atmosbox\.test\/xrpc\/com\.atproto\.(server\.checkAccountStatus|space\.listSpaces\?limit=100)$/,
     );
   assert.match(
-    callsAfterWinner[2],
+    callsAfterWinner[4],
     /^https:\/\/pds2\.entryway\.atmosbox\.test\//,
   );
 
@@ -499,7 +502,9 @@ test("an owner's move that its blobs stop leaves the code unused, and the same c
   await assert.rejects(move(), { error: "MigrationLimitExceeded" });
   assert.deepEqual(await challenge(), issued);
   assert.deepEqual(await f.db.list("migration:history"), []);
-  assert.ok(calls.every((url) => url.endsWith(".checkAccountStatus")));
+  assert.ok(
+    calls.every((url) => /\.(checkAccountStatus|listSpaces)(\?|$)/.test(url)),
+  );
 
   source.blobs = 0;
   await assert.rejects(move(), /destination unavailable/);
@@ -520,14 +525,14 @@ test("wrong codes cannot repeat the look at an account's blobs without end", asy
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   for (let count = 0; count < 10; count += 1)
     await assert.rejects(attempt(), { error: "InvalidToken" });
-  assert.equal(calls.length, 10);
+  assert.equal(calls.length, 20);
   const limited = { status: 429, error: "RateLimitExceeded" };
   await assert.rejects(attempt(), limited);
   await assert.rejects(
     migration.requestMigration(f.actor, { pdsId: "pds2" }),
     limited,
   );
-  assert.equal(calls.length, 10);
+  assert.equal(calls.length, 20);
 });
 
 async function bindSiblingToSharedEmail(f, sharedUserId) {

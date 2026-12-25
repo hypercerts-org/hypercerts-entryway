@@ -16,6 +16,7 @@ import {
   drainMove,
   effects,
   fixture,
+  blobChecks,
   sourceChecks,
   userMove,
 } from "../support/migration-fixture.mjs";
@@ -1202,7 +1203,7 @@ test("an owner's move of blobs that cannot be copied is refused while the accoun
    * PDS fails the read `failing` once for each. */
   const refused = async (
     [code, status, message],
-    { reads = sourceChecks, failing } = {},
+    { reads = blobChecks, failing } = {},
   ) => {
     for (const attempt of [
       () => f.migration.requestMigration(f.actor, { pdsId: "pds2" }),
@@ -1251,11 +1252,11 @@ test("an owner's move of blobs that cannot be copied is refused while the accoun
       409,
       /has 1001 blobs .*may copy 1000\. .*Delete posts.*ask whoever runs this service/,
     ],
-    { reads: sourceChecks.slice(0, 1) },
+    { reads: blobChecks.slice(0, 1) },
   );
   source.references = references;
   await refused(["UpstreamUnavailable", 503, /could not check/], {
-    failing: sourceChecks[2],
+    failing: blobChecks[2],
   });
 
   // The fixture's code works once, and it was not used up.
