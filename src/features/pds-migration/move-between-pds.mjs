@@ -164,6 +164,20 @@ const isPrivateIp = (raw) => {
     ip.includes(":ffff:")
   );
 };
+const canonicalOrigin = (raw) => {
+  const u = URL.parse(raw);
+  if (
+    !u ||
+    u.protocol !== "https:" ||
+    u.username ||
+    u.password ||
+    u.pathname !== "/" ||
+    u.search ||
+    u.hash
+  )
+    return null;
+  return u.origin;
+};
 const safeNotifyOrigin = async (raw, checkDns) => {
   const u = URL.parse(raw);
   const h = u?.hostname.toLowerCase().replace(/^\[|\]$/g, "") ?? "";
@@ -1782,6 +1796,12 @@ export async function createAccountMigration({
     });
     return importSnapshotSpaceBlobs(op, target);
   };
+  const findManagedNotifyHost = async (rawEndpoint) => {
+    const origin = canonicalOrigin(rawEndpoint);
+    if (!origin || !placement?.associatedResources) return null;
+    const hosts = await placement.associatedResources();
+    return hosts.find((host) => canonicalOrigin(host.url) === origin) ?? null;
+  };
   const notifyOneMemberSpace = async (op, target, item, entry, transport) => {
     const dataB64 = spaceDataBase64(entry?.data);
     if (!entry?.repoRev || !dataB64) throw new Error("MissingTargetState");
@@ -1801,28 +1821,39 @@ export async function createAccountMigration({
     const svc = doc?.service?.find(
       (s) => s.id === "#atproto_pds" || s.type === "AtprotoPersonalDataServer",
     );
-    const origin = await safeNotifyOrigin(
-      svc?.serviceEndpoint,
-      !spaceNotifyTransport,
-    );
-    const res = await transport(
-      new URL("/xrpc/com.atproto.space.notifyRepoUpdate", origin).toString(),
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          space: item.space,
-          repo: op.did,
-          repoRev: entry.repoRev,
-          data: { $bytes: dataB64 },
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
+    const init = {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
       },
-    );
+      body: JSON.stringify({
+        space: item.space,
+        repo: op.did,
+        repoRev: entry.repoRev,
+        data: { $bytes: dataB64 },
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    };
+    const managed = await findManagedNotifyHost(svc?.serviceEndpoint);
+    const res = managed
+      ? await fetchPds(
+          managed,
+          new URL(
+            "/xrpc/com.atproto.space.notifyRepoUpdate",
+            managed.internalUrl,
+          ),
+          init,
+          METADATA_LIMIT,
+        )
+      : await transport(
+          new URL(
+            "/xrpc/com.atproto.space.notifyRepoUpdate",
+            await safeNotifyOrigin(svc?.serviceEndpoint, !spaceNotifyTransport),
+          ).toString(),
+          init,
+        );
     if (!res.ok) throw new Error("NotifyFailed");
   };
   const notifyMemberSpaceAuthorities = async (op, target, targetSpaces) => {

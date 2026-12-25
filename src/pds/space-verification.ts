@@ -21,6 +21,15 @@ export interface VerifiedSpaceRepoSnapshot {
 const byStr = (a: string, b: string): number => Number(a > b) - Number(a < b);
 const fail = (msg: string): DomainError =>
   new DomainError("OperationRecoveryRequired", 409, msg);
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function matchesBase64Digest(actual: Buffer, expected: string): boolean {
+  if (!BASE64_RE.test(expected)) return false;
+  if (expected.includes("=") && expected.length % 4 !== 0) return false;
+  return (
+    actual.toString("base64").replace(/=+$/, "") === expected.replace(/=+$/, "")
+  );
+}
 
 function canonical(v: unknown): unknown {
   if (v instanceof Uint8Array)
@@ -112,7 +121,7 @@ export async function verifySpaceRepoSnapshot(
       const buf = Buffer.from(commit.data);
       if (
         expectedDataBase64 !== undefined &&
-        buf.toString("base64") !== expectedDataBase64
+        !matchesBase64Digest(buf, expectedDataBase64)
       )
         throw new Error("SpaceRepoDataMismatch");
       entries.sort(byStr);
