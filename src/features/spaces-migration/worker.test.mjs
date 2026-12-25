@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test from "node:test";
 import { loadSpacesMigrationConfiguration } from "../../../dist/src/config.mjs";
 import {
@@ -225,10 +226,19 @@ test("worker applies PLC global backoff, per-DID authority/PDS backoff, shouldSt
   ]);
 
   stopNow = false;
-  stopWorker.wake();
-  stopWorker.wake();
+  const als = new AsyncLocalStorage();
+  let observedStore = "unset";
+  stopWorker.setWake(() => {
+    wakes++;
+    observedStore = als.getStore();
+  });
+  als.run("caller-tx", () => {
+    stopWorker.wake();
+    stopWorker.wake();
+  });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(wakes, 1);
+  assert.equal(observedStore, undefined);
   stopWorker.stop();
   stopWorker.wake();
   await new Promise((r) => setTimeout(r, 0));
