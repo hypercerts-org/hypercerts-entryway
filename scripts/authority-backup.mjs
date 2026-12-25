@@ -284,25 +284,15 @@ async function verifyHostManifestsAndTrust(query, expected) {
   const hosts = await query(
     "SELECT id, association, lifecycle, active_revision, staged_revision FROM pds_hosts ORDER BY id",
   );
-  const revisions = await query(
-    "SELECT host_id, revision, service_did, public_url, internal_url, staged_incoming_migration, configured_order FROM pds_host_revisions",
-  );
-  const revisionByKey = new Map(
-    revisions.map((row) => [
-      `${row.host_id}:${Number(row.revision)}`,
-      {
-        hostId: row.host_id,
-        revision: Number(row.revision),
-        serviceDid: row.service_did,
-        publicUrl: row.public_url,
-        internalUrl: row.internal_url,
-        stagedIncomingMigration: Boolean(row.staged_incoming_migration),
-        order: Number(row.configured_order),
-      },
-    ]),
-  );
+  // Join manifests and revisions in a single query so both tables are read
+  // from one snapshot even if a concurrent staging transaction commits.
   const manifests = await query(
-    "SELECT host_id, revision, manifest, fingerprint FROM pds_host_manifests",
+    `SELECT m.host_id, m.revision, m.manifest, m.fingerprint,
+            r.service_did, r.public_url, r.internal_url,
+            r.staged_incoming_migration, r.configured_order
+     FROM pds_host_manifests m
+     LEFT JOIN pds_host_revisions r
+       ON r.host_id = m.host_id AND r.revision = m.revision`,
   );
   const manifestByKey = new Map(
     manifests.map((row) => [
@@ -313,10 +303,17 @@ async function verifyHostManifestsAndTrust(query, expected) {
 
   for (const row of manifests) {
     const trust = parseManifestTrust(row.manifest);
-    const revision = revisionByKey.get(
-      `${row.host_id}:${Number(row.revision)}`,
-    );
-    if (!trust || !revision) throw new Error("InvalidPdsRegistryManifest");
+    if (!trust || row.service_did === null || row.service_did === undefined)
+      throw new Error("InvalidPdsRegistryManifest");
+    const revision = {
+      hostId: row.host_id,
+      revision: Number(row.revision),
+      serviceDid: row.service_did,
+      publicUrl: row.public_url,
+      internalUrl: row.internal_url,
+      stagedIncomingMigration: Boolean(row.staged_incoming_migration),
+      order: Number(row.configured_order),
+    };
     const reconstructed = pdsRegistryManifest(revision, trust);
     if (
       row.fingerprint !== reconstructed.fingerprint ||
