@@ -36,14 +36,16 @@ async function makeMetaStar(space, writerDid) {
       space,
       policy: { $type: "com.atproto.memberspace.defs#policy" },
       policyState: [],
-      writers: [
-        {
-          did: writerDid,
-          repoRev: "3laaaaaaaaaaa",
-          spaceRev: "3laaaaaaaaaab",
-          data: new Uint8Array(32).fill(3),
-        },
-      ],
+      writers: writerDid
+        ? [
+            {
+              did: writerDid,
+              repoRev: "3laaaaaaaaaaa",
+              spaceRev: "3laaaaaaaaaab",
+              data: new Uint8Array(32).fill(3),
+            },
+          ]
+        : [],
     }),
   );
 }
@@ -92,7 +94,14 @@ async function enableSpacesHosts(f, hostIds = ["pds1", "pds2"]) {
 
 async function seedSpace(
   node,
-  { space, isAuthority, repoDid, withRepo = true, blobBytes },
+  {
+    space,
+    isAuthority,
+    repoDid,
+    withRepo = true,
+    withWriters = true,
+    blobBytes,
+  },
 ) {
   const blobCids = new Set();
   let blobCid;
@@ -102,14 +111,16 @@ async function seedSpace(
     node.spaceReferences.add(blobCid);
     node.spaceBlobs.set(blobCid, blobBytes);
   }
-  const metaStar = isAuthority ? await makeMetaStar(space, repoDid) : undefined;
+  const metaStar = isAuthority
+    ? await makeMetaStar(space, withWriters ? repoDid : undefined)
+    : undefined;
   const repo = withRepo
     ? await makeRepoStar(space, repoDid, blobCid)
     : undefined;
   node.spaces.set(space, {
     space,
     metaStar,
-    spaceRev: isAuthority ? "3laaaaaaaaaab" : undefined,
+    spaceRev: isAuthority && withWriters ? "3laaaaaaaaaab" : undefined,
     repoStar: repo?.bytes,
     repoRev: repo ? "3laaaaaaaaaac" : undefined,
     data: repo?.data,
@@ -394,6 +405,32 @@ test("empty authority Space copies meta and skips space.getRepo/importRepo", asy
   );
 });
 
+test("empty authority Space without writers returns cleanly to a retained host", async (t) => {
+  const f = await fixture(t, { observeCustody: true });
+  await enableSpacesHosts(f);
+  const space = spaceUri(f.row.did, "empty-zero-writer-space");
+  await seedSpace(f.state.source, {
+    space,
+    isAuthority: true,
+    repoDid: f.row.did,
+    withRepo: false,
+    withWriters: false,
+  });
+  assert.equal(f.state.source.spaces.get(space).spaceRev, undefined);
+  const moved = await importAccountTo(f, "pds2");
+  assert.equal(moved.status, "complete");
+  assert.equal(f.state.target.spaces.get(space).spaceRev, undefined);
+
+  f.newProof("pds1");
+  const returned = await f.migration.importAccount(
+    f.actor,
+    userMove(f, "pds1"),
+  );
+  assert.equal(returned.status, "complete");
+  assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds1");
+  assert.equal((await f.accounts.get(f.row.did)).status, "active");
+});
+
 test("lost responses on import-space-meta, import-space-repo, and import-space-blob recover cleanly via observe", async (t) => {
   for (const faultKey of [
     "pds2/com.atproto.space.importSpaceMeta",
@@ -403,7 +440,11 @@ test("lost responses on import-space-meta, import-space-repo, and import-space-b
     await t.test(faultKey, async (sub) => {
       const f = await fixture(sub);
       await enableSpacesHosts(f);
-      await seedSpace(f.state.source, {
+      if (faultKey === "pds2/com.atproto.repo.uploadBlob") {
+        f.state.source.blobs.clear();
+        f.state.source.references.clear();
+      }
+      const { blobCid } = await seedSpace(f.state.source, {
         space: spaceUri(f.row.did, "auth-space"),
         isAuthority: true,
         repoDid: f.row.did,
@@ -411,8 +452,22 @@ test("lost responses on import-space-meta, import-space-repo, and import-space-b
       });
       f.state.failures.set(faultKey, true);
       await assert.rejects(importAccountTo(f, "pds2"));
+      const callsBeforeObserve = f.state.calls.length;
       await f.recover("observe");
       await f.migration.reconcile(f.row.did);
+      if (faultKey === "pds2/com.atproto.repo.uploadBlob") {
+        assert.equal(
+          f.state.calls
+            .slice(callsBeforeObserve)
+            .includes("pds2/com.atproto.space.getBlob"),
+          true,
+        );
+        const attempts = await f.db.read("external_operation_attempts");
+        assert.equal(
+          attempts.some((a) => a.step === `import-space-blob:${blobCid}`),
+          true,
+        );
+      }
       assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
       assert.equal((await f.accounts.get(f.row.did)).status, "active");
     });
@@ -498,6 +553,36 @@ test("pre-freeze refusals leave account active, PLC unchanged, and no reservatio
       assert.equal((await f.accounts.get(f.row.did)).pdsId, "pds2");
     },
   );
+
+  await t.test(
+    "MigrationBlobsUnavailable when Space-only blob is missing or taken down",
+    async (sub) => {
+      for (const mode of ["missing", "taken-down"]) {
+        await sub.test(mode, async (caseT) => {
+          const f = await fixture(caseT);
+          await enableSpacesHosts(f);
+          const { blobCid } = await seedSpace(f.state.source, {
+            space: spaceUri(f.row.did, "auth-space"),
+            isAuthority: true,
+            repoDid: f.row.did,
+            blobBytes: Buffer.from(`space-blob-${mode}`),
+          });
+          if (mode === "missing") f.state.source.spaceBlobs.delete(blobCid);
+          else f.state.takenDownBlobs.add(blobCid);
+          const plcBefore = f.getCurrent();
+          await assert.rejects(importAccountTo(f, "pds2"), {
+            error: "MigrationBlobsUnavailable",
+            status: 409,
+          });
+          assert.equal(
+            f.state.calls.includes("pds1/com.atproto.space.getBlob"),
+            false,
+          );
+          await assertUntouched(f, plcBefore);
+        });
+      }
+    },
+  );
 });
 
 test("host drain records uncarriable Spaces as non-retryable blocker while sibling accounts drain", async (t) => {
@@ -580,4 +665,67 @@ test("host drain records uncarriable Spaces as non-retryable blocker while sibli
   const cancelled = await drains.read("pds1");
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.counts.cancelled, 1);
+});
+
+test("host drain releases Space-blocked account once deleted from source host and completes", async (t) => {
+  const f = await fixture(t);
+  const drains = createPdsDrainStore(f.db, f.registryLifecycle);
+  const blockedDid = f.row.did;
+  await f.db.insert("accounts", {
+    did: blockedDid,
+    email: f.row.email,
+    handle: f.row.handle,
+    pds_id: "pds1",
+    status: "active",
+    sequence: 1,
+    data: JSON.stringify({
+      did: blockedDid,
+      email: f.row.email,
+      handle: f.row.handle,
+      pdsId: "pds1",
+      pdsRevision: f.row.pdsRevision,
+      pdsUrl: f.row.pdsUrl,
+      status: "active",
+    }),
+  });
+  let moveCalls = 0;
+
+  await f.registryLifecycle.transition("pds1", "drain", 1, 1, "test-drain");
+  await drains.start("pds1", {
+    revision: 1,
+    expectedLifecycleVersion: 2,
+    commandKey: "drain-spaces-release-1",
+    targetHostId: "pds2",
+  });
+  const pass = createHostDrainer({
+    hosts: async () => [{ hostId: "pds1" }],
+    drains,
+    sourceReadable: async () => true,
+    destinationEligible: async () => true,
+    abandon: async () => {},
+    transferStatus: async () => null,
+    move: async () => {
+      moveCalls += 1;
+      const err = new Error("destination lacks Spaces");
+      err.error = "SpacesMigrationUnsupported";
+      throw err;
+    },
+  });
+
+  await pass();
+  await pass();
+  const blocked = await drains.read("pds1");
+  assert.equal(blocked.state, "active");
+  assert.equal(moveCalls, 1);
+
+  await f.db.update(
+    "accounts",
+    { status: "deleted" },
+    eq(f.db.tables.accounts.did, blockedDid),
+  );
+  await pass();
+  const completed = await drains.read("pds1");
+  assert.equal(completed.state, "complete");
+  assert.equal(completed.counts.cancelled, 1);
+  assert.equal(moveCalls, 1);
 });
