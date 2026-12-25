@@ -295,6 +295,28 @@ test("authority identity mismatch fails closed on startup check and successor st
       ),
     /AuthorityIdentityConflict/,
   );
+  // Staging a brand-new host under a conflicting authority identity also fails closed atomically.
+  await assert.rejects(
+    () =>
+      fx.registry.stageHostWithCredentials(
+        {
+          host: {
+            hostId: "pds2",
+            serviceDid: "did:web:pds2.example.test",
+            publicUrl: "https://pds2.example.test",
+            internalUrl: "https://pds2.example.test",
+            order: 2,
+          },
+          credentials: {
+            outboundPassword: "outbound-pds2-password",
+            inboundToken: randomBytes(32).toString("base64url"),
+          },
+        },
+        0,
+        "wrong-issuer-new-host",
+      ),
+    /AuthorityIdentityConflict/,
+  );
 });
 
 test("authority-backup verify validates DB, trust, and AES-GCM decryption on both dialects", async (t) => {
@@ -323,11 +345,19 @@ test("authority-backup verify validates DB, trust, and AES-GCM decryption on bot
   assert.equal(serialized.includes(fx.keyBytes), false);
   assert.equal(serialized.includes("outbound-"), false);
 
-  // Tampered saved manifest fingerprint does not crash admin fleet listing.
+  // Tampered saved manifest fingerprint fails backup verification AND does not crash admin fleet listing.
   await fx.db.update(
     "pds_host_manifests",
     { fingerprint: "tampered-fingerprint" },
     undefined,
+  );
+  await assert.rejects(
+    () =>
+      verifyAuthorityDatabase({
+        ...baseOptions,
+        keyringFile: fx.keyringFile,
+      }),
+    /InvalidPdsRegistryManifest/,
   );
   const adminOps = createAdminOperations({
     config: {

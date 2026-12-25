@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { readMigrationFiles } from "drizzle-orm/migrator";
+import { pdsRegistryManifest } from "../dist/src/database/pds-registry-manifest.js";
 import { Client } from "pg";
 import { parseManifestTrust } from "../dist/src/database/pds-registry-bootstrap.js";
 import {
@@ -283,6 +284,23 @@ async function verifyHostManifestsAndTrust(query, expected) {
   const hosts = await query(
     "SELECT id, association, lifecycle, active_revision, staged_revision FROM pds_hosts ORDER BY id",
   );
+  const revisions = await query(
+    "SELECT host_id, revision, service_did, public_url, internal_url, staged_incoming_migration, configured_order FROM pds_host_revisions",
+  );
+  const revisionByKey = new Map(
+    revisions.map((row) => [
+      `${row.host_id}:${Number(row.revision)}`,
+      {
+        hostId: row.host_id,
+        revision: Number(row.revision),
+        serviceDid: row.service_did,
+        publicUrl: row.public_url,
+        internalUrl: row.internal_url,
+        stagedIncomingMigration: Boolean(row.staged_incoming_migration),
+        order: Number(row.configured_order),
+      },
+    ]),
+  );
   const manifests = await query(
     "SELECT host_id, revision, manifest, fingerprint FROM pds_host_manifests",
   );
@@ -295,7 +313,16 @@ async function verifyHostManifestsAndTrust(query, expected) {
 
   for (const row of manifests) {
     const trust = parseManifestTrust(row.manifest);
-    if (!trust) throw new Error("InvalidPdsRegistryManifest");
+    const revision = revisionByKey.get(
+      `${row.host_id}:${Number(row.revision)}`,
+    );
+    if (!trust || !revision) throw new Error("InvalidPdsRegistryManifest");
+    const reconstructed = pdsRegistryManifest(revision, trust);
+    if (
+      row.fingerprint !== reconstructed.fingerprint ||
+      row.manifest !== JSON.stringify(reconstructed.manifest)
+    )
+      throw new Error("InvalidPdsRegistryManifest");
     if (
       (expected.issuer !== undefined && trust.issuer !== expected.issuer) ||
       (expected.serviceDid !== undefined &&

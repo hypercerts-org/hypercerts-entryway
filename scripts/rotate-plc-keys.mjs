@@ -295,13 +295,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       results,
     };
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    if (failed > 0) process.exit(1);
+    if (failed > 0) process.exitCode = 1;
   } catch (error) {
     const code =
       error instanceof Error && SAFE_ERROR_CODE.test(error.message)
         ? error.message
         : "PlcKeyRotationFailed";
     process.stderr.write(`${JSON.stringify({ ok: false, error: code })}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }

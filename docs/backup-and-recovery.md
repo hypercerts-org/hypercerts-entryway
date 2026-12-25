@@ -165,7 +165,7 @@ The following table summarizes all five signing-key classes, their custody bound
 
 Because stock PDS `0.4.7001` accepts a single `PDS_ENTRYWAY_JWT_VERIFY_KEY_K256_PUBLIC_KEY_HEX`, issuer-key rotation is a coordinated cutover rather than a zero-downtime overlap.
 
-1. **Generate the replacement secp256k1 key pair and drain revision-pinned work.** Complete or cancel active host imports, pending incoming arrivals, and in-flight managed moves before cutting over. Promoting a `"trust"` successor advances `pds_host_verifier_policies.revision`, so an incoming arrival pinned to the older revision fails authenticated target resolution and must be aborted and restarted if left open across promotion.
+1. **Generate the replacement secp256k1 key pair, block new revision-pinned work, and drain existing work.** Pause new incoming arrivals, host imports, and managed moves before draining, and keep them blocked through step 4 promotion so no new work starts under the old host revision during cutover. Complete or cancel active host imports, pending incoming arrivals, and in-flight managed moves before restarting nodes. Promoting a `"trust"` successor advances `pds_host_verifier_policies.revision`, so an incoming arrival pinned to the older revision fails authenticated target resolution and must be aborted and restarted if left open across promotion.
 2. **Update Entryway nodes** with the new `JWT_SIGNING_KEY_JWK` and `JWT_PUBLIC_KEY_HEX`, then restart every node.
    - Verify every replica reports the identical new `fingerprint.signing.jwtPublicKeyHex` and `custody.trustMismatchedHostIds` lists every associated PDS.
    - **Entryway** immediately rejects pre-rotation OAuth access tokens (`401 invalid_token`), legacy access and refresh tokens (`401 InvalidToken` or `400 InvalidToken`), and Entryway-created app passwords (`401 AuthenticationRequired`), while refusing new account placements (`409 PdsLifecycleIneligible`) and authenticated host mutations. Pre-rotation OAuth refresh tokens continue to work and mint new access tokens.
@@ -249,7 +249,7 @@ If the Entryway hot PLC key is lost or compromised, revoke it with the offline r
 Keep the offline recovery private key out of Entryway environments, Kubernetes Secrets, and logs at all times.
 
 - **Emergency operator recovery (Entryway stopped).** For accounts without a user key (`[offline, hot]`), sign a PLC update with the offline private key pointing the DID to a healthy replacement PDS and verification method. Removing Entryway's hot key from `rotationKeys` locks out the old Entryway instance.
-- **Planned offline-key rotation.** First verify with `--dry-run`, then run the live offline-key rotation signed by the old offline key (preserving `[optional user, new offline, hot]`):
+- **Planned offline-key rotation.** First block new registrations and drain in-flight registrations before exporting `/secure/managed-dids.txt` so no newly created DID retains the old offline key outside the exported list. Verify with `--dry-run`, then run the live offline-key rotation signed by the old offline key (preserving `[optional user, new offline, hot]`):
 
   ```sh
   PLC_SIGNING_KEY_FILE=/offline/old-recovery.key \
@@ -261,7 +261,7 @@ Keep the offline recovery private key out of Entryway environments, Kubernetes S
     --dids-file /secure/managed-dids.txt
   ```
 
-  After PLC updates succeed, update `PLC_RECOVERY_KEY_DID` on every Entryway node and append `$OLD_OFFLINE_DID` to `HISTORICAL_PLC_RECOVERY_KEY_DIDS`.
+  After PLC updates succeed, update `PLC_RECOVERY_KEY_DID` on every Entryway node and append `$OLD_OFFLINE_DID` to `HISTORICAL_PLC_RECOVERY_KEY_DIDS`. Re-export and verify the managed DID inventory before re-enabling registrations or retiring the old offline private key.
 
 ### Manage optional user rotation keys
 
@@ -277,7 +277,7 @@ Because an optional user key occupies index 0, the user can recover their DID in
 
 Stock PDSes keep each account's `#atproto` repository signing private key strictly inside the actor store.
 
-- **Planned repository-key rotation.** Move the account to another managed PDS using Entryway's managed move or host drain (see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host)). The destination PDS generates a fresh private `#atproto` key and re-signs the imported commits; Entryway verifies the commit signature and publishes a PLC update replacing `verificationMethods.atproto` while preserving `rotationKeys`.
+- **Planned repository-key rotation.** Move the account to a **fresh** managed PDS that has not previously retained a copy of that DID using Entryway's managed move or host drain (see [Drain and retire a host](pds-registry.md#drain-and-retire-a-host)). A fresh destination PDS generates a new private `#atproto` key and re-signs the imported commits; Entryway verifies the commit signature and publishes a PLC update replacing `verificationMethods.atproto` while preserving `rotationKeys`. Do not rotate a compromised key by moving back to a retained host that previously hosted the DID, because a retained host reuses its former repository signing key.
 - **Recovery from PDS backup.** Restoring the PDS storage backup recovers the original private `#atproto` key, repository commits, and blobs without changing PLC.
 - **Recovery from CAR and blob backups onto a fresh PDS.** Import the CAR and blobs onto a healthy PDS (which generates a fresh `#atproto` key), then publish an authorized PLC update replacing `verificationMethods.atproto` and the `#atproto_pds` service endpoint.
 
@@ -333,7 +333,7 @@ When `schema_identity` did not change between the old and new releases, roll bac
 Drizzle migrations are forward-only. Running an older release against a migrated database fails closed (`SchemaConflict` at startup, and HTTP 503 on `/_readyz` for any running older replica).
 
 1. **Stop every Entryway replica** before touching storage so no running node writes to the migrated database.
-2. **Restore the pre-deploy database backup into fresh isolated storage** (SQLite PersistentVolumeClaim or isolated PostgreSQL instance) and verify `schema_identity` matches the target older release with `scripts/authority-backup.mjs verify`.
+2. **Restore the pre-deploy database backup into fresh isolated storage** (SQLite PersistentVolumeClaim or isolated PostgreSQL instance) and verify `schema_identity` matches the target older release using `scripts/authority-backup.mjs verify` **from the target older release image or checkout** (running the newer release's verifier compares against the newer schema and returns `SchemaConflict`). For older target releases that predate `scripts/authority-backup.mjs`, verify the restored backup by confirming `schema_identity` and `__drizzle_migrations` match the target release and booting the target release against the isolated copy before restoring traffic.
 3. **Start the older release on every replica** pointing to the restored database and verify `/_ready` across every replica and shipped ingress.
 4. **Reconcile post-backup drift.** Review any PLC updates or PDS writes that occurred after the pre-deploy backup timestamp, and expect clients whose OAuth refresh tokens rotated after the backup to re-authorize.
 

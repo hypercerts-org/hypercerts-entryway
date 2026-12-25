@@ -442,6 +442,36 @@ export function createPdsRegistry(
       ) => {
         if (!publicTrust) throw new Error("PdsTrustConfigurationUnavailable");
         const trust = publicTrust();
+        // Enforce a single shared authority identity across all hosts inside
+        // the staging transaction, even when staging a brand-new host.
+        const existingManifests = await db.read("pds_host_manifests");
+        for (const existing of existingManifests) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(existing.manifest);
+          } catch {
+            throw new Error("InvalidPdsRegistryManifest");
+          }
+          const savedTrust =
+            parsed &&
+            typeof parsed === "object" &&
+            "trust" in parsed &&
+            parsed.trust &&
+            typeof parsed.trust === "object"
+              ? (parsed.trust as Record<string, unknown>)
+              : null;
+          if (
+            !savedTrust ||
+            typeof savedTrust.issuer !== "string" ||
+            typeof savedTrust.serviceDid !== "string"
+          )
+            throw new Error("InvalidPdsRegistryManifest");
+          if (
+            savedTrust.issuer !== trust.issuer ||
+            savedTrust.serviceDid !== trust.serviceDid
+          )
+            throw new Error("AuthorityIdentityConflict");
+        }
         const encrypted = encryptPdsCredential(
           keys,
           result.hostId,
