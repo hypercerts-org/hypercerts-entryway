@@ -67,6 +67,32 @@ export function createBrowser(world) {
     return response;
   };
 
+  const openConsent = async (clientId, requestUri) => {
+    let page = await send(
+      `/oauth/authorize?${new URLSearchParams({ client_id: clientId, request_uri: requestUri })}`,
+    );
+    if (page.text.includes('action="/auth/remembered-login"')) {
+      const chosen = await send("/auth/remembered-login", {
+        flow: hidden(page.text, "flow"),
+        csrf: hidden(page.text, "csrf"),
+        did: hidden(page.text, "did"),
+      });
+      assert.equal(chosen.status, 303);
+      const next = new URL(chosen.headers.location, issuer);
+      if (next.origin !== new URL(issuer).origin) return { redirect: next };
+      if (next.pathname !== "/oauth/authorize") return { redirect: next };
+      page = await send(`${next.pathname}${next.search}`);
+    }
+    assert.ok(page.text.includes('action="/auth/consent"'), "no consent page");
+    const form = {
+      flow: hidden(page.text, "flow"),
+      csrf: hidden(page.text, "csrf"),
+      did: hidden(page.text, "did"),
+    };
+    assert.ok(form.flow && form.csrf && form.did, "no consent page");
+    return { page, form };
+  };
+
   return {
     send,
     /** Signs in by the emailed code; the browser is then remembered. */
@@ -81,41 +107,32 @@ export function createBrowser(world) {
       const otp = otpIn(await world.mailAfter(since, email));
       assert.equal((await send("/auth/verify", { ...form, otp })).status, 303);
     },
+    /** Opens the consent page and returns its HTML, hidden fields, and submitter. */
+    async consentPage(clientId, requestUri) {
+      const opened = await openConsent(clientId, requestUri);
+      assert.ok(opened.page, "expected consent page, got redirect");
+      return {
+        page: opened.page,
+        form: opened.form,
+        submit: (fields) =>
+          send("/auth/consent", { ...opened.form, ...fields }),
+      };
+    },
     /**
      * Approves the pushed request on its consent page; returns the callback.
      * A remembered browser first sees the account chooser; choosing the
      * account either continues to consent or, for a client that already holds
      * the scope, returns straight to the client.
      */
-    async approve(clientId, requestUri) {
-      let page = await send(
-        `/oauth/authorize?${new URLSearchParams({ client_id: clientId, request_uri: requestUri })}`,
-      );
-      if (page.text.includes('action="/auth/remembered-login"')) {
-        const chosen = await send("/auth/remembered-login", {
-          flow: hidden(page.text, "flow"),
-          csrf: hidden(page.text, "csrf"),
-          did: hidden(page.text, "did"),
-        });
-        assert.equal(chosen.status, 303);
-        const next = new URL(chosen.headers.location, issuer);
-        if (next.origin !== new URL(issuer).origin) return next;
-        if (next.pathname !== "/oauth/authorize") return next;
-        page = await send(`${next.pathname}${next.search}`);
-      }
-      assert.ok(
-        page.text.includes('action="/auth/consent"'),
-        "no consent page",
-      );
-      const form = {
-        flow: hidden(page.text, "flow"),
-        csrf: hidden(page.text, "csrf"),
-        did: hidden(page.text, "did"),
-      };
-      assert.ok(form.flow && form.csrf && form.did, "no consent page");
+    async approve(clientId, requestUri, options = {}) {
+      const opened = await openConsent(clientId, requestUri);
+      if (opened.redirect) return opened.redirect;
       const response = await send("/auth/consent", {
-        ...form,
+        ...opened.form,
         decision: "approve",
+        ...(options.acknowledge === "acknowledged"
+          ? { acknowledge: "acknowledged" }
+          : {}),
       });
       assert.equal(response.status, 303);
       return new URL(response.headers.location);
@@ -189,7 +206,7 @@ export async function createOAuthClient(
   };
 
   /** Pushes an authorization request; `overrides` replace its fields. */
-  const push = async (overrides = {}) => {
+  const push = async (overrides = {}, { retryNonce = true } = {}) => {
     const verifier = randomBytes(32).toString("base64url");
     const state = randomBytes(8).toString("hex");
     const values = {
@@ -205,15 +222,19 @@ export async function createOAuthClient(
     };
     // The first request of a client learns the server's nonce.
     let response = await submit("/oauth/par", values);
-    if (response.body?.error === "use_dpop_nonce")
+    if (retryNonce && response.body?.error === "use_dpop_nonce")
       response = await submit("/oauth/par", values);
     return { ...response, verifier, state };
   };
 
-  const authorize = async (browser, overrides) => {
+  const authorize = async (browser, overrides, approveOptions) => {
     const pushed = await push(overrides);
     assert.equal(pushed.status, 201, JSON.stringify(pushed.body));
-    const callback = await browser.approve(clientId, pushed.body.request_uri);
+    const callback = await browser.approve(
+      clientId,
+      pushed.body.request_uri,
+      approveOptions,
+    );
     assert.equal(callback.searchParams.get("iss"), issuer);
     assert.equal(callback.searchParams.get("state"), pushed.state);
     return {
@@ -247,8 +268,10 @@ export async function createOAuthClient(
     );
 
   /** Authorizes and exchanges the code; returns the token answer. */
-  const signedIn = async (browser) => {
-    const tokens = await exchange(await authorize(browser));
+  const signedIn = async (browser, overrides, approveOptions) => {
+    const tokens = await exchange(
+      await authorize(browser, overrides, approveOptions),
+    );
     assert.equal(tokens.status, 200, JSON.stringify(tokens.body));
     return tokens.body;
   };

@@ -518,7 +518,7 @@ for (const prompt of ["none", "hint"]) {
       const { OAuthProvider } =
         await import("@atproto/oauth-provider/provider");
       // Exercise the actual fast path; RequestManager is not exported and this
-      // deliberate internal import is pinned to oauth-provider 0.22.5.
+      // deliberate internal import is pinned to oauth-provider 0.30.1.
       const { RequestManager } =
         await import("../../node_modules/@atproto/oauth-provider/dist/request/request-manager.js");
       const clientId = "https://client.example/metadata";
@@ -555,7 +555,7 @@ for (const prompt of ["none", "hint"]) {
       const resumed = new Promise((resolve) => {
         release = resolve;
       });
-      const requestManager = new RequestManager(f.store, null, null, {}, {});
+      const requestManager = new RequestManager(f.store, null, {}, {});
       const provider = {
         issuer: "https://issuer.example",
         clientManager: { getClient: async () => client },
@@ -965,7 +965,7 @@ test("the provider renews a pushed request's inactivity window through the store
     await import("../../node_modules/@atproto/oauth-provider/dist/request/request-manager.js");
   const { AUTHORIZATION_INACTIVITY_TIMEOUT } =
     await import("@atproto/oauth-provider/constants");
-  const requestManager = new RequestManager(f.store, null, null, {}, {});
+  const requestManager = new RequestManager(f.store, null, {}, {});
   const clientId = "https://client.example/metadata";
   const requestUri = (id) => `urn:ietf:params:oauth:request_uri:${id}`;
 
