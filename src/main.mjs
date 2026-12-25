@@ -15,7 +15,10 @@ import { readApplicationIdentity } from "./http/config-fingerprint.js";
 import { UcanRootSigner } from "./http/ucan/root-signer.js";
 import { loadPdsRegistryVerifier } from "./pds/registry-targets.mjs";
 import { loadPdsHealthContacts } from "./mail/pds-health-contacts.js";
-import { bootstrapPdsRegistryKeyring } from "./database/pds-registry-bootstrap.js";
+import {
+  bootstrapPdsRegistryKeyring,
+  verifyAuthorityIdentity,
+} from "./database/pds-registry-bootstrap.js";
 import { createOAuthExpiry } from "./database/drizzle/oauth-state-rows.js";
 
 // The key leaves the configuration here, so nothing that receives `config`
@@ -32,6 +35,10 @@ try {
     db,
     process.env.PDS_REGISTRY_KEYRING_FILE,
   ));
+  await verifyAuthorityIdentity(db, {
+    issuer: config.issuer,
+    serviceDid: config.serviceDid,
+  });
   healthContacts = await loadPdsHealthContacts(
     process.env.PDS_HEALTH_CONTACTS_FILE,
   );

@@ -1269,6 +1269,7 @@ To update an already associated host, stage and promote a successor revision. Us
 - Rotate its outbound PDS admin password.
 - Rotate its inbound callback token.
 - Change its `stagedIncomingMigration` mode.
+- Re-trust the host after rotating Entryway's `JWT_PUBLIC_KEY_HEX` or `PLC_ROTATION_KEY_DID` (`changes: ["trust"]`, leaving endpoints and credentials unchanged).
 
 The host keeps its association, accounts, lifecycle, and historical revisions, and serves the new revision only after promotion. All commands require the global administrator password.
 
@@ -1304,7 +1305,7 @@ The host keeps its association, accounts, lifecycle, and historical revisions, a
    Entryway performs no test write. Verifier policy transitions and reauthorization are refused while a candidate revision is pending.
 
 4. **Review in-flight work.** Call `getPdsHost` (`?hostId=pds-new`) and inspect these fields:
-   - `candidate`: lists the candidate revision and which dimensions change (`outbound`, `inbound`, `mode`).
+   - `candidate`: lists the candidate revision and which dimensions change (`outbound`, `inbound`, `mode`, `trust`).
    - `unfinished`: counts claimed incoming migrations and reservations whose destination is this host.
    - `unfinished.import`: reports the host's existing-stock account import. It is `open` while an import session is open, `pending` while no session is open but the import has not completed, and `none` once it completes.
 

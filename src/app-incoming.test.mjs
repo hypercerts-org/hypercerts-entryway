@@ -528,3 +528,74 @@ test("through the real application, /.well-known/atproto-did and resolveHandle r
   assert.equal(departedResolve.status, 400);
   assert.equal(departedResolve.body.error, "HandleNotFound");
 });
+
+test("through the real application, /_ready reports trustMismatchedHostIds and stock arrivals refuse mismatched hot PLC keys with 409", async (t) => {
+  const { call, config } = await application(t);
+  const basic = {
+    method: "GET",
+    headers: {
+      authorization: `Basic ${Buffer.from(`admin:${config.adminPassword}`).toString("base64")}`,
+    },
+  };
+  const before = await call("/_ready", basic);
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.body.custody.trustMismatchedHostIds, []);
+
+  // Mutating the live config's JWT public key without promoting a trust successor
+  // surfaces every affected associated host in /_ready.
+  const originalJwtPublicHex = config.jwtPublicHex;
+  config.jwtPublicHex =
+    "03aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  try {
+    const skewed = await call("/_ready", basic);
+    assert.equal(skewed.status, 200);
+    assert.deepEqual(skewed.body.custody.trustMismatchedHostIds, [
+      "pds1",
+      "pds2",
+    ]);
+  } finally {
+    config.jwtPublicHex = originalJwtPublicHex;
+  }
+
+  // Stock (!staged) arrival whose approved_rotation_keys no longer include
+  // Entryway's active hot PLC key fails closed with 409 OperationConflict
+  // without touching the destination PDS, and resumes once the original key is restored.
+  const { Secp256k1Keypair } = await import("@atproto/crypto");
+  const { Secp256k1MigrationPlcSigner } =
+    await import("../dist/src/plc/signing.js");
+  const { admitProvisioning, fixture } =
+    await import("../tests/support/helpers/incoming-arrival-fixture.mjs");
+  const f = await fixture(t, "modern", "distinct-handle", "", {
+    stagedIncomingMigration: false,
+  });
+  const prepared = await admitProvisioning(f);
+  const wrongHot = await Secp256k1Keypair.create({ exportable: true });
+  f.setPlcSigner(
+    await Secp256k1MigrationPlcSigner.fromHex(
+      Buffer.from(await wrongHot.export()).toString("hex"),
+    ),
+  );
+  await assert.rejects(
+    async () => f.composed.continueCreation(f.request, prepared.operationId),
+    (error) =>
+      error?.status === 409 &&
+      error?.code === "OperationConflict" &&
+      /Restore the approved Entryway rotation key/.test(error?.message ?? ""),
+  );
+  assert.equal(f.reservations(), 0);
+  assert.equal(f.backendState.creates, 0);
+
+  // Restoring the original hot PLC key lets the saved arrival continue cleanly.
+  f.setPlcSigner(
+    await Secp256k1MigrationPlcSigner.fromHex(
+      Buffer.from(await f.hot.export()).toString("hex"),
+    ),
+  );
+  const resumed = await f.composed.continueCreation(
+    f.request,
+    prepared.operationId,
+  );
+  assert.equal(resumed.state, "pending");
+  assert.equal(f.reservations(), 1);
+  assert.equal(f.backendState.creates, 1);
+});

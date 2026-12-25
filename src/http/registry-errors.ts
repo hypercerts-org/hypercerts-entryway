@@ -71,6 +71,7 @@ const mappedErrors: ReadonlyArray<readonly [string, RegistryErrorResponse]> = [
 ];
 
 const conflictCodes: readonly string[] = [
+  "AuthorityIdentityConflict",
   "RegistrySigningKeyConflict",
   "RegistryServingUnavailable",
   "AuthorityPhaseConflict",

@@ -57,8 +57,8 @@ Remaining migration and custody limits:
 
 - **Public migration qualification.** Independent third-party public migration tool qualification remains incomplete, and the external import helper still relies on private synthetic fixture APIs and assumed keys. Selecting a specific tool or version is not a gate; standard PLC authorization permits individual migration across different source and destination emails, while destination email proof establishes only login binding.
 - **Whole-PDS joining.** Joining an existing stock PDS with its accounts and existing rotation keys is implemented; see [Onboard an existing stock PDS](pds-registry.md#onboard-an-existing-stock-pds) for its limits.
-- **Key operations.** Operational provisioning, protection, backup, rotation, and recovery procedures for the approved hot, offline, and optional user PLC key roles remain unfinished. An operator offline key alone cannot guarantee exit from a refusing operator, and PLC control does not restore unavailable repository data. For custody rules, see [Custody boundaries](data-custody.md#custody-boundaries).
-- **Schema initialization.** Fresh schema initialization provides no upgrade path from older database layouts and does not replace account migration or deployment conversion.
+- **Key operations and backup scope.** Backup, isolated restore, `"trust"` successor key rotation, PLC rotation tooling, and rollback procedures are documented in [Backup, restore, signing keys, and rollback](backup-and-recovery.md). Stock PDS `0.4.7001` accepts a single JWT verification key (no zero-downtime JWT overlap), an operator offline key alone does not guarantee exit from a refusing operator, and PLC control never restores unavailable repository or blob copies (see [Custody boundaries](data-custody.md#custody-boundaries)).
+- **Forward-only schema migrations.** Drizzle migrations advance forward only; rolling back across a schema migration requires restoring a pre-deploy database backup into isolated storage.
 
 ### Product and TypeScript coverage
 

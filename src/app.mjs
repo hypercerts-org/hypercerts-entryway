@@ -28,7 +28,10 @@ import {
 } from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
-import { pdsRegistryKeyStatus } from "./database/pds-registry-bootstrap.js";
+import {
+  pdsRegistryKeyStatus,
+  pdsRegistryTrustStatus,
+} from "./database/pds-registry-bootstrap.js";
 import { mountPdsRegistryRoutes } from "./features/pds-registry/routes.mjs";
 import { pdsPublicTrust } from "./features/pds-registry/trust.mjs";
 import { createHostDrainer } from "./features/pds-registry/drain-hosts.js";
@@ -375,6 +378,9 @@ export async function createApp({
               process.env.SOURCE_FIXTURE_TOKEN_FILE,
             ),
           },
+          trustMismatchedHostIds: (
+            await pdsRegistryTrustStatus(db, pdsPublicTrust(config))
+          ).mismatchedHostIds,
         },
         instance: instanceStatus({
           instanceId: lifecycle?.instanceId,

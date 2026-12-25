@@ -885,6 +885,18 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       )
       .catch(() => {});
   };
+  const assertSqliteIntegrityClean = async (current: Context) => {
+    if (current.backend !== "sqlite") return;
+    let rows: { quick_check?: unknown }[];
+    try {
+      rows = (await current.execute(sql`PRAGMA quick_check(1)`, "all"))
+        .rows as { quick_check?: unknown }[];
+    } catch {
+      throw new Error("DatabaseIntegrityConflict");
+    }
+    if (rows.length !== 1 || rows[0]?.quick_check !== "ok")
+      throw new Error("DatabaseIntegrityConflict");
+  };
   const assertSqliteForeignKeysClean = async (current: Context) => {
     if (current.backend !== "sqlite") return;
     const violations = (
@@ -1152,10 +1164,12 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         localMigrations.length === 3 &&
         isLegacyPr102History(applied)
       ) {
+        await assertSqliteForeignKeysClean(current);
         await writeMigrationRecords(current, 3, true, pgSchema);
         return;
       }
       assertAppliedMigrationsMatch(applied, "exact");
+      await assertSqliteForeignKeysClean(current);
       return;
     }
     await upgradeExistingSchema(current, currentIdentity, pgSchema);
@@ -1180,6 +1194,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
   };
   try {
     await runConnection(async (current) => {
+      await assertSqliteIntegrityClean(current);
       const pgSchema = await acquirePgMigrationLock(current);
       try {
         await current.execute(

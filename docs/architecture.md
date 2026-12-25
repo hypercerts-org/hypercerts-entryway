@@ -522,10 +522,9 @@ Implemented foundations include the [Drizzle database boundary](database.md), [s
 
 Remaining delivery gaps include:
 
-- Existing ePDS deployment conversion (TECH-697), automatic public-departure settlement for imported accounts, and optional PLC rotation-key transition helpers.
+- Existing ePDS deployment conversion (TECH-697) and automatic public-departure settlement for imported accounts.
 - Full ePDS production consent and freshness parity, complete XRPC adapters, and production email delivery across the XRPC surface.
-- Operational provisioning, backup, and recovery procedures for the approved PLC key custody model.
-- Independent public-protocol migration qualification (managed moves live in `pds-migration`, while the synthetic fixture in `external-migration` uses a private source-control API).
+- Off-site disaster recovery qualification and independent third-party public-protocol migration tool qualification (for backup, isolated restore, signing-key rotation, and rollback procedures, see [Backup, restore, signing keys, and rollback](backup-and-recovery.md)).
 
 For the complete defect and limit inventory—including moderation interoperability and the JWT credential-lifetime defect—see [Known limits](implementation-assessment.md#known-limits). For cutover ordering and custody rules, see [Data model, identity custody, and migration](data-custody.md). Architectural diagrams describe design structure and do not assert live build or test results.
 

@@ -761,7 +761,7 @@ test("manifest, capability, trust changes and receipt generation remain revision
   assert.equal(firstManifest.manifest.inboundCredentialVersion, 1);
   assert.deepEqual(firstManifest.manifest.trust, trust);
   const oldAttempt = await checks.begin("manifest", 1);
-  trust = { ...trust, issuer: "https://changed.example" };
+  trust = { ...trust, jwtPublicKeyHex: "02" + "1".repeat(64) };
   const observation = {
     publicDidOk: true,
     internalDidOk: true,

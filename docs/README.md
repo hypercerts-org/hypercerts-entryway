@@ -14,6 +14,7 @@ The following table lists each repository document, its primary audience, and wh
 | [Database configuration](database.md) | Operators and contributors | Drizzle adapters, backend and deployment selection, fresh schemas, transactions, and database profile checks |
 | [PDS registry operations](pds-registry.md) | Operators | Staging, verifier policies, empty-stock association, authority activation, host health, incident notices, successor revisions, host draining and retirement, and keyring rotation |
 | [Deployment](deployment.md) | Operators | Container image, environment variables, PostgreSQL setup, local Docker (single and multiple nodes) and Railway deployment, first run, and schema reset |
+| [Backup, restore, signing keys, and rollback](backup-and-recovery.md) | Operators | Backup manifest, SQLite/PostgreSQL/multi-node restore into isolated storage, staged vs stock arrival reconciliation, signing-key rotation and recovery, and release rollback |
 | [Deployment lifecycle](deployment-profiles.md) | Operators and contributors | Bounded readiness and draining, CORS ingress and multi-node balancing, SMTP configuration, and three-profile verification |
 | [Testing](testing.md) | Contributors and operators | Local Atmosphere in a Box commands, repeatable flows, reference PDS bumps, and verification limits |
 | [Implementation assessment](implementation-assessment.md) | Contributors and operators | Source-grounded database, coordination, resilience, and known limits |

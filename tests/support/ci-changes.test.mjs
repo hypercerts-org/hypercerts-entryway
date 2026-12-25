@@ -243,3 +243,21 @@ test("a shared file next to the rollout tests still selects everything", () => {
   assert.equal(plan.full, true);
   assert.equal(plan.run_rollout, true);
 });
+
+test("operator backup and PLC rotation scripts trigger the expected gates", () => {
+  const backupPlan = classifyChanges({
+    event: "pull_request",
+    files: ["scripts/authority-backup.mjs"],
+  });
+  assert.equal(backupPlan.full, false);
+  assert.equal(backupPlan.run_image_smoke, true);
+  assert.equal(backupPlan.run_database_pg, true);
+  assert.deepEqual(backupPlan.database_domains, ["registry"]);
+
+  const plcPlan = classifyChanges({
+    event: "pull_request",
+    files: ["scripts/rotate-plc-keys.mjs"],
+  });
+  assert.equal(plcPlan.full, false);
+  assert.equal(plcPlan.run_image_smoke, true);
+});
