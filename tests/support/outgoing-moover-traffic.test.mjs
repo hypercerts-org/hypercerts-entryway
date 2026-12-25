@@ -107,6 +107,42 @@ test("every request kind is reachable and classified once from the surface and r
     ],
     ["POST", `${runtime.target}${spaceMethod}`, "target", "space-target-post"],
     [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.exportSpaceMeta?space=at:space/did:plc:x/t/k`,
+      "managed",
+      "space-managed-export-meta",
+    ],
+    [
+      "POST",
+      `${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`,
+      "target",
+      "space-target-import-meta",
+    ],
+    [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.getRepo?space=at:space/did:plc:x/t/k&repo=${did}`,
+      "managed",
+      "space-managed-get-repo",
+    ],
+    [
+      "POST",
+      `${runtime.target}/xrpc/com.atproto.space.importRepo`,
+      "target",
+      "space-target-import-repo",
+    ],
+    [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.listBlobs?space=at:space/did:plc:x/t/k&repo=${did}&limit=100`,
+      "managed",
+      "space-managed-list-blobs",
+    ],
+    [
+      "GET",
+      `${runtime.managed}/xrpc/com.atproto.space.getBlob?space=at:space/did:plc:x/t/k&repo=${did}&cid=bafy`,
+      "managed",
+      "space-managed-get-blob",
+    ],
+    [
       "POST",
       `${runtime.issuer}${spaceMethod}`,
       "issuer",
@@ -1631,4 +1667,101 @@ test("a Spaces 401 nonce challenge without DPoP-Nonce is not folded into the ret
       label,
     );
   }
+});
+
+const withSpacesSpaceRef =
+  "at:space/did:plc:abcdefghijklmnopqrstuvwx/com.example/s1";
+
+async function runWithSpaces(mutate = {}, spacesMode = "with-spaces") {
+  const qSpace = `space=${encodeURIComponent(withSpacesSpaceRef)}`;
+  const srcAuth = { ...proof, authorization: "DPoP src-tok" };
+  const destAuth = { authorization: "Bearer dest-access-jwt" };
+  const m = `${runtime.managed}/xrpc/com.atproto.space.`;
+  const t = `${runtime.target}/xrpc/com.atproto.space.`;
+  const sc = startSpacesScenario({
+    tokenGrant: {
+      sub: did,
+      access_token: "src-tok",
+      scope: "atproto space:*?authority=*&action=read_self",
+    },
+    headers: srcAuth,
+  });
+  const req = (url, method, headers, status = 200, body = "{}") =>
+    sc.exchanges.emitResponse(
+      sc.exchanges.emitRequest(url, method, "", headers),
+      { status, body },
+    );
+  const listBody = mutate.zeroSpaces
+    ? '{"spaces":[]}'
+    : JSON.stringify({ spaces: [{ space: withSpacesSpaceRef }] });
+  sc.readManaged(srcAuth, { status: 200, body: listBody });
+  sc.recorder.markDestinationChosen();
+  sc.postTarget();
+  if (mutate.beforeWindow) req(`${m}exportSpaceMeta?${qSpace}`, "GET", srcAuth);
+  const transferStartSeq = sc.recorder.position();
+  sc.postTarget();
+  req(
+    `${runtime.target}/xrpc/com.atproto.server.createAccount`,
+    "POST",
+    {},
+    200,
+    JSON.stringify({ accessJwt: "dest-access-jwt" }),
+  );
+  sc.postTarget(destAuth);
+  req(
+    `${runtime.managed}${listSpacesPath}?limit=100`,
+    "GET",
+    srcAuth,
+    200,
+    listBody,
+  );
+  if (mutate.outOfOrder) req(`${t}importSpaceMeta`, "POST", destAuth);
+  const metaStatus = mutate.badStatus ? 500 : 200;
+  const metaAuth = mutate.forwardedSourceToken ? srcAuth : destAuth;
+  for (const [url, method, headers, status] of [
+    [`${m}exportSpaceMeta?${qSpace}`, "GET", srcAuth, metaStatus],
+    [`${t}importSpaceMeta`, "POST", metaAuth, 200],
+    [`${m}getRepo?${qSpace}&repo=${did}`, "GET", srcAuth, 200],
+    [`${t}importRepo`, "POST", destAuth, 200],
+    [`${m}listBlobs?${qSpace}&repo=${did}&limit=100`, "GET", srcAuth, 200],
+    [`${m}getBlob?${qSpace}&repo=${did}&cid=bafy1`, "GET", srcAuth, 200],
+  ])
+    req(url, method, headers, status);
+  if (mutate.unlistedMethod) req(`${t}deleteSpace`, "POST", destAuth);
+  const transferEndSeq = sc.recorder.position();
+  const snapshot = await sc.recorder.snapshot();
+  assert.ok(!JSON.stringify(snapshot).includes(withSpacesSpaceRef));
+  return evaluateSpacesAdmission(snapshot, sc.recorder.destinationMarks(), {
+    transferStartSeq,
+    transferEndSeq,
+    spacesMode,
+  });
+}
+
+test("evaluateSpacesAdmission with-spaces mode admits derived transfer traffic and fails closed on violations", async () => {
+  const ok = await runWithSpaces();
+  assert.deepEqual(
+    [ok.ok, ok.counts.targetPosts, ok.counts.transferSpaceOps],
+    [true, 3, 6],
+  );
+  const noMode = await runWithSpaces({}, "no-spaces");
+  assert.deepEqual([noMode.ok, noMode.rule], [false, "space-other-method"]);
+  for (const [label, mutate, expected] of [
+    ["zero Spaces", { zeroSpaces: true }, "space-managed-read-answer"],
+    ["outside window", { beforeWindow: true }, "space-transfer-outside-window"],
+    [
+      "forwarded token",
+      { forwardedSourceToken: true },
+      "space-transfer-credentials",
+    ],
+    ["wrong status", { badStatus: true }, "space-transfer-answer"],
+    ["out of order", { outOfOrder: true }, "space-transfer-order"],
+    ["unlisted method", { unlistedMethod: true }, "space-other-method"],
+  ]) {
+    const v = await runWithSpaces(mutate);
+    assert.deepEqual([v.ok, v.rule], [false, expected], label);
+  }
+  assert.throws(() =>
+    evaluateSpacesAdmission([], [], { spacesMode: "invalid-mode" }),
+  );
 });
