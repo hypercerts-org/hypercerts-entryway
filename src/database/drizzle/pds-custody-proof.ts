@@ -376,6 +376,14 @@ function assertHandleUpdate(
   assertLeadsToGenesis(context, event.did, previous);
 }
 
+function knownHostNames(context: ProofContext): Set<string> {
+  return new Set(
+    context.revisions.flatMap((revision) =>
+      [revision.public_url, revision.internal_url].map(hostname),
+    ),
+  );
+}
+
 /**
  * A handle change: Entryway signed an update that changed only the handle,
  * published it to the directory, observed the account's custody and told the
@@ -393,11 +401,7 @@ const handleChange: UnreservedDecoder = {
     )
       return unmapped();
     // The directory is no host: its hostname is none of a stored revision's.
-    const hosts = new Set(
-      context.revisions.flatMap((revision) =>
-        [revision.public_url, revision.internal_url].map(hostname),
-      ),
-    );
+    const hosts = knownHostNames(context);
     const calls = attempts.filter((attempt) => attempt.step !== PUBLISH_HANDLE);
     for (const attempt of attempts)
       if (
@@ -527,11 +531,7 @@ const spacesKemPublish: UnreservedDecoder = {
       operation.pending
     )
       return unmapped();
-    const hosts = new Set(
-      context.revisions.flatMap((revision) =>
-        [revision.public_url, revision.internal_url].map(hostname),
-      ),
-    );
+    const hosts = knownHostNames(context);
     const pdsCalls = attempts.filter(
       (attempt) => !isPublishKemStep(attempt.step),
     );
@@ -577,9 +577,14 @@ const spacesKemPublish: UnreservedDecoder = {
     for (const entry of group.observations)
       assertObservation(group, context, entry);
     if (history.length !== signed.length + entriesOf(group)) unmapped();
+    const pdsCalls = attempts.filter(
+      (attempt) => !isPublishKemStep(attempt.step),
+    );
+    const rawPhase = group.journals[0]?.value.phase;
     const journalPhase =
-      group.journals[0]?.value.phase === "pds-pending"
-        ? "pds-pending"
+      rawPhase === "pds-pending" ||
+      (rawPhase === "superseded" && !pdsCalls.length && plcSteps.size > 0)
+        ? rawPhase
         : "complete";
     assertJournal(group, kemJournal, journalPhase);
     for (const entry of group.refreshPending) assertRefreshPending(entry);

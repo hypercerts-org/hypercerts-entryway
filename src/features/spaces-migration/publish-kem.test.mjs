@@ -80,60 +80,45 @@ test("signKemPublication refuses invalid or foreign heads without calling persis
       await (await Secp256k1Keypair.create({ exportable: true })).export(),
     ).toString("hex"),
   );
+  const baseInput = {
+    kemKey,
+    expectedSigningKey: repoKey.did(),
+    expectedPdsEndpoint: "https://pds.example",
+  };
   const cases = [
     [
       "tombstone",
       signer,
       { type: "plc_tombstone", prev: "bafyreia", sig: "abc" },
-      {
-        kemKey,
-        expectedSigningKey: repoKey.did(),
-        expectedPdsEndpoint: "https://pds.example",
-      },
+      baseInput,
       "IdentityTombstoned",
     ],
     [
       "missing hot key",
       otherSigner,
       genesis,
-      {
-        kemKey,
-        expectedSigningKey: repoKey.did(),
-        expectedPdsEndpoint: "https://pds.example",
-      },
+      baseInput,
       "AuthorityNotDelegated",
     ],
     [
       "signing key mismatch",
       signer,
       genesis,
-      {
-        kemKey,
-        expectedSigningKey: otherKey,
-        expectedPdsEndpoint: "https://pds.example",
-      },
+      { ...baseInput, expectedSigningKey: otherKey },
       "SigningKeyMismatch",
     ],
     [
       "endpoint mismatch",
       signer,
       genesis,
-      {
-        kemKey,
-        expectedSigningKey: repoKey.did(),
-        expectedPdsEndpoint: "https://other.example",
-      },
+      { ...baseInput, expectedPdsEndpoint: "https://other.example" },
       "EndpointMismatch",
     ],
     [
       "invalid kemKey",
       signer,
       genesis,
-      {
-        kemKey: "not-a-did-key",
-        expectedSigningKey: repoKey.did(),
-        expectedPdsEndpoint: "https://pds.example",
-      },
+      { ...baseInput, kemKey: "not-a-did-key" },
       "InvalidPlcOperation",
     ],
   ];

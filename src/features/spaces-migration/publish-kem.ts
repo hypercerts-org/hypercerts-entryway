@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { cidForCbor } from "@atproto/common";
 import {
+  def as plcDef,
   normalizeOp,
   PlcClientError,
   type Client,
@@ -21,6 +22,7 @@ import {
   type SpacesMigrationPdsTarget,
 } from "../../pds/spaces-migration-client.js";
 import { matchesManagedPlcEndpoint } from "../../plc/departure-key-policy.js";
+import { PlcError } from "../../plc/errors.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import type { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
 
@@ -29,10 +31,16 @@ export type SpacesKemOperation = {
   kind: "spaces-kem-publish";
   did: string;
   kemKey: string;
-  phase: "plc-pending" | "pds-pending" | "complete";
+  phase: "plc-pending" | "pds-pending" | "complete" | "superseded";
   at: Date;
+  authorityOperationId?: string;
   plcOp?: Operation;
   plcOpCid?: string;
+};
+
+type SignedKemOperation = SpacesKemOperation & {
+  plcOp: Operation;
+  plcOpCid: string;
 };
 
 export type PublishKemOutcome =
@@ -86,32 +94,28 @@ export type PublishKemDeps = {
 const KIND = "spaces-kem-publish" as const;
 const COMPLETE_METHOD = "internal.pds.completeSpacesMigration";
 
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
+
 function errorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null) return undefined;
-  if ("error" in error && typeof error.error === "string") return error.error;
-  if ("code" in error && typeof error.code === "string") return error.code;
-  return undefined;
+  const rec = asRecord(error);
+  if (!rec) return undefined;
+  if (typeof rec.error === "string") return rec.error;
+  return typeof rec.code === "string" ? rec.code : undefined;
 }
 
 function isPreconditionFailed(error: unknown): boolean {
-  if (error instanceof PlcClientError) return error.status === 412;
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    error.status === 412
-  );
+  return error instanceof PlcClientError
+    ? error.status === 412
+    : asRecord(error)?.status === 412;
 }
 
 function checkAccountEligibility(
   row: AccountRow | null,
 ): PublishKemOutcome | null {
-  if (
-    !row ||
-    row.status === "provisioning" ||
-    row.status === "deleted" ||
-    row.status === "departed"
-  )
+  if (!row || ["provisioning", "deleted", "departed"].includes(row.status))
     return { status: "excluded", reason: "not-hosted" };
   if (row.status === "deactivated")
     return { status: "parked", reason: "deactivated" };
@@ -119,10 +123,17 @@ function checkAccountEligibility(
   return null;
 }
 
-type HeadCheck =
-  | { readonly kind: "outcome"; readonly outcome: PublishKemOutcome }
-  | { readonly kind: "already-published" }
-  | { readonly kind: "publish" };
+type OutcomeOr<T> =
+  { readonly kind: "outcome"; readonly outcome: PublishKemOutcome } | T;
+
+const out = (outcome: PublishKemOutcome) => ({
+  kind: "outcome" as const,
+  outcome,
+});
+
+type HeadCheck = OutcomeOr<
+  { readonly kind: "already-published" } | { readonly kind: "publish" }
+>;
 
 function inspectPlcHead(
   head: unknown,
@@ -131,41 +142,57 @@ function inspectPlcHead(
   expectedPdsEndpoint: string,
   kemKey: string,
 ): HeadCheck {
-  if (
-    typeof head === "object" &&
-    head !== null &&
-    "type" in head &&
-    (head as { type?: unknown }).type === "plc_tombstone"
-  )
-    return {
-      kind: "outcome",
-      outcome: { status: "unpublishable", reason: "tombstoned" },
-    };
-  const normalized = normalizeOp(head as Operation);
+  if (asRecord(head)?.type === "plc_tombstone")
+    return out({ status: "unpublishable", reason: "tombstoned" });
+  const parsed = plcDef.compatibleOp.safeParse(head);
+  if (!parsed.success)
+    throw new PlcError(
+      "InvalidPlcOperation",
+      "The current identity operation is invalid",
+    );
+  const normalized = normalizeOp(parsed.data);
   if (!normalized.rotationKeys.includes(hotKey))
-    return {
-      kind: "outcome",
-      outcome: { status: "deferred", reason: "authority-not-delegated" },
-    };
+    return out({ status: "deferred", reason: "authority-not-delegated" });
   if (normalized.verificationMethods.atproto !== signingKey)
-    return {
-      kind: "outcome",
-      outcome: { status: "unpublishable", reason: "signing-key-not-held" },
-    };
+    return out({ status: "unpublishable", reason: "signing-key-not-held" });
   if (
     !matchesManagedPlcEndpoint(
       normalized.services.atproto_pds?.endpoint,
       expectedPdsEndpoint,
     )
   )
-    return {
-      kind: "outcome",
-      outcome: { status: "unpublishable", reason: "wrong-host" },
-    };
-  if (normalized.verificationMethods.atproto_kem === kemKey)
-    return { kind: "already-published" };
-  return { kind: "publish" };
+    return out({ status: "unpublishable", reason: "wrong-host" });
+  return normalized.verificationMethods.atproto_kem === kemKey
+    ? { kind: "already-published" }
+    : { kind: "publish" };
 }
+
+function pendingPlcOp(
+  existingOp: SpacesKemOperation | null,
+  currentOperationId: string | undefined,
+  kemKey: string,
+): SignedKemOperation | null {
+  if (
+    !existingOp ||
+    currentOperationId === undefined ||
+    existingOp.authorityOperationId !== currentOperationId ||
+    existingOp.phase !== "plc-pending" ||
+    existingOp.plcOp === undefined ||
+    existingOp.plcOpCid === undefined ||
+    existingOp.kemKey !== kemKey
+  )
+    return null;
+  return existingOp as SignedKemOperation;
+}
+
+type PublishContext = {
+  did: string;
+  row: AccountRow;
+  pds: SpacesMigrationPdsTarget;
+  expectedPdsEndpoint: string;
+  kemKey: string;
+  signingKey: string;
+};
 
 /** Publishes a hosted account's `#atproto_kem` key to PLC and completes PDS
  * Spaces migration for one DID through a guarded, crash-safe operation. */
@@ -209,10 +236,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
         },
         project: (value) => value,
         resume: (persisted) => ({
-          completed:
-            typeof persisted === "object" &&
-            persisted !== null &&
-            (persisted as { completed?: unknown }).completed === true,
+          completed: asRecord(persisted)?.completed === true,
         }),
         observe: () => Promise.resolve({ state: "replay-safe" as const }),
       },
@@ -231,15 +255,11 @@ export function createKemPublisher(deps: PublishKemDeps) {
   };
 
   const signAndJournal = async (
-    did: string,
-    row: AccountRow,
+    ctx: PublishContext,
     head: unknown,
-    kemKey: string,
-    signingKey: string,
-    expectedPdsEndpoint: string,
-  ): Promise<SpacesKemOperation & { plcOp: Operation; plcOpCid: string }> => {
-    let saved:
-      (SpacesKemOperation & { plcOp: Operation; plcOpCid: string }) | undefined;
+  ): Promise<SignedKemOperation> => {
+    const { did, row, kemKey, signingKey, expectedPdsEndpoint } = ctx;
+    let saved: SignedKemOperation | undefined;
     await deps.plcSigner.signKemPublication(
       head,
       { kemKey, expectedSigningKey: signingKey, expectedPdsEndpoint },
@@ -268,10 +288,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
             provenance: "entryway-authorized",
             at: new Date().toISOString(),
           });
-          const nextOp: SpacesKemOperation & {
-            plcOp: Operation;
-            plcOpCid: string;
-          } = {
+          const nextOp: SignedKemOperation = {
             id: opId(did),
             kind: KIND,
             did,
@@ -291,7 +308,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
   };
 
   const dispatchPlc = async (
-    op: SpacesKemOperation & { plcOp: Operation; plcOpCid: string },
+    op: SignedKemOperation,
     attemptIndex: number,
   ): Promise<"published" | "stale-predecessor"> => {
     const step =
@@ -319,9 +336,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
         project: (value) => value,
         resume: (persisted) => ({
           outcome:
-            typeof persisted === "object" &&
-            persisted !== null &&
-            (persisted as { outcome?: unknown }).outcome === "stale-predecessor"
+            asRecord(persisted)?.outcome === "stale-predecessor"
               ? ("stale-predecessor" as const)
               : ("published" as const),
         }),
@@ -366,130 +381,149 @@ export function createKemPublisher(deps: PublishKemDeps) {
     return completeOnPds(pds, pendingOp, false);
   };
 
+  const checkHead = (head: unknown, ctx: PublishContext) =>
+    inspectPlcHead(
+      head,
+      deps.plcSigner.publicKey(),
+      ctx.signingKey,
+      ctx.expectedPdsEndpoint,
+      ctx.kemKey,
+    );
+
   const completeAlreadyPublished = async (
     pds: SpacesMigrationPdsTarget,
     did: string,
     kemKey: string,
     existingOp?: SpacesKemOperation | null,
   ): Promise<PublishKemOutcome> => {
-    const pdsOp: SpacesKemOperation =
-      existingOp && existingOp.phase !== "complete"
-        ? { ...existingOp, kemKey, phase: "pds-pending" }
-        : {
-            id: opId(did),
-            kind: KIND,
-            did,
-            kemKey,
-            phase: "pds-pending",
-            at: new Date(),
-          };
+    const cur = deps.ownership.currentClaim?.operationId;
+    const base =
+      cur &&
+      existingOp?.authorityOperationId === cur &&
+      existingOp.phase !== "complete"
+        ? existingOp
+        : { id: opId(did), kind: KIND, did, at: new Date() };
+    const pdsOp: SpacesKemOperation = { ...base, kemKey, phase: "pds-pending" };
     await deps.db.transact(async () => {
       await deps.journal(pdsOp);
     });
     return completeOnPds(pds, pdsOp, true);
   };
 
-  const runForDid = async (did: string): Promise<PublishKemOutcome> => {
+  const checkPreconditions = async (did: string) => {
     if (!did.startsWith("did:plc:"))
-      return { status: "unpublishable", reason: "did-web" };
+      return out({ status: "unpublishable", reason: "did-web" });
     try {
       await deps.assertNoMigration(did);
     } catch (error: unknown) {
       if (errorCode(error) === "MigrationPending")
-        return { status: "deferred", reason: "migration-pending" };
+        return out({ status: "deferred", reason: "migration-pending" });
       throw error;
     }
     const row = await deps.get(did);
     const ineligible = checkAccountEligibility(row);
-    if (ineligible) return ineligible;
-    const activeRow = row!;
-    const pds = await deps.pdsFor(activeRow);
-    const expectedPdsEndpoint = registryPlcEndpoint(
-      pds.url,
-      pds.stagedIncomingMigration === true,
-    );
-    let prepared: { kemKey: string; signingKey: string };
+    return ineligible ? out(ineligible) : { kind: "ready" as const, row: row! };
+  };
+
+  const prepareOnPds = async (pds: SpacesMigrationPdsTarget, did: string) => {
     try {
-      prepared = await deps.spacesMigrationClient.prepareSpacesMigration(
+      const prepared = await deps.spacesMigrationClient.prepareSpacesMigration(
         pds,
         did,
       );
+      return { kind: "prepared" as const, ...prepared };
     } catch (error: unknown) {
-      if (error instanceof SpacesMigrationPdsError) {
-        if (error.reason === "not-found")
-          return { status: "excluded", reason: "pds-not-found" };
-        if (error.reason === "unsupported")
-          return { status: "excluded", reason: "pds-unsupported" };
-      }
+      const reason =
+        error instanceof SpacesMigrationPdsError ? error.reason : undefined;
+      if (reason === "not-found")
+        return out({ status: "excluded", reason: "pds-not-found" });
+      if (reason === "unsupported")
+        return out({ status: "excluded", reason: "pds-unsupported" });
       throw error;
     }
-    const { kemKey, signingKey } = prepared;
-    const existingOp = (await deps.db.get(
-      "operations",
-      opId(did),
-    )) as SpacesKemOperation | null;
-    const hasPendingPlc =
-      existingOp?.phase === "plc-pending" &&
-      existingOp.plcOp !== undefined &&
-      existingOp.plcOpCid !== undefined &&
-      existingOp.kemKey === kemKey;
-    const initialHead = await deps.plcClient.getLastOp(did);
-    const initialCheck = inspectPlcHead(
-      initialHead,
-      deps.plcSigner.publicKey(),
-      signingKey,
-      expectedPdsEndpoint,
-      kemKey,
-    );
-    if (initialCheck.kind === "outcome") return initialCheck.outcome;
-    if (initialCheck.kind === "already-published" && !hasPendingPlc)
-      return completeAlreadyPublished(pds, did, kemKey, existingOp);
+  };
+
+  const prepareAttemptOp = async (
+    ctx: PublishContext,
+    attemptIndex: number,
+    initialHead: unknown,
+    pendingOp: SignedKemOperation | null,
+  ) => {
+    if (attemptIndex === 0 && pendingOp)
+      return { kind: "op" as const, op: pendingOp };
+    await deps.observeCustody?.(ctx.did);
+    const head =
+      attemptIndex === 0
+        ? initialHead
+        : await deps.plcClient.getLastOp(ctx.did);
+    const check = checkHead(head, ctx);
+    if (check.kind === "outcome") return check;
+    if (check.kind === "already-published")
+      return out(await completeAlreadyPublished(ctx.pds, ctx.did, ctx.kemKey));
+    return { kind: "op" as const, op: await signAndJournal(ctx, head) };
+  };
+
+  const publishToPlc = async (
+    ctx: PublishContext,
+    initialHead: unknown,
+    pendingOp: SignedKemOperation | null,
+  ): Promise<PublishKemOutcome> => {
     for (let attemptIndex = 0; attemptIndex <= 1; attemptIndex++) {
-      let op: SpacesKemOperation & { plcOp: Operation; plcOpCid: string };
-      if (attemptIndex === 0 && hasPendingPlc) {
-        op = existingOp as SpacesKemOperation & {
-          plcOp: Operation;
-          plcOpCid: string;
-        };
-      } else {
-        await deps.observeCustody?.(did);
-        const head =
-          attemptIndex === 0
-            ? initialHead
-            : await deps.plcClient.getLastOp(did);
-        const check = inspectPlcHead(
-          head,
-          deps.plcSigner.publicKey(),
-          signingKey,
-          expectedPdsEndpoint,
-          kemKey,
-        );
-        if (check.kind === "outcome") return check.outcome;
-        if (check.kind === "already-published")
-          return completeAlreadyPublished(pds, did, kemKey);
-        op = await signAndJournal(
-          did,
-          activeRow,
-          head,
-          kemKey,
-          signingKey,
-          expectedPdsEndpoint,
-        );
-      }
-      const outcome = await dispatchPlc(op, attemptIndex);
-      if (outcome === "published") return finalizeAfterPlc(pds, op);
-      if (attemptIndex === 1)
-        throw new HttpError(
-          409,
-          "IdentityChanged",
-          "The identity head changed during KEM publication",
-        );
+      const prepared = await prepareAttemptOp(
+        ctx,
+        attemptIndex,
+        initialHead,
+        pendingOp,
+      );
+      if (prepared.kind === "outcome") return prepared.outcome;
+      const outcome = await dispatchPlc(prepared.op, attemptIndex);
+      if (outcome === "published")
+        return finalizeAfterPlc(ctx.pds, prepared.op);
+      await deps.db.transact(async () => {
+        await deps.journal({ ...prepared.op, phase: "superseded" });
+        await deps.ownership.checkpoint("superseded", null, false);
+      });
     }
     throw new HttpError(
       409,
       "IdentityChanged",
       "The identity head changed during KEM publication",
     );
+  };
+
+  const runForDid = async (did: string): Promise<PublishKemOutcome> => {
+    const pre = await checkPreconditions(did);
+    if (pre.kind === "outcome") return pre.outcome;
+    const pds = await deps.pdsFor(pre.row);
+    const expectedPdsEndpoint = registryPlcEndpoint(
+      pds.url,
+      pds.stagedIncomingMigration === true,
+    );
+    const prepared = await prepareOnPds(pds, did);
+    if (prepared.kind === "outcome") return prepared.outcome;
+    const ctx: PublishContext = {
+      did,
+      row: pre.row,
+      pds,
+      expectedPdsEndpoint,
+      kemKey: prepared.kemKey,
+      signingKey: prepared.signingKey,
+    };
+    const existingOp = (await deps.db.get(
+      "operations",
+      opId(did),
+    )) as SpacesKemOperation | null;
+    const pendingOp = pendingPlcOp(
+      existingOp,
+      deps.ownership.currentClaim?.operationId,
+      ctx.kemKey,
+    );
+    const initialHead = await deps.plcClient.getLastOp(did);
+    const initialCheck = checkHead(initialHead, ctx);
+    if (initialCheck.kind === "outcome") return initialCheck.outcome;
+    if (initialCheck.kind === "already-published" && !pendingOp)
+      return completeAlreadyPublished(pds, did, ctx.kemKey, existingOp);
+    return publishToPlc(ctx, initialHead, pendingOp);
   };
 
   return async function publishKem(did: string): Promise<PublishKemOutcome> {

@@ -7,6 +7,7 @@ import * as plc from "@did-plc/lib";
 import { sql } from "drizzle-orm";
 import { createSpacesMigrationClient } from "../../dist/src/pds/spaces-migration-client.js";
 import { createKemPublisher } from "../../dist/src/features/spaces-migration/publish-kem.js";
+import { Secp256k1MigrationPlcSigner } from "../../dist/src/plc/signing.js";
 import { world, UNMAPPED } from "../support/pds-reference-proof-fixture.mjs";
 
 async function setupKemWorld(t, options = {}) {
@@ -499,4 +500,82 @@ test("existing-stock account with observed custody chain publishes KEM and passe
   assert.equal(outcome.status, "published");
   assert.equal(stockOps.at(-1).verificationMethods.atproto_kem, kemKey);
   await assertHostProofPasses();
+});
+
+test("412 followed by eligibility exit passes host proof and subsequent publish signs fresh", async (t) => {
+  const s = await setupKemWorld(t);
+  const otherKey = await Secp256k1Keypair.create({ exportable: true });
+  const otherSigner = await Secp256k1MigrationPlcSigner.fromHex(
+    Buffer.from(await otherKey.export()).toString("hex"),
+  );
+  const originalKeys = (await s.plcClient.getLastOp(s.did)).rotationKeys;
+  let injected = false;
+  s.hooks.beforePlcSend = async (targetDid) => {
+    if (injected) return;
+    injected = true;
+    const op = await s.w.accounts.plcSigner.signPublicUpdate(
+      await s.plcClient.getLastOp(targetDid),
+      { rotationKeys: [otherKey.did()] },
+      async () => {},
+    );
+    await s.plcClient.sendOperation(targetDid, op);
+  };
+  assert.deepEqual(await s.publishKem(s.did), {
+    status: "deferred",
+    reason: "authority-not-delegated",
+  });
+  await s.assertHostProofPasses();
+
+  const restored = await otherSigner.signPublicUpdate(
+    await s.plcClient.getLastOp(s.did),
+    { rotationKeys: originalKeys },
+    async () => {},
+  );
+  await s.plcClient.sendOperation(s.did, restored);
+  const writesBefore = s.counters.plcWrites;
+  const outcome = await s.publishKem(s.did);
+  assert.equal(outcome.status, "published");
+  assert.equal(outcome.kemKey, s.kemKey);
+  assert.equal(s.counters.plcWrites, writesBefore + 1);
+  assert.equal(
+    (await s.plcClient.getLastOp(s.did)).verificationMethods.atproto_kem,
+    s.kemKey,
+  );
+  await s.assertHostProofPasses();
+});
+
+test("double-412 IdentityChanged passes host proof and next publish does not reuse stale plcOp", async (t) => {
+  const s = await setupKemWorld(t);
+  let injected = 0;
+  let injecting = false;
+  s.hooks.beforePlcSend = async (targetDid) => {
+    if (injecting || injected >= 2) return;
+    injecting = true;
+    injected += 1;
+    try {
+      const op = await s.w.accounts.plcSigner.signHandleUpdate(
+        await s.plcClient.getLastOp(targetDid),
+        `alice-v${injected}.example`,
+        async () => {},
+      );
+      await s.plcClient.sendOperation(targetDid, op);
+    } finally {
+      injecting = false;
+    }
+  };
+  await assert.rejects(
+    () => s.publishKem(s.did),
+    (err) => err?.error === "IdentityChanged" && err?.status === 409,
+  );
+  await s.assertHostProofPasses();
+
+  const writesBefore = s.counters.plcWrites;
+  const outcome = await s.publishKem(s.did);
+  assert.equal(outcome.status, "published");
+  assert.equal(outcome.kemKey, s.kemKey);
+  assert.equal(s.counters.plcWrites, writesBefore + 1);
+  const finalHead = await s.plcClient.getLastOp(s.did);
+  assert.deepEqual(finalHead.alsoKnownAs, ["at://alice-v2.example"]);
+  assert.equal(finalHead.verificationMethods.atproto_kem, s.kemKey);
+  await s.assertHostProofPasses();
 });
