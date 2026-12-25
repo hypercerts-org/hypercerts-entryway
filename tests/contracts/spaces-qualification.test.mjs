@@ -30,24 +30,28 @@ const sha256 = (value) =>
   createHash("sha256").update(value).digest("base64url");
 const hidden = (html, name) =>
   html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
-const timedFetch = (url, init = {}) =>
-  fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+const timedFetch = (origin, path, init = {}) =>
+  fetch(new URL(path, origin), {
+    ...init,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
 
 async function xrpcJson(
   origin,
   nsid,
   { method = "GET", token, query, body } = {},
 ) {
-  const url = new URL(`/xrpc/${nsid}`, origin);
+  const params = new URLSearchParams();
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (value !== undefined) url.searchParams.set(key, String(value));
+      if (value !== undefined) params.set(key, String(value));
     }
   }
+  const path = params.size ? `/xrpc/${nsid}?${params}` : `/xrpc/${nsid}`;
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await timedFetch(url, {
+  const response = await timedFetch(origin, path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -75,13 +79,15 @@ function readClientJwk(clientId) {
 }
 
 async function dpopFetch(
-  url,
+  origin,
+  path,
   { method = "GET", dpopJwk, token, headers = {}, body } = {},
 ) {
-  const htu = new URL(url).origin + new URL(url).pathname;
+  const target = new URL(path, origin);
+  const htu = `${target.origin}${target.pathname}`;
   let nonce;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await timedFetch(url, {
+    const response = await timedFetch(origin, path, {
       method,
       headers: {
         ...headers,
@@ -110,8 +116,7 @@ async function dpopFetch(
 function createCookieBrowser(issuer) {
   const cookies = new Map();
   const send = async (pathOrUrl, form) => {
-    const url = new URL(pathOrUrl, issuer);
-    const response = await timedFetch(url, {
+    const response = await timedFetch(issuer, pathOrUrl, {
       method: form ? "POST" : "GET",
       redirect: "manual",
       headers: {
@@ -159,7 +164,7 @@ async function clientAssertion(clientId, jwk, issuer) {
     .sign(await importJWK(jwk, "ES256"));
 }
 
-async function runOAuthFlow({
+async function acquireClientSession({
   issuer,
   mailpitUrl,
   browser,
@@ -174,7 +179,7 @@ async function runOAuthFlow({
   const { privateKey } = await generateKeyPair("ES256", { extractable: true });
   const dpopJwk = { ...(await exportJWK(privateKey)), alg: "ES256" };
   const verifier = randomBytes(32).toString("base64url");
-  const authFields = async () =>
+  const clientAssertionFields = async () =>
     clientJwk
       ? {
           client_assertion_type:
@@ -183,7 +188,7 @@ async function runOAuthFlow({
         }
       : {};
 
-  const parRes = await dpopFetch(`${issuer}/oauth/par`, {
+  const parRes = await dpopFetch(issuer, "/oauth/par", {
     method: "POST",
     dpopJwk,
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -195,7 +200,7 @@ async function runOAuthFlow({
       state: randomUUID(),
       code_challenge: sha256(verifier),
       code_challenge_method: "S256",
-      ...(await authFields()),
+      ...(await clientAssertionFields()),
     }).toString(),
   });
   assert.equal(parRes.status, 201, "PAR must succeed");
@@ -260,7 +265,7 @@ async function runOAuthFlow({
   );
   assert.ok(code, "authorization code missing from callback");
 
-  const tokenRes = await dpopFetch(`${issuer}/oauth/token`, {
+  const tokenRes = await dpopFetch(issuer, "/oauth/token", {
     method: "POST",
     dpopJwk,
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -270,7 +275,7 @@ async function runOAuthFlow({
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: verifier,
-      ...(await authFields()),
+      ...(await clientAssertionFields()),
     }).toString(),
   });
   assert.equal(tokenRes.status, 200, "token exchange must succeed");
@@ -278,7 +283,7 @@ async function runOAuthFlow({
 }
 
 async function readPlcKemKey(plcUrl, did) {
-  const res = await timedFetch(`${plcUrl}/${encodeURIComponent(did)}`);
+  const res = await timedFetch(plcUrl, `/${encodeURIComponent(did)}`);
   assert.equal(res.status, 200);
   const doc = await res.json();
   const method = doc.verificationMethod?.find((m) =>
@@ -333,7 +338,8 @@ async function syncSpaceRepo({
       keypair,
     });
     const writersRes = await timedFetch(
-      `${authorityPds}/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(spaceUri)}`,
+      authorityPds,
+      `/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(spaceUri)}`,
       { headers: writerSig.headers },
     );
     assert.equal(writersRes.status, 200);
@@ -351,7 +357,8 @@ async function syncSpaceRepo({
     keypair,
   });
   const repoRes = await timedFetch(
-    `${targetPds}/xrpc/com.atproto.space.getRepo?space=${encodeURIComponent(spaceUri)}&repo=${encodeURIComponent(targetDid)}`,
+    targetPds,
+    `/xrpc/com.atproto.space.getRepo?space=${encodeURIComponent(spaceUri)}&repo=${encodeURIComponent(targetDid)}`,
     {
       headers: {
         ...repoSig.headers,
@@ -464,7 +471,7 @@ live(
     const bobPlc = await readPlcKemKey(ctx.plcUrl, bob.did);
 
     const browser = createCookieBrowser(ctx.issuer);
-    const spaceOAuth = await runOAuthFlow({
+    const spaceSession = await acquireClientSession({
       issuer: ctx.issuer,
       mailpitUrl: ctx.mailpitUrl,
       browser,
@@ -477,13 +484,14 @@ live(
       expectSpaceConsent: true,
     });
     const listWithScope = await dpopFetch(
-      `${ctx.pds1.url}/xrpc/com.atproto.space.listSpaces?limit=1`,
-      { dpopJwk: spaceOAuth.dpopJwk, token: spaceOAuth.token },
+      ctx.pds1.url,
+      "/xrpc/com.atproto.space.listSpaces?limit=1",
+      { dpopJwk: spaceSession.dpopJwk, token: spaceSession.token },
     );
     assert.equal(listWithScope.status, 200);
     assert.ok(Array.isArray((await listWithScope.json()).spaces));
 
-    const noSpaceOAuth = await runOAuthFlow({
+    const basicSession = await acquireClientSession({
       issuer: ctx.issuer,
       mailpitUrl: ctx.mailpitUrl,
       browser,
@@ -493,8 +501,9 @@ live(
       scope: "atproto transition:generic",
     });
     const listWithoutScope = await dpopFetch(
-      `${ctx.pds1.url}/xrpc/com.atproto.space.listSpaces?limit=1`,
-      { dpopJwk: noSpaceOAuth.dpopJwk, token: noSpaceOAuth.token },
+      ctx.pds1.url,
+      "/xrpc/com.atproto.space.listSpaces?limit=1",
+      { dpopJwk: basicSession.dpopJwk, token: basicSession.token },
     );
     assert.equal(listWithoutScope.status, 403);
     assert.equal((await listWithoutScope.json()).error, "ScopeMissingError");
@@ -530,7 +539,8 @@ live(
 
     const blobBytes = Buffer.from(`space-only-blob-${tag}`, "utf8");
     const blobRes = await timedFetch(
-      `${ctx.pds1.url}/xrpc/com.atproto.repo.uploadBlob`,
+      ctx.pds1.url,
+      "/xrpc/com.atproto.repo.uploadBlob",
       {
         method: "POST",
         headers: {
@@ -587,7 +597,8 @@ live(
     assert.ok(spaceBlobs.body.cids?.includes(blobCid));
 
     const fetchedBlob = await timedFetch(
-      `${ctx.pds1.url}/xrpc/com.atproto.space.getBlob?space=${encodeURIComponent(spaceUri)}&repo=${encodeURIComponent(alice.did)}&cid=${encodeURIComponent(blobCid)}`,
+      ctx.pds1.url,
+      `/xrpc/com.atproto.space.getBlob?space=${encodeURIComponent(spaceUri)}&repo=${encodeURIComponent(alice.did)}&cid=${encodeURIComponent(blobCid)}`,
       { headers: { authorization: `Bearer ${alice.accessJwt}` } },
     );
     assert.equal(fetchedBlob.status, 200);
