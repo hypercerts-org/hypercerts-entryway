@@ -115,6 +115,7 @@ export async function createAccountMigration({
   registryVerifier,
   registryTransport = registryPdsFetch,
   authorizeDrainMove,
+  onMoveCompleted,
 }) {
   registryVerifier = snapshotPdsRegistryVerifier(registryVerifier);
   const signingKey = await importJWK(config.jwtJwk, "ES256K");
@@ -2084,6 +2085,7 @@ export async function createAccountMigration({
           });
           if (!(await transfers.release(transferOwner(operation))))
             throw error("OperationConflict", "Migration claim changed", 409);
+          await onMoveCompleted?.(operation.did, target.id);
         });
       }
       return {

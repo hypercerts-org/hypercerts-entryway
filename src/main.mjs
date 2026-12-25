@@ -60,6 +60,7 @@ let app,
   reconcile,
   drainHosts,
   rotateKeys,
+  spacesMigration,
   mail,
   sampleHealth,
   processHealthNotices,
@@ -92,7 +93,7 @@ let app,
       outbox: createMailOutbox(db),
       transport: createSmtpMailTransport(config.mail),
     });
-    ({ app, reconcile, drainHosts, rotateKeys } = await createApp({
+    const created = await createApp({
       config,
       db,
       mail,
@@ -105,7 +106,8 @@ let app,
       testClient: await sandboxTestClientOption(process.env, runtime.placement),
       instanceLocator,
       adminUcanSigner,
-    }));
+    });
+    ({ app, reconcile, drainHosts, rotateKeys, spacesMigration } = created);
   }
 }
 lifecycle.initialize();
@@ -138,6 +140,7 @@ const runWorker = (name, work) => {
 let repairTimer,
   drainTimer,
   rotationTimer,
+  spacesMigrationTimer,
   mailTimer,
   expiryTimer,
   healthTimer,
@@ -190,6 +193,13 @@ if (mail) {
     () => runWorker("plc-key-rotation", rotateKeys),
     30_000,
   ).unref();
+  if (spacesMigration && config.spacesMigration.enabled) {
+    const runSpacesMigration = () =>
+      runWorker("spaces-kem-migration", spacesMigration.runPass);
+    spacesMigration.setWake(runSpacesMigration);
+    runSpacesMigration();
+    spacesMigrationTimer = setInterval(runSpacesMigration, 5_000).unref();
+  }
   mailTimer = setInterval(
     () => runWorker("mail", () => mail.retryPending()),
     30_000,
@@ -211,6 +221,8 @@ for (const signal of ["SIGTERM", "SIGINT"])
     clearInterval(repairTimer);
     clearInterval(drainTimer);
     clearInterval(rotationTimer);
+    clearInterval(spacesMigrationTimer);
+    spacesMigration?.stop();
     clearInterval(mailTimer);
     clearInterval(expiryTimer);
     clearInterval(healthTimer);

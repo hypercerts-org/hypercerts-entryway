@@ -51,6 +51,7 @@ export async function createAccounts({
   registryTransport = registryPdsFetch,
   opportunisticDepartureCooldownMs = 60_000,
   opportunisticDepartureClock = Date.now,
+  onAccountReactivated,
   ownership = createOperationOwnership({
     store: createOperationOwnershipStore(db),
     workerId,
@@ -127,7 +128,10 @@ export async function createAccounts({
   const operations = {
     ...registration,
     updateHandle: createHandleChange(context),
-    setStatus: createStatusChange(context),
+    setStatus: createStatusChange({
+      ...context,
+      onReactivated: onAccountReactivated,
+    }),
     ...createDeletion(context),
   };
   const refreshCustodyObservation = (did) =>

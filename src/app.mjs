@@ -63,6 +63,10 @@ import { renderSignup } from "#entryway-ssr/account-registration";
 import { renderRecovery } from "#entryway-ssr/account-recovery";
 import { renderConsentPage } from "./features/oauth-authorization/consent.mjs";
 import { createAccountDirectory } from "./database/drizzle/account-directory.js";
+import { createSpacesMigrationStore } from "./database/drizzle/spaces-migration.js";
+import { createSpacesMigrationClient } from "./pds/spaces-migration-client.js";
+import { createKemPublisher } from "./features/spaces-migration/publish-kem.js";
+import { createSpacesMigrationWorker } from "./features/spaces-migration/worker.js";
 import { createHandleDomainUsage } from "./database/drizzle/handle-domain-usage.js";
 import { createAdminKeyStore } from "./database/drizzle/admin-keys.js";
 import { createAdminStore } from "./database/drizzle/admin-store.js";
@@ -103,12 +107,69 @@ export async function createApp({
     registryRuntime.registryTargets,
   );
   registryTargets = registryRuntime.registryTargets;
+  const spacesMigrationStore = createSpacesMigrationStore(db);
+  const spacesMigrationConfig = config.spacesMigration ?? {
+    enabled: true,
+    publishIntervalMs: 4_500,
+    jitterWindowMs: 86_400_000,
+  };
+  let spacesMigration;
+  const unparkSpacesMigration = async (did, pdsId) => {
+    await spacesMigrationStore.unpark(did, pdsId);
+    spacesMigration?.wake();
+  };
+  const enqueueSpacesMigration = async (did, pdsId) => {
+    await spacesMigrationStore.enqueue({
+      did,
+      pdsId,
+      reopenOnHostChange: true,
+    });
+    spacesMigration?.wake();
+  };
   const accounts = await createAccounts({
     db,
     config,
     workerId: lifecycle?.instanceId,
     placement: registryRuntime.placement,
     registryVerifier: registryTargets,
+    onAccountReactivated: unparkSpacesMigration,
+  });
+  const accountDirectory = createAccountDirectory(db);
+  const spacesMigrationClient = await createSpacesMigrationClient({
+    serviceDid: config.serviceDid,
+    jwtJwk: config.jwtJwk,
+    placement: accounts.placement,
+    registryVerifier: accounts.registryVerifier,
+  });
+  const publishKem = createKemPublisher({
+    db,
+    custody: accounts.custody,
+    config,
+    get: (did) => accounts.get(did),
+    pdsFor: (row) => accounts.pdsFor(row),
+    placement: accounts.placement,
+    registryVerifier: accounts.registryVerifier,
+    journal: (op) => accounts.journal(op),
+    serialized: (did, perform, intent) =>
+      accounts.serialized(did, perform, intent),
+    assertNoMigration: (did) => accounts.assertNoMigration(did),
+    plcClient: accounts.plcClient,
+    observeCustody: (did) => accounts.observeCustody(did),
+    plcSigner: accounts.plcSigner,
+    ownership: accounts.ownership,
+    spacesMigrationClient,
+  });
+  spacesMigration = createSpacesMigrationWorker({
+    store: spacesMigrationStore,
+    publishKem,
+    listAssociatedHostIds: async () =>
+      (await accounts.associatedPds()).map((host) => host.id),
+    readHostHealth: (hostId) => registryRuntime.health.status(hostId),
+    listActiveAccounts: (hostIds, limit, before) =>
+      accountDirectory.list({ hostIds, status: "active", limit, before }),
+    owner: lifecycle?.instanceId ?? "entryway",
+    ...spacesMigrationConfig,
+    shouldStop: () => lifecycle?.isLeaving() ?? false,
   });
   const accountAccess = createAccountAccess(accounts.storage);
   const app = express();
@@ -283,6 +344,12 @@ export async function createApp({
     accountAccess,
     mail,
     runtimeSettingsStore,
+    onSpaceTokenIssued: async (did) => {
+      const account = await accounts.get(did);
+      if (!account?.pdsId) return;
+      await spacesMigrationStore.bumpPriority(did, account.pdsId);
+      spacesMigration?.wake();
+    },
   });
   const legacy = await createLegacy({ db, config, accounts });
   const security = await createAccountSecurity({
@@ -311,6 +378,7 @@ export async function createApp({
     unfinishedMoveTarget: (did) => accounts.unfinishedMoveTarget(did),
     revokeAccount: (did, options) => security.revokeAccount(did, options),
     recordEvent,
+    onTakedownReversed: unparkSpacesMigration,
   });
   const contentTakedown = createContentTakedown({
     db,
@@ -348,6 +416,7 @@ export async function createApp({
     security,
     authorizeDrainMove: ({ drainId, did, transferId }) =>
       drains.assertAdmitted(drainId, did, transferId),
+    onMoveCompleted: enqueueSpacesMigration,
   });
   const sourceReadable = (id) => registryRuntime.pdsLifecycle.readable(id);
   async function destinationEligible(hostId) {
@@ -504,6 +573,7 @@ export async function createApp({
     accounts,
     legacy,
     oauth,
+    onArrivalActivated: enqueueSpacesMigration,
   });
   mountIncomingRoutes({
     app,
@@ -515,7 +585,6 @@ export async function createApp({
   });
   const adminStore = registryRuntime.adminStore ?? createAdminStore(db);
   const adminKeys = createAdminKeyStore(db);
-  const accountDirectory = createAccountDirectory(db);
   const { admin, adminKeyAccess } = await mountXrpc({
     app,
     incoming,
@@ -689,5 +758,5 @@ export async function createApp({
           : "The operation could not be completed. Retry or inspect service logs.",
     });
   });
-  return { app, reconcile, drainHosts, rotateKeys };
+  return { app, reconcile, drainHosts, rotateKeys, spacesMigration };
 }

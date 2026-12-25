@@ -7,6 +7,7 @@ import {
   safeFetchWrap,
 } from "@atproto/oauth-provider/provider";
 import { oauthMiddleware } from "@atproto/oauth-provider/middleware";
+import { SpacePermission } from "@atproto/oauth-scopes";
 import { createOAuthStores } from "../../database/drizzle/oauth-stores.mjs";
 import { createAuthentication } from "../../compose-authentication.mjs";
 import { createClientMetadataResolver } from "../../oauth/client-metadata.js";
@@ -193,6 +194,13 @@ export function createPushedRequestAddressLimit({ limit = 3000 } = {}) {
       : next();
 }
 
+function grantsSpaceAccess(scope) {
+  return (
+    typeof scope === "string" &&
+    scope.split(" ").some((token) => SpacePermission.fromString(token) !== null)
+  );
+}
+
 export async function createOAuth({
   app,
   db,
@@ -201,6 +209,7 @@ export async function createOAuth({
   accountAccess,
   mail,
   runtimeSettingsStore,
+  onSpaceTokenIssued,
 }) {
   const stores = createOAuthStores(db, accounts);
   const clientFetch = createClientMetadataFetch({
@@ -249,6 +258,27 @@ export async function createOAuth({
         clientId: client.id,
         at: new Date(),
       });
+    },
+    async onTokenCreated({ account, scope }) {
+      if (!onSpaceTokenIssued) return;
+      try {
+        if (!grantsSpaceAccess(scope)) return;
+        await onSpaceTokenIssued(account.did);
+      } catch (error) {
+        const code =
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          typeof error.code === "string"
+            ? error.code
+            : "SpacesMigrationBumpFailed";
+        console.error(
+          JSON.stringify({
+            event: "spaces-migration.bump-failed",
+            code,
+          }),
+        );
+      }
     },
   });
   const authentication = await createAuthentication({

@@ -100,6 +100,7 @@ export function createArrivalActivation({
   checkCsrf,
   loadBrowser,
   rateLimit,
+  onArrivalActivated,
 }: {
   arrivals: ArrivalTransactor;
   ownership: OperationOwnership;
@@ -134,6 +135,7 @@ export function createArrivalActivation({
   checkCsrf: (request: BrowserRequest, browser: unknown) => void;
   loadBrowser: (request: BrowserRequest) => Promise<unknown>;
   rateLimit: (subject: string) => Promise<void>;
+  onArrivalActivated?: (did: string, pdsId: string) => Promise<unknown>;
 }) {
   const owner = createArrivalOwner({ arrivals, ownership });
   const requireFreshProof = createFreshArrivalProof({
@@ -461,6 +463,7 @@ export function createArrivalActivation({
       if (completed.kind === "reconciliation-required")
         throw recoveryRequired("Activation completion requires recovery");
       await ownership.checkpoint("complete", null);
+      await onArrivalActivated?.(saved.did, saved.pdsId);
     });
   };
 
