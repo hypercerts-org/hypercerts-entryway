@@ -142,14 +142,27 @@ const isPrivateIpv4 = (ip) => {
     (a === 192 && b === 168)
   );
 };
+const ipv4FromHex = (hi, lo) => {
+  const a = parseInt(hi, 16);
+  const b = parseInt(lo, 16);
+  return `${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
+};
 const isPrivateIp = (raw) => {
   const ip = raw.toLowerCase().replace(/^\[|\]$/g, "");
-  const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
-  if (m) return isPrivateIpv4(m[1]);
   const v = isIP(ip);
-  return v === 4
-    ? isPrivateIpv4(ip)
-    : v !== 6 || ip === "::" || ip === "::1" || /^(fc|fd|fe[89ab]|ff)/.test(ip);
+  if (v === 4) return isPrivateIpv4(ip);
+  if (v !== 6) return true;
+  const v4 = /^::ffff:(?:0:)?(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (v4) return isPrivateIpv4(v4[1]);
+  const hex =
+    /^(?:::ffff:(?:0:)?|64:ff9b:(?:1:)?:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
+      ip,
+    );
+  if (hex) return isPrivateIpv4(ipv4FromHex(hex[1], hex[2]));
+  return (
+    /^(::|fc|fd|fe[89ab]|ff|100::|2001:db8:|64:ff9b:)/.test(ip) ||
+    ip.includes(":ffff:")
+  );
 };
 const safeNotifyOrigin = async (raw, checkDns) => {
   const u = URL.parse(raw);
@@ -1523,6 +1536,23 @@ export async function createAccountMigration({
     if (!saved) throw error("MissingSnapshot", `Missing snapshot ${path}`, 409);
     return { ...saved, bytes: Buffer.from(saved.base64, "base64") };
   };
+  const verifyImportedSpaceBlobs = async (op, target) => {
+    for (const { cid, space } of op.snapshot?.spaceBlobs ?? []) {
+      const exp = await readSnap(op, `blob/${cid}`);
+      const obs = await reqSpace(
+        target,
+        "com.atproto.space.getBlob",
+        { space, repo: op.did, cid },
+        op.did,
+      );
+      if (!obs.bytes.equals(exp.bytes))
+        throw error(
+          "BlobIntegrityError",
+          "A target Space blob differs from the saved snapshot",
+          409,
+        );
+    }
+  };
   const verifyImportedSpaces = async (op, target) => {
     const manifest = op.snapshot?.spaces ?? [];
     if (!manifest.length) return new Map();
@@ -1571,21 +1601,7 @@ export async function createAccountMigration({
         });
       }
     }
-    for (const { cid, space } of op.snapshot?.spaceBlobs ?? []) {
-      const exp = await readSnap(op, `blob/${cid}`);
-      const obs = await reqSpace(
-        target,
-        "com.atproto.space.getBlob",
-        { space, repo: op.did, cid },
-        op.did,
-      );
-      if (!obs.bytes.equals(exp.bytes))
-        throw error(
-          "BlobIntegrityError",
-          "A target Space blob differs from the saved snapshot",
-          409,
-        );
-    }
+    await verifyImportedSpaceBlobs(op, target);
     return byUri;
   };
   const spaceGuard = (op, target) => ({
@@ -1629,6 +1645,24 @@ export async function createAccountMigration({
       { method: "POST", headers, body: bytes },
     );
   };
+  const observeSpaceStar = async (op, target, spec, item, saved) => {
+    if (!(await spacePreconditionsOk(op, target))) return { state: "diverged" };
+    try {
+      const obs = await reqSpace(
+        target,
+        spec.read,
+        spec.params(item, op.did),
+        op.did,
+      );
+      await spec.verify(saved.bytes, obs.bytes, item.space, op.did);
+      return { state: "applied", result: {} };
+    } catch (e) {
+      if (isSpaceAbsent(e)) return { state: "unapplied" };
+      if (e?.error === "OperationRecoveryRequired")
+        return { state: "diverged" };
+      throw e;
+    }
+  };
   const importSpaceStars = async (op, target, spec) => {
     const done = new Set(op[spec.field] ?? []);
     for (const item of op.snapshot?.spaces ?? []) {
@@ -1652,31 +1686,47 @@ export async function createAccountMigration({
               "application/vnd.dasl.star",
               saved.bytes,
             ),
-          observe: async () => {
-            if (!(await spacePreconditionsOk(op, target)))
-              return { state: "diverged" };
-            try {
-              const obs = await reqSpace(
-                target,
-                spec.read,
-                spec.params(item, op.did),
-                op.did,
-              );
-              await spec.verify(saved.bytes, obs.bytes, item.space, op.did);
-              return { state: "applied", result: {} };
-            } catch (e) {
-              if (isSpaceAbsent(e)) return { state: "unapplied" };
-              if (e?.error === "OperationRecoveryRequired")
-                return { state: "diverged" };
-              throw e;
-            }
-          },
+          observe: () => observeSpaceStar(op, target, spec, item, saved),
         },
       );
       done.add(item.key);
       op = await journal(op, { [spec.field]: [...done] });
     }
     return op;
+  };
+  const uploadSpaceBlob = async (op, target, cid, blob) => {
+    const res = await postSpace(
+      op,
+      target,
+      "com.atproto.repo.uploadBlob",
+      blob.type,
+      blob.bytes,
+    );
+    if (JSON.parse(res.bytes.toString()).blob?.ref?.$link !== cid)
+      throw error(
+        "BlobIntegrityError",
+        "The target returned a different blob CID",
+        409,
+      );
+  };
+  const observeSpaceBlob = async (op, target, space, cid, blob) => {
+    if (!(await spacePreconditionsOk(op, target))) return { state: "diverged" };
+    try {
+      const obs = await reqSpace(
+        target,
+        "com.atproto.space.getBlob",
+        { space, repo: op.did, cid },
+        op.did,
+      );
+      return {
+        state: obs.bytes.equals(blob.bytes) ? "applied" : "diverged",
+        result: {},
+      };
+    } catch (e) {
+      if (isStockBlobAbsent(e) || isSpaceAbsent(e))
+        return { state: "unapplied" };
+      throw e;
+    }
   };
   const importSnapshotSpaceBlobs = async (op, target) => {
     const done = new Set(op.importedSpaceBlobs ?? []);
@@ -1693,41 +1743,8 @@ export async function createAccountMigration({
         },
         {
           ...noExternalResult,
-          send: async () => {
-            const res = await postSpace(
-              op,
-              target,
-              "com.atproto.repo.uploadBlob",
-              blob.type,
-              blob.bytes,
-            );
-            if (JSON.parse(res.bytes.toString()).blob?.ref?.$link !== cid)
-              throw error(
-                "BlobIntegrityError",
-                "The target returned a different blob CID",
-                409,
-              );
-          },
-          observe: async () => {
-            if (!(await spacePreconditionsOk(op, target)))
-              return { state: "diverged" };
-            try {
-              const obs = await reqSpace(
-                target,
-                "com.atproto.space.getBlob",
-                { space, repo: op.did, cid },
-                op.did,
-              );
-              return {
-                state: obs.bytes.equals(blob.bytes) ? "applied" : "diverged",
-                result: {},
-              };
-            } catch (e) {
-              if (isStockBlobAbsent(e) || isSpaceAbsent(e))
-                return { state: "unapplied" };
-              throw e;
-            }
-          },
+          send: () => uploadSpaceBlob(op, target, cid, blob),
+          observe: () => observeSpaceBlob(op, target, space, cid, blob),
         },
       );
       done.add(cid);
@@ -1765,6 +1782,49 @@ export async function createAccountMigration({
     });
     return importSnapshotSpaceBlobs(op, target);
   };
+  const notifyOneMemberSpace = async (op, target, item, entry, transport) => {
+    const dataB64 = spaceDataBase64(entry?.data);
+    if (!entry?.repoRev || !dataB64) throw new Error("MissingTargetState");
+    const { spaceDid } = SpaceRef.parse(item.space);
+    const authRes = await requestMetadata(
+      target,
+      getUrl(target, "com.atproto.server.getServiceAuth", {
+        aud: spaceHostAud(spaceDid),
+        lxm: "com.atproto.space.notifyRepoUpdate",
+      }),
+      { headers: await bearerAuth(op.did, target) },
+    );
+    const token = JSON.parse(authRes.bytes.toString())?.token;
+    if (typeof token !== "string" || !token)
+      throw new Error("MissingServiceAuth");
+    const doc = await accounts.plcClient.getDocument?.(spaceDid);
+    const svc = doc?.service?.find(
+      (s) => s.id === "#atproto_pds" || s.type === "AtprotoPersonalDataServer",
+    );
+    const origin = await safeNotifyOrigin(
+      svc?.serviceEndpoint,
+      !spaceNotifyTransport,
+    );
+    const res = await transport(
+      new URL("/xrpc/com.atproto.space.notifyRepoUpdate", origin).toString(),
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          space: item.space,
+          repo: op.did,
+          repoRev: entry.repoRev,
+          data: { $bytes: dataB64 },
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    if (!res.ok) throw new Error("NotifyFailed");
+  };
   const notifyMemberSpaceAuthorities = async (op, target, targetSpaces) => {
     const members = (op.snapshot?.spaces ?? []).filter(
       (s) => !s.isAuthority && s.hasRepo,
@@ -1773,52 +1833,13 @@ export async function createAccountMigration({
     const transport = spaceNotifyTransport ?? fetch;
     for (const item of members) {
       try {
-        const entry = targetSpaces?.get(item.space);
-        const dataB64 = spaceDataBase64(entry?.data);
-        if (!entry?.repoRev || !dataB64) throw new Error("MissingTargetState");
-        const { spaceDid } = SpaceRef.parse(item.space);
-        const authRes = await requestMetadata(
+        await notifyOneMemberSpace(
+          op,
           target,
-          getUrl(target, "com.atproto.server.getServiceAuth", {
-            aud: spaceHostAud(spaceDid),
-            lxm: "com.atproto.space.notifyRepoUpdate",
-          }),
-          { headers: await bearerAuth(op.did, target) },
+          item,
+          targetSpaces?.get(item.space),
+          transport,
         );
-        const token = JSON.parse(authRes.bytes.toString())?.token;
-        if (typeof token !== "string" || !token)
-          throw new Error("MissingServiceAuth");
-        const doc = await accounts.plcClient.getDocument?.(spaceDid);
-        const svc = doc?.service?.find(
-          (s) =>
-            s.id === "#atproto_pds" || s.type === "AtprotoPersonalDataServer",
-        );
-        const origin = await safeNotifyOrigin(
-          svc?.serviceEndpoint,
-          !spaceNotifyTransport,
-        );
-        const res = await transport(
-          new URL(
-            "/xrpc/com.atproto.space.notifyRepoUpdate",
-            origin,
-          ).toString(),
-          {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${token}`,
-              "content-type": "application/json",
-            },
-            body: JSON.stringify({
-              space: item.space,
-              repo: op.did,
-              repoRev: entry.repoRev,
-              data: { $bytes: dataB64 },
-            }),
-            redirect: "error",
-            signal: AbortSignal.timeout(5000),
-          },
-        );
-        if (!res.ok) throw new Error("NotifyFailed");
       } catch {
         const ev = {
           event: "migration.space_notify_failed",
@@ -3154,6 +3175,25 @@ export async function createAccountMigration({
         );
     }
   };
+  const assertSpaceBlobCountLimit = async (did, source, spaces) => {
+    const seenBlobs = new Set();
+    try {
+      for await (const cid of listSourceBlobs(did, source)) seenBlobs.add(cid);
+      for (const entry of spaces.filter((s) => s.repoRev !== undefined)) {
+        for (const cid of await listSpaceBlobs(did, source, entry.space))
+          seenBlobs.add(cid);
+        if (seenBlobs.size > maxBlobs)
+          throw error(
+            "SpacesMigrationLimitExceeded",
+            "Too many blobs across Spaces",
+            413,
+          );
+      }
+    } catch (e) {
+      if (e?.error === "SpacesMigrationLimitExceeded") throw e;
+      throw uncheckedAccount();
+    }
+  };
   const assertMovableSpaces = async (row, targetPdsId) => {
     const source = await sourceOf(row);
     const { spaces } = await listSourceSpaces(row.did, source).catch(() => {
@@ -3171,26 +3211,7 @@ export async function createAccountMigration({
         `The account has ${spaces.length} Spaces, and a move may copy ${maxSpaces}`,
         413,
       );
-    const seenBlobs = new Set();
-    try {
-      for await (const cid of listSourceBlobs(row.did, source))
-        seenBlobs.add(cid);
-      for (const entry of spaces) {
-        if (entry.repoRev === undefined) continue;
-        for (const cid of await listSpaceBlobs(row.did, source, entry.space)) {
-          seenBlobs.add(cid);
-          if (seenBlobs.size > maxBlobs)
-            throw error(
-              "SpacesMigrationLimitExceeded",
-              "Too many blobs across Spaces",
-              413,
-            );
-        }
-      }
-    } catch (e) {
-      if (e?.error === "SpacesMigrationLimitExceeded") throw e;
-      throw uncheckedAccount();
-    }
+    await assertSpaceBlobCountLimit(row.did, source, spaces);
     const target = await chooseTarget(targetPdsId);
     const actor = await probeTarget({ did: row.did }, target).catch(() => {
       throw uncheckedAccount();

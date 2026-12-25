@@ -254,6 +254,16 @@ test("failing or SSRF-blocked remote notifyRepoUpdate logs warning without faili
   for (const scenario of [
     { name: "HTTP 503", endpoint: "https://remote-down.example", status: 503 },
     { name: "SSRF loopback", endpoint: "https://127.0.0.1", status: 200 },
+    {
+      name: "SSRF IPv4-mapped IPv6 loopback",
+      endpoint: "https://[::ffff:127.0.0.1]",
+      status: 200,
+    },
+    {
+      name: "SSRF IPv4-mapped IPv6 link-local",
+      endpoint: "https://[::ffff:169.254.169.254]",
+      status: 200,
+    },
     { name: "non-HTTPS", endpoint: "http://remote-plain.example", status: 200 },
   ]) {
     await t.test(scenario.name, async (sub) => {
