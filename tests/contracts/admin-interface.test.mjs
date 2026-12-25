@@ -42,6 +42,7 @@ import { createPdsRetention } from "../../dist/src/database/drizzle/pds-retentio
 import { readRetirementBlockers } from "../../dist/src/database/drizzle/pds-retirement-blockers.js";
 import { pdsRegistryKeyStatus } from "../../dist/src/database/pds-registry-bootstrap.js";
 import { DomainError } from "../../dist/src/accounts/errors.js";
+import { DEFAULT_RESERVED_HANDLES } from "../../dist/src/accounts/reserved-handles.js";
 import { createLifecycle } from "../../dist/src/http/lifecycle.js";
 import { testLifecycleConfiguration } from "../support/lifecycle-fixture.mjs";
 import { createRegistryBootstrap } from "../../dist/src/compose-registry-bootstrap.mjs";
@@ -1768,7 +1769,8 @@ test("admin interface edits the reserved handles and rejects unusable lists", as
         body: JSON.stringify({ settings }),
       },
     );
-  assert.equal(await status(), "admin, auth");
+  const defaultReserved = DEFAULT_RESERVED_HANDLES.join(", ");
+  assert.equal(await status(), defaultReserved);
 
   for (const value of ["admin", ["Admin"], ["a.b"], ["admin", "admin"]])
     assert.equal(
@@ -1781,19 +1783,19 @@ test("admin interface edits the reserved handles and rejects unusable lists", as
     names: "ok, not.valid",
   });
   assert.match(invalid.searchParams.get("error"), /Enter up to 500 names/);
-  assert.equal(await status(), "admin, auth");
+  assert.equal(await status(), defaultReserved);
 
   await submit("/admin/clients/reserved-handles", {
     csrf,
-    names: "Entryway, support admin",
+    names: "Entryway, billing admin",
   });
-  assert.equal(await status(), "entryway, support, admin");
+  assert.equal(await status(), "entryway, billing, admin");
 
   // An empty array reserves nothing; a blank field returns to the default.
   assert.equal((await update({ reservedHandles: [] })).status, 200);
   assert.equal(await status(), "none");
   await submit("/admin/clients/reserved-handles", { csrf, names: " " });
-  assert.equal(await status(), "admin, auth");
+  assert.equal(await status(), defaultReserved);
 });
 
 let nextUsageSequence = 1000;

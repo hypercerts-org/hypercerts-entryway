@@ -275,13 +275,15 @@ test("preparation refuses a reserved hosted handle without an arrival row, but n
   const f = await fixture(t, "modern", "previous-kem", "", {
     stagedIncomingMigration: true,
   });
-  await assert.rejects(
-    f.composed.prepareArrival(f.request, "fresh-otp", {
-      did: f.did,
-      handle: "admin.example.test",
-    }),
-    { status: 409, error: "HandleNotAvailable" },
-  );
+  for (const handle of ["admin.example.test", "bounce.example.test"]) {
+    await assert.rejects(
+      f.composed.prepareArrival(f.request, "fresh-otp", {
+        did: f.did,
+        handle,
+      }),
+      { status: 409, error: "HandleNotAvailable" },
+    );
+  }
   assert.deepEqual(await f.db.read("arrivals"), []);
   const prepared = await f.composed.prepareArrival(f.request, "fresh-otp", {
     did: f.did,

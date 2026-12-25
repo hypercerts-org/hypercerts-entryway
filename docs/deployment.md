@@ -402,9 +402,11 @@ Sign in at `https://entryway.example.org/admin` with your AT Protocol handle. Lo
 
    Confirm `/_health` returns `"role":"entryway"`.
 
-7. **Enable placement.** On `/admin/pds/<hostId>`, wait until health shows `healthy` (two passing probes), then select **Enable**.
+7. **Review reserved handles.** Open **Clients & Settings** (`/admin/clients`) or call `updateRuntimeSettings` with `reservedHandles` (both are already live during `bootstrap`, so you can also do this earlier) before opening signups; see [Reserved handles](architecture.md#reserved-handles). Entryway's built-in default reserves common infrastructure, mail, and service labels (`admin`, `api`, `app`, `auth`, `bounce`, `entryway`, `mail`, `pds`, `smtp`, `www`, and others). Add the first label of any additional service host or explicit DNS record under a handle domain before creating that record: an explicit DNS record takes precedence over the handle wildcard and breaks handle resolution. Saving a custom list replaces the default, so keep the built-in labels you still need. Because an existing account keeps a handle it already holds, when adding a new explicit DNS record later, reserve the label first and then verify no account holds `<label>.<domain>` on `/admin/accounts` (or via `org.hypercerts.entryway.admin.listAccounts`; `GET /xrpc/com.atproto.identity.resolveHandle` answers `400 HandleNotFound` for taken-down and provisioning accounts) before creating the record.
 
-8. **Test signup.** Create a test account at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID backed by Entryway's offline recovery key and active rotation key.
+8. **Enable placement.** On `/admin/pds/<hostId>`, wait until health shows `healthy` (two passing probes), then select **Enable**.
+
+9. **Test signup.** Create a test account at `https://entryway.example.org`. When `PLC_DIRECTORY_URL` is `https://plc.directory`, signup creates a permanent production DID backed by Entryway's offline recovery key and active rotation key.
 
 If a PDS IP address changes later, update the variable, redeploy, and reauthorize the host as described in [Reauthorize after a verifier policy change](pds-registry.md#reauthorize-after-a-verifier-policy-change). With several nodes this is a cutover for that host; see [With several nodes](pds-registry.md#with-several-nodes).
 
@@ -745,7 +747,7 @@ Run these checks once after the first deployment:
 
 5. Confirm `/admin/authority` (or `GET /xrpc/org.hypercerts.entryway.admin.getAuthorityPhase`) reports `bootstrap` before activation and `registry-serving` afterward.
 
-6. Request `https://alice.users.example.org/.well-known/atproto-did` and confirm it returns the DID with `Access-Control-Allow-Origin: *`. (Step 8 of the first-run procedure creates a permanent DID on `plc.directory` unless `PLC_DIRECTORY_URL` points to a test directory.)
+6. Request `https://alice.users.example.org/.well-known/atproto-did` and confirm it returns the DID with `Access-Control-Allow-Origin: *`. (Step 9 of the first-run procedure creates a permanent DID on `plc.directory` unless `PLC_DIRECTORY_URL` points to a test directory.)
 
 7. Confirm a Resend OTP email arrives.
 
