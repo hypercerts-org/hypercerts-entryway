@@ -1214,3 +1214,24 @@ test("signup reference proof enforces 3-step KEM consistency and accepts legacy 
     await delKem();
   });
 });
+
+test("signup reference proof allows retired replay-safe reserve-kem-key attempts", async (t) => {
+  const f = await world(t);
+  const [kem] = (await f.db.read("external_operation_attempts")).filter(
+    (r) =>
+      r.operation_id === f.signups.one.operationId &&
+      r.step === "reserve-kem-key",
+  );
+  const add = (id, delta, result) => () =>
+    f.db.insert("external_operation_attempts", {
+      ...kem,
+      id,
+      created_at: kem.created_at + delta,
+      result: JSON.stringify(result),
+    });
+  const retired = { recovery: "replay-safe" };
+  await f.accepted(add("prior-ok", -1, retired));
+  for (const bad of [{ recovery: "unapplied" }, { ...retired, extra: true }])
+    await f.rolledBack(add("prior-bad", -1, bad), UNMAPPED);
+  await f.rolledBack(add("trailing-retired", 1, retired), UNMAPPED);
+});

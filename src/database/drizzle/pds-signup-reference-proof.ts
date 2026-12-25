@@ -246,19 +246,20 @@ async function parseSignedGenesis(signedGenesis: unknown, did: string) {
 
 function parseKemAttemptResult(raw: string | null): string | null {
   if (typeof raw !== "string") return unmapped();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return unmapped();
-  }
+  const parsed = object(raw);
   if (
-    !isRecord(parsed) ||
     !only(parsed, ["kemKey"]) ||
     (parsed.kemKey !== null && typeof parsed.kemKey !== "string")
   )
     return unmapped();
   return parsed.kemKey;
+}
+
+function assertRetiredKemAttempt(raw: string | null): void {
+  if (typeof raw !== "string") unmapped();
+  const parsed = object(raw);
+  if (!only(parsed, ["recovery"]) || parsed.recovery !== "replay-safe")
+    unmapped();
 }
 
 function assertKemAttemptMatchesGenesis(
@@ -273,11 +274,14 @@ function assertKemAttemptMatchesGenesis(
         a.created_at - b.created_at ||
         Number(a.id > b.id) - Number(a.id < b.id),
     );
-  if (kemAttempts.length === 0) unmapped();
-  let finalKemKey: string | null = null;
-  for (const attempt of kemAttempts)
-    finalKemKey = parseKemAttemptResult(attempt.result);
-  if ((genesis.verificationMethods.atproto_kem ?? null) !== finalKemKey)
+  const finalAttempt = kemAttempts.at(-1);
+  if (!finalAttempt) unmapped();
+  for (const prior of kemAttempts.slice(0, -1))
+    assertRetiredKemAttempt(prior.result);
+  if (
+    (genesis.verificationMethods.atproto_kem ?? null) !==
+    parseKemAttemptResult(finalAttempt.result)
+  )
     unmapped();
 }
 
