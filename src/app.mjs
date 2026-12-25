@@ -135,6 +135,8 @@ export async function createApp({
   // returning HTTP 503 whenever the node cannot admit traffic.
   app.get("/_ready", async (req, res, next) => {
     try {
+      if (req.hostname !== new URL(config.issuer).hostname)
+        return res.sendStatus(404);
       if (lifecycle?.instanceId)
         res.setHeader("x-entryway-instance", lifecycle.instanceId);
       res.set("Cache-Control", "no-store");
@@ -487,7 +489,7 @@ export async function createApp({
     app,
     config,
     ownership: accounts.ownership,
-    db,
+    diagnostics: db,
     adminAuthGuard,
   });
   const incoming = await createIncomingArrival({

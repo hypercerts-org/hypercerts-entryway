@@ -204,6 +204,34 @@ test("normalizeClientIp strips IPv4-mapped IPv6 and groups IPv6 by /56", () => {
 
 test("/_ready distinguishes ready, draining, keyring-unavailable and database-unavailable with dependency and recovery counts", async (t) => {
   const f = await createFullTestApp(t);
+  // Host boundary: client origin and unknown hosts receive 404 on /_ready.
+  const clientHostRes = await f.call("/_ready", {
+    headers: {
+      ...f.adminHeader(),
+      host: new URL(f.config.clientUrl).hostname,
+    },
+  });
+  assert.equal(clientHostRes.status, 404);
+  const unknownHostRes = await f.call("/_ready", {
+    headers: { ...f.adminHeader(), host: "unknown.example.test" },
+  });
+  assert.equal(unknownHostRes.status, 404);
+  // Fleet health counts treat unknown-state and superseded-policy rows as unprobed.
+  const [policy] = await f.db.read("pds_host_verifier_policies");
+  const now = Date.now();
+  await f.db.update("pds_host_health", {
+    revision: policy.revision,
+    state: "unknown",
+    failures: 0,
+    successes: 1,
+    observed_at: now,
+    monitor_observed_at: now,
+    completed_at: now,
+    public_ok: true,
+    internal_ok: true,
+    policy_generation: policy.generation,
+    policy_fingerprint: policy.fingerprint,
+  });
   const readyRes = await f.call("/_ready", { headers: f.adminHeader() });
   assert.equal(readyRes.status, 200);
   const readyBody = await readyRes.json();
@@ -211,6 +239,19 @@ test("/_ready distinguishes ready, draining, keyring-unavailable and database-un
   assert.equal(readyBody.reason, null);
   assert.equal(readyBody.dependencies.database.status, "ready");
   assert.equal(readyBody.dependencies.keyring.status, "ready");
+  assert.equal(readyBody.dependencies.pdsFleet.healthy, 0);
+  assert.equal(readyBody.dependencies.pdsFleet.unhealthy, 0);
+  assert.equal(readyBody.dependencies.pdsFleet.unprobed, 1);
+  // A stored healthy result from a superseded policy is also counted as unprobed, not healthy.
+  await f.db.update("pds_host_health", {
+    state: "healthy",
+    successes: 2,
+    policy_fingerprint: "superseded-policy-fp",
+  });
+  const supersededSummary = await f.db.diagnosticsSummary();
+  assert.equal(supersededSummary.pdsFleet.healthy, 0);
+  assert.equal(supersededSummary.pdsFleet.unhealthy, 0);
+  assert.equal(supersededSummary.pdsFleet.unprobed, 1);
   assert.equal(readyBody.dependencies.pdsFleet.total, 1);
   assert.equal(readyBody.dependencies.pdsFleet.placementEnabled, 1);
   assert.equal(readyBody.dependencies.mail.failed, 0);

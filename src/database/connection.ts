@@ -1709,6 +1709,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         takedownPending,
         hosts,
         healthRows,
+        policyRows,
       ] = await executor.snapshot(() =>
         Promise.all([
           executor.read("mail_outbox"),
@@ -1730,9 +1731,11 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           }),
           executor.read("pds_hosts"),
           executor.read("pds_host_health"),
+          executor.read("pds_host_verifier_policies"),
         ]),
       );
       const healthByHost = new Map(healthRows.map((row) => [row.host_id, row]));
+      const policyByHost = new Map(policyRows.map((row) => [row.host_id, row]));
       let healthy = 0;
       let unhealthy = 0;
       let unprobed = 0;
@@ -1741,7 +1744,18 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         if (host.association === "associated" && host.lifecycle === "enabled")
           placementEnabled++;
         const health = healthByHost.get(host.id);
-        if (!health || health.observed_at === null) unprobed++;
+        const policy = policyByHost.get(host.id);
+        const isCurrentObservation =
+          host.association === "associated" &&
+          host.active_revision !== null &&
+          health !== undefined &&
+          health.observed_at !== null &&
+          health.revision === host.active_revision &&
+          policy !== undefined &&
+          policy.revision === health.revision &&
+          policy.generation === health.policy_generation &&
+          policy.fingerprint === health.policy_fingerprint;
+        if (!isCurrentObservation || health.state === "unknown") unprobed++;
         else if (health.state === "healthy") healthy++;
         else unhealthy++;
       }

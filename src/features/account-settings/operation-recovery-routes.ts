@@ -3,7 +3,7 @@ import {
   classifyExternalAttempt,
   type OperationOwnership,
 } from "../../accounts/operation-ownership.js";
-import type { AuthorityDatabase } from "../../database/connection.js";
+import type { OperationDiagnosticsPort } from "../../database/operation-diagnostics.port.js";
 import { canonicalBasic } from "../../http/authorization-scheme.js";
 import {
   operatorStatusAuthorized,
@@ -18,7 +18,7 @@ export function mountOperationRecoveryRoutes({
   app,
   config,
   ownership,
-  db,
+  diagnostics,
   adminAuthGuard,
 }: {
   app: Express;
@@ -30,7 +30,7 @@ export function mountOperationRecoveryRoutes({
     historicalPlcRecoveryKeyDids?: readonly string[];
   };
   ownership: OperationOwnership;
-  db?: AuthorityDatabase;
+  diagnostics?: OperationDiagnosticsPort;
   adminAuthGuard?: AdminAuthFailureGuard;
 }): void {
   const requireOperator = async (req: Request): Promise<void> => {
@@ -78,7 +78,7 @@ export function mountOperationRecoveryRoutes({
   app.get("/_operations/pending", async (req, res, next) => {
     try {
       await requireOperator(req);
-      if (!db)
+      if (!diagnostics)
         throw new HttpError(
           503,
           "ServiceUnavailable",
@@ -88,7 +88,7 @@ export function mountOperationRecoveryRoutes({
         typeof req.query.limit === "string" ? Number(req.query.limit) : 50;
       const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
       res.set("Cache-Control", "no-store");
-      res.json(await db.pendingDiagnostics({ limit }));
+      res.json(await diagnostics.pendingDiagnostics({ limit }));
     } catch (error) {
       next(error);
     }
@@ -96,7 +96,7 @@ export function mountOperationRecoveryRoutes({
   app.post(
     "/_operations/account-diagnostics",
     guarded(async (body, res) => {
-      if (!db)
+      if (!diagnostics)
         throw new HttpError(
           503,
           "ServiceUnavailable",
@@ -114,8 +114,8 @@ export function mountOperationRecoveryRoutes({
         (value): value is string => typeof value === "string" && !!value,
       );
       const [custody, pendingOperation, attempt] = await Promise.all([
-        db.accountCustodyDiagnostics(did, operatorKeys),
-        db.pendingOperationForResource(did),
+        diagnostics.accountCustodyDiagnostics(did, operatorKeys),
+        diagnostics.pendingOperationForResource(did),
         ownership.pendingExternal(did),
       ]);
       res.json({
@@ -155,8 +155,8 @@ export function mountOperationRecoveryRoutes({
         );
       const attempt = await ownership.pendingExternal(resource);
       if (!attempt) {
-        const pendingOperation = db
-          ? await db.pendingOperationForResource(resource)
+        const pendingOperation = diagnostics
+          ? await diagnostics.pendingOperationForResource(resource)
           : null;
         return res.json({
           status: "no-uncertain-attempt",

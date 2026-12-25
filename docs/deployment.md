@@ -646,12 +646,18 @@ Use these endpoints, admin pages, and structured logs to monitor a running deplo
 - **Readiness.** `GET /_readyz` returns HTTP 200 `ready`, or HTTP 503 `unavailable` or `draining`. Railway gates deploys on it. `unavailable` also covers a multi-node process whose registry keyring lacks a key that stored credentials reference; see [Rotate the registry keyring](pds-registry.md#rotate-the-registry-keyring).
 - **Operator status.** `GET /_ready` requires `ADMIN_PASSWORD` in both phases and answers HTTP 401 without it. After 60 rejected credentials in 15 minutes from one IPv6 `/56`-normalized client address (shared through the database per role, with a bounded in-memory outage fallback), Entryway returns HTTP 429 with `Retry-After`; valid credentials are never counted.
   - Mounted before admission so operators still receive HTTP 503 diagnostics (`status`, `reason`, `dependencies`, and, in serving phase, `recovery`) while a node is draining, missing keyring keys, or disconnected from the database.
-  - Both phases return `instance`, `fingerprint`, and `authorityPhase`; in bootstrap phase, HTTP 200 returns only those three fields, while HTTP 503 adds `status`, `reason`, and `dependencies` (`database` and `keyring`). After activation, serving responses also include `status`, `reason`, `schema`, `pending`, `dependencies` (`database`, `keyring`, `pdsFleet`, `mail`), `recovery`, and `custody` (with `pdsFleet` and `recovery` set to `null` during database outages).
-  - The `instance` object names the answering process: `instanceId` (matching `x-entryway-instance` and `entryway.started`), `deploymentMode`, `hostname`, and `platform` (`replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`):
+  - Because Caddy's `reverse_proxy` removes any replica whose `/_readyz` is unready, requests to the public issuer URL only reach ready replicas (or receive a generic 503 from Caddy when no replica is ready). To inspect a draining or unready replica's HTTP 503 `/_ready` diagnostics directly, query that replica's private/internal address with the issuer `Host` header:
 
   ```sh
+  # Through ingress (answers from a ready replica):
   curl -fsS -u "admin:$ADMIN_PASSWORD" https://entryway.example.org/_ready
+
+  # Directly against an unready or draining replica:
+  curl -sS -u "admin:$ADMIN_PASSWORD" -H "Host: entryway.example.org" http://<replica-internal-address>:3000/_ready
   ```
+
+  - Both phases return `instance`, `fingerprint`, and `authorityPhase`; in bootstrap phase, HTTP 200 returns only those three fields, while HTTP 503 adds `status`, `reason`, and `dependencies` (`database` and `keyring`). After activation, serving responses also include `status`, `reason`, `schema`, `pending`, `dependencies` (`database`, `keyring`, `pdsFleet`, `mail`), `recovery`, and `custody` (with `pdsFleet` and `recovery` set to `null` during database outages).
+  - The `instance` object names the answering process: `instanceId` (matching `x-entryway-instance` and `entryway.started`), `deploymentMode`, `hostname`, and `platform` (`replicaId` and `deploymentId` when Railway sets `RAILWAY_REPLICA_ID` or `RAILWAY_DEPLOYMENT_ID`):
 
   The `instance` object looks like this (placeholder values; `platform` is omitted when neither variable is set):
 
