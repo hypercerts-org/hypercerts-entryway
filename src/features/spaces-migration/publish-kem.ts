@@ -26,6 +26,8 @@ import { PlcError } from "../../plc/errors.js";
 import { registryPlcEndpoint } from "../../plc/policy.js";
 import type { Secp256k1MigrationPlcSigner } from "../../plc/signing.js";
 
+export type KemDispatchStep = "publish-kem-key" | "publish-kem-key:1";
+
 export type SpacesKemOperation = {
   id: string;
   kind: "spaces-kem-publish";
@@ -34,6 +36,7 @@ export type SpacesKemOperation = {
   phase: "plc-pending" | "pds-pending" | "complete" | "superseded";
   at: Date;
   authorityOperationId?: string;
+  dispatchStep?: KemDispatchStep;
   plcOp?: Operation;
   plcOpCid?: string;
 };
@@ -93,6 +96,9 @@ export type PublishKemDeps = {
 
 const KIND = "spaces-kem-publish" as const;
 const COMPLETE_METHOD = "internal.pds.completeSpacesMigration";
+
+const dispatchStepFor = (attemptIndex: number): KemDispatchStep =>
+  attemptIndex === 0 ? "publish-kem-key" : "publish-kem-key:1";
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   typeof value === "object" && value !== null
@@ -257,6 +263,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
   const signAndJournal = async (
     ctx: PublishContext,
     head: unknown,
+    attemptIndex: number,
   ): Promise<SignedKemOperation> => {
     const { did, row, kemKey, signingKey, expectedPdsEndpoint } = ctx;
     let saved: SignedKemOperation | undefined;
@@ -293,6 +300,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
             kind: KIND,
             did,
             kemKey,
+            dispatchStep: dispatchStepFor(attemptIndex),
             plcOp: structuredClone(signed),
             plcOpCid: cid,
             phase: "plc-pending",
@@ -311,10 +319,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
     op: SignedKemOperation,
     attemptIndex: number,
   ): Promise<"published" | "stale-predecessor"> => {
-    const step =
-      attemptIndex === 0
-        ? "publish-kem-key"
-        : `publish-kem-key:${attemptIndex}`;
+    const step = dispatchStepFor(attemptIndex);
     const result = await deps.ownership.dispatch(
       {
         step,
@@ -449,8 +454,7 @@ export function createKemPublisher(deps: PublishKemDeps) {
     initialHead: unknown,
     pendingOp: SignedKemOperation | null,
   ) => {
-    if (attemptIndex === 0 && pendingOp)
-      return { kind: "op" as const, op: pendingOp };
+    if (pendingOp) return { kind: "op" as const, op: pendingOp };
     await deps.observeCustody?.(ctx.did);
     const head =
       attemptIndex === 0
@@ -460,7 +464,10 @@ export function createKemPublisher(deps: PublishKemDeps) {
     if (check.kind === "outcome") return check;
     if (check.kind === "already-published")
       return out(await completeAlreadyPublished(ctx.pds, ctx.did, ctx.kemKey));
-    return { kind: "op" as const, op: await signAndJournal(ctx, head) };
+    return {
+      kind: "op" as const,
+      op: await signAndJournal(ctx, head, attemptIndex),
+    };
   };
 
   const publishToPlc = async (
@@ -468,12 +475,13 @@ export function createKemPublisher(deps: PublishKemDeps) {
     initialHead: unknown,
     pendingOp: SignedKemOperation | null,
   ): Promise<PublishKemOutcome> => {
-    for (let attemptIndex = 0; attemptIndex <= 1; attemptIndex++) {
+    const startIndex = pendingOp?.dispatchStep === "publish-kem-key:1" ? 1 : 0;
+    for (let attemptIndex = startIndex; attemptIndex <= 1; attemptIndex++) {
       const prepared = await prepareAttemptOp(
         ctx,
         attemptIndex,
         initialHead,
-        pendingOp,
+        attemptIndex === startIndex ? pendingOp : null,
       );
       if (prepared.kind === "outcome") return prepared.outcome;
       const outcome = await dispatchPlc(prepared.op, attemptIndex);
@@ -534,7 +542,11 @@ export function createKemPublisher(deps: PublishKemDeps) {
       });
     } catch (error: unknown) {
       const code = errorCode(error);
-      if (code === "OperationConflict" || code === "AuthorityBusy")
+      if (
+        code === "OperationConflict" ||
+        code === "OperationPending" ||
+        code === "AuthorityBusy"
+      )
         return { status: "deferred", reason: "operation-busy" };
       throw error;
     }
