@@ -476,11 +476,32 @@ const PREPARE_SPACES_MIGRATION = "internal.pds.prepareSpacesMigration";
 const COMPLETE_SPACES_MIGRATION = "internal.pds.completeSpacesMigration";
 const kemJournal = {
   kind: "spaces-kem-publish",
-  journal: ["kemKey", "plcOp", "plcOpCid"],
+  journal: ["kemKey", "plcOp", "plcOpCid", "dispatchStep"],
 };
 
 const isPublishKemStep = (step: string): boolean =>
   step === PUBLISH_KEM || step === PUBLISH_KEM_RETRY;
+
+function assertKemJournal(
+  group: OperationGroup,
+  hasPdsCalls: boolean,
+  hasPlcSteps: boolean,
+): void {
+  const journal = group.journals[0]?.value;
+  const dispatchStep = journal?.dispatchStep;
+  if (
+    dispatchStep !== undefined &&
+    (typeof dispatchStep !== "string" || !isPublishKemStep(dispatchStep))
+  )
+    unmapped();
+  const rawPhase = journal?.phase;
+  const journalPhase =
+    rawPhase === "pds-pending" ||
+    (rawPhase === "superseded" && !hasPdsCalls && hasPlcSteps)
+      ? rawPhase
+      : "complete";
+  assertJournal(group, kemJournal, journalPhase);
+}
 
 function assertKemUpdate(
   group: OperationGroup,
@@ -580,13 +601,7 @@ const spacesKemPublish: UnreservedDecoder = {
     const pdsCalls = attempts.filter(
       (attempt) => !isPublishKemStep(attempt.step),
     );
-    const rawPhase = group.journals[0]?.value.phase;
-    const journalPhase =
-      rawPhase === "pds-pending" ||
-      (rawPhase === "superseded" && !pdsCalls.length && plcSteps.size > 0)
-        ? rawPhase
-        : "complete";
-    assertJournal(group, kemJournal, journalPhase);
+    assertKemJournal(group, pdsCalls.length > 0, plcSteps.size > 0);
     for (const entry of group.refreshPending) assertRefreshPending(entry);
   },
 };
