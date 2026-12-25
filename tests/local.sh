@@ -102,7 +102,7 @@ export SANDBOX_CHECKOUT="$sandbox"
 mkdir -p "$artifacts"
 # Phase identity comes from the controller, never from a command or request body.
 case "$command" in
-  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-skew|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|spaces-qualification|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
+  fresh|departure-facts|_departure-facts-run|departure-facts-release|departure-facts-spare|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|transfer-history|_transfer-history-run|managed-return-restart|_managed-return-restart-run|fresh-group|prepare|up|snapshot-capture|snapshot-restore|managed-create-barrier|_incoming-late-cutover-run|_public-return-roundtrip-run|contracts|database-contracts|database-dialects|registry-bootstrap|registry-operator|registry-skew|resilience-profiles|database-profile|browser|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|spaces-qualification|spaces-upgrade-drill|_spaces-upgrade-drill-run|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|incoming-arrival-live|migration|migration-empty|migration-resume|resilience|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|all|down|status|help|registry-enroll|_incoming-mode-change-run|_incoming-staged-drain-run|registry-stock-check|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
   *) echo 'code=UNKNOWN_PHASE'; exit 2 ;;
 esac
 printf 'phase=%s status=started\n' "$command"
@@ -607,7 +607,7 @@ JS
     (( $# > 0 )) || { echo 'fresh-group needs at least one step' >&2; exit 2; }
     for step in "$@"; do
       case "$step" in
-        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|spaces-qualification|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-skew|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
+        _departure-facts-run|_incoming-before-signed-submit-run|_incoming-after-signed-publication-run|_incoming-stock-run|_transfer-history-run|_managed-return-restart-run|registry-bootstrap|registry-operator|browser|contracts|incoming-late-cutover|public-return-roundtrip|incoming-public-mechanisms|spaces-qualification|spaces-upgrade-drill|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|database-contracts|migration|migration-empty|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|registry-stock-check|registry-skew|registry-enroll|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain) ;;
         *) echo "Unknown fresh-group step: $step" >&2; exit 2 ;;
       esac
     done
@@ -642,6 +642,11 @@ JS
       if [[ "$step" == incoming-mode-change || "$step" == incoming-staged-drain ]]; then
         (( $# == 1 )) || { echo "$step runs in its own fresh group" >&2; exit 2; }
         export ENTRYWAY_LATE_CUTOVER=1
+      fi
+      if [[ "$step" == spaces-upgrade-drill ]]; then
+        (( $# == 1 )) || { echo 'spaces-upgrade-drill runs in its own fresh group' >&2; exit 2; }
+        export TEST_IMAGES=${TEST_IMAGES:-test}
+        drain_group=1
       fi
       if [[ "$step" == incoming-two-node || "$step" == cross-entry-incoming-first || "$step" == cross-entry-managed-first || "$step" == account-lifecycle-two-node || "$step" == rolling-restart-two-node || "$step" == registry-placement-two-node ]]; then
         (( $# == 1 )) || { echo 'two-node journey runs alone in its own group' >&2; exit 2; }
@@ -952,6 +957,8 @@ JS
         "$root/tests/local.sh" _incoming-mode-change-run
       elif [[ "$step" == incoming-staged-drain ]]; then
         "$root/tests/local.sh" _incoming-staged-drain-run
+      elif [[ "$step" == spaces-upgrade-drill ]]; then
+        "$root/tests/local.sh" _spaces-upgrade-drill-run
       else
         "$run_root/tests/local.sh" "$step"
       fi
@@ -1807,6 +1814,37 @@ JS
     prepare_incoming_access
     compose run --rm --no-deps --volume "$sandbox/incoming-access.json:/run/incoming-access.json:ro" -e INCOMING_ACCESS_PATH=/run/incoming-access.json -e "INCOMING_PROJECT=$project" -e SPACES_QUALIFICATION=1 browser node --test tests/contracts/spaces-qualification.test.mjs 2>&1 | tee "$artifacts/spaces-qualification.log" | python3 "$root/scripts/ci-summary.py"
     ;;
+  spaces-upgrade-drill)
+    exec "$root/tests/local.sh" fresh-group spaces-upgrade-drill
+    ;;
+  _spaces-upgrade-drill-run)
+    require_state
+    require_fresh_project
+    drill_tmp=$(mktemp -d "$sandbox/.spaces-upgrade-drill.XXXXXX")
+    chmod 700 "$drill_tmp"
+    trap 'result=$?; rm -rf -- "$drill_tmp" || (( result )) || result=1; printf "phase=%s status=finished exit=%s\n" "$command" "$result"; exit "$result"' EXIT
+    exit_on_signals
+    drill_compose() { docker --context "$DOCKER_CONTEXT" compose --project-name "$project" -f "$sandbox/compose.yaml" -f "$root/tests/atmosphere/stacks/incoming-source-mail.yaml" -f "$drill_tmp/drill-override.yaml" "$@"; }
+    write_drill_override() {
+      printf 'services:\n  pds1:\n    environment:\n      PDS_SPACES_MIGRATION: %s\n      PDS_SPACES_MIGRATION_JITTER_WINDOW_MS: "0"\n  entryway:\n    environment:\n      SPACES_MIGRATION_PUBLISH_ENABLED: "%s"\n      SPACES_MIGRATION_JITTER_WINDOW_MS: "0"\n      SPACES_MIGRATION_PUBLISH_INTERVAL_MS: "200"\n' "$1" "$2" > "$drill_tmp/drill-override.yaml"
+      chmod 600 "$drill_tmp/drill-override.yaml"
+    }
+    restart_drill_service() {
+      local svc=$1 before after
+      before=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$(compose ps -q "$svc")")
+      drill_compose up -d --wait --no-deps --no-build --pull never --force-recreate "$svc"
+      after=$(docker --context "$DOCKER_CONTEXT" inspect --format '{{.State.StartedAt}}' "$(compose ps -q "$svc")")
+      [[ -n "$after" && "$after" != "$before" ]] || { echo "code=RESTART_NOT_OBSERVED service=$svc" >&2; exit 1; }
+      if [[ "$svc" == pds1 ]]; then verify_pds_release_running; else assert_entryway_ready; fi
+    }
+    run_drill_phase() {
+      drill_compose run --rm --no-deps --volume "$drill_tmp:/run/spaces-upgrade-drill" -e SPACES_UPGRADE_DRILL_LIVE=1 -e "SPACES_UPGRADE_DRILL_PHASE=$1" -e SPACES_UPGRADE_STATE_DIR=/run/spaces-upgrade-drill test node --test tests/contracts/spaces-upgrade-drill.test.mjs 2>&1 | tee -a "$artifacts/spaces-upgrade-drill.log" | python3 "$root/scripts/ci-summary.py"
+    }
+    write_drill_override disabled false && restart_drill_service pds1 && restart_drill_service entryway && run_drill_phase seed-disabled
+    write_drill_override enabled false && restart_drill_service pds1 && run_drill_phase observe-enabled
+    write_drill_override enabled true && restart_drill_service entryway && run_drill_phase drain-and-converge
+    write_drill_override complete true && restart_drill_service pds1 && run_drill_phase verify-complete
+    ;;
   incoming-public-mechanisms|incoming-arrival-live)
     require_state
     prepare_incoming_access
@@ -2093,7 +2131,7 @@ JS
     aiab_cmd status
     ;;
   *)
-    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|registry-skew|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|spaces-qualification|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
+    echo 'Usage: ./tests/local.sh fresh|fresh-group <steps...>|prepare|up|snapshot-capture|snapshot-restore|transfer-history|incoming-before-signed-submit|incoming-after-signed-publication|incoming-stock|managed-create-barrier -- <browser driver command...>|registry-enroll|registry-skew|browser|incoming-late-cutover|public-return-roundtrip|registry-placement|registry-mode-change|registry-rotation|registry-placement-two-node|registry-drain|registry-drain-cancel|registry-existing-pds|incoming-mode-change|incoming-staged-drain|incoming-public-mechanisms|spaces-qualification|spaces-upgrade-drill|incoming-public-journey|incoming-public-shapes|incoming-public-failures|incoming-two-node|cross-entry-incoming-first|cross-entry-managed-first|account-lifecycle-two-node|rolling-restart-two-node|incoming-goat-journey|incoming-moover-journey|contracts|database-contracts|database-profile|resilience-profiles|migration|migration-empty|migration-resume|reverify|interop-profile|interop-acceptance|plc-recovery|process-crash|managed-recovery|authority-drills|resilience|all|status|down'
     echo 'all requires a fresh project fixture; down retains state and volumes. No implicit reset.'
     ;;
 esac

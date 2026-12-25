@@ -287,6 +287,7 @@ esac
             "registry-placement-two-node",
             "incoming-mode-change",
             "incoming-staged-drain",
+            "spaces-upgrade-drill",
         ]:
             for where in [top, group, usage]:
                 self.assertRegex(where, rf"(?<![a-z-]){target}(?![a-z-])")
@@ -297,6 +298,7 @@ esac
         # Each runs alone in its own group, which exports the profile or build.
         self.assertIn('if [[ "$step" == incoming-mode-change || "$step" == incoming-staged-drain ]]; then', local)
         self.assertIn('echo "$step runs in its own fresh group"', local)
+        self.assertIn("echo 'spaces-upgrade-drill runs in its own fresh group'", local)
         self.assertRegex(local, r"registry-placement-two-node \]\]; then\n\s+\(\( \$# == 1 \)\)")
         staged_drain = block(local, "\n  _incoming-staged-drain-run)\n", "\n    ;;\n")
         staged_order = [
