@@ -241,6 +241,17 @@ export interface AdminFlashMessage {
   text: string;
 }
 
+export interface AdminSpacesMigrationHealth {
+  publisher: string;
+  total?: number;
+  storesMigrated?: number;
+  keysPublished?: number;
+  unpublishable?: number;
+  deactivated?: number;
+  failing?: number;
+  sweepFailing?: number;
+}
+
 export interface AdminHealthSummary {
   revision: number;
   state: "unknown" | "healthy" | "unhealthy";
@@ -252,6 +263,7 @@ export interface AdminHealthSummary {
   successes: number;
   observedAt: number | null;
   completedAt: number | null;
+  spacesMigration?: AdminSpacesMigrationHealth | null;
 }
 
 /** The most recent health incident of a host; see `defs#incident` in `lexicons/`. */

@@ -3,6 +3,11 @@
   import { Activity, AlertTriangle, CheckCircle2, Clock } from "@lucide/svelte";
   import type { ComponentProps } from "svelte";
   import AdminKeysPanel from "./AdminKeysPanel.svelte";
+  import {
+    isSpacesMigrationComplete,
+    spacesMigrationBadge,
+    unpublishedKemCount,
+  } from "./host-health.js";
   import type {
     AdminDrainStatusView,
     AdminHealthSummary,
@@ -438,6 +443,39 @@
         </dd>
         <dt>Last observed</dt>
         <dd>{formatTime(health.observedAt)}</dd>
+        {#if health.spacesMigration}
+          {@const sm = health.spacesMigration}
+          {@const smBadge = spacesMigrationBadge(sm)}
+          {@const smUnpublished = unpublishedKemCount(sm)}
+          <dt>Spaces migration</dt>
+          <dd data-testid="pds-spaces-migration">
+            {#if smBadge}
+              <span class={`admin-badge admin-badge-${smBadge.tone}`}>
+                {smBadge.text}
+              </span>
+            {/if}
+            <span>Publisher: <code>{sm.publisher}</code></span>
+            {#if isSpacesMigrationComplete(sm)}
+              <span data-testid="pds-spaces-complete">Complete</span>
+              <span>
+                (<code>PDS_SPACES_MIGRATION=complete</code>, counters omitted)
+              </span>
+            {:else if sm.total !== undefined}
+              <div>
+                {#if smUnpublished !== null}
+                  Unpublished: {smUnpublished} ·
+                {/if}
+                Keys published: {sm.keysPublished ?? 0} / {sm.total} · Stores migrated:
+                {sm.storesMigrated ?? 0} / {sm.total}
+              </div>
+              <div>
+                Unpublishable: {sm.unpublishable ?? 0} · Deactivated: {sm.deactivated ??
+                  0} · Failing: {sm.failing ?? 0} · Sweep failing: {sm.sweepFailing ??
+                  0}
+              </div>
+            {/if}
+          </dd>
+        {/if}
       </dl>
     {:else}
       <p class="muted">No health observations recorded yet.</p>

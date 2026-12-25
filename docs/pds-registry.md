@@ -1215,7 +1215,24 @@ Plan fleet capacity and interpret health observations using these rules:
 - **Expiry.** Observations expire after 45 seconds.
 - **Split failures.** A split observation reports which route (public or internal) failed.
 - **Lifecycle isolation.** Health observations never automatically enable placement or change lifecycle state.
-- **Spaces migration status.** On stock PDS 0.7.1, `/xrpc/_health` reports `spacesMigration` with `publisher: "entryway"` behind Entryway and omits the summary counters once `PDS_SPACES_MIGRATION=complete`. Entryway skips pre-0.7.1 hosts (where `spacesMigration` is absent) and already-complete hosts (`publisher: "complete"`, or `publisher: "entryway"` with summary counters omitted) during KEM backfill.
+- **Spaces migration status.** Entryway records `/xrpc/_health`'s `spacesMigration` object and projects it onto `health.spacesMigration` in `getPdsHost`, `listPdsHosts`, `getPdsHostStatus`, and `listPdsHostStatuses`, as well as on `/admin` and `/admin/pds/<hostId>`. On stock PDS `0.7.1` behind Entryway, `spacesMigration` reports `publisher: "entryway"` with 7 migration counters while `PDS_SPACES_MIGRATION` is `disabled` or `enabled`, and omits the summary counters (`{ "publisher": "entryway" }`) once `PDS_SPACES_MIGRATION=complete`. Entryway skips hosts where `spacesMigration` is absent and already-complete hosts during KEM backfill.
+
+### Upgrade a managed PDS for Spaces
+
+Upgrading a managed PDS to Spaces support is a **one-way** storage migration. Follow these steps in order:
+
+1. **Back up first.** Stop or quiesce the PDS and back up `account.sqlite`, every per-actor SQLite store, and its data volume before upgrading. Stock PDS account-manager migrations `009-spaces-migration` and `010-spaces` and per-actor migration `002-spaces` are one-way; downgrading requires restoring the pre-upgrade backup.
+2. **Upgrade with `PDS_SPACES_MIGRATION=enabled`.** Keep `PDS_SPACES_MIGRATION=enabled` (the stock `0.7.1` default) so the PDS runs migrations `009`/`010`, opens actor stores via its `002-spaces` sweep, and keeps `submitPlcOperation` permissive while `#atproto_kem` keys remain unpublished. Do **not** set `PDS_SPACES_MIGRATION=complete` yet.
+3. **Verify Entryway KEM backfill.** Confirm Entryway runs the Spaces release (after a single coordinated multi-node schema cutover on PostgreSQL; see [Upgrade several nodes](deployment.md#upgrade-several-nodes)) with `SPACES_MIGRATION_PUBLISH_ENABLED=true`, `SPACES_MIGRATION_PUBLISH_INTERVAL_MS`, and `SPACES_MIGRATION_JITTER_WINDOW_MS` configured as needed. Behind Entryway, stock PDS reports `publisher: "entryway"` and never publishes PLC operations itself.
+4. **Monitor convergence in Entryway.** Poll `getPdsHost` or `getPdsHostStatus` (`health.spacesMigration`) or watch `/admin/pds/<hostId>` until:
+   - `storesMigrated === total`,
+   - `keysPublished + unpublishable + deactivated === total` (zero unpublished active accounts), and
+   - `failing === 0` and `sweepFailing === 0`.
+   Investigate any `unpublishable` or `failing` accounts before proceeding.
+5. **Switch to `PDS_SPACES_MIGRATION=complete` only after convergence.**
+   > **Warning:** Never set `PDS_SPACES_MIGRATION=complete` while any publishable account still lacks `#atproto_kem` in PLC. Once set to `complete`, the PDS rejects any `com.atproto.identity.submitPlcOperation` omitting `atproto_kem` with `400 IncorrectKemKey` (`"Operation would remove the KEM key"`).
+   Restart the PDS with `PDS_SPACES_MIGRATION=complete` and confirm `health.spacesMigration` reports `{ "publisher": "entryway" }` with counters omitted and the Admin UI displays `"Complete"`.
+6. **Deactivated accounts and drill scope.** Deactivated accounts remain parked while deactivated; when an account reactivates, Entryway automatically unparks it and publishes its `#atproto_kem` key. The automated Atmosphere in a Box upgrade drill exercises the `disabled` → `enabled` → Entryway KEM drain → `complete` lifecycle in place on the single pinned `0.7.1` image; upgrading on-disk SQLite actor stores from an earlier release is upstream stock PDS behavior outside that drill.
 
 ## Health incident notifications
 
