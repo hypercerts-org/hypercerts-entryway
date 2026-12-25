@@ -1420,6 +1420,8 @@ test("diagnostics regressions: snapshot.at key removal, historical operator keys
     })
   ).json();
   assert.equal(genDiag.account.departureHoldActive, false);
+  const holdSummary = await db.diagnosticsSummary();
+  assert.equal(holdSummary.recovery.departureHolds, 0);
 
   // 9. /_ready bounds post-probe pooled DB calls so an exhausted pool cannot stall it.
   const origDiag = db.diagnosticsSummary;

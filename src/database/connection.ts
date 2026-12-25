@@ -1710,13 +1710,23 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         externalAttempts,
         pendingOps,
         activeDrains,
-        departureHolds,
+        activeDepartureHoldCount,
         takedownPending,
         hosts,
         healthRows,
         policyRows,
-      ] = await executor.snapshot(() =>
-        Promise.all([
+      ] = await executor.snapshot(async () => {
+        const [
+          mail,
+          attempts,
+          ops,
+          drains,
+          holds,
+          takedown,
+          hostRows,
+          health,
+          policies,
+        ] = await Promise.all([
           executor.read("mail_outbox"),
           executor.read("external_operation_attempts", {
             where: inArray(tables.external_operation_attempts.state, [
@@ -1737,8 +1747,33 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           executor.read("pds_hosts"),
           executor.read("pds_host_health"),
           executor.read("pds_host_verifier_policies"),
-        ]),
-      );
+        ]);
+        let activeHolds = 0;
+        if (holds.length > 0) {
+          const heldDids = [...new Set(holds.map((hold) => hold.did))];
+          const heldAccounts = await executor.read("accounts", {
+            where: inArray(tables.accounts.did, heldDids),
+          });
+          const generationByDid = new Map(
+            heldAccounts.map((row) => [row.did, row.hosting_generation]),
+          );
+          for (const hold of holds) {
+            if (generationByDid.get(hold.did) === hold.hosting_generation)
+              activeHolds++;
+          }
+        }
+        return [
+          mail,
+          attempts,
+          ops,
+          drains,
+          activeHolds,
+          takedown,
+          hostRows,
+          health,
+          policies,
+        ] as const;
+      });
       const healthByHost = new Map(healthRows.map((row) => [row.host_id, row]));
       const policyByHost = new Map(policyRows.map((row) => [row.host_id, row]));
       let healthy = 0;
@@ -1782,7 +1817,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
           ).length,
           pendingAuthorityOperations: pendingOps.length,
           activeDrains: activeDrains.length,
-          departureHolds: departureHolds.length,
+          departureHolds: activeDepartureHoldCount,
           takedownSyncPending: takedownPending.length,
         },
         pdsFleet: {
