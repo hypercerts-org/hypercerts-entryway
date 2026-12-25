@@ -40,6 +40,7 @@ export async function fixture(
     drainAfterHint = false,
     initialExtraRecord = false,
     thirdHost = false,
+    thirdInternalUrl = "https://pds3.example/",
     drainAdmission = true,
     observeCustody = false,
     canonicalGenesisPds = false,
@@ -80,7 +81,7 @@ export async function fixture(
       id: "pds3",
       did: "did:web:pds3.example",
       url: "https://pds3.example/",
-      internalUrl: "https://pds3.example/",
+      internalUrl: thirdInternalUrl,
       adminPassword: randomBytes(16).toString("hex"),
     });
   const config = {
@@ -92,7 +93,12 @@ export async function fixture(
     targets: new Map([
       ["https://pds1.example", ["127.0.0.1"]],
       ["https://pds2.example", ["127.0.0.1"]],
-      ...(thirdHost ? [["https://pds3.example", ["127.0.0.1"]]] : []),
+      ...(thirdHost
+        ? [
+            ["https://pds3.example", ["127.0.0.1"]],
+            [new URL(thirdInternalUrl).origin, ["127.0.0.1"]],
+          ]
+        : []),
     ]),
     ca: Buffer.from("fixture"),
   };
@@ -334,6 +340,7 @@ export async function fixture(
     /** Blobs that no host hands out, though it lists them. */
     takenDownBlobs: new Set(),
     remoteDocuments: new Map(),
+    spaceNotifications: [],
     failures: new Map(),
     calls: [],
     /** The accounts that a token may name. */
@@ -840,6 +847,22 @@ export async function fixture(
         headers: { "content-type": "application/octet-stream" },
       });
     },
+    "com.atproto.space.notifyRepoUpdate": ({
+      pds,
+      url,
+      authorization,
+      body,
+      init,
+    }) => {
+      state.spaceNotifications.push({
+        pdsId: pds.id,
+        url: url.toString(),
+        auth: authorization,
+        body,
+        redirect: init.redirect,
+      });
+      return new Response(null, { status: 200 });
+    },
   };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
@@ -850,7 +873,10 @@ export async function fixture(
     const method = url.pathname.split("/").at(-1);
     state.calls.push(`${pds.id}/${method}`);
     const authorization = init.headers?.authorization;
-    if (authorization?.startsWith("Bearer "))
+    if (
+      authorization?.startsWith("Bearer ") &&
+      method !== "com.atproto.space.notifyRepoUpdate"
+    )
       await verifyBearer(authorization, pds);
     const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
     const handler = Object.hasOwn(hostHandlers, method)
