@@ -29,6 +29,7 @@ import {
   effects,
   fixture,
   importAccountTo,
+  blobChecks,
   sourceChecks,
   takeDownBeforeAdmission,
 } from "../support/migration-fixture.mjs";
@@ -577,7 +578,7 @@ test("an account with a blob that its PDS does not hand out is refused while it 
       assert.match(failure.message, refusal[2]);
       return true;
     });
-    await assertNothingAdmitted(f, sourceChecks);
+    await assertNothingAdmitted(f, blobChecks);
     assert.equal(source.active, true);
     assert.equal((await f.accounts.get(f.row.did)).status, "active");
   };

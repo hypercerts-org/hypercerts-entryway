@@ -416,6 +416,8 @@ export async function referenceHosts({
     "com.atproto.sync.listBlobs": ({ did }) => ({
       cids: [...carried.get(did)],
     }),
+    "com.atproto.space.listSpaces": () =>
+      json({ error: "MethodNotImplemented" }, 501),
     "com.atproto.sync.getBlob": ({ node, param }) => {
       const bytes = node().blobs.get(param.get("cid"));
       if (!bytes)
