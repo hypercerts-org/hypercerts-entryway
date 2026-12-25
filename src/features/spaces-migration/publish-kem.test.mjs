@@ -347,14 +347,21 @@ test("publishKem enforces account and PLC eligibility without signing", async ()
     }),
     { status: "deferred", reason: "migration-pending" },
   );
-  assert.deepEqual(
-    await runCase({
-      serialized: async () => {
-        throw Object.assign(new Error("busy"), { code: "OperationConflict" });
-      },
-    }),
-    { status: "deferred", reason: "operation-busy" },
-  );
+  for (const code of [
+    "OperationConflict",
+    "OperationPending",
+    "AuthorityBusy",
+  ]) {
+    assert.deepEqual(
+      await runCase({
+        serialized: async () => {
+          throw Object.assign(new Error("busy"), { code });
+        },
+      }),
+      { status: "deferred", reason: "operation-busy" },
+      code,
+    );
+  }
   assert.deepEqual(
     await runCase({
       head: { type: "plc_tombstone", prev: "bafyreia", sig: "abc" },

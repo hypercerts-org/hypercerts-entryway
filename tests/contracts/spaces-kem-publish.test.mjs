@@ -579,3 +579,44 @@ test("double-412 IdentityChanged passes host proof and next publish does not reu
   assert.equal(finalHead.verificationMethods.atproto_kem, s.kemKey);
   await s.assertHostProofPasses();
 });
+
+test("412 retry followed by lost response on publish-kem-key:1 recovers via observe and passes host proof", async (t) => {
+  const s = await setupKemWorld(t);
+  let injected = false;
+  let droppedRetry = false;
+  s.hooks.beforePlcSend = async (targetDid) => {
+    if (injected) return;
+    injected = true;
+    const op = await s.w.accounts.plcSigner.signHandleUpdate(
+      await s.plcClient.getLastOp(targetDid),
+      "alice-retry.example",
+      async () => {},
+    );
+    await s.plcClient.sendOperation(targetDid, op);
+  };
+  s.hooks.afterPlcSend = async (_targetDid, op) => {
+    if (!droppedRetry && op.verificationMethods?.atproto_kem === s.kemKey) {
+      droppedRetry = true;
+      throw new Error("socket hang up on retry");
+    }
+  };
+
+  await assert.rejects(() => s.publishKem(s.did), /socket hang up on retry/);
+  assert.equal(s.counters.plcWrites, 2);
+  const pending = await s.w.accounts.ownership.pendingExternal(s.did);
+  assert.equal(pending?.step, "publish-kem-key:1");
+  const journal = await s.w.db.get("operations", `spaces-kem-publish:${s.did}`);
+  assert.equal(journal?.dispatchStep, "publish-kem-key:1");
+
+  await s.approvePending(s.did, "observe");
+  const outcome = await s.publishKem(s.did);
+  assert.equal(outcome.status, "published");
+  assert.equal(outcome.kemKey, s.kemKey);
+  assert.equal(outcome.alreadyPublished, false);
+  assert.equal(s.counters.plcWrites, 2);
+  assert.equal(s.counters.completeCalls, 1);
+  const finalHead = await s.plcClient.getLastOp(s.did);
+  assert.deepEqual(finalHead.alsoKnownAs, ["at://alice-retry.example"]);
+  assert.equal(finalHead.verificationMethods.atproto_kem, s.kemKey);
+  await s.assertHostProofPasses();
+});
