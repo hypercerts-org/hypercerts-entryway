@@ -17,7 +17,7 @@
 //                   resolves it (paths relative to the package)
 //   oauth-resolver  @atproto/oauth-resolver@0.0.6, likewise
 //   handle-resolver @atproto-labs/handle-resolver@0.4.12, likewise
-//   oauth-provider  @atproto/oauth-provider@0.29.2, the issuer's provider
+//   oauth-provider  @atproto/oauth-provider@0.30.1, the issuer's provider
 //                   package as this repository resolves it
 //   oauth-scopes    @atproto/oauth-scopes@0.6.0, likewise
 //   entryway        this repository, line numbers checked against the sign-in
@@ -100,7 +100,7 @@ export const forkSurface = deepFreeze({
     // refuses a token without it. Observed on the sandbox.
     issuerDropsSpaceScope: false,
     provenance: [
-      at("oauth-provider", "dist/request/request-manager.js", "105-109"),
+      at("oauth-provider", "dist/request/request-manager.js", "104-108"),
       at("oauth-scopes", "dist/atproto-oauth-scope.js", "35"),
       forkAt("web-ui/src/lib/oauth/scopes.ts", "33-43"),
     ],
@@ -180,7 +180,7 @@ export const forkSurface = deepFreeze({
       pathname: "/oauth/par",
       provenance: [
         at("oauth-client", "dist/oauth-client.js", "106-108"),
-        at("oauth-provider", "dist/request/request-manager.js", "105-109"),
+        at("oauth-provider", "dist/request/request-manager.js", "104-108"),
       ],
     },
     {
