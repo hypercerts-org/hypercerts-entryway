@@ -1262,4 +1262,73 @@ test("diagnostics regressions: snapshot.at key removal, historical operator keys
     adminErrorText(new HttpError(400, "InvalidRequest", "Enter a valid host")),
     "Enter a valid host",
   );
+
+  // 6. Tombstoned DID observation overrides earlier active keys and operation history.
+  const tombstonedDid = "did:plc:tombstoned12345678901234";
+  const tombstonedUserKey =
+    "did:key:zQ3shUserRecoveryKey99999999999999999999999999999";
+  await db.insert("custody_operations", {
+    did: tombstonedDid,
+    cid: "bafyreitombprior",
+    operation: JSON.stringify({
+      type: "plc_operation",
+      prev: null,
+      rotationKeys: [tombstonedUserKey],
+    }),
+  });
+  await db.insert("custody_observations", {
+    id: randomUUID(),
+    did: tombstonedDid,
+    directory: "https://plc.example.test",
+    value: JSON.stringify({
+      snapshot: {
+        headCid: "bafyreitombprior",
+        at: "2026-12-24T10:00:00.000Z",
+        tombstone: false,
+      },
+      entries: [
+        {
+          cid: "bafyreitombprior",
+          operation: {
+            type: "plc_operation",
+            rotationKeys: [tombstonedUserKey],
+          },
+        },
+      ],
+    }),
+  });
+  await db.insert("custody_observations", {
+    id: randomUUID(),
+    did: tombstonedDid,
+    directory: "https://plc.example.test",
+    value: JSON.stringify({
+      snapshot: {
+        headCid: "bafyreitombhead",
+        at: "2026-12-24T12:00:00.000Z",
+        tombstone: true,
+      },
+      entries: [
+        {
+          cid: "bafyreitombhead",
+          operation: { type: "plc_tombstone", prev: "bafyreitombprior" },
+        },
+      ],
+    }),
+  });
+  const tombDiag = await (
+    await f.call("/_operations/account-diagnostics", {
+      method: "POST",
+      headers: f.adminHeader(),
+      body: { did: tombstonedDid },
+    })
+  ).json();
+  assert.equal(tombDiag.independentRecovery.hasUserRecoveryKey, false);
+  assert.equal(
+    tombDiag.independentRecovery.reason,
+    "missing-independent-recovery-authority",
+  );
+  assert.equal(
+    tombDiag.independentRecovery.observedAt,
+    "2026-12-24T12:00:00.000Z",
+  );
 });

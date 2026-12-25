@@ -42,6 +42,7 @@ import { createDeviceAccountMemberships } from "./drizzle/oauth-device-accounts.
 function extractRotationKeys(value: unknown): string[] | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
+  if (record.type === "plc_tombstone") return [];
   if (!Array.isArray(record.rotationKeys)) return null;
   const keys = record.rotationKeys.filter(
     (item): item is string => typeof item === "string",
@@ -70,13 +71,14 @@ function readObservationRotationKeys(
   parsed: Record<string, unknown>,
   snapshot: Record<string, unknown> | null,
 ): string[] | null {
+  if (snapshot?.tombstone === true) return [];
   const entries = Array.isArray(parsed.entries)
     ? (parsed.entries as Record<string, unknown>[])
     : null;
   if (snapshot && typeof snapshot.headCid === "string" && entries !== null) {
     const head = entries.find((entry) => entry?.cid === snapshot.headCid);
     const headKeys = extractRotationKeys(head?.operation);
-    if (headKeys) return headKeys;
+    if (headKeys !== null) return headKeys;
   }
   return extractRotationKeys(parsed) ?? extractRotationKeys(parsed.operation);
 }
@@ -100,7 +102,7 @@ function resolveObservedRotationKeys(
         ? (parsed.snapshot as Record<string, unknown>)
         : null;
     const keys = readObservationRotationKeys(parsed, snapshot);
-    if (!keys) continue;
+    if (keys === null) continue;
     const at = readObservationTimestamp(parsed, snapshot);
     const isNewer =
       latestKeys === null ||
