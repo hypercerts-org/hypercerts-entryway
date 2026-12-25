@@ -8,7 +8,7 @@
     Plus,
     Server,
   } from "@lucide/svelte";
-  import { healthLabel } from "./host-health.js";
+  import { healthLabel, spacesMigrationBadge } from "./host-health.js";
   import type { AdminHostListItem, VerifierPolicyAction } from "./types.js";
 
   interface Props {
@@ -128,6 +128,7 @@
   <div class="admin-host-list" data-testid="pds-fleet-list">
     {#each hosts as host (host.hostId)}
       {@const status = healthLabel(host)}
+      {@const spacesBadge = spacesMigrationBadge(host.health?.spacesMigration)}
       {@const activeDrain =
         host.drain?.drain?.state === "active" ? host.drain.drain : null}
       <a
@@ -172,6 +173,14 @@
                 {host.policyAction === "advance"
                   ? "Verifier policy changed"
                   : "Reauthorization required"}
+              </span>
+            {/if}
+            {#if spacesBadge}
+              <span
+                class={`admin-badge admin-badge-${spacesBadge.tone}`}
+                data-testid={`pds-spaces-badge-${host.hostId}`}
+              >
+                {spacesBadge.text}
               </span>
             {/if}
           </div>

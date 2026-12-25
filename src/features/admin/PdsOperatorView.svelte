@@ -1,7 +1,12 @@
 <script lang="ts">
   import type { ComponentProps } from "svelte";
   import AdminKeysPanel from "./AdminKeysPanel.svelte";
-  import { healthLabel } from "./host-health.js";
+  import {
+    healthLabel,
+    isSpacesMigrationComplete,
+    spacesMigrationBadge,
+    unpublishedKemCount,
+  } from "./host-health.js";
   import type { AdminPdsHostStatus } from "./types.js";
 
   interface Props {
@@ -69,6 +74,29 @@
       <dd>
         {health.observedAt === null ? "Never" : formatTime(health.observedAt)}
       </dd>
+      {#if health.spacesMigration}
+        {@const sm = health.spacesMigration}
+        {@const smBadge = spacesMigrationBadge(sm)}
+        {@const smUnpublished = unpublishedKemCount(sm)}
+        <dt>Spaces migration</dt>
+        <dd data-testid="pds-operator-spaces-migration">
+          {#if smBadge}
+            <span class={`admin-badge admin-badge-${smBadge.tone}`}>
+              {smBadge.text}
+            </span>
+          {/if}
+          Publisher: <code>{sm.publisher}</code>
+          {#if isSpacesMigrationComplete(sm)}
+            · Complete
+          {:else if sm.total !== undefined}
+            {#if smUnpublished !== null}
+              · Unpublished: {smUnpublished}
+            {/if}
+            · Keys published: {sm.keysPublished ?? 0}/{sm.total} · Stores migrated:
+            {sm.storesMigrated ?? 0}/{sm.total}
+          {/if}
+        </dd>
+      {/if}
     </dl>
   {/if}
   {#if incident}

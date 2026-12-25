@@ -8352,3 +8352,131 @@ test("a key whose page cannot be shown is reported as created, without its secre
   assert.equal(action.outcome, "ok");
   assert.ok(lines.some(({ code }) => code === "AuthorityBusy"));
 });
+
+test("admin XRPC and pages project per-host Spaces migration health across active, failing, converged, complete, and absent states", async (t) => {
+  const h = await operatorHarness(t);
+  const recordSample = async (hostId, spacesMigration) => {
+    const { intended } = await h.xrpc(`getPdsPolicy?hostId=${hostId}`);
+    const claim = await h.health.claim(
+      hostId,
+      1,
+      30_000,
+      0,
+      intended.fingerprint,
+    );
+    await h.health.complete(claim, {
+      publicOk: true,
+      internalOk: true,
+      ...(spacesMigration === undefined ? {} : { spacesMigration }),
+    });
+  };
+  await recordSample("pds-b");
+
+  const cases = [
+    {
+      sample: {
+        publisher: "entryway",
+        total: 10,
+        storesMigrated: 8,
+        keysPublished: 5,
+        unpublishable: 1,
+        deactivated: 1,
+        failing: 0,
+        sweepFailing: 0,
+      },
+      badge: "Spaces: 3 unpublished",
+      detailPatterns: [
+        /Unpublished:\s*3/,
+        /Keys published:\s*5 \/ 10/,
+        /Stores migrated:\s*8 \/ 10/,
+        /Unpublishable:\s*1.*Deactivated:\s*1/,
+        /Failing:\s*0.*Sweep failing:\s*0/,
+      ],
+      complete: false,
+    },
+    {
+      sample: {
+        publisher: "entryway",
+        total: 10,
+        storesMigrated: 9,
+        keysPublished: 7,
+        unpublishable: 0,
+        deactivated: 0,
+        failing: 2,
+        sweepFailing: 1,
+      },
+      badge: "Spaces: 3 unpublished (failing)",
+      detailPatterns: [/Failing:\s*2.*Sweep failing:\s*1/],
+      complete: false,
+    },
+    {
+      sample: {
+        publisher: "entryway",
+        total: 10,
+        storesMigrated: 10,
+        keysPublished: 8,
+        unpublishable: 1,
+        deactivated: 1,
+        failing: 0,
+        sweepFailing: 0,
+      },
+      badge: "Spaces: Ready for complete",
+      detailPatterns: [/Unpublished:\s*0/, /Keys published:\s*8 \/ 10/],
+      complete: false,
+    },
+    {
+      sample: { publisher: "entryway" },
+      badge: "Spaces: Complete",
+      detailPatterns: [/data-testid="pds-spaces-complete"[^>]*>Complete</],
+      complete: true,
+    },
+  ];
+
+  for (const { sample, badge, detailPatterns, complete } of cases) {
+    await recordSample("pds-a", sample);
+
+    const detail = await h.xrpc("getPdsHost?hostId=pds-a");
+    assert.deepEqual(detail.health.spacesMigration, sample);
+    const listed = await h.xrpc("listPdsHosts");
+    const listedA = listed.hosts.find(({ hostId }) => hostId === "pds-a");
+    const listedB = listed.hosts.find(({ hostId }) => hostId === "pds-b");
+    assert.deepEqual(listedA.health.spacesMigration, sample);
+    assert.equal(Object.hasOwn(listedB.health, "spacesMigration"), false);
+
+    const opStatus = await h.operator.call("getPdsHostStatus?hostId=pds-a");
+    assert.equal(opStatus.status, 200);
+    assert.deepEqual(opStatus.body.host.health.spacesMigration, sample);
+    const opList = await h.operator.call("listPdsHostStatuses");
+    assert.equal(opList.status, 200);
+    assert.deepEqual(opList.body.hosts[0].health.spacesMigration, sample);
+
+    const fleetHtml = await h.page("/admin");
+    assert.match(
+      fleetHtml,
+      new RegExp(
+        `data-testid="pds-spaces-badge-pds-a"[^>]*>\\s*${badge.replace(/[()]/g, "\\$&")}\\s*<`,
+      ),
+    );
+    assert.doesNotMatch(fleetHtml, /data-testid="pds-spaces-badge-pds-b"/);
+
+    const detailHtml = (await h.page("/admin/pds/pds-a")).replaceAll(
+      /\s+/g,
+      " ",
+    );
+    assert.match(detailHtml, /data-testid="pds-spaces-migration"/);
+    assert.match(detailHtml, /<code>entryway<\/code>/);
+    for (const pattern of detailPatterns) assert.match(detailHtml, pattern);
+    if (!complete)
+      assert.doesNotMatch(detailHtml, /data-testid="pds-spaces-complete"/);
+
+    const detailB = await h.page("/admin/pds/pds-b");
+    assert.doesNotMatch(detailB, /data-testid="pds-spaces-migration"/);
+
+    const opHtml = (await h.operator.read("/admin/pds/pds-a")).html.replaceAll(
+      /\s+/g,
+      " ",
+    );
+    assert.match(opHtml, /data-testid="pds-operator-spaces-migration"/);
+    assert.ok(opHtml.includes(badge), `operator page missing ${badge}`);
+  }
+});

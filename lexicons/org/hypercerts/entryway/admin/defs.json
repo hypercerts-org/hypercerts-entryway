@@ -192,6 +192,24 @@
         }
       }
     },
+    "spacesMigrationHealth": {
+      "type": "object",
+      "description": "Spaces migration status reported by the PDS /xrpc/_health endpoint. Counters are omitted once PDS_SPACES_MIGRATION=complete.",
+      "required": ["publisher"],
+      "properties": {
+        "publisher": {
+          "type": "string",
+          "description": "Publisher state reported by the PDS (for example, entryway)."
+        },
+        "total": { "type": "integer", "minimum": 0 },
+        "storesMigrated": { "type": "integer", "minimum": 0 },
+        "keysPublished": { "type": "integer", "minimum": 0 },
+        "unpublishable": { "type": "integer", "minimum": 0 },
+        "deactivated": { "type": "integer", "minimum": 0 },
+        "failing": { "type": "integer", "minimum": 0 },
+        "sweepFailing": { "type": "integer", "minimum": 0 }
+      }
+    },
     "healthStatus": {
       "type": "object",
       "required": [
@@ -206,7 +224,13 @@
         "observedAt",
         "completedAt"
       ],
-      "nullable": ["publicOk", "internalOk", "observedAt", "completedAt"],
+      "nullable": [
+        "publicOk",
+        "internalOk",
+        "observedAt",
+        "completedAt",
+        "spacesMigration"
+      ],
       "properties": {
         "revision": {
           "type": "integer",
@@ -249,6 +273,11 @@
           "type": "integer",
           "description": "Unix epoch milliseconds.",
           "minimum": 0
+        },
+        "spacesMigration": {
+          "type": "ref",
+          "ref": "#spacesMigrationHealth",
+          "description": "Latest Spaces migration status from /xrpc/_health, or null/omitted when absent."
         }
       }
     },

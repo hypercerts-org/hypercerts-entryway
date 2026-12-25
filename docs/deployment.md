@@ -105,6 +105,9 @@ The following table lists the database, SMTP, OAuth trust, health-sampler, and l
 | `PRIVATE_NETWORK_CLIENT_METADATA_URL` | no | no | leave unset | One client metadata document that may resolve to a private address. Unset for public clients. Must be `https` with path `/oauth-client-metadata.json`. Does not make the client trusted. |
 | `PDS_HEALTH_INTERVAL_MS` | no | no | `10000` | `1000`–`600000`; `2 × interval + timeout < 45000`. |
 | `PDS_HEALTH_TIMEOUT_MS` | no | no | `3000` | `100`–`10000`. |
+| `SPACES_MIGRATION_PUBLISH_ENABLED` | no | no | `true` | `true` or `false`. Enables Entryway's background `#atproto_kem` backfill worker. Invalid values fail startup with `InvalidSpacesMigrationConfiguration`. |
+| `SPACES_MIGRATION_PUBLISH_INTERVAL_MS` | no | no | `4500` | `0`–`3600000` ms. Fleet-wide minimum interval between backfill PLC publications. Invalid values fail startup with `InvalidSpacesMigrationConfiguration`. |
+| `SPACES_MIGRATION_JITTER_WINDOW_MS` | no | no | `86400000` | `0`–`604800000` ms. Initial random delay spread across eligible backfill accounts. Invalid values fail startup with `InvalidSpacesMigrationConfiguration`. |
 | `DATABASE_PROBE_TIMEOUT_MS` | no | no | `2000` | At most `10000`. |
 | `SHUTDOWN_TIMEOUT_MS` | no | no | `15000` | At most `60000`. Counts from the stop signal and includes `SHUTDOWN_WITHDRAWAL_MS`. |
 | `SHUTDOWN_WITHDRAWAL_MS` | no | no | `5000` | `0`–`30000`, below `SHUTDOWN_TIMEOUT_MS`. How long a stopping node keeps serving after its `/_readyz` starts answering 503. Keep it at or above the ingress's health interval plus health timeout. `0` closes at once. |
@@ -589,6 +592,8 @@ Check every row that applies to the release; one row that says cut over decides 
 To go back, roll the previous image the same way; this is possible only because `identity`, `migrations` and `head` did not change.
 
 ### Cut over to a release that changes the schema
+
+The Spaces release advances `schema_identity` once (bundling KEM backfill state and host health Spaces telemetry in a single migration) and requires this coordinated multi-node cutover.
 
 1. Take a database backup. Going back after the migration needs it.
 2. Start one node of the new release. It takes the migration lock, migrates, and advances the schema identity. Writes on other nodes wait while it holds the lock.
