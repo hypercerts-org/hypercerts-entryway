@@ -1081,6 +1081,9 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       pausedLogin.accessJwt,
       initialCommit,
       sourceKey,
+      {
+        expectedImportedBlobs: inventory.blobs.length + spaceBlobUploads.length,
+      },
     );
     assert.equal(await repoStatus(source, did), "active");
     assert.equal(

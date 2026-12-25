@@ -323,6 +323,7 @@ export async function checkPausedImport(
   token,
   initialCommit,
   sourceKey,
+  { expectedImportedBlobs = inventory.blobs.length } = {},
 ) {
   assert.equal(await repoStatus(origin, did), "deactivated");
   const missing = responseBody(
@@ -334,7 +335,13 @@ export async function checkPausedImport(
   const status = responseBody(
     await call(origin, "com.atproto.server.checkAccountStatus", { token }),
   );
-  assertPausedInventory({ status, missing, inventory, initialCommit });
+  assertPausedInventory({
+    status,
+    missing,
+    inventory,
+    initialCommit,
+    expectedImportedBlobs,
+  });
   // The pinned stock import retains the signed source commit. Authenticated
   // self reads can export both the CAR and the blob while paused.
   assert.equal(
@@ -389,11 +396,12 @@ export function assertPausedInventory({
   missing,
   inventory,
   initialCommit,
+  expectedImportedBlobs = inventory.blobs.length,
 }) {
   assert.ok(status.activated === false && status.repoCommit === initialCommit);
   assert.equal(status.indexedRecords, inventory.records.length);
   assert.equal(status.expectedBlobs, inventory.blobs.length);
-  assert.equal(status.importedBlobs, inventory.blobs.length);
+  assert.equal(status.importedBlobs, expectedImportedBlobs);
   assert.deepEqual(missing, { blobs: [] });
 }
 
