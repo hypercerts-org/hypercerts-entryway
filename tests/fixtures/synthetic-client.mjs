@@ -10,6 +10,7 @@ import { escapeHtml, page } from "../../src/ui/html.mjs";
 
 const DEFAULT_SCOPE =
   "atproto transition:generic transition:email identity:handle";
+const UNTRUSTED_CLIENT_SCOPE = `${DEFAULT_SCOPE} space:*?authority=*&action=read_self`;
 const COOKIE = "__Host-client-session";
 const BROWSER_LIFETIME = 24 * 60 * 60_000;
 const FLOW_LIFETIME = 15 * 60_000;
@@ -176,7 +177,7 @@ export async function mountClient({
         client_name: clientNames[id],
         client_uri: `${origin}/`,
         redirect_uris: [`${origin}${callbackPaths[id]}`],
-        scope: DEFAULT_SCOPE,
+        scope: id === "untrusted" ? UNTRUSTED_CLIENT_SCOPE : DEFAULT_SCOPE,
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         application_type: "web",

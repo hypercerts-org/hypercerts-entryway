@@ -98,6 +98,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh incoming-mode-change` | Mode change with an active staged migration across restart (local) |
 | `./tests/local.sh incoming-staged-drain` | Drain a staged destination holding an unfinished incoming transfer (local) |
 | `./tests/local.sh incoming-public-mechanisms` | Bounded stock PDS mechanism checks (`node --test`, not Playwright) |
+| `./tests/local.sh spaces-qualification` | Live Spaces qualification across `pds1` and `pds3` (`#atproto_kem`, `space:` OAuth, memberspace sync, access parity, and Entryway-origin `501 MethodNotImplemented`) (CI job `spaces`) |
 | `./tests/local.sh incoming-public-journey` | Public incoming journey in default blob-bearing shape (CI) |
 | `./tests/local.sh fresh-group incoming-public-shapes` | Public incoming journey across all four repository shapes (local) |
 | `./tests/local.sh incoming-public-failures` | Public incoming failure, identity, and restart cases (CI) |

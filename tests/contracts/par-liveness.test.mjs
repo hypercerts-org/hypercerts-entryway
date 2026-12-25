@@ -36,7 +36,7 @@ async function fixture(t, { requestExpiresIn = 60_000, flow = {} } = {}) {
   const db = await openTestDatabase();
   t.after(() => db.close());
   const stores = createOAuthStores(db, { get: async () => null }, {});
-  const requestManager = new RequestManager(stores, null, null, {}, {});
+  const requestManager = new RequestManager(stores, null, {}, {});
   // The provider's own device manager over our device store, so cookies,
   // session rotation and device rows behave as in production.
   const deviceManager = new DeviceManager(stores, {

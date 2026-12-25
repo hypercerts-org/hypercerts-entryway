@@ -27,6 +27,7 @@ EXPECTED_LIVE_JOBS = {
     "incoming-failures",
     "public-return",
     "profiles",
+    "spaces",
 }
 
 
@@ -176,7 +177,7 @@ esac
         self.assertEqual(positions, sorted(positions))
         self.assertIn("needs.changes.outputs.run_rollout == 'true'", skew)
         self.assertIn("needs: [changes, checks, build-images]", skew)
-        rolling = block(workflow, "\n  rolling-restart:\n", "\n  ci-gate:\n")
+        rolling = block(workflow, "\n  rolling-restart:\n", "\n  spaces:\n")
         steps = ["ci-ownership.py register",
                  "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
                  "run: bash tests/local.sh rolling-restart-two-node", "if: always()",
@@ -188,11 +189,27 @@ esac
                         'ENTRYWAY_PROFILE_NODE_COUNT: "2"',
                         "DATABASE_BACKEND: postgresql"]:
             self.assertIn(setting, rolling)
+        spaces = block(workflow, "\n  spaces:\n", "\n  ci-gate:\n")
+        steps = ["ci-ownership.py register",
+                 "run: bash tests/local.sh prepare", "run: bash tests/local.sh up",
+                 "run: bash tests/local.sh spaces-qualification", "if: always()",
+                 "ci-ownership.py cleanup"]
+        positions = [spaces.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("needs.changes.outputs.run_spaces == 'true'", spaces)
+        self.assertIn("needs: [changes, checks, build-images]", spaces)
+        local = (source / "tests/local.sh").read_text()
+        for where in [
+            block(local, "case \"$command\" in\n  fresh|", "\n"),
+            block(local, "    for step in \"$@\"; do\n      case \"$step\" in\n", "\n"),
+            block(local, "Usage: ", "\n"),
+        ]:
+            self.assertRegex(where, r"(?<![a-z-])spaces-qualification(?![a-z-])")
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ["changes", "checks", "unit-tests", "transfer-helpers",
                     "database-pg", "browser-account", "browser-oauth",
                     "migration", "faults", "process-crash", "registry", "incoming-journey",
-                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "rolling-restart", "image"]:
+                    "incoming-failures", "public-return", "profiles", "profiles-assert", "registry-skew", "rolling-restart", "spaces", "image"]:
             self.assertIn(job, gate)
 
     def test_incoming_failure_phases_and_restart_proof(self):
