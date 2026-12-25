@@ -808,6 +808,14 @@ test("Entryway origin refuses Spaces and memberspace XRPC before body parsing", 
   };
 
   await check("/xrpc/com.atproto.space.listSpaces?limit=1");
+  await check("/xrpc/com.atproto.space.listSpaces?limit=1", {
+    method: "GET",
+    headers: {
+      "content-type": "application/json",
+      "content-length": "9",
+    },
+    body: "{not-json",
+  });
   await check(
     "/xrpc/com.atproto.memberspace.listMembers?space=at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/test",
   );

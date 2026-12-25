@@ -573,7 +573,10 @@ export async function createApp({
     ],
     express.json({ limit: ADMIN_MESSAGE_BODY_LIMIT }),
   );
-  app.use(express.json({ limit: "64kb" }));
+  const jsonParser = express.json({ limit: "64kb" });
+  app.use((req, res, next) =>
+    SPACES_XRPC_PATH.test(req.path) ? next() : jsonParser(req, res, next),
+  );
   app.use("/admin/pds-registry", (error, _req, _res, next) => {
     if (error.type === "entity.parse.failed")
       return next(
