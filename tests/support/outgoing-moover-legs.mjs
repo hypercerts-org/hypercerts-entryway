@@ -9,6 +9,7 @@ import {
   isHeaderNonceChallenge,
   isNonceChallenge,
   spaceKinds,
+  withSpacesTransferKinds,
 } from "./outgoing-moover-traffic.mjs";
 
 // The A0' legs: PAR, callback, code exchange, sessions and the zero-move
@@ -290,6 +291,7 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
   const plcOther = ofKind("plc-other");
   const unlistedReads = ofKind("xrpc-unlisted");
   const spacesRequests = ofKind(...spaceKinds);
+  const spaceTransferRequests = ofKind(...withSpacesTransferKinds);
   const counts = {
     "plc-reads": ofKind("plc-document-read").length,
     "foreign-attempts": foreign.length,
@@ -337,7 +339,8 @@ export function zeroMoveLeg(records, { spacesJudgedByRun = false } = {}) {
     );
     reach("await-zero-move-spaces");
     assert.ok(
-      spacesJudgedByRun || spacesRequests.length === 0,
+      (spacesJudgedByRun || spacesRequests.length === 0) &&
+        spaceTransferRequests.length === 0,
       "a Spaces request with no stated judge: no rule admits it for this caller",
     );
   });
@@ -513,7 +516,11 @@ export function resourceNonceLeg(records) {
 export function spacesLeg(
   records,
   destinationMarks,
-  { transferStartSeq = null, transferEndSeq = null } = {},
+  {
+    transferStartSeq = null,
+    transferEndSeq = null,
+    spacesMode = "no-spaces",
+  } = {},
 ) {
   const ofKind = (kind) => records.filter((record) => record.kind === kind);
   const counts = {
@@ -527,6 +534,7 @@ export function spacesLeg(
     const admission = evaluateSpacesAdmission(records, destinationMarks, {
       transferStartSeq,
       transferEndSeq,
+      spacesMode,
     });
     reach(admission.ok ? "await-spaces-admission" : `await-${admission.rule}`);
     assert.ok(admission.ok, "the per-load Spaces admission holds");
@@ -540,8 +548,10 @@ export function spacesLeg(
         (record) => record.seq < transferStartSeq,
       ).length;
       assert.equal(preTransferTargetPosts, 1);
+      const maxTargets = spacesMode === "with-spaces" ? 3 : 2;
       assert.ok(
-        admission.counts.targetPosts >= 1 && admission.counts.targetPosts <= 2,
+        admission.counts.targetPosts >= 1 &&
+          admission.counts.targetPosts <= maxTargets,
       );
     } else {
       assert.equal(admission.counts.targetPosts, 1);
@@ -549,16 +559,20 @@ export function spacesLeg(
   });
 }
 
-// D-CR-2 operation filter for outward departure (`onlyOperations`): verifies
-// that every recorded Spaces request satisfies `evaluateSpacesAdmission`
-// (A0' rules plus what the surface lists under `perTransfer`), and then strips
-// ONLY the recorder-verified `space-managed-post` and `space-target-post`
-// attempts from `attempts` so `matchDepartureAttempts` still accounts for
-// every remaining operation write. Refuses any extra, wrong-session,
-// wrong-body, wrong-status, or unexpected Spaces call.
+// Operation filter for outward departure (`onlyOperations`): verifies every
+// recorded Spaces request satisfies `evaluateSpacesAdmission`. In "no-spaces"
+// mode, strips ONLY `space-managed-post` and `space-target-post`. In
+// "with-spaces" mode, also strips recorder-verified `space-target-import-meta`
+// and `space-target-import-repo` POSTs so `matchDepartureAttempts` validates
+// the remaining standard migration writes without duplicating Spaces rules.
 const admittedSpacesPostKinds = new Set([
   "space-managed-post",
   "space-target-post",
+]);
+const admittedWithSpacesPostKinds = new Set([
+  ...admittedSpacesPostKinds,
+  "space-target-import-meta",
+  "space-target-import-repo",
 ]);
 
 function recordForAttempt(attempt, records) {
@@ -580,11 +594,16 @@ export function admitDepartureSpacesOperations(
   attempts,
   records,
   destinationMarks = [],
-  { transferStartSeq = null, transferEndSeq = null } = {},
+  {
+    transferStartSeq = null,
+    transferEndSeq = null,
+    spacesMode = "no-spaces",
+  } = {},
 ) {
   const admission = evaluateSpacesAdmission(records, destinationMarks, {
     transferStartSeq,
     transferEndSeq,
+    spacesMode,
   });
   assert.ok(
     admission.ok,
@@ -595,10 +614,14 @@ export function admitDepartureSpacesOperations(
       admission.counts.managedReads === admission.counts.loadsWithSession,
     "every session load must complete its managed Spaces probe",
   );
+  const stripKinds =
+    spacesMode === "with-spaces"
+      ? admittedWithSpacesPostKinds
+      : admittedSpacesPostKinds;
   return attempts.filter((attempt) => {
     const record = recordForAttempt(attempt, records);
     assert.ok(record, "operation attempt must match a recorded request");
-    return !admittedSpacesPostKinds.has(record.kind);
+    return !stripKinds.has(record.kind);
   });
 }
 

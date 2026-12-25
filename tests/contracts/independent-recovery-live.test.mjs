@@ -12,17 +12,28 @@ import {
 import { join } from "node:path";
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
+import { createServiceJwt } from "@atproto/xrpc-server";
 import * as plc from "@did-plc/lib";
 import { waitForMailpitCode } from "../support/helpers/mailpit.mjs";
 import {
   managedSourceForDid,
   outwardSandbox,
 } from "../support/helpers/outward-sandbox.mjs";
+import { assertSpacesInventoryEqual } from "../support/helpers/outgoing-moover.mjs";
+import {
+  createIndependentPeer,
+  exportOutwardSpaces,
+  externalSpacePixel,
+  importOutwardSpaces,
+  seedOutwardSpaces,
+  writeSpaceBlobRecord,
+} from "../support/helpers/outgoing-source.mjs";
 import { readSandboxConfig } from "../support/sandbox-hosts.mjs";
 import {
   RECOVERY_DATA_LIMITS,
   assertDidKey,
   buildOperatorOfflineRecoveryOperation,
+  buildRecoverySpaceBackupManifest,
   buildSupersedingOperation,
   buildUserRecoveryOperation,
   sanitizeRecoveryReport,
@@ -265,6 +276,237 @@ async function assertEntrywaySignRefused(ctx, account) {
   return { httpStatus: refused.status, errorCode: refused.data.error };
 }
 
+function encodeSpaceBackup(exported) {
+  return {
+    publicBlobCids: exported.publicBlobCids,
+    spaces: exported.spaces.map((s) => ({
+      ...s,
+      metaBytes: s.metaBytes ? s.metaBytes.toString("base64") : null,
+      repoBytes: s.repoBytes ? s.repoBytes.toString("base64") : null,
+      blobs: s.blobs.map((b) => ({ ...b, bytes: b.bytes.toString("base64") })),
+    })),
+  };
+}
+
+function decodeSpaceBackup(raw) {
+  const spaces = raw.spaces.map((s) => ({
+    ...s,
+    metaBytes: s.metaBytes ? Buffer.from(s.metaBytes, "base64") : null,
+    repoBytes: s.repoBytes ? Buffer.from(s.repoBytes, "base64") : null,
+    blobs: s.blobs.map((b) => ({
+      ...b,
+      bytes: Buffer.from(b.bytes, "base64"),
+    })),
+  }));
+  return {
+    authoritySpaces: spaces.filter((s) => s.isAuthority),
+    memberSpaces: spaces.filter((s) => !s.isAuthority),
+    spaces,
+    publicBlobCids: raw.publicBlobCids ?? [],
+  };
+}
+
+async function setupAccountDWithSpaces(ctx) {
+  const userKeyD = await Secp256k1Keypair.create({ exportable: true });
+  const accountD = await signupViaEntryway(ctx, "recovd", {
+    recoveryKey: userKeyD.did(),
+  });
+  const genesisOpD = await ctx.client.getLastOp(accountD.did);
+  const sourceD = managedSourceForDid(
+    ctx.sandbox.managed,
+    await ctx.client.getDocument(accountD.did),
+    accountD.did,
+  );
+  const loginD = await xrpcRequest(
+    sourceD.origin,
+    "/xrpc/com.atproto.server.createSession",
+    { body: { identifier: accountD.did, password: accountD.password } },
+  );
+  assert.equal(loginD.status, 200, "source PDS login for Account D");
+  const tokenD = loginD.data.accessJwt;
+  const peer = await createIndependentPeer(ctx.pds3Origin, "recpeer");
+  const seeded = await seedOutwardSpaces({
+    source: sourceD.origin,
+    did: accountD.did,
+    sourceToken: tokenD,
+    peerOrigin: peer.origin,
+    peerDid: peer.did,
+    peerToken: peer.accessJwt,
+    label: "recovd",
+  });
+  const backup = await exportOutwardSpaces({
+    origin: sourceD.origin,
+    did: accountD.did,
+    token: tokenD,
+  });
+  assert.equal(backup.authoritySpaces.length, 1);
+  assert.equal(backup.memberSpaces.length, 1);
+  const backupPath = join(ctx.stateDir, "account-d-space-backup.json");
+  writePrivateText(backupPath, JSON.stringify(encodeSpaceBackup(backup)));
+  const unexported = await writeSpaceBlobRecord({
+    origin: sourceD.origin,
+    did: accountD.did,
+    token: tokenD,
+    space: seeded.authoritySpace,
+    bytes: externalSpacePixel,
+    text: "Unexported post-backup space write",
+  });
+  const manifest = buildRecoverySpaceBackupManifest({
+    authoritySpaces: backup.authoritySpaces.map((s) => ({
+      space: s.space,
+      metaBytes: s.metaBytes,
+      repoBytes: s.repoBytes,
+      recordCount: s.records.length,
+      blobCids: s.blobs.map((b) => b.cid),
+    })),
+    memberSpaces: backup.memberSpaces.map((s) => ({
+      space: s.space,
+      repoBytes: s.repoBytes,
+      recordCount: s.records.length,
+      blobCids: s.blobs.map((b) => b.cid),
+    })),
+  });
+  return {
+    accountD: {
+      ...accountD,
+      userKeyDid: userKeyD.did(),
+      userKeyHex: await exportKeyHex(userKeyD),
+      sourceVerificationKeys: Object.values(genesisOpD.verificationMethods),
+      genesisCid: String(await cidForCbor(genesisOpD)),
+      backupPath,
+      authoritySpace: seeded.authoritySpace,
+      unexportedRecordCid: unexported.cid,
+      unexportedBlobCid: unexported.blobCid,
+      backupManifest: manifest,
+    },
+    receipt: {
+      did: accountD.did,
+      method: "registration-genesis-recovery-key-with-spaces",
+      headCid: String(await cidForCbor(genesisOpD)),
+      rotationKeys: genesisOpD.rotationKeys,
+      spaceBackupManifest: manifest,
+    },
+  };
+}
+
+async function recoverAccountDWithSpaces(ctx, accountD) {
+  const userKeyD = await importKeyHex(accountD.userKeyHex);
+  const prevOpD = await ctx.client.getLastOp(accountD.did);
+  const bootstrapKey = await Secp256k1Keypair.create();
+  const bootstrapOp = await buildUserRecoveryOperation({
+    prevOp: prevOpD,
+    signer: userKeyD,
+    destinationEndpoint: ctx.pds3Origin,
+    destinationSigningKey: bootstrapKey.did(),
+    destinationRotationKeys: [userKeyD.did()],
+    retiredKeys: [ctx.offlineRecoveryDid, ctx.entrywayHotDid],
+  });
+  await ctx.client.sendOperation(accountD.did, bootstrapOp.operation);
+  const described = await xrpcRequest(
+    ctx.pds3Origin,
+    "/xrpc/com.atproto.server.describeServer",
+    { method: "GET" },
+  );
+  const domain = described.data.availableUserDomains?.[0] ?? ".pds3.test";
+  const serviceJwt = await createServiceJwt({
+    iss: accountD.did,
+    aud: described.data.did,
+    lxm: "com.atproto.server.createAccount",
+    keypair: bootstrapKey,
+  });
+  const suffix = randomUUID().replaceAll("-", "").slice(0, 8);
+  const created = await xrpcRequest(
+    ctx.pds3Origin,
+    "/xrpc/com.atproto.server.createAccount",
+    {
+      token: serviceJwt,
+      body: {
+        did: accountD.did,
+        email: `recovd-${suffix}@example.test`,
+        handle: `recovd${suffix}${domain}`,
+        password: `RecovD-${randomUUID()}!`,
+      },
+    },
+  );
+  assert.equal(
+    created.status,
+    200,
+    `pds3 createAccount D: ${created.data?.error}`,
+  );
+  const pds3Token = created.data.accessJwt;
+  const recommended = await xrpcRequest(
+    ctx.pds3Origin,
+    "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+    { method: "GET", token: pds3Token },
+  );
+  assert.equal(recommended.status, 200, "pds3 recommended credentials D");
+  const destinationKemKey = assertDidKey(
+    recommended.data.verificationMethods?.atproto_kem,
+    "destinationKemKey",
+  );
+  const finalRotationKeys = [userKeyD.did(), ...recommended.data.rotationKeys];
+  const finalOp = await buildUserRecoveryOperation({
+    prevOp: bootstrapOp.operation,
+    signer: userKeyD,
+    destinationEndpoint: ctx.pds3Origin,
+    destinationSigningKey: recommended.data.verificationMethods.atproto,
+    destinationKemKey,
+    destinationRotationKeys: finalRotationKeys,
+    handle: `recovd${suffix}${domain}`,
+    retiredKeys: [ctx.offlineRecoveryDid, ctx.entrywayHotDid],
+  });
+  const submitted = await xrpcRequest(
+    ctx.pds3Origin,
+    "/xrpc/com.atproto.identity.submitPlcOperation",
+    { token: pds3Token, body: { operation: finalOp.operation } },
+  );
+  assert.equal(
+    submitted.status,
+    200,
+    `pds3 submitPlcOperation D: ${submitted.data?.error ?? submitted.status}`,
+  );
+  const backup = decodeSpaceBackup(
+    JSON.parse(readPrivateText(accountD.backupPath)),
+  );
+  await importOutwardSpaces({
+    targetOrigin: ctx.pds3Origin,
+    targetToken: pds3Token,
+    exported: backup,
+  });
+  const activated = await xrpcRequest(
+    ctx.pds3Origin,
+    "/xrpc/com.atproto.server.activateAccount",
+    { token: pds3Token },
+  );
+  assert.equal(
+    activated.status,
+    200,
+    `pds3 activateAccount D: ${activated.data?.error ?? activated.status}`,
+  );
+  const restored = await exportOutwardSpaces({
+    origin: ctx.pds3Origin,
+    did: accountD.did,
+    token: pds3Token,
+  });
+  assertSpacesInventoryEqual(restored, backup);
+  const authRecords = restored.authoritySpaces[0].records.map((r) => r.cid);
+  assert.ok(!authRecords.includes(accountD.unexportedRecordCid));
+  const authBlobs = restored.authoritySpaces[0].blobs.map((b) => b.cid);
+  assert.ok(!authBlobs.includes(accountD.unexportedBlobCid));
+  const verifiedD = verifyRecoveredDidState({
+    did: accountD.did,
+    documentData: await ctx.client.getDocumentData(accountD.did),
+    didDocument: await ctx.client.getDocument(accountD.did),
+    expectedEndpoint: ctx.pds3Origin,
+    expectedSigningKey: recommended.data.verificationMethods.atproto,
+    expectedKemKey: destinationKemKey,
+    expectedRotationKeys: finalRotationKeys,
+    forbiddenRotationKeys: [ctx.offlineRecoveryDid, ctx.entrywayHotDid],
+    forbiddenVerificationKeys: accountD.sourceVerificationKeys,
+  });
+  return { recoveredCid: finalOp.cid, verifiedD, destinationKemKey };
+}
+
 test(
   "Phase 1 (Scenario 1): recovery-key addition via public XRPC and genesis recoveryKey at registration",
   {
@@ -387,6 +629,9 @@ test(
       ctx.entrywayHotDid,
     ]);
 
+    // Account D: user recovery key with authority + member Spaces and backup.
+    const { accountD, receipt: receiptD } = await setupAccountDWithSpaces(ctx);
+
     const phaseState = {
       pds3Origin: ctx.pds3Origin,
       plcUrl: ctx.access.plcUrl,
@@ -411,6 +656,7 @@ test(
         sourceVerificationKeys: Object.values(genesisOpC.verificationMethods),
         genesisCid: genesisCidC,
       },
+      accountD,
       receipts: {
         scenario1: {
           status: "PASS",
@@ -432,6 +678,7 @@ test(
             headCid: genesisCidC,
             rotationKeys: genesisOpC.rotationKeys,
           },
+          accountD: receiptD,
         },
       },
     };
@@ -533,6 +780,24 @@ test(
       forbiddenRotationKeys: [ctx.entrywayHotDid],
       forbiddenVerificationKeys: state.accountC.sourceVerificationKeys,
     });
+
+    // Scenario 5a: Account D independent recovery with Space backup & #atproto_kem.
+    const recoveredD = await recoverAccountDWithSpaces(ctx, state.accountD);
+    state.accountD.recoveredCid = recoveredD.recoveredCid;
+    state.receipts.scenario5 = {
+      status: "IN_PROGRESS_AWAITING_RESTART_CHECK",
+      entrywayUnavailableConfirmed: true,
+      did: state.accountD.did,
+      recoveredCid: recoveredD.recoveredCid,
+      endpoint: recoveredD.verifiedD.endpoint,
+      rotationKeys: recoveredD.verifiedD.rotationKeys,
+      verificationMethodIds: recoveredD.verifiedD.verificationMethodIds,
+      destinationKemKey: recoveredD.destinationKemKey,
+      exportedSpacesRestored: true,
+      unexportedPostBackupSpaceWriteAbsent: true,
+      spaceBackupManifest: state.accountD.backupManifest,
+      dataLimits: RECOVERY_DATA_LIMITS,
+    };
 
     state.accountA.recoveredCid = recoveryA.cid;
     state.accountC.recoveredCid = recoveryC.cid;
@@ -741,6 +1006,30 @@ test(
       ...state.receipts.scenario4,
       status: "PASS",
       postRestartEntrywaySignRefusal: entrywayRefusalC,
+      postRestartPlcHotKeyRejected: true,
+    };
+
+    // Scenario 5b: Verify Entryway hot-key refusal on Account D after restart.
+    const entrywayRefusalD = await assertEntrywaySignRefused(
+      ctx,
+      state.accountD,
+    );
+    const currentOpD = await ctx.client.getLastOp(state.accountD.did);
+    const staleHotOpD = await signCompetingOperation({
+      baseOp: currentOpD,
+      signer: hotSigner,
+      handle: "stale-hot-d.entryway.atmosbox.test",
+    });
+    await assertPlcSendRejected(
+      ctx.client,
+      state.accountD.did,
+      staleHotOpD.operation,
+      "PLC must reject Entryway hot key on Account D after Space recovery",
+    );
+    state.receipts.scenario5 = {
+      ...state.receipts.scenario5,
+      status: "PASS",
+      postRestartEntrywaySignRefusal: entrywayRefusalD,
       postRestartPlcHotKeyRejected: true,
     };
 

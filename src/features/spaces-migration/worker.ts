@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomInt } from "node:crypto";
 import type {
   SpacesKemMigrationLease,
@@ -89,9 +90,10 @@ export function createSpacesMigrationWorker(
 ): SpacesMigrationWorker {
   const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
   const batchLimit = deps.batchLimit ?? DEFAULT_BATCH_LIMIT;
+  const detached = AsyncLocalStorage.snapshot();
   let stopped = false;
   let wakeCallback: (() => void) | undefined = deps.onWake;
-  let wakeScheduled = false;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isStopping = () => stopped || (deps.shouldStop?.() ?? false);
 
@@ -237,13 +239,12 @@ export function createSpacesMigrationWorker(
   }
 
   const wake = (): void => {
-    if (!deps.enabled || isStopping() || !wakeCallback || wakeScheduled) return;
-    wakeScheduled = true;
-    queueMicrotask(() => {
-      wakeScheduled = false;
+    if (!deps.enabled || isStopping() || !wakeCallback || wakeTimer) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
       if (!deps.enabled || isStopping()) return;
-      wakeCallback?.();
-    });
+      detached(() => wakeCallback?.());
+    }, 0).unref();
   };
 
   return {
@@ -254,6 +255,7 @@ export function createSpacesMigrationWorker(
     },
     stop() {
       stopped = true;
+      clearTimeout(wakeTimer ?? undefined);
     },
   };
 }

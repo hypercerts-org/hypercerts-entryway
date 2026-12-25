@@ -323,6 +323,7 @@ export async function checkPausedImport(
   token,
   initialCommit,
   sourceKey,
+  { expectedImportedBlobs = inventory.blobs.length } = {},
 ) {
   assert.equal(await repoStatus(origin, did), "deactivated");
   const missing = responseBody(
@@ -334,7 +335,13 @@ export async function checkPausedImport(
   const status = responseBody(
     await call(origin, "com.atproto.server.checkAccountStatus", { token }),
   );
-  assertPausedInventory({ status, missing, inventory, initialCommit });
+  assertPausedInventory({
+    status,
+    missing,
+    inventory,
+    initialCommit,
+    expectedImportedBlobs,
+  });
   // The pinned stock import retains the signed source commit. Authenticated
   // self reads can export both the CAR and the blob while paused.
   assert.equal(
@@ -351,16 +358,50 @@ export async function checkPausedImport(
   }
 }
 
+export function assertSpacesInventoryEqual(actual, expected) {
+  assert.deepEqual(
+    actual.authoritySpaces.map((s) => s.space),
+    expected.authoritySpaces.map((s) => s.space),
+  );
+  assert.deepEqual(
+    actual.memberSpaces.map((s) => s.space),
+    expected.memberSpaces.map((s) => s.space),
+  );
+  const pubCids = new Set(actual.publicBlobCids ?? []);
+  for (let i = 0; i < expected.spaces.length; i += 1) {
+    const exp = expected.spaces[i];
+    const act = actual.spaces[i];
+    assert.equal(act.space, exp.space);
+    assert.equal(act.isAuthority, exp.isAuthority);
+    if (exp.isAuthority) {
+      assert.deepEqual(act.meta, exp.meta);
+      assert.deepEqual(act.members, exp.members);
+    }
+    assert.deepEqual(act.records, exp.records);
+    assert.equal(act.blobs.length, exp.blobs.length);
+    for (let j = 0; j < exp.blobs.length; j += 1) {
+      assert.equal(act.blobs[j].cid, exp.blobs[j].cid);
+      assert.deepEqual(act.blobs[j].bytes, exp.blobs[j].bytes);
+      assert.equal(
+        pubCids.has(act.blobs[j].cid),
+        false,
+        "Space-only blob must not be listed in public sync.listBlobs",
+      );
+    }
+  }
+}
+
 export function assertPausedInventory({
   status,
   missing,
   inventory,
   initialCommit,
+  expectedImportedBlobs = inventory.blobs.length,
 }) {
   assert.ok(status.activated === false && status.repoCommit === initialCommit);
   assert.equal(status.indexedRecords, inventory.records.length);
   assert.equal(status.expectedBlobs, inventory.blobs.length);
-  assert.equal(status.importedBlobs, inventory.blobs.length);
+  assert.equal(status.importedBlobs, expectedImportedBlobs);
   assert.deepEqual(missing, { blobs: [] });
 }
 
@@ -421,6 +462,7 @@ export function isRevokedOAuthRefusal(response) {
 
 export function isDepartedDeletionRefusal(status, name) {
   return (
+    (status === 400 && name === "InvalidToken") ||
     (status === 404 && name === "AccountNotFound") ||
     (status === 401 && name === "AuthenticationRequired")
   );

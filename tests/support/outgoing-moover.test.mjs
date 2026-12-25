@@ -66,6 +66,7 @@ import {
 } from "./helpers/outgoing-moover.mjs";
 import {
   resolveExpectSettled,
+  resolveSpacesMode,
   SAFE_OUTGOING_MOOVER_LINE,
 } from "./run-outgoing-moover.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
@@ -1616,6 +1617,22 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
   assert.throws(() =>
     resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "false" }),
   );
+  assert.equal(resolveSpacesMode({}), "no-spaces");
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "" }),
+    "no-spaces",
+  );
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "no-spaces" }),
+    "no-spaces",
+  );
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "with-spaces" }),
+    "with-spaces",
+  );
+  assert.throws(() =>
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "other" }),
+  );
 
   // Password login probes (waitForDepartureSettlement / fresh-password / app-password-login).
   assert.equal(
@@ -1678,10 +1695,10 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
   assert.equal(isAuthRefusal(401, "AccountNotFound"), false);
   assert.equal(isAuthRefusal(404, "AccountNotFound"), false);
 
+  assert.equal(isDepartedDeletionRefusal(400, "InvalidToken"), true);
   assert.equal(isDepartedDeletionRefusal(404, "AccountNotFound"), true);
   assert.equal(isDepartedDeletionRefusal(401, "AuthenticationRequired"), true);
   for (const [status, error] of [
-    [400, "InvalidToken"],
     [400, "InvalidRequest"],
     [400, "ExpiredToken"],
     [401, "AccountNotFound"],

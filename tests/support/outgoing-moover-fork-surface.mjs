@@ -43,6 +43,24 @@ const forkAt = (file, line) => at("fork", file, line);
 const pageAt = (line) => forkAt(page, line);
 const pdsAt = (file, line) =>
   at("pds", `packages/pds/src/api/com/atproto/${file}`, line);
+const pdsRecordedSpaceAt = (file, line) =>
+  at("pds-recorded", `packages/pds/src/api/com/atproto/space/${file}`, line);
+const spaceTransferRule = (
+  origin,
+  method,
+  name,
+  credentials,
+  forkLines,
+  pdsLines,
+) => ({
+  origin,
+  method,
+  pathname: `/xrpc/com.atproto.space.${name}`,
+  credentials,
+  answer: { status: 200 },
+  provenance: [forkAt("packages/moover/lib/spaces.ts", forkLines)],
+  answerProvenance: [pdsRecordedSpaceAt(`${name}.ts`, pdsLines)],
+});
 // listSpaces answers an OAuth session only when its token carries the
 // matching `space:` permission, and lists only the caller's own Spaces.
 const listSpacesAnswer = [
@@ -82,6 +100,8 @@ export const originRoles = Object.freeze([
 ]);
 
 export const directoryOrigin = "https://xrpc.invalid";
+
+export const spacesModes = Object.freeze(["no-spaces", "with-spaces"]);
 
 // The fork revision this table was derived at. It is deliberately not taken
 // from the gate: a bump of the gate pin must fail the surface test until the
@@ -452,6 +472,74 @@ export const forkSurface = deepFreeze({
           forkAt("packages/moover/lib/migrator.ts", "487-498"),
         ],
       },
+    },
+    // Derived Space transfer operations admitted only in "with-spaces" mode.
+    withSpacesTransfer: {
+      targetUnauthPost: {
+        origin: "target",
+        method: "POST",
+        pathname: "/xrpc/com.atproto.space.authorizeSpaceSync",
+        body: "{}",
+        credentials: "none",
+        answer: { status: 400, error: "InvalidRequest" },
+        maxPerTransfer: 1,
+        provenance: [
+          forkAt("packages/moover/lib/migrator.ts", "566-572"),
+          forkAt("packages/moover/lib/spaces.ts", "101-111"),
+        ],
+        answerProvenance: [
+          at("pds", "lexicons/com/atproto/space/authorizeSpaceSync.json", 12),
+          pdsAt("space/authorizeSpaceSync.ts", "30-34"),
+        ],
+      },
+      managedExportMeta: spaceTransferRule(
+        "managed",
+        "GET",
+        "exportSpaceMeta",
+        "source-session",
+        "361-365",
+        "9-31",
+      ),
+      targetImportMeta: spaceTransferRule(
+        "target",
+        "POST",
+        "importSpaceMeta",
+        "destination-session",
+        "366-368",
+        "12-42",
+      ),
+      managedGetRepo: spaceTransferRule(
+        "managed",
+        "GET",
+        "getRepo",
+        "source-session",
+        "384-387",
+        "24-102",
+      ),
+      targetImportRepo: spaceTransferRule(
+        "target",
+        "POST",
+        "importRepo",
+        "destination-session",
+        "388-390",
+        "13-82",
+      ),
+      managedListBlobs: spaceTransferRule(
+        "managed",
+        "GET",
+        "listBlobs",
+        "source-session",
+        "418-423",
+        "8-36",
+      ),
+      managedGetBlob: spaceTransferRule(
+        "managed",
+        "GET",
+        "getBlob",
+        "source-session",
+        "427-429",
+        "10-55",
+      ),
     },
     perLoadPerDestinationUrl: {
       // The wizard's one request to the chosen destination, decided by

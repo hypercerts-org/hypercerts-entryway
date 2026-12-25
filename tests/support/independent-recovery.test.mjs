@@ -11,6 +11,7 @@ import {
   assertPlcOperationRejected,
   assertRotationKeyList,
   buildOperatorOfflineRecoveryOperation,
+  buildRecoverySpaceBackupManifest,
   buildSupersedingOperation,
   buildUserRecoveryOperation,
   canonicalStringCompare,
@@ -611,6 +612,39 @@ test("validation helpers and report sanitizer enforce strict contracts and block
     "c",
   ]);
 
+  assert.deepEqual(RECOVERY_DATA_LIMITS.unavailableWithoutBackups, [
+    "repository-records-and-commits",
+    "repository-blobs",
+    "unpublished-or-in-flight-source-writes",
+    "appview-preferences",
+    "spaces-data-without-external-star-and-blob-backups",
+    "spaces-notify-registrations-and-deleted-space-tombstones",
+  ]);
+
+  const manifest = buildRecoverySpaceBackupManifest({
+    authoritySpaces: [
+      {
+        space: "did:plc:spaceauth00000000000001",
+        metaBytes: Buffer.from("meta-bytes"),
+        repoBytes: Buffer.from("repo-bytes"),
+        recordCount: 1,
+        blobCids: ["bafkreiauth1"],
+      },
+    ],
+    memberSpaces: [
+      {
+        space: "did:plc:spacemem000000000000002",
+        repoBytes: Buffer.from("member-repo-bytes"),
+        recordCount: 1,
+        blobCids: ["bafkreimem1"],
+      },
+    ],
+  });
+  assert.equal(manifest.authoritySpaceCount, 1);
+  assert.equal(manifest.memberSpaceCount, 1);
+  assert.equal(manifest.recordCount, 2);
+  assert.equal(manifest.blobCount, 2);
+
   const sanitized = sanitizeRecoveryReport({
     zField: "ok",
     aField: {
@@ -619,6 +653,7 @@ test("validation helpers and report sanitizer enforce strict contracts and block
       errorCode: "InvalidPlcOperation",
       httpStatus: 400,
       limits: RECOVERY_DATA_LIMITS,
+      spaceBackupManifest: manifest,
     },
   });
   assert.deepEqual(Object.keys(sanitized), ["aField", "zField"]);

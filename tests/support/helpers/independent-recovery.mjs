@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cidForCbor } from "@atproto/common";
 import { parseDidKey } from "@atproto/crypto";
 import { getDidKeyFromMultibase } from "@atproto/identity";
@@ -18,7 +19,8 @@ export const RECOVERY_DATA_LIMITS = Object.freeze({
     "repository-blobs",
     "unpublished-or-in-flight-source-writes",
     "appview-preferences",
-    "spaces-permissioned-data-deferred-to-tech-995",
+    "spaces-data-without-external-star-and-blob-backups",
+    "spaces-notify-registrations-and-deleted-space-tombstones",
   ]),
   unsupportedWithoutUserKey: Object.freeze([
     "resisting-a-refusing-operator",
@@ -649,6 +651,42 @@ export function verifyRecoveredDidState({
       canonicalStringCompare,
     ),
   };
+}
+
+function sha256Digest(bytes) {
+  if (!bytes || bytes.length === 0) return null;
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function summarizeSpaceBackupEntry(entry, role) {
+  const blobCids = [...(entry.blobCids ?? [])].sort(canonicalStringCompare);
+  return Object.freeze({
+    space: String(entry.space),
+    role,
+    recordCount: Number(entry.recordCount ?? 0),
+    blobCount: blobCids.length,
+    metaDigest: sha256Digest(entry.metaBytes),
+    repoDigest: sha256Digest(entry.repoBytes),
+  });
+}
+
+export function buildRecoverySpaceBackupManifest({
+  authoritySpaces = [],
+  memberSpaces = [],
+} = {}) {
+  const spaces = [
+    ...authoritySpaces.map((entry) =>
+      summarizeSpaceBackupEntry(entry, "authority"),
+    ),
+    ...memberSpaces.map((entry) => summarizeSpaceBackupEntry(entry, "member")),
+  ].sort((a, b) => canonicalStringCompare(a.space, b.space));
+  return Object.freeze({
+    authoritySpaceCount: authoritySpaces.length,
+    memberSpaceCount: memberSpaces.length,
+    recordCount: spaces.reduce((sum, item) => sum + item.recordCount, 0),
+    blobCount: spaces.reduce((sum, item) => sum + item.blobCount, 0),
+    spaces: Object.freeze(spaces),
+  });
 }
 
 /**

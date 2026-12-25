@@ -1501,12 +1501,14 @@ const markTransfer = (recorder) =>
 const refreshOf = (records, recorder) =>
   refreshLeg(records, runtime, resumePositions.get(recorder));
 
+const spacesModesByRecorder = new WeakMap();
 const legsC4b = {
   refresh: (records, recorder) => refreshOf(records, recorder),
   nonce: (records) => resourceNonceLeg(records),
   spaces: (records, recorder) =>
     spacesLeg(records, recorder.destinationMarks(), {
       transferStartSeq: transferStarts.get(recorder) ?? null,
+      spacesMode: spacesModesByRecorder.get(recorder) ?? "no-spaces",
     }),
   resolver: (records) => controlResolverLeg(records, production, runtime),
   directory: (records) => controlDirectoryLeg(records, production, runtime),
@@ -1975,6 +1977,46 @@ spaceRule("space-target-post-repeated", (ex, recorder) => {
     requestBody: "{}",
     status: 400,
     body: rejection("InvalidRequest"),
+  });
+});
+const withSpacesSetup = (ex, recorder) => {
+  spacesModesByRecorder.set(recorder, "with-spaces");
+  sessionLoad(ex, recorder, {
+    read: { body: '{"spaces":[{"space":"at:space/did:plc:x/t/k"}]}' },
+    target: {},
+  });
+};
+spaceRule("space-transfer-outside-window", (ex, recorder) => {
+  withSpacesSetup(ex, recorder);
+  get(
+    ex,
+    `${runtime.managed}/xrpc/com.atproto.space.exportSpaceMeta?space=at:space/did:plc:x/t/k`,
+    { headers: authorized, status: 200 },
+  );
+});
+spaceRule("space-transfer-credentials", (ex, recorder) => {
+  withSpacesSetup(ex, recorder);
+  markTransfer(recorder);
+  post(ex, `${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`, {
+    headers: authorized,
+    status: 200,
+  });
+});
+spaceRule("space-transfer-answer", (ex, recorder) => {
+  withSpacesSetup(ex, recorder);
+  markTransfer(recorder);
+  get(
+    ex,
+    `${runtime.managed}/xrpc/com.atproto.space.exportSpaceMeta?space=at:space/did:plc:x/t/k`,
+    { headers: authorized, status: 500 },
+  );
+});
+spaceRule("space-transfer-order", (ex, recorder) => {
+  withSpacesSetup(ex, recorder);
+  markTransfer(recorder);
+  post(ex, `${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`, {
+    headers: { authorization: "Bearer dest" },
+    status: 200,
   });
 });
 for (const [rule, { scenario }] of spaceRules)
@@ -2746,6 +2788,8 @@ async function recordDepartureTransfer({
   preTransferProbes = 1,
   inTransferProbes = [{}],
   postTransferProbes = [],
+  listSpacesBody = noSpaces,
+  inTransferEmit,
   extraEmit,
 } = {}) {
   const ex = fakeExchanges();
@@ -2762,7 +2806,7 @@ async function recordDepartureTransfer({
   get(ex, `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=1`, {
     headers: authorized,
     status: 200,
-    body: noSpaces,
+    body: listSpacesBody,
   });
   recorder.markDestinationChosen();
   const emitTargetProbe = ({
@@ -2797,6 +2841,7 @@ async function recordDepartureTransfer({
     `${runtime.managed}/xrpc/com.atproto.identity.requestPlcOperationSignature`,
     { status: 200 },
   );
+  inTransferEmit?.(ex);
   const transferEndSeq = recorder.position();
   for (const probe of postTransferProbes) emitTargetProbe(probe);
   extraEmit?.(ex);
@@ -3021,4 +3066,75 @@ test("D-CR-2 admitDepartureSpacesOperations strips only admitted Spaces probes a
     zeroMoveLeg(preTransferRecords, { spacesJudgedByRun: true }).ok,
     true,
   );
+});
+
+test("spacesLeg and admitDepartureSpacesOperations honor spacesMode while keeping no-spaces default fail-closed", async () => {
+  const spaceRef = "at:space/did:plc:abcdefghijklmnopqrstuvwx/com.example/s1";
+  const oneSpace = JSON.stringify({ spaces: [{ space: spaceRef }] });
+  const encoded = encodeURIComponent(spaceRef);
+  const run = await recordDepartureTransfer({
+    listSpacesBody: oneSpace,
+    inTransferProbes: [{ headers: {} }, { headers: destinationSession }],
+    inTransferEmit: (ex) => {
+      get(
+        ex,
+        `${runtime.managed}/xrpc/com.atproto.space.listSpaces?limit=100`,
+        {
+          headers: authorized,
+          status: 200,
+          body: oneSpace,
+        },
+      );
+      get(
+        ex,
+        `${runtime.managed}/xrpc/com.atproto.space.exportSpaceMeta?space=${encoded}`,
+        {
+          headers: authorized,
+          status: 200,
+        },
+      );
+      post(ex, `${runtime.target}/xrpc/com.atproto.space.importSpaceMeta`, {
+        headers: destinationSession,
+        status: 200,
+      });
+      get(
+        ex,
+        `${runtime.managed}/xrpc/com.atproto.space.getRepo?space=${encoded}&repo=${did}`,
+        {
+          headers: authorized,
+          status: 200,
+        },
+      );
+      post(ex, `${runtime.target}/xrpc/com.atproto.space.importRepo`, {
+        headers: destinationSession,
+        status: 200,
+      });
+    },
+  });
+  const win = {
+    transferStartSeq: run.transferStartSeq,
+    transferEndSeq: run.transferEndSeq,
+  };
+  const def = spacesLeg(run.records, run.destinationMarks, win);
+  assert.deepEqual([def.ok, def.step], [false, "await-space-other-method"]);
+  assert.throws(
+    () =>
+      admitDepartureSpacesOperations(
+        run.operationAttempts,
+        run.records,
+        run.destinationMarks,
+        win,
+      ),
+    /space-other-method/,
+  );
+  const withMode = { ...win, spacesMode: "with-spaces" };
+  assert.equal(spacesLeg(run.records, run.destinationMarks, withMode).ok, true);
+  const remaining = admitDepartureSpacesOperations(
+    run.operationAttempts,
+    run.records,
+    run.destinationMarks,
+    withMode,
+  );
+  assert.equal(remaining.length, 4);
+  assert.ok(remaining.every((a) => !a.pathname.includes(".space.")));
 });
