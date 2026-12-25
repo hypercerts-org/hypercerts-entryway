@@ -524,9 +524,16 @@ flowchart LR
 
 Operators recovering a synthetic external import must note that the first-target-dispatch eligibility check runs **after** the source authority handoff. If the reserved host becomes ineligible before that dispatch, placement is refused and the workflow stays at `authority-handed-off`. Re-enabling the host does not resume the refused reservation, and starting another workflow for that DID is also refused; no automatic replacement destination or recovery exists for this state, and this limit adds no drain restriction or cleanup policy. Target creation on stock PDS is not atomically inactive, so public identity can change before repository import without proposing any PDS modification.
 
-### Spaces limitation
+### Spaces in managed moves
 
-An Entryway-run move between hosts currently copies repository records and blobs only and does not yet carry Spaces data. This is a documented interim limit rather than a refusal: the move proceeds without transferring Spaces data. An administrator can [read](#repository-reads-by-an-administrator) what a PDS holds of a Space without Entryway storing or changing it.
+Entryway-run managed moves carry active Spaces data between managed hosts alongside public repository records and blobs:
+
+- **Authority Spaces.** Entryway exports and imports Space metadata (`com.atproto.space.exportSpaceMeta` to `com.atproto.space.importSpaceMeta`), copies the Space repository (`com.atproto.space.getRepo` to `com.atproto.space.importRepo`), and uploads per-Space blobs (`com.atproto.space.listBlobs` and `com.atproto.space.getBlob` to `com.atproto.repo.uploadBlob` after `space.importRepo` completes so Space-only blobs persist).
+- **Member Spaces.** Entryway copies the member Space repository (`space.getRepo` to `space.importRepo`, skipping metadata and absent `repoRev`) and per-Space blobs. After destination activation, Entryway requests a `serviceAuth` JWT from the destination PDS and sends a best-effort `com.atproto.space.notifyRepoUpdate` to the remote authority PDS; an unreachable or failing remote authority PDS is logged as a structured warning without failing or rolling back the completed move.
+- **Pre-freeze refusals.** Before deactivating the source or signing a PLC change, Entryway fails closed when Spaces cannot be carried: `SpacesMigrationUnsupported` (HTTP 409) when an account with active Spaces targets a host without Spaces or `#atproto_kem` support, `SpacesMigrationLimitExceeded` (HTTP 413) when configured Space, blob, or byte limits are exceeded, and `SpacesRetainedDivergence` (HTTP 409) when a retained return destination holds an active Space absent from the current source.
+- **Deleted-Space tombstones.** Stock `@atproto/pds` `0.7.1`'s `com.atproto.space.listSpaces` excludes deleted Spaces (`deletedAt != null`), so deleted-Space tombstones are not carried across moves.
+
+An administrator can [read](#repository-reads-by-an-administrator) what a PDS holds of a Space without Entryway storing or changing Space content outside an active move's snapshot.
 
 ### Retained source after public departure
 
