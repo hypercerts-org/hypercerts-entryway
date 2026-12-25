@@ -326,6 +326,27 @@ export async function createApp({
       return res.sendStatus(404);
     next();
   });
+  const SPACES_XRPC_PATH =
+    /^\/xrpc\/com\.atproto\.(?:space|memberspace)\.[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*$/;
+  const SPACES_NOT_IMPLEMENTED_MESSAGE =
+    "Spaces endpoints are not served by Entryway; send requests to the account's PDS origin.";
+  const refuseSpacesOrigin = (req, res, next) => {
+    if (!SPACES_XRPC_PATH.test(req.path)) return next();
+    const failure = requestFailureEvent(
+      501,
+      { error: "MethodNotImplemented" },
+      res.locals.operationId,
+    );
+    console.error(JSON.stringify(failure));
+    return res.status(501).json({
+      error: "MethodNotImplemented",
+      message: SPACES_NOT_IMPLEMENTED_MESSAGE,
+    });
+  };
+  app.use((req, res, next) => {
+    if (req.method === "GET" || req.method === "HEAD") return next();
+    return refuseSpacesOrigin(req, res, next);
+  });
   const runtimeSettingsStore = createRuntimeSettingsStore(db);
   const resendWebhook = createResendWebhookSettings(db, registryKeyring);
   // Mounted before any body parser: the signature covers the raw bytes. The
@@ -733,6 +754,7 @@ export async function createApp({
       { layout: "standalone" },
     ),
   );
+  app.use(refuseSpacesOrigin);
   app.use((_req, res) =>
     res.status(404).json({ error: "NotFound", message: "Unknown endpoint" }),
   );

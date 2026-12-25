@@ -30,6 +30,7 @@ jobs:
       run_incoming: ${{ steps.classify.outputs.run_incoming }}
       run_profiles: ${{ steps.classify.outputs.run_profiles }}
       run_rollout: ${{ steps.classify.outputs.run_rollout }}
+      run_spaces: ${{ steps.classify.outputs.run_spaces }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -888,6 +889,52 @@ jobs:
             python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
           fi
 
+  spaces:
+    needs: [changes, checks, build-images]
+    if: needs.changes.outputs.run_spaces == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SOURCE_CHECKOUT: ${{ github.workspace }}
+      SANDBOX_PROJECT: hypercerts-entryway-ci-spaces-${{ github.run_id }}-${{ github.run_attempt }}
+      SANDBOX_CHECKOUT: ${{ github.workspace }}/tests/.runtime/ci-spaces-${{ github.run_id }}-${{ github.run_attempt }}
+      ACCEPTANCE_REPORT_DIR: ${{ github.workspace }}/tests/artifacts/ci-spaces-${{ github.run_id }}-${{ github.run_attempt }}/reports
+      CI_OWNERSHIP_MANIFEST: ${{ github.workspace }}/tests/artifacts/ci-spaces-${{ github.run_id }}-${{ github.run_attempt }}/ownership.json
+      ENTRYWAY_RUNTIME_IMAGE: entryway-ci-runtime:local
+      ENTRYWAY_OAUTH_APP_IMAGE: entryway-ci-oauth:local
+      ENTRYWAY_PREBUILT_RUNTIME: "1"
+      TEST_IMAGES: browser
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-shared-runtime
+          path: ${{ runner.temp }}/ci-bundle
+      - name: Load shared images and verify standard hosted Docker
+        run: *load-shared-runtime
+      - name: Register owned project before provisioning
+        run: |
+          python3 scripts/ci-ownership.py init "$CI_OWNERSHIP_MANIFEST"
+          python3 scripts/ci-ownership.py register "$CI_OWNERSHIP_MANIFEST" "$SANDBOX_CHECKOUT" "$SANDBOX_PROJECT"
+          mkdir -p "$SANDBOX_CHECKOUT" "$ACCEPTANCE_REPORT_DIR"
+      - name: Configure sandbox
+        run: bash tests/local.sh prepare
+      - name: Start sandbox and enroll registry
+        run: bash tests/local.sh up
+      - name: Live Spaces qualification
+        run: bash tests/local.sh spaces-qualification
+      - name: Clean only recorded projects and children
+        if: always()
+        run: |
+          if test -f "$CI_OWNERSHIP_MANIFEST"; then
+            python3 scripts/ci-ownership.py cleanup "$CI_OWNERSHIP_MANIFEST"
+          fi
+
   ci-gate:
     name: CI Gate
     if: always()
@@ -913,6 +960,7 @@ jobs:
         profiles-assert,
         registry-skew,
         rolling-restart,
+        spaces,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

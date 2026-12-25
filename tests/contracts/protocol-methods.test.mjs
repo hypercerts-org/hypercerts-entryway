@@ -788,3 +788,95 @@ test("request body failures use stock names and never echo the body", async () =
     { status: 415, error: "UnsupportedMediaType" },
   );
 });
+
+test("Entryway origin refuses Spaces and memberspace XRPC before body parsing", async () => {
+  const { request } = world;
+  const expectedMessage =
+    "Spaces endpoints are not served by Entryway; send requests to the account's PDS origin.";
+  const expected = {
+    status: 501,
+    body: { error: "MethodNotImplemented", message: expectedMessage },
+  };
+  const check = async (path, options) => {
+    const response = await request(path, options);
+    assert.deepEqual(
+      { status: response.status, body: JSON.parse(response.text) },
+      expected,
+      path,
+    );
+    return response;
+  };
+
+  await check("/xrpc/com.atproto.space.listSpaces?limit=1");
+  await check(
+    "/xrpc/com.atproto.memberspace.listMembers?space=at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/test",
+  );
+  await check("/xrpc/com.atproto.space.createSpace", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+
+  const marker = "spaces-body-secret-9c4e";
+  const logs = [];
+  const originalError = console.error;
+  console.error = (...args) => logs.push(args.join(" "));
+  let malformed;
+  try {
+    malformed = await check("/xrpc/com.atproto.space.createSpace", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: `{"secret":"${marker}", oops`,
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(!malformed.text.includes(marker));
+  const failure = logs
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .find((entry) => entry?.event === "request.failed");
+  assert.equal(failure?.status, 501);
+  assert.equal(failure?.code, "MethodNotImplemented");
+  assert.match(failure?.operationId ?? "", /^[0-9a-f-]{36}$/i);
+  assert.ok(!logs.join("\n").includes(marker));
+
+  await check("/xrpc/com.atproto.space.createSpace", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pad: "x".repeat(70_000) }),
+  });
+  await check("/xrpc/com.atproto.space.createSpace", {
+    method: "POST",
+    headers: { "content-type": "application/vnd.dasl.star" },
+    body: Buffer.from([0x00, 0x01, 0x02, 0x03]),
+  });
+  await check("/xrpc/com.atproto.memberspace.putMembers", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{not-json",
+  });
+  await check("/xrpc/com.atproto.space.getRepo", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{not-json",
+  });
+  assert.equal((await request("/xrpc/com.atproto.space.getRepo")).status, 401);
+
+  for (const unknown of [
+    "/xrpc/com.atproto.spaceish.foo",
+    "/xrpc/com.atproto.unknown.method",
+  ]) {
+    const response = await request(unknown);
+    assert.deepEqual(
+      { status: response.status, body: JSON.parse(response.text) },
+      { status: 404, body: { error: "NotFound", message: "Unknown endpoint" } },
+      unknown,
+    );
+  }
+});

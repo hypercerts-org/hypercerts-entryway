@@ -12,6 +12,7 @@ test("non-PR events and run-full-ci label always select the full suite", () => {
     assert.deepEqual(plan.database_domains, allDomains);
     assert.equal(plan.run_profiles, true);
     assert.equal(plan.run_rollout, true);
+    assert.equal(plan.run_spaces, true);
     assert.equal(plan.run_transfer_helpers, true);
   }
   const labeled = classifyChanges({
@@ -43,6 +44,7 @@ test("docs-only PR skips all Docker and live AiaB jobs", () => {
   assert.equal(plan.run_incoming, false);
   assert.equal(plan.run_rollout, false);
   assert.equal(plan.run_profiles, false);
+  assert.equal(plan.run_spaces, false);
   assert.equal(plan.run_transfer_helpers, false);
 });
 
@@ -260,4 +262,17 @@ test("operator backup and PLC rotation scripts trigger the expected gates", () =
   });
   assert.equal(plcPlan.full, false);
   assert.equal(plcPlan.run_image_smoke, true);
+});
+
+test("spaces qualification and spaces-migration changes select the spaces job", () => {
+  for (const file of [
+    "tests/contracts/spaces-qualification.test.mjs",
+    "src/features/spaces-migration/worker.ts",
+  ]) {
+    const plan = classifyChanges({ event: "pull_request", files: [file] });
+    assert.equal(plan.full, false, file);
+    assert.equal(plan.run_spaces, true, file);
+    assert.equal(plan.run_build_images, true, file);
+    assert.equal(plan.run_database_pg, false, file);
+  }
 });

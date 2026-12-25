@@ -76,6 +76,17 @@ const RULES = [
     },
   },
   {
+    name: "spaces",
+    patterns: [
+      /^tests\/contracts\/spaces-qualification\.test\.mjs$/,
+      /^src\/features\/spaces-migration\//,
+    ],
+    enable: {
+      spaces: true,
+      build_images: true,
+    },
+  },
+  {
     name: "pds-migration",
     patterns: [/^src\/features\/pds-migration\//],
     enable: {
@@ -84,6 +95,7 @@ const RULES = [
       registry: true,
       browser_account: true,
       browser_oauth: true,
+      spaces: true,
       build_images: true,
     },
   },
@@ -183,6 +195,7 @@ const RULES = [
       database_pg: true,
       domains: ["protocol"],
       browser_oauth: true,
+      spaces: true,
       build_images: true,
     },
   },
@@ -240,6 +253,7 @@ function fullSuite(reason) {
     run_incoming: true,
     run_profiles: true,
     run_rollout: true,
+    run_spaces: true,
   };
 }
 
@@ -256,6 +270,7 @@ const RULE_FLAG_MAP = [
   ["incoming", "run_incoming"],
   ["profiles", "run_profiles"],
   ["rollout", "run_rollout"],
+  ["spaces", "run_spaces"],
 ];
 
 function applyRuleEnable(plan, enable) {
@@ -320,6 +335,7 @@ export function classifyChanges({ event = "", files = [], labels = [] } = {}) {
     run_incoming: false,
     run_profiles: false,
     run_rollout: false,
+    run_spaces: false,
   };
 
   for (const file of normalized) {
