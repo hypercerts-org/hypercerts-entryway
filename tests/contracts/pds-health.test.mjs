@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { openDatabase } from "../../dist/src/database/connection.js";
 import { createPdsRegistry } from "../../dist/src/database/drizzle/pds-registry.js";
 import { createPdsHealthStore } from "../../dist/src/database/drizzle/pds-health.js";
+import {
+  parseSpacesMigrationHealth,
+  probePdsHealth,
+} from "../../dist/src/pds/registry-health.mjs";
 import { testDatabaseConfiguration } from "../support/database-fixture.mjs";
 async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), "entryway-pds-health-"));
@@ -247,4 +253,156 @@ test("a sample under a superseded revision reads as unknown and stale instead of
   assert.equal(status.state, "unknown");
   assert.equal(status.fresh, false);
   assert.equal(status.revision, 1);
+});
+
+const FULL_SUMMARY = {
+  publisher: "entryway",
+  total: 10,
+  storesMigrated: 7,
+  keysPublished: 6,
+  unpublishable: 1,
+  deactivated: 1,
+  failing: 1,
+  sweepFailing: 0,
+};
+
+test("health stores, clears, validates, and strips stale spacesMigration telemetry", async (t) => {
+  const { db, store } = await fixture(t);
+  await associate(db);
+  const put = async (spacesMigration) =>
+    store.complete(await store.claim("host", 1, 30_000, 0, "policy"), {
+      publicOk: true,
+      internalOk: true,
+      ...(spacesMigration === undefined ? {} : { spacesMigration }),
+    });
+
+  assert.deepEqual((await put(FULL_SUMMARY)).spacesMigration, FULL_SUMMARY);
+  assert.deepEqual((await store.status("host")).spacesMigration, FULL_SUMMARY);
+  assert.deepEqual((await put({ publisher: "entryway" })).spacesMigration, {
+    publisher: "entryway",
+  });
+  assert.equal("spacesMigration" in (await put(undefined)), false);
+  assert.equal("spacesMigration" in (await store.status("host")), false);
+
+  await put(FULL_SUMMARY);
+  await db.update(
+    "pds_host_verifier_policies",
+    { generation: 2, fingerprint: "next-policy" },
+    eq(db.tables.pds_host_verifier_policies.host_id, "host"),
+  );
+  const policyStale = await store.status("host");
+  assert.equal(policyStale.state, "unknown");
+  assert.equal("spacesMigration" in policyStale, false);
+
+  const resetClaim = await store.claim("host", 1, 30_000, 0, "next-policy");
+  const [afterReset] = await db.read("pds_host_health", {
+    where: eq(db.tables.pds_host_health.host_id, "host"),
+  });
+  assert.equal(afterReset.spaces_migration, null);
+  await store.complete(resetClaim, {
+    publicOk: true,
+    internalOk: true,
+    spacesMigration: FULL_SUMMARY,
+  });
+  await db.update(
+    "pds_hosts",
+    { revision: 2, active_revision: 2 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const revStale = await store.status("host");
+  assert.equal(revStale.state, "unknown");
+  assert.equal("spacesMigration" in revStale, false);
+
+  await db.update(
+    "pds_hosts",
+    { revision: 1, active_revision: 1 },
+    eq(db.tables.pds_hosts.id, "host"),
+  );
+  const badClaim = await store.claim("host", 1, 30_000, 0, "next-policy");
+  for (const spacesMigration of [
+    { publisher: "entryway", total: 1 },
+    { ...FULL_SUMMARY, total: -1 },
+    { ...FULL_SUMMARY, extra: 1 },
+  ]) {
+    await assert.rejects(
+      store.complete(badClaim, {
+        publicOk: true,
+        internalOk: true,
+        spacesMigration,
+      }),
+      /InvalidPdsHealthObservation/,
+    );
+  }
+});
+
+test("parseSpacesMigrationHealth and probePdsHealth validate strictly and stay fail-open", async (t) => {
+  assert.deepEqual(
+    parseSpacesMigrationHealth({ spacesMigration: FULL_SUMMARY }),
+    FULL_SUMMARY,
+  );
+  assert.deepEqual(
+    parseSpacesMigrationHealth({ spacesMigration: { publisher: "entryway" } }),
+    { publisher: "entryway" },
+  );
+  for (const raw of [
+    null,
+    {},
+    { spacesMigration: null },
+    { spacesMigration: "entryway" },
+    { spacesMigration: [] },
+    { spacesMigration: { publisher: "BAD!" } },
+    { spacesMigration: { publisher: "entryway", total: 1 } },
+    { spacesMigration: { ...FULL_SUMMARY, total: -1 } },
+    { spacesMigration: { ...FULL_SUMMARY, total: 1.5 } },
+    { spacesMigration: { ...FULL_SUMMARY, unknown: 0 } },
+  ]) {
+    assert.equal(parseSpacesMigrationHealth(raw), null);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "entryway-health-probe-"));
+  const key = join(dir, "k.pem");
+  const cert = join(dir, "c.pem");
+  const openssl = [
+    "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1",
+    "-subj /CN=fixture.test -addext subjectAltName=DNS:fixture.test",
+  ]
+    .join(" ")
+    .split(" ")
+    .concat(["-keyout", key, "-out", cert]);
+  execFileSync("/usr/bin/openssl", openssl, { stdio: "ignore" });
+  let body = {};
+  const server = https.createServer(
+    { key: readFileSync(key), cert: readFileSync(cert) },
+    (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    },
+  );
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const origin = `https://fixture.test:${server.address().port}`;
+  const verifier = {
+    targets: new Map([[origin, ["127.0.0.1"]]]),
+    ca: readFileSync(cert),
+  };
+  const rev = { publicUrl: `${origin}/`, internalUrl: `${origin}/` };
+  const ok = { publicOk: true, internalOk: true };
+  for (const [payload, expected] of [
+    [
+      { spacesMigration: FULL_SUMMARY },
+      { ...ok, spacesMigration: FULL_SUMMARY },
+    ],
+    [
+      { spacesMigration: { publisher: "entryway" } },
+      { ...ok, spacesMigration: { publisher: "entryway" } },
+    ],
+    [{ spacesMigration: { publisher: "entryway", total: -1 } }, ok],
+  ]) {
+    body = payload;
+    assert.deepEqual(await probePdsHealth(rev, verifier, 5_000), expected);
+  }
 });

@@ -962,6 +962,7 @@ export const pds_host_health = table("pds_host_health", {
   failures: count("failures").notNull(),
   successes: count("successes").notNull(),
   state: text("state").notNull(),
+  spaces_migration: text("spaces_migration"),
 });
 
 export const pds_health_incidents = table(
@@ -1433,4 +1434,49 @@ export const resend_webhook_settings = table(
     updated_at: count("updated_at").notNull(),
   },
   (t) => [check("resend_webhook_settings_singleton", sql`${t.id} = 'default'`)],
+);
+
+export const spaces_kem_migrations = table(
+  "spaces_kem_migrations",
+  {
+    did: text("did")
+      .primaryKey()
+      .references(() => accounts.did),
+    pds_id: text("pds_id").notNull(),
+    state: text("state").notNull(),
+    priority: count("priority").notNull().default(0),
+    attempts: count("attempts").notNull().default(0),
+    next_attempt_at: count("next_attempt_at"),
+    lease_owner: text("lease_owner"),
+    lease_expires_at: count("lease_expires_at"),
+    last_error: text("last_error"),
+    unpublishable_reason: text("unpublishable_reason"),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [
+    index("spaces_kem_migrations_due").on(
+      t.state,
+      t.priority,
+      t.next_attempt_at,
+    ),
+    index("spaces_kem_migrations_host").on(t.pds_id, t.state),
+    check(
+      "spaces_kem_migrations_state",
+      sql`${t.state} IN ('pending', 'published', 'unpublishable', 'parked')`,
+    ),
+    check("spaces_kem_migrations_priority", sql`${t.priority} IN (0, 1)`),
+  ],
+);
+
+export const spaces_kem_migration_state = table(
+  "spaces_kem_migration_state",
+  {
+    id: integer("id").primaryKey(),
+    publish_start_at: count("publish_start_at"),
+    next_publish_at: count("next_publish_at"),
+    backoff_until: count("backoff_until"),
+    backoff_ms: count("backoff_ms").notNull().default(0),
+    updated_at: count("updated_at").notNull(),
+  },
+  (t) => [check("spaces_kem_migration_state_singleton", sql`${t.id} = 1`)],
 );

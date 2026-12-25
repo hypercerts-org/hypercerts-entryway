@@ -2,15 +2,34 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { PdsHealthIncidents } from "./pds-health-incidents.js";
 import type { DatabaseExecutor, StoredRow } from "../executor.js";
-import type {
-  PdsHealthClaim,
-  PdsHealthStatus,
-  PdsHealthStore,
+import {
+  parseSpacesMigrationHealthObject,
+  type PdsHealthClaim,
+  type PdsHealthStatus,
+  type PdsHealthStore,
+  type PdsSpacesMigrationHealth,
 } from "../pds-health.port.js";
 
 const FRESHNESS_MS = 45_000;
 const FAILURE_THRESHOLD = 3;
 const RECOVERY_THRESHOLD = 2;
+
+function storedSpacesMigration(
+  raw: string | null,
+): PdsSpacesMigrationHealth | undefined {
+  if (raw === null) return undefined;
+  try {
+    return parseSpacesMigrationHealthObject(JSON.parse(raw)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function unknownStale(result: PdsHealthStatus): PdsHealthStatus {
+  const { spacesMigration: _stale, ...base } = result;
+  return { ...base, state: "unknown", fresh: false };
+}
+
 function project(
   row: StoredRow<"pds_host_health">,
   now: number,
@@ -21,6 +40,7 @@ function project(
     row.state !== "unhealthy"
   )
     throw new Error("InvalidPdsHealthState");
+  const spacesMigration = storedSpacesMigration(row.spaces_migration);
   return {
     revision: row.revision,
     state: row.state,
@@ -35,6 +55,7 @@ function project(
     successes: row.successes,
     observedAt: row.observed_at,
     completedAt: row.completed_at,
+    ...(spacesMigration ? { spacesMigration } : {}),
   };
 }
 /** The completing claim is still the row's live claim under the same policy. */
@@ -156,6 +177,7 @@ export function createPdsHealthStore(
               failures: 0,
               successes: 0,
               state: "unknown",
+              spaces_migration: null,
             };
         const value = {
           ...reset,
@@ -193,6 +215,7 @@ export function createPdsHealthStore(
             failures: 0,
             successes: 0,
             state: "unknown",
+            spaces_migration: null,
           });
         return {
           hostId,
@@ -211,6 +234,18 @@ export function createPdsHealthStore(
         typeof observation.internalOk !== "boolean"
       )
         throw new Error("InvalidPdsHealthObservation");
+      let validatedMigration: PdsSpacesMigrationHealth | null | undefined;
+      if (observation.spacesMigration !== undefined) {
+        if (observation.spacesMigration === null) {
+          validatedMigration = null;
+        } else {
+          const parsed = parseSpacesMigrationHealthObject(
+            observation.spacesMigration,
+          );
+          if (!parsed) throw new Error("InvalidPdsHealthObservation");
+          validatedMigration = parsed;
+        }
+      }
       return db.transact(async () => {
         await active(claim.hostId, claim.revision);
         const now = await db.databaseTime();
@@ -230,6 +265,17 @@ export function createPdsHealthStore(
           wasFresh ? row : undefined,
           prior,
         );
+        let spacesMigrationJson: string | null;
+        if (validatedMigration !== undefined) {
+          spacesMigrationJson =
+            validatedMigration === null
+              ? null
+              : JSON.stringify(validatedMigration);
+        } else if (observation.publicOk || observation.internalOk) {
+          spacesMigrationJson = null;
+        } else {
+          spacesMigrationJson = wasFresh ? row.spaces_migration : null;
+        }
         const changed = await db.update(
           "pds_host_health",
           {
@@ -244,6 +290,7 @@ export function createPdsHealthStore(
             failures,
             successes,
             state,
+            spaces_migration: spacesMigrationJson,
           },
           and(
             eq(health.host_id, claim.hostId),
@@ -283,7 +330,7 @@ export function createPdsHealthStore(
           host.active_revision !== null &&
           host.active_revision !== row.revision
         )
-          return { ...result, state: "unknown", fresh: false };
+          return unknownStale(result);
         await active(hostId, row.revision, true);
         const [policy] = await db.read("pds_host_verifier_policies", {
           where: eq(policies.host_id, hostId),
@@ -293,7 +340,7 @@ export function createPdsHealthStore(
           policy.generation !== row.policy_generation ||
           policy.fingerprint !== row.policy_fingerprint
         )
-          return { ...result, state: "unknown", fresh: false };
+          return unknownStale(result);
         return result;
       });
     },

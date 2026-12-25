@@ -102,6 +102,7 @@ export const databaseDomains = {
     "pds-import",
     "pds-key-rotation",
     "pds-trust-rotation-and-guards",
+    "spaces-migration-store",
   ],
   routes: [
     "log-redaction",

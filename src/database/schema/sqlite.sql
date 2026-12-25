@@ -641,6 +641,7 @@ CREATE TABLE `pds_host_health` (
 	`failures` integer NOT NULL,
 	`successes` integer NOT NULL,
 	`state` text NOT NULL,
+	`spaces_migration` text,
 	CONSTRAINT `fk_pds_host_health_host_id_pds_hosts_id_fk` FOREIGN KEY (`host_id`) REFERENCES `pds_hosts`(`id`)
 );
 --> statement-breakpoint
@@ -844,6 +845,33 @@ CREATE TABLE `session` (
 	CONSTRAINT `fk_session_userId_user_id_fk` FOREIGN KEY (`userId`) REFERENCES `user`(`id`) ON DELETE CASCADE
 );
 --> statement-breakpoint
+CREATE TABLE `spaces_kem_migration_state` (
+	`id` integer PRIMARY KEY,
+	`publish_start_at` integer,
+	`next_publish_at` integer,
+	`backoff_until` integer,
+	`backoff_ms` integer DEFAULT 0 NOT NULL,
+	`updated_at` integer NOT NULL,
+	CONSTRAINT "spaces_kem_migration_state_singleton" CHECK("id" = 1)
+);
+--> statement-breakpoint
+CREATE TABLE `spaces_kem_migrations` (
+	`did` text PRIMARY KEY,
+	`pds_id` text NOT NULL,
+	`state` text NOT NULL,
+	`priority` integer DEFAULT 0 NOT NULL,
+	`attempts` integer DEFAULT 0 NOT NULL,
+	`next_attempt_at` integer,
+	`lease_owner` text,
+	`lease_expires_at` integer,
+	`last_error` text,
+	`unpublishable_reason` text,
+	`updated_at` integer NOT NULL,
+	CONSTRAINT `fk_spaces_kem_migrations_did_accounts_did_fk` FOREIGN KEY (`did`) REFERENCES `accounts`(`did`),
+	CONSTRAINT "spaces_kem_migrations_state" CHECK("state" IN ('pending', 'published', 'unpublishable', 'parked')),
+	CONSTRAINT "spaces_kem_migrations_priority" CHECK("priority" IN (0, 1))
+);
+--> statement-breakpoint
 CREATE TABLE `trusted_clients` (
 	`client_id` text PRIMARY KEY,
 	`added_by_did` text,
@@ -923,5 +951,7 @@ CREATE UNIQUE INDEX `pds_host_lifecycle_command` ON `pds_host_lifecycle_events` 
 CREATE UNIQUE INDEX `pds_host_retention_release_command` ON `pds_host_retention_releases` (`host_id`,`command_key`);--> statement-breakpoint
 CREATE UNIQUE INDEX `pds_placement_operation` ON `pds_placement_reservations` (`operation_id`);--> statement-breakpoint
 CREATE INDEX `session_user_id` ON `session` (`userId`);--> statement-breakpoint
+CREATE INDEX `spaces_kem_migrations_due` ON `spaces_kem_migrations` (`state`,`priority`,`next_attempt_at`);--> statement-breakpoint
+CREATE INDEX `spaces_kem_migrations_host` ON `spaces_kem_migrations` (`pds_id`,`state`);--> statement-breakpoint
 CREATE UNIQUE INDEX `user_email_ci` ON `user` (lower("email"));--> statement-breakpoint
 CREATE INDEX `verification_identifier` ON `verification` (`identifier`);
