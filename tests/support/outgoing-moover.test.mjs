@@ -66,6 +66,7 @@ import {
 } from "./helpers/outgoing-moover.mjs";
 import {
   resolveExpectSettled,
+  resolveSpacesMode,
   SAFE_OUTGOING_MOOVER_LINE,
 } from "./run-outgoing-moover.mjs";
 import { consumeRunnerDeparture } from "./run-outgoing-moover.mjs";
@@ -1615,6 +1616,22 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
   );
   assert.throws(() =>
     resolveExpectSettled({ OUTGOING_MOOVER_EXPECT_SETTLED: "false" }),
+  );
+  assert.equal(resolveSpacesMode({}), "no-spaces");
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "" }),
+    "no-spaces",
+  );
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "no-spaces" }),
+    "no-spaces",
+  );
+  assert.equal(
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "with-spaces" }),
+    "with-spaces",
+  );
+  assert.throws(() =>
+    resolveSpacesMode({ OUTGOING_MOOVER_SPACES_MODE: "other" }),
   );
 
   // Password login probes (waitForDepartureSettlement / fresh-password / app-password-login).

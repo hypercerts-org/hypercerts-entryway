@@ -227,10 +227,10 @@ test("worker applies PLC global backoff, per-DID authority/PDS backoff, shouldSt
   stopNow = false;
   stopWorker.wake();
   stopWorker.wake();
-  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(wakes, 1);
   stopWorker.stop();
   stopWorker.wake();
-  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(wakes, 1);
 });

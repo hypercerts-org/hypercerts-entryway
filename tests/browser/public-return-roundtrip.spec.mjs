@@ -14,6 +14,15 @@ import {
   pixel,
   snapshotPublicRepo,
 } from "../support/helpers/incoming-journey.mjs";
+import { assertSpacesInventoryEqual } from "../support/helpers/outgoing-moover.mjs";
+import {
+  createIndependentPeer,
+  exportOutwardSpaces,
+  externalSpacePixel,
+  importOutwardSpaces,
+  seedOutwardSpaces,
+  writeSpaceBlobRecord,
+} from "../support/helpers/outgoing-source.mjs";
 import {
   creationMethod,
   freshIncomingCode,
@@ -86,6 +95,27 @@ async function waitForDepartedStatus(did, timeoutMs = 60_000) {
     await delay(500);
   }
   throw new Error(`Timed out waiting for departed settlement of ${did}`);
+}
+
+async function waitForSpacesKemSettled(did, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    let row;
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      row = db
+        .prepare("SELECT state FROM spaces_kem_migrations WHERE did = ?")
+        .get(did);
+    } finally {
+      db.close();
+    }
+    if (!row || row.state === "published") return row?.state ?? "absent";
+    await delay(500);
+  }
+  throw new Error(
+    `Timed out waiting for spaces_kem_migrations settlement: ${did}`,
+  );
 }
 
 async function writePostWithBlob(origin, { token, did, bytes, text }) {
@@ -180,6 +210,7 @@ async function createExternalSession({
   config,
   sourceOrigin,
   sourceToken,
+  preDepartureSpaces,
   did,
   email,
   externalEmail,
@@ -216,6 +247,11 @@ async function createExternalSession({
     targetOrigin,
     targetToken,
     did,
+  });
+  await importOutwardSpaces({
+    targetOrigin,
+    targetToken,
+    exported: preDepartureSpaces,
   });
 
   const recommended = json(
@@ -339,12 +375,28 @@ async function createAndDepartAccount(
     bytes: pixel,
     text: `Initial Entryway record on ${initialPdsId}`,
   });
+  const peer = await createIndependentPeer(access.sourceUrl, `${label}peer`);
+  const seededSpaces = await seedOutwardSpaces({
+    source: initialEndpoint,
+    did,
+    sourceToken: sourceSession.accessJwt,
+    peerOrigin: peer.origin,
+    peerDid: peer.did,
+    peerToken: peer.accessJwt,
+    label,
+  });
+  const preDepartureSpaces = await exportOutwardSpaces({
+    origin: initialEndpoint,
+    did,
+    token: sourceSession.accessJwt,
+  });
 
   const external = await createExternalSession({
     access,
     config,
     sourceOrigin: initialEndpoint,
     sourceToken: sourceSession.accessJwt,
+    preDepartureSpaces,
     did,
     email: initialEmail,
     externalEmail,
@@ -362,9 +414,24 @@ async function createAndDepartAccount(
     bytes: externalPixel,
     text: `External record written independently for ${label}`,
   });
+  const externalSpaceRecord = await writeSpaceBlobRecord({
+    origin: access.sourceUrl,
+    did,
+    token: external.accessJwt,
+    space: seededSpaces.authoritySpace,
+    bytes: externalSpacePixel,
+    text: `External space record written on pds3 for ${label}`,
+  });
   const externalInventory = await snapshotPublicRepo(access.sourceUrl, did);
+  const externalSpacesInventory = await exportOutwardSpaces({
+    origin: access.sourceUrl,
+    did,
+    token: external.accessJwt,
+  });
   expect(externalInventory.records.length).toBeGreaterThanOrEqual(2);
   expect(externalInventory.blobs.length).toBeGreaterThanOrEqual(2);
+  expect(externalSpacesInventory.authoritySpaces.length).toBe(1);
+  expect(externalSpacesInventory.memberSpaces.length).toBe(1);
 
   return {
     did,
@@ -374,6 +441,8 @@ async function createAndDepartAccount(
     external,
     externalEmail,
     externalInventory,
+    externalSpacesInventory,
+    externalSpaceRecord,
     returnPassword,
   };
 }
@@ -498,6 +567,8 @@ async function completeStagedReturnAndVerify({
   returnHandle,
   returnPassword,
   externalInventory,
+  externalSpacesInventory,
+  externalSpaceRecord,
   expectedAtprotoKey,
   unexpectedAtprotoKey,
 }) {
@@ -506,6 +577,11 @@ async function completeStagedReturnAndVerify({
     targetOrigin: staged.endpoint,
     targetToken: staged.token,
     did,
+  });
+  await importOutwardSpaces({
+    targetOrigin: staged.endpoint,
+    targetToken: staged.token,
+    exported: externalSpacesInventory,
   });
   const statusBeforeCutover = json(
     await xrpc(staged.endpoint, "server.checkAccountStatus", {
@@ -587,6 +663,26 @@ async function completeStagedReturnAndVerify({
   expect(returnedSession.did).toBe(did);
   expect(returnedSession.active).not.toBe(false);
 
+  const returnedSpaces = await exportOutwardSpaces({
+    origin: staged.endpoint,
+    did,
+    token: returnedSession.accessJwt,
+  });
+  assertSpacesInventoryEqual(returnedSpaces, externalSpacesInventory);
+  const authRecCids = returnedSpaces.authoritySpaces[0].records.map(
+    (r) => r.cid,
+  );
+  expect(authRecCids).toContain(externalSpaceRecord.cid);
+  const authBlobCids = returnedSpaces.authoritySpaces[0].blobs.map(
+    (b) => b.cid,
+  );
+  expect(authBlobCids).toContain(externalSpaceRecord.blobCid);
+  await waitForSpacesKemSettled(did);
+  const healthRes = await fetch(new URL("/xrpc/_health", staged.endpoint), {
+    signal: AbortSignal.timeout(15_000),
+  });
+  expect(healthRes.status).toBe(200);
+
   await xrpc(access.sourceUrl, "server.deactivateAccount", {
     token: external.accessJwt,
     body: {},
@@ -632,6 +728,8 @@ test("same-host public round trip leaves pds1 for pds3, writes external records 
     returnHandle: returnedHandle,
     returnPassword: journey.returnPassword,
     externalInventory: journey.externalInventory,
+    externalSpacesInventory: journey.externalSpacesInventory,
+    externalSpaceRecord: journey.externalSpaceRecord,
     expectedAtprotoKey: journey.initialAtprotoKey,
   });
 });
@@ -674,6 +772,8 @@ test("different-host public round trip leaves pds2 for pds3, returns staged to p
     returnHandle: journey.initialHandle,
     returnPassword: journey.returnPassword,
     externalInventory: journey.externalInventory,
+    externalSpacesInventory: journey.externalSpacesInventory,
+    externalSpaceRecord: journey.externalSpaceRecord,
     unexpectedAtprotoKey: journey.initialAtprotoKey,
   });
 

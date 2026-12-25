@@ -19,6 +19,7 @@ import {
 import {
   acquireLoopbackOAuthSession,
   assertPlcDocument,
+  assertSpacesInventoryEqual,
   assertSuccessor,
   callWithDpop,
   checkPausedImport,
@@ -41,11 +42,14 @@ import {
   verifiedRepo,
 } from "../support/helpers/outgoing-moover.mjs";
 import {
+  createIndependentPeer,
+  exportOutwardSpaces,
   login,
   post,
   recordReceipt,
   repoStatus,
   responseBody,
+  seedOutwardSpaces,
   seedOutwardSource,
   signupOutwardSource,
   write,
@@ -59,7 +63,10 @@ import {
   signInThroughFork,
   stageWizardToReview,
 } from "../support/outgoing-moover-drivers.mjs";
-import { forkSurface } from "../support/outgoing-moover-fork-surface.mjs";
+import {
+  forkSurface,
+  spacesModes,
+} from "../support/outgoing-moover-fork-surface.mjs";
 import {
   admitDepartureSpacesOperations,
   sessionsLeg,
@@ -90,6 +97,60 @@ function retiredManagedKeys(initial) {
   ];
 }
 
+async function maybeSeedOutwardSpaces({
+  withSpaces,
+  destination,
+  source,
+  did,
+  sourceToken,
+}) {
+  if (!withSpaces) return null;
+  const peer = await createIndependentPeer(destination, "sppeer");
+  await seedOutwardSpaces({
+    source,
+    did,
+    sourceToken,
+    peerOrigin: peer.origin,
+    peerDid: peer.did,
+    peerToken: peer.accessJwt,
+    label: "a2",
+  });
+  const exported = await exportOutwardSpaces({
+    origin: source,
+    did,
+    token: sourceToken,
+  });
+  assert.equal(exported.authoritySpaces.length, 1);
+  assert.equal(exported.memberSpaces.length, 1);
+  return exported;
+}
+
+async function maybeVerifyDestinationSpaces({
+  withSpaces,
+  destination,
+  did,
+  destinationToken,
+  expected,
+  initial,
+  preMoveSpaces,
+}) {
+  if (!withSpaces) return;
+  assert.ok(
+    expected.verificationMethods.atproto_kem &&
+      expected.verificationMethods.atproto_kem !== initial.kemKey,
+    "destination must install a distinct #atproto_kem",
+  );
+  const postMoveSpaces = await exportOutwardSpaces({
+    origin: destination,
+    did,
+    token: destinationToken,
+  });
+  assertSpacesInventoryEqual(postMoveSpaces, preMoveSpaces);
+  note(
+    `stage=destination-spaces-inventory status=passed authority=${postMoveSpaces.authoritySpaces.length} member=${postMoveSpaces.memberSpaces.length}`,
+  );
+}
+
 // The shared drivers take a step reporter; the departure reports stages only.
 const noStep = () => {};
 
@@ -97,7 +158,7 @@ const noStep = () => {};
 // in memory for origin, principal and stage checks; credentials never leave it.
 // The shared recorder reads every response's rejection facts when it arrives;
 // the operation matcher below takes them from there, never from a later read.
-function browserTraffic(page, access, source, did) {
+function browserTraffic(page, access, source, did, spacesMode = "no-spaces") {
   const runtime = {
     issuer: access.entrywayUrl,
     managed: source,
@@ -225,7 +286,7 @@ function browserTraffic(page, access, source, did) {
         operationRequests.map((attempt) => describe(attempt, records)),
         records,
         recorder.destinationMarks(),
-        { transferStartSeq, transferEndSeq },
+        { transferStartSeq, transferEndSeq, spacesMode },
       );
       assert.equal(foreignResponse, false);
       assert.equal(operationRequests.length, length);
@@ -255,7 +316,7 @@ function browserTraffic(page, access, source, did) {
 // Signs in through the fork's own UI with the shared driver, then judges the
 // sign-in's traffic with the shared legs (PAR, callback, code exchange,
 // sessions, zero move). Returns the id of the issuer's sign-in mail.
-async function oauthSignIn(page, traffic, access, identity) {
+async function oauthSignIn(page, traffic, access, identity, spacesMode) {
   const { since } = await signInThroughFork(page, {
     access,
     identity,
@@ -268,7 +329,10 @@ async function oauthSignIn(page, traffic, access, identity) {
     zeroMoveLeg(records, { spacesJudgedByRun: true }),
   ])
     assert.ok(leg.ok);
-  assert.ok(evaluateSpacesAdmission(records, traffic.destinationMarks()).ok);
+  assert.ok(
+    evaluateSpacesAdmission(records, traffic.destinationMarks(), { spacesMode })
+      .ok,
+  );
   const { messageId } = await waitForMailpitCode({
     recipient: identity.email,
     since,
@@ -826,6 +890,19 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       }),
     );
     assert.equal(preCutoverServiceAuthStatus.activated, true);
+    const spacesMode = process.env.OUTGOING_MOOVER_SPACES_MODE ?? "no-spaces";
+    assert.ok(
+      spacesModes.includes(spacesMode),
+      `invalid OUTGOING_MOOVER_SPACES_MODE: ${spacesMode}`,
+    );
+    const withSpaces = spacesMode === "with-spaces";
+    const preMoveSpaces = await maybeSeedOutwardSpaces({
+      withSpaces,
+      destination,
+      source,
+      did,
+      sourceToken: sourceSession.accessJwt,
+    });
     initial = await sourceHead(read, { did, handle, source, config });
     const sourceKey = initial.operation.verificationMethods.atproto;
     const initialCommit = await verifiedRepo(source, did, inventory, sourceKey);
@@ -837,8 +914,14 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     const page = await browser.newPage({ ignoreHTTPSErrors: false });
     page.setDefaultTimeout(20_000);
     page.setDefaultNavigationTimeout(25_000);
-    const traffic = browserTraffic(page, access, source, did);
-    const oauthMail = await oauthSignIn(page, traffic, access, identity);
+    const traffic = browserTraffic(page, access, source, did, spacesMode);
+    const oauthMail = await oauthSignIn(
+      page,
+      traffic,
+      access,
+      identity,
+      spacesMode,
+    );
     note("stage=fork-otp-consent-callback status=passed");
 
     stage = "normal-fork-data-transfer";
@@ -859,7 +942,10 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     assert.equal(await repoStatus(destination, did), "not-found");
     const preTransferRecords = await traffic.snapshot();
     assert.ok(zeroMoveLeg(preTransferRecords, { spacesJudgedByRun: true }).ok);
-    assert.ok(spacesLeg(preTransferRecords, traffic.destinationMarks()).ok);
+    assert.ok(
+      spacesLeg(preTransferRecords, traffic.destinationMarks(), { spacesMode })
+        .ok,
+    );
     const since = Date.now();
     traffic.beginTransfer();
     await transfer.click();
@@ -873,10 +959,22 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       })
       .waitFor({ timeout: 90_000 });
     traffic.endTransfer();
+    const spaceBlobUploads = withSpaces
+      ? Array.from(
+          {
+            length: preMoveSpaces.spaces.reduce(
+              (sum, entry) => sum + entry.blobs.length,
+              0,
+            ),
+          },
+          () => [destination, "repo.uploadBlob"],
+        )
+      : [];
     const transferOperations = [
       [destination, "server.createAccount"],
       [destination, "repo.importRepo"],
       [destination, "repo.uploadBlob"],
+      ...spaceBlobUploads,
       [source, "identity.requestPlcOperationSignature"],
     ];
     await traffic.onlyOperations(transferOperations);
@@ -894,7 +992,8 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
     assert.equal(created.did, did);
     assert.equal(created.handle, destIdentity.handle);
     await traffic.one(destination, xrpc("repo.importRepo"), "POST");
-    await traffic.one(destination, xrpc("repo.uploadBlob"), "POST");
+    if (!withSpaces)
+      await traffic.one(destination, xrpc("repo.uploadBlob"), "POST");
     await traffic.one(
       source,
       xrpc("identity.requestPlcOperationSignature"),
@@ -1095,6 +1194,15 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       expected,
       { read, initial },
     );
+    await maybeVerifyDestinationSpaces({
+      withSpaces,
+      destination,
+      did,
+      destinationToken: destinationSession.accessJwt,
+      expected,
+      initial,
+      preMoveSpaces,
+    });
     // The pre-cutover service-auth JWT was signed with the retired managed
     // repository key. Entryway verifies its signature against the current PLC
     // document before checking account status, so 401 InvalidToken is evidence
@@ -1158,6 +1266,7 @@ test("pinned fork UI moves a populated managed account to the independent PDS", 
       spacesLeg(await traffic.snapshot(), traffic.destinationMarks(), {
         transferStartSeq: traffic.transferStartSeq(),
         transferEndSeq: traffic.transferEndSeq(),
+        spacesMode,
       }).ok,
     );
     await browser.close();

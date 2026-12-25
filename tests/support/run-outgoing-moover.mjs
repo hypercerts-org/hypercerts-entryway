@@ -406,6 +406,16 @@ export function resolveExpectSettled(env = process.env) {
   );
 }
 
+export function resolveSpacesMode(env = process.env) {
+  const raw = env.OUTGOING_MOOVER_SPACES_MODE;
+  if (raw === undefined || raw === "" || raw === "no-spaces")
+    return "no-spaces";
+  if (raw === "with-spaces") return "with-spaces";
+  throw new Error(
+    `Invalid OUTGOING_MOOVER_SPACES_MODE value: expected "no-spaces" or "with-spaces"`,
+  );
+}
+
 export const SAFE_OUTGOING_MOOVER_LINE =
   /^outgoing-moover [a-z0-9 =_.:/-]{1,220}$/;
 
@@ -445,6 +455,7 @@ function launch() {
     ({ role }) => role === "browser",
   );
   const expectSettled = resolveExpectSettled(process.env);
+  const spacesMode = resolveSpacesMode(process.env);
   spendHostDepartureGuard(hostGuard(sandbox), project, started);
   // No arbitrary Playwright flags, no output of raw Docker/browser errors.
   const result = spawnSync(
@@ -457,6 +468,8 @@ function launch() {
       `OUTGOING_MOOVER_DISPATCH=${envelope}`,
       "-e",
       `OUTGOING_MOOVER_EXPECT_SETTLED=${expectSettled}`,
+      "-e",
+      `OUTGOING_MOOVER_SPACES_MODE=${spacesMode}`,
       "-e",
       "TMPDIR=/dev/shm",
       browser,

@@ -104,7 +104,7 @@ Run all commands from the repository root. `npm run test:e2e:atmosphere` is an o
 | `./tests/local.sh incoming-public-failures` | Public incoming failure, identity, and restart cases (CI) |
 | `./tests/local.sh fresh-group incoming-two-node` | Public incoming journey on two-node PostgreSQL in both node orders (local) |
 | `./tests/local.sh incoming-late-cutover` | Staged incoming migration (local) |
-| `./tests/local.sh public-return-roundtrip` | Staged public return round-trip (same-host reuse and different-host return) (CI) |
+| `./tests/local.sh public-return-roundtrip` | Staged public return round-trip (same-host reuse and different-host return, including authority/member Spaces, external `pds3` Space writes, Space-only blobs, `#atproto_kem`, and `completeSpacesMigration` settlement) (CI) |
 | `./tests/local.sh incoming-goat-journey` | Public incoming journey using patched `goat` CLI client (local) |
 | `./tests/local.sh incoming-moover-journey` | Public incoming journey using forked PDS MOOver web UI (local) |
 | `./tests/local.sh incoming-arrival-live` | Internal arrival provisioning and lost-response recovery drill (local) |
@@ -512,7 +512,7 @@ bash tests/support/run-independent-recovery.sh
 
 The script creates a disposable project (`hypercerts-entryway-recovery-<timestamp>-<pid>`) so it never touches another worker's sandbox. It generates an ephemeral operator offline recovery key inside a private mode-`0700` drill directory. Entryway receives only the public `PLC_RECOVERY_KEY_DID`, and the harness verifies that no private key enters Entryway's environment or mounts.
 
-The following table summarizes the four scenarios in `tests/contracts/independent-recovery-live.test.mjs` across `plc.atmosbox.test`, `pds3.atmosbox.test`, and Entryway.
+The following table summarizes the five scenarios in `tests/contracts/independent-recovery-live.test.mjs` across `plc.atmosbox.test`, `pds3.atmosbox.test`, and Entryway.
 
 | Scenario | Phase | Verified outcome |
 | --- | --- | --- |
@@ -520,6 +520,7 @@ The following table summarizes the four scenarios in `tests/contracts/independen
 | Entryway unavailable | `entryway-stopped`, `after-restart` | Account A's user key moves the DID to `pds3` with new keys and zero former managed keys while Entryway is stopped. After restart, both Entryway (`InvalidPlcOperation`) and `plc.atmosbox.test` reject Entryway's hot key. |
 | Entryway refusing | `after-restart` | Without calling `signPlcOperation`, Account B's user key nullifies a competing hot-key operation and moves the DID to `pds3`. PLC rejects both Entryway's hot key and the lower-priority operator offline key. |
 | Operator offline recovery | `entryway-stopped`, `after-restart` | While Entryway is stopped, the drill-held offline key recovers Account C (`[offline, hot]`), and PLC rejects Entryway's hot key after restart. The report notes that accounts without a user key cannot resist a refusing operator or recover unbacked-up source data. |
+| Spaces backup recovery & boundary | `setup`, `entryway-stopped`, `after-restart` | Account D registers with a user recovery key, seeds authority and member Spaces, exports external STAR/blob backups, and writes one post-backup Space record. While Entryway is stopped, Account D recovers onto `pds3` with `#atproto_kem` installed, restores exported Spaces, proves the unexported post-backup write is absent, and rejects Entryway's hot key after restart. |
 
 The drill writes evidence under `tests/artifacts/hypercerts-entryway-recovery-<run>/` or `ACCEPTANCE_REPORT_DIR`. It archives `prepare.log`, `up.log`, `entryway-configure-offline-did.log`, `phase-{setup,entryway-stopped,after-restart}.log`, and a sanitized `independent-recovery-report.json`. The report excludes private keys, passwords, OTP codes, and JWTs, recording only public DIDs, public keys, CIDs, nullification status, and `PASS` verdicts.
 
@@ -588,6 +589,8 @@ The managed platform answers the fork's Spaces read, so the fork moves on to the
 - One `POST com.atproto.space.authorizeSpaceSync` (`{}`) to the managed origin returning 400.
 - One logical `GET com.atproto.space.listSpaces?limit=1` to the managed origin returning 200 and no Spaces (optionally preceded by one 401 `use_dpop_nonce`; a 403 fails the run). The read must carry the source session with its DPoP proof, and the sign-in must have been granted `space:*?authority=*&action=read_self`, or the run fails: the managed PDS must not list Spaces without it.
 - One unauthenticated `POST authorizeSpaceSync` (`{}`) to the destination origin once the destination URL settles, returning 400 `InvalidRequest`.
+
+For the full outward departure journey (`tests/browser/outgoing-moover-journey.spec.mjs`), `OUTGOING_MOOVER_SPACES_MODE` selects the Space fixture and traffic admission profile: `no-spaces` (default) enforces the strict zero-Spaces control, while `with-spaces` seeds an authority Space and a member Space with Space-only blobs and verifies destination `pds3` Space inventories and `#atproto_kem` cutover.
 
 A passing preflight proves only sign-in, wizard staging, and token refresh on the tested head (a later head invalidates the pass if any bound file in `outgoing-moover-preflight.mjs`, `run-outgoing-moover.mjs`, `src/`, manifests, Dockerfiles, stack templates, `tests/local.sh`, or pins changed). It does not run any move step, Spaces departure, `outgoing-moover-journey.spec.mjs`, or production defaults (`a2Risks` in the surface table). Offline unit coverage for the preflight harness lives in `npm run test:transfer-helpers` (`outward-sandbox.test.mjs`, `outgoing-moover*.test.mjs`, `prepare-outgoing-moover.test.mjs`, `run-outgoing-moover-preflight.test.mjs`).
 
