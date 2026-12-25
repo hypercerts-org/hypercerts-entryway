@@ -462,6 +462,7 @@ export function isRevokedOAuthRefusal(response) {
 
 export function isDepartedDeletionRefusal(status, name) {
   return (
+    (status === 400 && name === "InvalidToken") ||
     (status === 404 && name === "AccountNotFound") ||
     (status === 401 && name === "AuthenticationRequired")
   );

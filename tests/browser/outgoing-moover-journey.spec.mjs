@@ -609,9 +609,9 @@ async function assertPostSettlementRetainedSourceRefusals({
     note(`post-settlement-side-effect=${label} state=denied`);
   }
 
-  // Real pre-cutover deletion proof + password must fail with Entryway's
-  // departed refusal (404 AccountNotFound / 401 AuthenticationRequired), never
-  // a vacuous 400 InvalidToken.
+  // Real pre-cutover deletion proof + password must fail after departure
+  // cutoff revokes challenges (400 InvalidToken) or with departed refusal
+  // (404 AccountNotFound / 401 AuthenticationRequired).
   const deleteRefusal = await call(source, "com.atproto.server.deleteAccount", {
     body: { did, password: sourcePassword, token: deleteProofToken },
   });

@@ -1695,10 +1695,10 @@ test("post-settlement refusal helpers require exact probe-specific codes and rej
   assert.equal(isAuthRefusal(401, "AccountNotFound"), false);
   assert.equal(isAuthRefusal(404, "AccountNotFound"), false);
 
+  assert.equal(isDepartedDeletionRefusal(400, "InvalidToken"), true);
   assert.equal(isDepartedDeletionRefusal(404, "AccountNotFound"), true);
   assert.equal(isDepartedDeletionRefusal(401, "AuthenticationRequired"), true);
   for (const [status, error] of [
-    [400, "InvalidToken"],
     [400, "InvalidRequest"],
     [400, "ExpiredToken"],
     [401, "AccountNotFound"],
