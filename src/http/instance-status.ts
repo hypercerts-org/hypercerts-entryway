@@ -30,12 +30,32 @@ export interface InstanceStatus extends InstanceLocator {
 export interface AdminAuthFailureGuard {
   assertAllowed(
     req: Request,
-    options?: { dbAvailable?: boolean },
+    options?: { dbAvailable?: boolean; timeoutMs?: number },
   ): Promise<void>;
   recordFailure(
     req: Request,
-    options?: { dbAvailable?: boolean },
+    options?: { dbAvailable?: boolean; timeoutMs?: number },
   ): Promise<void>;
+}
+
+/** Bound a promise by `timeoutMs`, returning `fallback` on timeout or error. */
+export async function withDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.catch(() => fallback),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /** A new platform object holding only the non-empty identifiers, or nothing. */
@@ -135,7 +155,10 @@ export async function gateOperatorReadyRequest(
     .probe(options.probeTimeoutMs)
     .catch(() => false);
   try {
-    await options.readyAuthGuard.assertAllowed(req, { dbAvailable: dbOk });
+    await options.readyAuthGuard.assertAllowed(req, {
+      dbAvailable: dbOk,
+      timeoutMs: options.probeTimeoutMs,
+    });
   } catch (error) {
     if (error instanceof HttpError && error.status === 429) {
       if (error.retryAfterSeconds)
@@ -146,7 +169,10 @@ export async function gateOperatorReadyRequest(
     throw error;
   }
   if (!operatorStatusAuthorized(supplied, options.adminPassword)) {
-    await options.readyAuthGuard.recordFailure(req, { dbAvailable: dbOk });
+    await options.readyAuthGuard.recordFailure(req, {
+      dbAvailable: dbOk,
+      timeoutMs: options.probeTimeoutMs,
+    });
     res.sendStatus(401);
     return { authorized: false };
   }
@@ -214,24 +240,45 @@ export function createAdminAuthFailureGuard(
     }
     fallback.set(key, { ...row, count: row.count + 1 });
   };
+  const raceTimeout = async <T>(
+    work: Promise<T>,
+    timeoutMs: number | undefined,
+  ): Promise<{ timedOut: boolean }> => {
+    if (timeoutMs === undefined) {
+      await work;
+      return { timedOut: false };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work.then(() => ({ timedOut: false })),
+        new Promise<{ timedOut: boolean }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   return {
     async assertAllowed(
       req: Request,
-      options?: { dbAvailable?: boolean },
+      options?: { dbAvailable?: boolean; timeoutMs?: number },
     ): Promise<void> {
       const key = keyFor(req);
       checkFallback(key);
       if (options?.dbAvailable === false) return;
       try {
-        await shared.check(key);
+        await raceTimeout(shared.check(key), options?.timeoutMs);
       } catch (error) {
         if (error instanceof HttpError && error.status === 429) throw error;
-        // Database unavailable: fallback check already enforced above.
+        // Database unavailable or timed out: fallback check already enforced above.
       }
     },
     async recordFailure(
       req: Request,
-      options?: { dbAvailable?: boolean },
+      options?: { dbAvailable?: boolean; timeoutMs?: number },
     ): Promise<void> {
       const key = keyFor(req);
       if (options?.dbAvailable === false) {
@@ -239,7 +286,11 @@ export function createAdminAuthFailureGuard(
         return;
       }
       try {
-        await shared.recordFailure(key);
+        const result = await raceTimeout(
+          shared.recordFailure(key),
+          options?.timeoutMs,
+        );
+        if (result.timedOut) recordFallback(key);
       } catch {
         recordFallback(key);
       }

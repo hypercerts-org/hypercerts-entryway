@@ -9,6 +9,7 @@ import {
   instanceStatus,
   readInstanceLocator,
   resolveReadinessReason,
+  withDeadline,
 } from "./http/instance-status.js";
 import { requestFailureEvent } from "./logging/request-event.js";
 import { bodyParserFailure } from "./http/body-parser-failure.js";
@@ -158,7 +159,13 @@ export function createRegistryBootstrap({
       const bootstrapOk = dbOk
         ? await db.probeBootstrap(life.probeTimeoutMs).catch(() => false)
         : false;
-      const authorityPhase = dbOk ? await phase.read().catch(() => null) : null;
+      const authorityPhase = dbOk
+        ? await withDeadline(
+            phase.read().catch(() => null),
+            life.probeTimeoutMs,
+            null,
+          )
+        : null;
       const ready = dbOk && life.initialized && !life.leaving && !life.unusable;
       const base = {
         instance: instanceStatus({

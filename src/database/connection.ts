@@ -106,7 +106,10 @@ function resolveObservedRotationKeys(
     const at = readObservationTimestamp(parsed, snapshot);
     const isNewer =
       latestKeys === null ||
-      (at !== null && (observedAt === null || at >= observedAt));
+      (at !== null &&
+        (observedAt === null ||
+          at > observedAt ||
+          (at === observedAt && (keys.length === 0 || latestKeys.length > 0))));
     if (isNewer) {
       latestKeys = keys;
       observedAt = at;
@@ -1931,7 +1934,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
       did: string,
       operatorRotationKeys: readonly string[],
     ) {
-      const [accountRow, observations, custodyHistory, custodyOps, holdRow] =
+      const [accountRow, observations, custodyHistory, custodyOps, holdRows] =
         await executor.snapshot(() =>
           Promise.all([
             executor
@@ -1955,12 +1958,9 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
               where: eq(tables.custody_operations.did, did),
               orderBy: [asc(tables.custody_operations.cid)],
             }),
-            executor
-              .read("account_departure_holds", {
-                where: eq(tables.account_departure_holds.did, did),
-                limit: 1,
-              })
-              .then((rows) => rows[0] ?? null),
+            executor.read("account_departure_holds", {
+              where: eq(tables.account_departure_holds.did, did),
+            }),
           ]),
         );
       const operatorSet = new Set(operatorRotationKeys.filter(Boolean));
@@ -1973,6 +1973,11 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
         : null;
       const hasUserRecoveryKey =
         userRecoveryKeys === null ? null : userRecoveryKeys.length > 0;
+      const departureHoldActive =
+        accountRow !== null &&
+        holdRows.some(
+          (hold) => hold.hosting_generation === accountRow.hosting_generation,
+        );
       return {
         account: accountRow
           ? {
@@ -1982,7 +1987,7 @@ async function connectDatabase(configuration: DatabaseConfiguration) {
               pdsId: accountRow.pds_id,
               takedownApplied: accountRow.takedown_ref !== null,
               takedownSyncPending: accountRow.takedown_sync_pending === true,
-              departureHoldActive: holdRow !== null,
+              departureHoldActive,
             }
           : null,
         independentRecovery: {

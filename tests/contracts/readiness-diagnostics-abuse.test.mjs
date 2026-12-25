@@ -1331,4 +1331,111 @@ test("diagnostics regressions: snapshot.at key removal, historical operator keys
     tombDiag.independentRecovery.observedAt,
     "2026-12-24T12:00:00.000Z",
   );
+
+  // 7. Equal-millisecond timestamp tie prefers the tombstone over an active observation.
+  const tiedDid = "did:plc:tiedtomb1234567890123456";
+  await db.insert("custody_observations", {
+    id: "00000000-0000-0000-0000-000000000001",
+    did: tiedDid,
+    directory: "https://plc.example.test",
+    value: JSON.stringify({
+      snapshot: {
+        headCid: "bafyreitiedtomb",
+        at: "2026-12-24T12:00:00.000Z",
+        tombstone: true,
+      },
+      entries: [
+        { cid: "bafyreitiedtomb", operation: { type: "plc_tombstone" } },
+      ],
+    }),
+  });
+  await db.insert("custody_observations", {
+    id: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    did: tiedDid,
+    directory: "https://plc.example.test",
+    value: JSON.stringify({
+      snapshot: {
+        headCid: "bafyreitiedactive",
+        at: "2026-12-24T12:00:00.000Z",
+        tombstone: false,
+      },
+      entries: [
+        {
+          cid: "bafyreitiedactive",
+          operation: {
+            type: "plc_operation",
+            rotationKeys: [tombstonedUserKey],
+          },
+        },
+      ],
+    }),
+  });
+  const tiedDiag = await (
+    await f.call("/_operations/account-diagnostics", {
+      method: "POST",
+      headers: f.adminHeader(),
+      body: { did: tiedDid },
+    })
+  ).json();
+  assert.equal(tiedDiag.independentRecovery.hasUserRecoveryKey, false);
+
+  // 8. Historical departure hold from a prior hosting_generation does not flag departureHoldActive.
+  const genDid = "did:plc:holdgen12345678901234567";
+  await db.insert("accounts", {
+    did: genDid,
+    email: "holdgen@example.test",
+    handle: "holdgen.example.test",
+    pds_id: "pds1",
+    status: "active",
+    data: JSON.stringify({
+      did: genDid,
+      email: "holdgen@example.test",
+      handle: "holdgen.example.test",
+      pdsId: "pds1",
+      pdsUrl: "https://pds1.example.test",
+      status: "active",
+    }),
+    sequence: 99,
+    hosting_generation: 2,
+    takedown_ref: null,
+    takedown_sync_pending: false,
+  });
+  const holdNowMs = Date.now();
+  await db.insert("account_departure_holds", {
+    did: genDid,
+    hosting_generation: 1,
+    source_host_id: "pds1",
+    source_revision: 1,
+    operation_id: strandedOpId,
+    reason: "stale-generation-hold",
+    observed_head_cid: "bafyreistalehold",
+    created_at_ms: holdNowMs,
+    updated_at_ms: holdNowMs,
+  });
+  const genDiag = await (
+    await f.call("/_operations/account-diagnostics", {
+      method: "POST",
+      headers: f.adminHeader(),
+      body: { did: genDid },
+    })
+  ).json();
+  assert.equal(genDiag.account.departureHoldActive, false);
+
+  // 9. /_ready bounds post-probe pooled DB calls so an exhausted pool cannot stall it.
+  const origDiag = db.diagnosticsSummary;
+  const origGet2 = db.get;
+  db.diagnosticsSummary = () => new Promise(() => {});
+  db.get = () => new Promise(() => {});
+  try {
+    const startMs = Date.now();
+    const boundedReady = await f.call("/_ready", { headers: f.adminHeader() });
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(boundedReady.status, 200);
+    assert.ok(elapsedMs < 5_000, `/_ready stalled for ${elapsedMs}ms`);
+    const boundedBody = await boundedReady.json();
+    assert.equal(boundedBody.recovery, null);
+  } finally {
+    db.diagnosticsSummary = origDiag;
+    db.get = origGet2;
+  }
 });

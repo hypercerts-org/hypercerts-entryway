@@ -26,6 +26,7 @@ import {
   instanceStatus,
   readInstanceLocator,
   resolveReadinessReason,
+  withDeadline,
 } from "./http/instance-status.js";
 import { createIncomingArrival } from "./compose-incoming-arrival.mjs";
 import { checkPdsOutbound } from "./pds/registry-check.mjs";
@@ -141,11 +142,12 @@ export async function createApp({
         res.setHeader("x-entryway-instance", lifecycle.instanceId);
       res.set("Cache-Control", "no-store");
       const life = lifecycle?.status();
+      const probeTimeoutMs = life?.probeTimeoutMs ?? 2_000;
       const gate = await gateOperatorReadyRequest(req, res, {
         db,
         adminPassword: config.adminPassword,
         readyAuthGuard,
-        probeTimeoutMs: life?.probeTimeoutMs ?? 2_000,
+        probeTimeoutMs,
       });
       if (!gate.authorized) return;
       const { dbOk } = gate;
@@ -158,14 +160,18 @@ export async function createApp({
       let statusLabel = "ready";
       if (!ready) statusLabel = life?.leaving ? "draining" : "unavailable";
       const [pending, diagnostics, authorityPhase, trustStatus] = dbOk
-        ? await Promise.all([
-            db.pendingCounts().catch(() => null),
-            db.diagnosticsSummary().catch(() => null),
-            registryRuntime.phase.read().catch(() => null),
-            pdsRegistryTrustStatus(db, pdsPublicTrust(config)).catch(
-              () => null,
-            ),
-          ])
+        ? await withDeadline(
+            Promise.all([
+              db.pendingCounts().catch(() => null),
+              db.diagnosticsSummary().catch(() => null),
+              registryRuntime.phase.read().catch(() => null),
+              pdsRegistryTrustStatus(db, pdsPublicTrust(config)).catch(
+                () => null,
+              ),
+            ]),
+            probeTimeoutMs,
+            [null, null, null, null],
+          )
         : [null, null, null, null];
       res.status(ready ? 200 : 503).json({
         status: statusLabel,
