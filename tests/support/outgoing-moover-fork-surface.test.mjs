@@ -7,6 +7,7 @@ import {
   forkSurface,
   originRoles,
   provenanceSources,
+  spacesModes,
 } from "./outgoing-moover-fork-surface.mjs";
 
 const linePattern = /^\d+(-\d+)?(,\d+(-\d+)?)*$/;
@@ -413,4 +414,34 @@ test("a2Risks name the plan's A2 hazards", () => {
       "move-steps",
     ],
   );
+});
+
+test("spacesModes and withSpacesTransfer rules are frozen and provenance-backed", () => {
+  assert.deepEqual(spacesModes, ["no-spaces", "with-spaces"]);
+  assert.ok(Object.isFrozen(spacesModes));
+  const transfer = forkSurface.spaces.withSpacesTransfer;
+  assert.deepEqual(
+    Object.keys(transfer).sort((a, b) => Number(a > b) - Number(a < b)),
+    [
+      "managedExportMeta",
+      "managedGetBlob",
+      "managedGetRepo",
+      "managedListBlobs",
+      "targetImportMeta",
+      "targetImportRepo",
+      "targetUnauthPost",
+    ],
+  );
+  assert.equal(transfer.targetUnauthPost.credentials, "none");
+  assert.equal(transfer.managedExportMeta.origin, "managed");
+  assert.equal(transfer.targetImportMeta.credentials, "destination-session");
+  assert.equal(transfer.targetImportRepo.credentials, "destination-session");
+  for (const [name, rule] of Object.entries(transfer)) {
+    assert.ok(Object.isFrozen(rule), `${name} is frozen`);
+    assertProvenance(rule.provenance, `withSpacesTransfer.${name}`);
+    assertProvenance(
+      rule.answerProvenance,
+      `withSpacesTransfer.${name}.answerProvenance`,
+    );
+  }
 });
