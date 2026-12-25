@@ -69,6 +69,7 @@ export async function seedDepartureRegistration({
   anchor,
   directoryUrl,
   at,
+  accountExtras = {},
   includeReserveKemKey = false,
 }) {
   return ownership.run(
@@ -133,6 +134,7 @@ export async function seedDepartureRegistration({
           ...(status === "deactivated"
             ? { deleteAfter: "2027-01-01T00:00:00.000Z" }
             : {}),
+          ...accountExtras,
         });
         await db.set("operations", `create:${did}`, {
           id: `create:${did}`,

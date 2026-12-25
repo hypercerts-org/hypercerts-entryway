@@ -26,6 +26,7 @@ import {
 import {
   createPlcGenesis,
   recordDeparturePlcSign,
+  seedDepartureRegistration,
   seedDepartureUserState,
   unsignedFacts as facts,
 } from "../support/departure-settlement-fixture.mjs";
@@ -83,23 +84,14 @@ async function openDepartureHarness(t) {
 
 async function seedRegisteredAccount(
   { db, placement, store, ownership, storage, ledger },
-  {
-    did,
-    handle,
-    genesis,
-    anchor,
-    accountExtras = {},
-    includeReserveKemKey = false,
-  },
+  { did, handle, genesis, anchor, accountExtras = {} },
 ) {
   return ownership.run(
     `email:${email}`,
     { kind: "create", request: { email }, completeOnReturn: true },
     async () => {
       const claim = ownership.currentClaim;
-      const steps = includeReserveKemKey
-        ? ["reserve-signing-key", "reserve-kem-key", "create-account"]
-        : ["reserve-signing-key", "create-account"];
+      const steps = ["reserve-signing-key", "create-account"];
       const intent = { did };
       const intentDigest = requestDigest(intent);
       const placed = await placement.reserve(
@@ -118,19 +110,8 @@ async function seedRegisteredAccount(
       });
       assert.equal(first.kind, "dispatched");
       await store.acknowledgeExternal(claim, first.attempt, null);
-      if (includeReserveKemKey) {
-        const kem = await store.beginExternal(claim, {
-          step: "reserve-kem-key",
-          target: placed.public_target,
-          method: "com.atproto.server.reserveKemKey",
-          intentDigest,
-        });
-        await store.acknowledgeExternal(claim, kem, {
-          kemKey: genesis.verificationMethods.atproto_kem ?? null,
-        });
-      }
       const second = await store.beginExternal(claim, {
-        step: steps.at(-1),
+        step: steps[1],
         target: placed.public_target,
         method: "com.atproto.server.createAccount",
         intentDigest,
@@ -2407,7 +2388,12 @@ async function laneFixture(
   );
   const move = await envelope(moveOp);
 
-  const registrationOperationId = await seedRegisteredAccount(harness, {
+  const registrationOperationId = await seedDepartureRegistration({
+    ...harness,
+    sourceId: source.id,
+    email,
+    directoryUrl,
+    at,
     did,
     handle,
     genesis,
