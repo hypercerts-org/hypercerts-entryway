@@ -11,6 +11,7 @@ const liveContracts = new Set([
   "public-plc-qualification.test.mjs",
   "independent-recovery-live.test.mjs",
   "spaces-qualification.test.mjs",
+  "spaces-upgrade-drill.test.mjs",
 ]);
 
 // Core live contracts run during `./tests/local.sh contracts` (opt-in live
