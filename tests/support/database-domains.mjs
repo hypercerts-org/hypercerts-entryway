@@ -17,6 +17,7 @@ export const databaseDomains = {
     "account-security",
     "account-completion",
     "own-domain-handles",
+    "spaces-kem-publish",
   ],
   operations: [
     "reconciliation-admission",

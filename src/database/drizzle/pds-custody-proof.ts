@@ -153,9 +153,13 @@ function isUnpublishedPlcSignEvent(
   context: ProofContext,
   event: StoredRow<"custody_history">,
 ): boolean {
+  const kind =
+    event.operation_id === null
+      ? undefined
+      : context.operationsById.get(event.operation_id)?.kind;
   return (
     event.operation_id !== null &&
-    context.operationsById.get(event.operation_id)?.kind === "plc-sign" &&
+    (kind === "plc-sign" || kind === "spaces-kem-publish") &&
     !context.reservationsByOperation.has(event.operation_id)
   );
 }
@@ -372,6 +376,14 @@ function assertHandleUpdate(
   assertLeadsToGenesis(context, event.did, previous);
 }
 
+function knownHostNames(context: ProofContext): Set<string> {
+  return new Set(
+    context.revisions.flatMap((revision) =>
+      [revision.public_url, revision.internal_url].map(hostname),
+    ),
+  );
+}
+
 /**
  * A handle change: Entryway signed an update that changed only the handle,
  * published it to the directory, observed the account's custody and told the
@@ -389,11 +401,7 @@ const handleChange: UnreservedDecoder = {
     )
       return unmapped();
     // The directory is no host: its hostname is none of a stored revision's.
-    const hosts = new Set(
-      context.revisions.flatMap((revision) =>
-        [revision.public_url, revision.internal_url].map(hostname),
-      ),
-    );
+    const hosts = knownHostNames(context);
     const calls = attempts.filter((attempt) => attempt.step !== PUBLISH_HANDLE);
     for (const attempt of attempts)
       if (
@@ -462,9 +470,146 @@ const custodyRefresh: UnreservedDecoder = {
   },
 };
 
-/** Handle changes and custody refreshes, by operation kind. */
+const PUBLISH_KEM = "publish-kem-key";
+const PUBLISH_KEM_RETRY = "publish-kem-key:1";
+const PREPARE_SPACES_MIGRATION = "internal.pds.prepareSpacesMigration";
+const COMPLETE_SPACES_MIGRATION = "internal.pds.completeSpacesMigration";
+const kemJournal = {
+  kind: "spaces-kem-publish",
+  journal: ["kemKey", "plcOp", "plcOpCid", "dispatchStep"],
+};
+
+const isPublishKemStep = (step: string): boolean =>
+  step === PUBLISH_KEM || step === PUBLISH_KEM_RETRY;
+
+function assertKemJournal(
+  group: OperationGroup,
+  hasPdsCalls: boolean,
+  hasPlcSteps: boolean,
+): void {
+  const journal = group.journals[0]?.value;
+  const dispatchStep = journal?.dispatchStep;
+  if (
+    dispatchStep !== undefined &&
+    (typeof dispatchStep !== "string" || !isPublishKemStep(dispatchStep))
+  )
+    unmapped();
+  const rawPhase = journal?.phase;
+  const journalPhase =
+    rawPhase === "pds-pending" ||
+    (rawPhase === "superseded" && !hasPdsCalls && hasPlcSteps)
+      ? rawPhase
+      : "complete";
+  assertJournal(group, kemJournal, journalPhase);
+}
+
+function assertKemUpdate(
+  group: OperationGroup,
+  context: ProofContext,
+  event: StoredRow<"custody_history">,
+): void {
+  const stored = context.custodyByKey.get(custodyKey(event.did, event.cid));
+  const update = stored && object(stored.operation);
+  if (
+    event.provenance !== "entryway-authorized" ||
+    event.supporting_observation_id !== null ||
+    !update ||
+    typeof update.prev !== "string" ||
+    !group.attempts.some((attempt) => isPublishKemStep(attempt.step))
+  )
+    unmapped();
+  const previous = context.custodyByKey.get(custodyKey(event.did, update.prev));
+  if (!previous) unmapped();
+  const withoutKemAndPrev = (facts: Record<string, unknown>) => {
+    const { prev: _prev, verificationMethods, ...rest } = facts;
+    if (
+      typeof verificationMethods !== "object" ||
+      verificationMethods === null ||
+      Array.isArray(verificationMethods)
+    )
+      unmapped();
+    const { atproto_kem: _kem, ...otherMethods } =
+      verificationMethods as Record<string, unknown>;
+    return canonicalJson({ ...rest, verificationMethods: otherMethods });
+  };
+  if (
+    withoutKemAndPrev(update) !== withoutKemAndPrev(object(previous.operation))
+  )
+    unmapped();
+  const methods = update.verificationMethods as Record<string, unknown>;
+  if (typeof methods.atproto_kem !== "string" || !methods.atproto_kem)
+    unmapped();
+  assertLeadsToGenesis(context, event.did, previous);
+}
+
+const spacesKemPublish: UnreservedDecoder = {
+  references: (group, context): HostReference[] => {
+    const { operation, attempts } = group;
+    if (
+      !operation ||
+      operation.kind !== "spaces-kem-publish" ||
+      operation.state !== "complete" ||
+      operation.pending
+    )
+      return unmapped();
+    const hosts = knownHostNames(context);
+    const pdsCalls = attempts.filter(
+      (attempt) => !isPublishKemStep(attempt.step),
+    );
+    for (const attempt of attempts)
+      if (
+        isPublishKemStep(attempt.step) &&
+        (attempt.state !== "acknowledged" ||
+          attempt.method !== "plc.sendOperation" ||
+          hosts.has(hostname(attempt.target)))
+      )
+        unmapped();
+    if (!pdsCalls.length) return [];
+    const byMethod = new Map<string, typeof pdsCalls>();
+    for (const attempt of pdsCalls) {
+      if (
+        attempt.step !== PREPARE_SPACES_MIGRATION &&
+        attempt.step !== COMPLETE_SPACES_MIGRATION
+      )
+        unmapped();
+      const bucket = byMethod.get(attempt.step) ?? [];
+      bucket.push(attempt);
+      byMethod.set(attempt.step, bucket);
+    }
+    const refs = [...byMethod.entries()].map(([method, groupAttempts]) =>
+      historyReference({ attempts: groupAttempts }, method, context),
+    );
+    const [first] = refs;
+    if (!first || new Set(refs.map((ref) => ref.hostId)).size !== 1) unmapped();
+    return [first];
+  },
+  evidence: async (group, context) => {
+    const { history, hostReferences, attempts } = group;
+    if (hostReferences.length) unmapped();
+    assertOneAccount(group);
+    const plcSteps = new Set(
+      attempts
+        .filter((attempt) => isPublishKemStep(attempt.step))
+        .map((attempt) => attempt.step),
+    );
+    const signed = history.filter((event) => event.kind === "signed");
+    if (signed.length > 2 || signed.length !== plcSteps.size) unmapped();
+    for (const event of signed) assertKemUpdate(group, context, event);
+    for (const entry of group.observations)
+      assertObservation(group, context, entry);
+    if (history.length !== signed.length + entriesOf(group)) unmapped();
+    const pdsCalls = attempts.filter(
+      (attempt) => !isPublishKemStep(attempt.step),
+    );
+    assertKemJournal(group, pdsCalls.length > 0, plcSteps.size > 0);
+    for (const entry of group.refreshPending) assertRefreshPending(entry);
+  },
+};
+
+/** Handle changes, custody refreshes and Spaces KEM publications, by operation kind. */
 export const custodyOperationDecoders: ReadonlyMap<string, UnreservedDecoder> =
   new Map([
     ["handle", handleChange],
     ["custody-observe", custodyRefresh],
+    ["spaces-kem-publish", spacesKemPublish],
   ]);

@@ -1,6 +1,7 @@
 import { cidForCbor } from "@atproto/common";
 import { Secp256k1Keypair } from "@atproto/crypto";
 import * as plc from "@did-plc/lib";
+import { matchesManagedPlcEndpoint } from "./departure-key-policy.js";
 import { PlcError } from "./errors.js";
 import {
   type DestinationKeys,
@@ -316,5 +317,64 @@ export class Secp256k1MigrationPlcSigner {
       persist,
     );
     return { operation, cid: String(await cidForCbor(operation)) };
+  }
+  /** Publishes the hosting PDS's `#atproto_kem` key on a managed identity while
+   * preserving every other field. Verifies authority, repository key, and
+   * canonical PDS endpoint before signing and persists custody evidence
+   * atomically before releasing the signature. */
+  public async signKemPublication(
+    current: unknown,
+    input: {
+      kemKey: string;
+      expectedSigningKey: string;
+      expectedPdsEndpoint: string;
+    },
+    persist: (
+      operation: Readonly<plc.Operation>,
+      facts: Readonly<plc.UnsignedOperation>,
+      cid: string,
+    ) => Promise<void>,
+  ): Promise<plc.Operation> {
+    if (
+      typeof current === "object" &&
+      current !== null &&
+      "type" in current &&
+      (current as { type?: unknown }).type === "plc_tombstone"
+    )
+      throw new PlcError("IdentityTombstoned", "The identity is tombstoned");
+    const previous = this.#previous(current);
+    const normalized = plc.normalizeOp(previous);
+    if (!normalized.rotationKeys.includes(this.#key.did()))
+      throw new PlcError(
+        "AuthorityNotDelegated",
+        "Entryway signing authority is absent",
+      );
+    const expectedSigningKey = publicRotationKey(input.expectedSigningKey);
+    if (normalized.verificationMethods.atproto !== expectedSigningKey)
+      throw new PlcError(
+        "SigningKeyMismatch",
+        "The identity signing key does not match the hosting PDS",
+      );
+    if (
+      !matchesManagedPlcEndpoint(
+        normalized.services.atproto_pds?.endpoint,
+        input.expectedPdsEndpoint,
+      )
+    )
+      throw new PlcError(
+        "EndpointMismatch",
+        "The identity service endpoint does not match the hosting PDS",
+      );
+    const kemKey = publicRotationKey(input.kemKey);
+    return this.#signAuthorizedUpdate(
+      previous,
+      {
+        verificationMethods: {
+          ...normalized.verificationMethods,
+          atproto_kem: kemKey,
+        },
+      },
+      persist,
+    );
   }
 }
